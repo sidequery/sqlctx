@@ -82,6 +82,99 @@ def test_named_view_nested_selection_and_star():
     assert rows[-1] == [{"gross": 7}]
 
 
+def test_bare_stars_route_models_and_views_without_a_named_field():
+    rows = execute(
+        """
+        select * from orders;
+        select * from semantic.orders;
+        select * from sales;
+        select * from semantic.sales;
+        select s.* from sales s;
+        with sales as (select 7 as marker) select * from sales;
+        create table sales as select 9 as marker;
+        select * from sales;
+        select * from semantic.sales;
+        """,
+        setup=SETUP,
+    )
+
+    def ordered(result):
+        return sorted(result, key=lambda row: tuple(str(value) for value in row.values()))
+
+    assert ordered(rows[0]) == ordered(rows[1])
+    assert ordered(rows[2]) == ordered(rows[3]) == ordered(rows[4]) == ordered(rows[7])
+    assert rows[5] == [{"marker": 7}]
+    assert rows[6] == [{"marker": 9}]
+    assert ordered(rows[2]) == [
+        {"country": "CA", "gross": 80, "paid": 80, "aov": 80},
+        {"country": "US", "gross": 40, "paid": 10, "aov": 20},
+    ]
+
+
+def test_semantic_view_discovery_and_lifecycle_labels(tmp_path):
+    database = tmp_path / "discovery.duckdb"
+    rows = execute(
+        """
+        create semantic view report as select country, gross from sales;
+        show semantic views;
+        create or replace semantic view report as select country, aov from sales;
+        prepare views as show semantic views;
+        begin;
+        drop semantic view report;
+        execute views;
+        rollback;
+        execute views;
+        """,
+        setup=SETUP,
+        database=database,
+    )
+    assert rows[0] == [{"result": "Created semantic view report"}]
+    assert [(row["kind"], row["name"]) for row in rows[1]] == [("view", "report"), ("view", "sales")]
+    assert rows[1][0]["sql"].lower() == "select country, gross from sales"
+    assert rows[2] == [{"result": "Replaced semantic view report"}]
+    assert rows[3] == [{"result": "Dropped semantic view report"}]
+    assert [row["name"] for row in rows[4]] == ["sales"]
+    assert [row["name"] for row in rows[5]] == ["report", "sales"]
+    reopened = execute("show semantic views;", setup="", database=database)[0]
+    assert [(row["kind"], row["name"]) for row in reopened] == [("view", "report"), ("view", "sales")]
+    execute("drop semantic view sales;", setup="", database=database, error="RESTRICT")
+    execute("drop view report;", setup="", database=database, error="DROP SEMANTIC VIEW")
+    execute("drop view if exists report;", setup="", database=database, error="DROP SEMANTIC VIEW")
+    physical, semantic = execute(
+        """
+        create view report as select 7 as marker;
+        select * from report;
+        drop view report;
+        select aov from report;
+        """,
+        setup="",
+        database=database,
+    )
+    assert physical == [{"marker": 7}]
+    assert semantic == [{"aov": 40}]
+
+
+def test_semantic_create_ordinary_view_persists_replayable_sql(tmp_path):
+    database = tmp_path / "ordinary-view.duckdb"
+    rows = execute(
+        """
+        semantic create view persisted as select gross from sales;
+        select sql from duckdb_views() where view_name = 'persisted';
+        """,
+        setup=SETUP,
+        database=database,
+    )
+    sql = rows[0][0]["sql"]
+    assert sql and "raw_orders" in sql.lower()
+    assert execute("select * from persisted;", setup="", database=database) == [[{"gross": 120}]]
+    replayed = execute(
+        f"drop view persisted; drop semantic view sales; drop model orders; {sql} select * from persisted;",
+        setup="",
+        database=database,
+    )
+    assert replayed[-1] == [{"gross": 120}]
+
+
 def test_view_aliases_keep_the_grain_and_bind_in_scalar_subqueries():
     rows = execute(
         """

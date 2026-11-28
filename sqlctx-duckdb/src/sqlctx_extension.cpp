@@ -2,9 +2,13 @@
 
 #include "sqlctx_extension.hpp"
 #include "sqlctx_explain.hpp"
+#include "sqlctx_warnings.hpp"
 #include "sqlctx_parser.hpp"
 #include "sqlctx_catalog.hpp"
+#include "sqlctx_definition_store.hpp"
+#include "sqlctx_measure_catalog.hpp"
 #include "sqlctx_semantic_input.hpp"
+#include "sqlctx_function_metadata.hpp"
 #include "sqlctx.h"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
@@ -69,7 +73,11 @@ static unique_ptr<GlobalTableFunctionState> ModelsInit(ClientContext &context, T
         sqlctx_free_model_list(models);
         throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
     }
-    for (idx_t i = 0; i < models.count; ++i) state->names.emplace_back(models.models[i].name);
+    auto public_names = SqlctxMeasureModelNames(context, snapshot);
+    for (idx_t i = 0; i < models.count; ++i) {
+        auto named = public_names.find(models.models[i].name);
+        state->names.emplace_back(named == public_names.end() ? models.models[i].name : named->second);
+    }
     sqlctx_free_model_list(models);
     return std::move(state);
 }
@@ -77,35 +85,32 @@ static unique_ptr<GlobalTableFunctionState> ModelsInit(ClientContext &context, T
 static void ModelsFunction(ClientContext &, TableFunctionInput &input, DataChunk &output) {
     auto &state = input.global_state->Cast<ModelsState>();
     auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.names.size() - state.offset);
-    for (idx_t i = 0; i < count; ++i) output.SetValue(0, i, Value(state.names[state.offset + i]));
+    for (idx_t i = 0; i < count; ++i) {
+#if SQLCTX_VECTOR_APPEND
+        output.data[0].Append(Value(state.names[state.offset + i]));
+#else
+        output.SetValue(0, i, Value(state.names[state.offset + i]));
+#endif
+    }
     state.offset += count;
+#if SQLCTX_VECTOR_APPEND
+    output.CheckCardinality(count);
+#else
     output.SetCardinality(count);
+#endif
 }
 
 static void RewriteFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-    auto snapshot = ReadSqlctxCatalog(state.GetContext());
     UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
-        auto sql = input.GetString();
-        if (sql.find('\0') != string::npos) throw InvalidInputException("sqlctx SQL contains a NUL byte");
-        auto rewritten = sqlctx_snapshot_rewrite(snapshot.payload.c_str(), sql.c_str());
-        if (rewritten.error) {
-            string error(rewritten.error);
-            sqlctx_free_result(rewritten);
-            throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
-        }
-        if (!rewritten.sql) {
-            sqlctx_free_result(rewritten);
-            throw InternalException("sqlctx returned no SQL");
-        }
-        string sql_result(rewritten.sql);
-        sqlctx_free_result(rewritten);
-        return StringVector::AddString(result, sql_result);
+        auto plan = PlanSqlctxPublicQuery(state.GetContext(), input.GetString(), false);
+        return StringVector::AddString(result, plan.sql);
     });
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     auto &config = DBConfig::GetConfig(db);
+    RegisterSqlctxDefinitionStore(config);
     config.SetOptionByName("allow_parser_override_extension", Value("fallback"));
     SqlctxParserExtension parser;
     parser.parser_info = RegisterSqlctxGrammar(db);
@@ -115,15 +120,27 @@ static void LoadInternal(ExtensionLoader &loader) {
     RegisterSqlctxQueryCarrier(loader);
     RegisterSqlctxDiscovery(db);
     RegisterSqlctxExplain(loader);
+    RegisterSqlctxWarnings(loader);
 
-    loader.RegisterFunction(TableFunction("sqlctx_load", {LogicalType::VARCHAR}, LoadFunction, LoadBind<false>, LoadInit));
-    loader.RegisterFunction(TableFunction("sqlctx_load_file", {LogicalType::VARCHAR}, LoadFunction, LoadBind<true>, LoadInit));
-    loader.RegisterFunction(TableFunction("sqlctx_models", {}, ModelsFunction, ModelsBind, ModelsInit));
+    RegisterSqlctxFunction<CreateTableFunctionInfo>(loader,
+        TableFunction("sqlctx_load", {LogicalType::VARCHAR}, LoadFunction, LoadBind<false>, LoadInit), {"yaml"},
+        "Load YAML semantic models into the current catalog transaction and return a summary.",
+        "sqlctx_load('models: [{name: sales, table: raw_sales, primary_key: id}]')");
+    RegisterSqlctxFunction<CreateTableFunctionInfo>(loader,
+        TableFunction("sqlctx_load_file", {LogicalType::VARCHAR}, LoadFunction, LoadBind<true>, LoadInit), {"path"},
+        "Load semantic definitions from a file or directory into the current catalog transaction.",
+        "sqlctx_load_file('models.yaml')");
+    RegisterSqlctxFunction<CreateTableFunctionInfo>(loader,
+        TableFunction("sqlctx_models", {}, ModelsFunction, ModelsBind, ModelsInit), {},
+        "List public semantic model and selection names visible in the current catalog transaction.",
+        "sqlctx_models()");
 
     auto rewrite = ScalarFunction("sqlctx_rewrite_sql", {LogicalType::VARCHAR}, LogicalType::VARCHAR, RewriteFunction);
     rewrite.SetStability(FunctionStability::VOLATILE);
     rewrite.SetFallible();
-    loader.RegisterFunction(rewrite);
+    RegisterSqlctxFunction<CreateScalarFunctionInfo>(loader, std::move(rewrite), {"sql"},
+        "Compile one semantic SELECT using the caller's catalog, schemas, aliases, and physical name precedence; return SQL without executing it.",
+        "sqlctx_rewrite_sql('select region, revenue from sales')");
     RegisterSqlctxSemanticInput(loader);
 }
 

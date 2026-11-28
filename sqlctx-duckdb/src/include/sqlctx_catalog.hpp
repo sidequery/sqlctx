@@ -6,21 +6,28 @@
 namespace duckdb {
 
 class QueryNode;
+struct SqlctxDefinitionStore;
 
 struct SqlctxCatalogSnapshot {
     string payload;
     string active_model;
     string catalog;
+    shared_ptr<SqlctxDefinitionStore> definitions;
+    // Public discovery names for compiler-only measure-view identities.
+    case_insensitive_map_t<string> measure_names;
 };
 
 // Resolve definitions against the caller's current catalog transaction. Legacy
 // sidecars are read only when no native snapshot exists and are never modified.
 SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &catalog = "");
 vector<string> SqlctxCatalogNames(ClientContext &context);
+bool SqlctxIsMeasureView(ClientContext &context, const string &name, const string &catalog = "");
+bool SqlctxIsSemanticView(ClientContext &context, const string &name, const string &catalog = "");
 
 // Physical sources compiled from a model belong to its catalog, even when the
 // caller selected it through an attachment from a different current database.
 void QualifySqlctxSources(ClientContext &context, QueryNode &node, const string &catalog);
+void BindSqlctxSourceNames(ClientContext &context, QueryNode &node);
 
 // Virtual semantic relations are exposed through the host's standard catalogs.
 bool SqlctxPhysicalRelationExists(ClientContext &context, const string &model, const string &catalog = "");

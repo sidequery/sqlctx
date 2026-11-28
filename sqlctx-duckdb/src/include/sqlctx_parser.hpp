@@ -20,6 +20,8 @@ struct SqlctxParseData : ParserExtensionParseData {
     string content;
     bool replace = false;
     bool explicit_semantic = false;
+    bool batch_temporary = false;
+    idx_t batch_remaining_queries = 1;
     unique_ptr<SQLStatement> statement;
 
     unique_ptr<ParserExtensionParseData> Copy() const override;
@@ -28,6 +30,15 @@ struct SqlctxParseData : ParserExtensionParseData {
 
 unique_ptr<SQLStatement> SqlctxStatement(unique_ptr<SqlctxParseData> data);
 unique_ptr<SqlctxParseData> ParseSqlctxDefinition(const string &sql);
+ParserOptions SqlctxContextParserOptions(ClientContext &context);
+struct SqlctxPublicQueryPlan {
+    string sql;
+    string explanation;
+};
+// Public inspection uses the same caller catalog and semantic relation routing
+// as execution, without executing queries or emitting runtime warnings.
+SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string &sql, bool explain);
+void CheckSqlctxMeasureScope(const string &sql);
 unique_ptr<SQLStatement> WrapSqlctxQuery(unique_ptr<SQLStatement> statement, bool explicit_semantic = false,
                                        const string &source_override = "", const ParserOptions *parser_options = nullptr);
 
@@ -60,6 +71,7 @@ struct SqlctxOperatorExtension : OperatorExtension {
 // On hosts with the native grammar API, LOAD registers a composable grammar.
 // Parsing retains an explicitly selected caller grammar and never changes it.
 shared_ptr<ParserExtensionInfo> RegisterSqlctxGrammar(DatabaseInstance &db);
+void EnsureSqlctxGrammarAlias(ParserExtensionInfo *info);
 bool ParseSqlctxGrammar(ParserExtensionInfo *, const string &, const ParserOptions &,
                            vector<unique_ptr<SQLStatement>> &statements);
 

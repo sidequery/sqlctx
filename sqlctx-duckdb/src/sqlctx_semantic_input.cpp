@@ -1,5 +1,7 @@
 #include "sqlctx_semantic_input.hpp"
+#include "sqlctx_catalog.hpp"
 #include "sqlctx_compat.hpp"
+#include "sqlctx_function_metadata.hpp"
 #include "sqlctx.h"
 
 #include "duckdb/common/vector_operations/binary_executor.hpp"
@@ -26,7 +28,7 @@ static string SemanticInputSQL(SqlctxRewriteResult compiled) {
     if (compiled.error) {
         string message(compiled.error);
         sqlctx_free_result(compiled);
-        throw InvalidInputException("SemanticInput failed: %s", message);
+        throw InvalidInputException("SemanticInput failed: %s", SqlctxErrorText(message));
     }
     if (!compiled.sql) {
         sqlctx_free_result(compiled);
@@ -87,16 +89,22 @@ void RegisterSqlctxSemanticInput(ExtensionLoader &loader) {
     auto compile_input = ScalarFunction("sqlctx_compile_semantic_input",
         {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR, SqlctxCompileSemanticInputFunction);
     compile_input.SetFallible();
-    loader.RegisterFunction(compile_input);
+    RegisterSqlctxFunction<CreateScalarFunctionInfo>(loader, std::move(compile_input), {"input_json", "query_json"},
+        "Compile a SemanticInput JSON model and semantic query JSON into SQL while retaining input policies.",
+        "sqlctx_compile_semantic_input(input_json, query_json)");
     auto rewrite_input = ScalarFunction("sqlctx_rewrite_semantic_input",
         {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
         SqlctxRewriteSemanticInputFunction);
     rewrite_input.SetFallible();
-    loader.RegisterFunction(rewrite_input);
+    RegisterSqlctxFunction<CreateScalarFunctionInfo>(loader, std::move(rewrite_input), {"input_json", "sql", "context_json"},
+        "Rewrite SQL against SemanticInput JSON with an explicit query context, retaining input policies.",
+        "sqlctx_rewrite_semantic_input(input_json, 'select revenue from sales', context_json)");
     TableFunction query_input("sqlctx_query_semantic_input", {LogicalType::VARCHAR, LogicalType::VARCHAR},
                               nullptr, nullptr);
     query_input.bind_replace = SqlctxQuerySemanticInputBindReplace;
-    loader.RegisterFunction(query_input);
+    RegisterSqlctxFunction<CreateTableFunctionInfo>(loader, std::move(query_input), {"input_json", "query_json"},
+        "Execute a compiled SemanticInput query as a relation in the caller's transaction, retaining input policies.",
+        "sqlctx_query_semantic_input(input_json, query_json)");
 }
 
 } // namespace duckdb

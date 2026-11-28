@@ -53,6 +53,8 @@ queries = [
     "select aggregate(list(amount), 'sum') from facts",
     'select "aggregate"([1,2,3], \'sum\')',
     "semantic select sales.revenue from sales",
+    "select * from sqlctx_query('select revenue from report')",
+    "select * from sqlctx_query_scoped('select revenue from report')",
 ]
 print(json.dumps([con.execute(query).fetchall() for query in queries]))
 '''
@@ -76,4 +78,67 @@ print(json.dumps([con.execute(query).fetchall() for query in queries]))
         [[120]],
         [[6]],
         [[120]],
+        [[120]],
+        [[120]],
     ]
+
+
+@pytest.mark.parametrize("first", ["sqlctx", "yardstick"])
+def test_yardstick_does_not_reinterpret_sqlctx_measures(tmp_path, first):
+    if not os.environ.get("YARDSTICK_EXTENSION"):
+        pytest.skip("Set YARDSTICK_EXTENSION to a Yardstick binary built for this host")
+    paths = {
+        "yardstick": str(Path(os.environ["YARDSTICK_EXTENSION"]).resolve()),
+        "sqlctx": str(Path(os.environ["SQLCTX_DUCKDB_EXTENSION"]).resolve()),
+    }
+    second = "sqlctx" if first == "yardstick" else "yardstick"
+    script = r"""
+import duckdb
+import json
+import sys
+
+paths = json.loads(sys.argv[1])
+def load(con, path):
+    con.execute("load '" + path.replace("'", "''") + "'")
+
+con = duckdb.connect("measures.duckdb", config={"allow_unsigned_extensions": True})
+load(con, sys.argv[2])
+con.execute("create table facts(region varchar, amount int)")
+con.execute("insert into facts values ('west',10), ('west',30), ('east',80)")
+con.execute("create view ours as select region, avg(amount) as measure aov from facts")
+con.close()
+con = duckdb.connect("measures.duckdb", config={"allow_unsigned_extensions": True})
+for path in paths:
+    load(con, path)
+if duckdb.__version__.startswith("2."):
+    con.execute("set active_grammar_extensions=['sqlctx','yardstick']")
+assert con.execute("select aov from ours").fetchall() == [(40.0,)]
+for run in (con.sql, con.execute, con.sql):
+    try:
+        run("select aggregate(aov) from ours").fetchall()
+    except duckdb.Error as error:
+        message = str(error)
+        assert (
+            "Yardstick cannot evaluate SQLCtx measure views" in message
+            or 'Cannot safely reaggregate measure "aov"' in message
+        ), message
+    else:
+        raise AssertionError("Yardstick silently changed SQLCtx AVG semantics")
+try:
+    con.execute("select missing_column from facts")
+except duckdb.BinderException:
+    pass
+else:
+    raise AssertionError("Ordinary SQL did not preserve its binder diagnostic")
+assert con.execute("select aov from ours").fetchall() == [(40.0,)]
+print("ok")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, json.dumps([paths[first], paths[second]]), paths["sqlctx"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

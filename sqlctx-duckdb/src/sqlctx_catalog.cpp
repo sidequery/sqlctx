@@ -1,11 +1,23 @@
 #include "sqlctx_catalog.hpp"
+#include "sqlctx_definition_store.hpp"
+#include "sqlctx_parser.hpp"
+#include "sqlctx_measure_view.hpp"
+#include "sqlctx_measure_catalog.hpp"
 #include "sqlctx_compat.hpp"
 #include "sqlctx.h"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/common/types/uuid.hpp"
+#include "duckdb/execution/executor.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -13,6 +25,9 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/recursive_cte_node.hpp"
@@ -21,7 +36,12 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include <algorithm>
 #include <map>
@@ -206,6 +226,21 @@ static optional_ptr<CatalogEntry> FindCatalogMacro(ClientContext &context, Catal
 }
 
 SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &catalog_name) {
+    if (catalog_name.empty() && !SqlctxDefinitionStoreBypassed() && !SqlctxDefinitionTable(context).empty()) {
+        SqlctxCatalogSnapshot snapshot;
+        snapshot.catalog = SqlctxName(DatabaseManager::GetDefaultDatabase(context));
+        snapshot.definitions = make_shared_ptr<SqlctxDefinitionStore>(ReadSqlctxDefinitionStore(context));
+        for (auto &view : snapshot.definitions->views) {
+            auto declaration = ParseSqlctxStoredDefinition(view.definition_sql, view.key);
+            if (!declaration) continue;
+            SnapshotResultOwner applied(sqlctx_snapshot_apply(snapshot.payload.c_str(), "", declaration->operation.c_str(),
+                                                               declaration->content.c_str(), false));
+            snapshot.payload = applied.Get().payload;
+            snapshot.measure_names[view.key] = view.name;
+        }
+        AppendSqlctxNativeMeasureViews(context, snapshot, true);
+        return snapshot;
+    }
     auto &catalog = SemanticCatalog(context, catalog_name);
     auto state = Session(context);
     auto entry = FindCatalogMacro(context, catalog, CATALOG_MACRO);
@@ -250,6 +285,7 @@ SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &ca
         snapshot.active_model = active->second;
     }
     snapshot.catalog = SqlctxName(catalog.GetName());
+    if (catalog_name.empty() && !SqlctxDefinitionStoreBypassed()) AppendSqlctxNativeMeasureViews(context, snapshot);
     return snapshot;
 }
 
@@ -267,7 +303,9 @@ vector<string> SqlctxCatalogNames(ClientContext &context) {
 // physical table. Compiled semantic SQL uses CTEs for aggregation and joins.
 class SqlctxSourceQualifier {
 public:
-    SqlctxSourceQualifier(const string &catalog, const string &schema) : catalog(catalog), default_schema(schema) {}
+    SqlctxSourceQualifier(string catalog, string schema)
+        : catalog(std::move(catalog)), default_schema(std::move(schema)) {}
+    explicit SqlctxSourceQualifier(ClientContext &context) : context(&context) {}
 
     void Query(QueryNode &node, case_insensitive_set_t ctes = {}) {
         for (auto &cte : node.cte_map.map) {
@@ -305,8 +343,16 @@ public:
     }
 
 private:
-    const string &catalog;
-    const string &default_schema;
+    string catalog;
+    string default_schema;
+    optional_ptr<ClientContext> context;
+    unique_ptr<SqlctxDefinitionStore> definitions;
+
+    optional_ptr<SqlctxStoredView> StoredSource(const string &schema, const string &name) {
+        if (!context || SqlctxDefinitionTable(*context).empty()) return nullptr;
+        if (!definitions) definitions = make_uniq<SqlctxDefinitionStore>(ReadSqlctxDefinitionStore(*context));
+        return FindSqlctxStoredView(*context, *definitions, "", schema, name);
+    }
 
     void Expression(ParsedExpression &expression, const case_insensitive_set_t &ctes) {
         if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -327,12 +373,33 @@ private:
             auto schema = SqlctxName(table.GetQualifiedName().Schema());
             if (!table.GetQualifiedName().Catalog().empty()) return;
             if (schema.empty() && ctes.count(name)) return;
-            table.SetQualifiedName(Identifier(catalog), Identifier(schema.empty() ? default_schema : schema), Identifier(name));
+            if (context) {
+                EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table.GetQualifiedName());
+                auto entry = Catalog::GetEntry(*context, lookup, OnEntryNotFound::RETURN_NULL);
+                if (entry) table.SetQualifiedName(entry->ParentCatalog().GetName(), entry->ParentSchema().name, Identifier(name));
+                else if (auto stored = StoredSource(schema, name)) {
+                    table.SetQualifiedName(Identifier(stored->catalog), Identifier(stored->schema), Identifier(stored->name));
+                }
+            } else table.SetQualifiedName(Identifier(catalog), Identifier(schema.empty() ? default_schema : schema), Identifier(name));
 #else
             if (!table.catalog_name.empty()) return;
             if (table.schema_name.empty() && ctes.count(table.table_name)) return;
-            table.catalog_name = catalog;
-            if (table.schema_name.empty()) table.schema_name = default_schema;
+            if (context) {
+                EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table.table_name);
+                auto entry = Catalog::GetEntry(*context, table.catalog_name, table.schema_name, lookup,
+                                               OnEntryNotFound::RETURN_NULL);
+                if (entry) {
+                    table.catalog_name = entry->ParentCatalog().GetName();
+                    table.schema_name = entry->ParentSchema().name;
+                } else if (auto stored = StoredSource(table.schema_name, table.table_name)) {
+                    table.catalog_name = stored->catalog;
+                    table.schema_name = stored->schema;
+                    table.table_name = stored->name;
+                }
+            } else {
+                table.catalog_name = catalog;
+                if (table.schema_name.empty()) table.schema_name = default_schema;
+            }
 #endif
         } else if (ref.type == TableReferenceType::SUBQUERY) {
             Query(*ref.Cast<SubqueryRef>().subquery->node, ctes);
@@ -352,6 +419,10 @@ private:
         }
     }
 };
+
+void BindSqlctxSourceNames(ClientContext &context, QueryNode &node) {
+    SqlctxSourceQualifier(context).Query(node);
+}
 
 void QualifySqlctxSources(ClientContext &context, QueryNode &node, const string &catalog) {
     if (catalog.empty()) return;
@@ -394,30 +465,40 @@ string DescribeCatalogChange(const string &before_payload, const string &after_p
     auto before = CatalogDefinitions(before_payload);
     auto after = CatalogDefinitions(after_payload);
     vector<string> created, replaced, dropped;
-    case_insensitive_set_t created_models, dropped_models, changed_models;
+    case_insensitive_set_t created_models, dropped_models, changed_models, replaced_views;
+    auto relation_name = [](const string &key) {
+        if (StringUtil::StartsWith(key, "model ")) return key.substr(6);
+        if (StringUtil::StartsWith(key, "view ")) return key.substr(5);
+        return string();
+    };
     auto model_of = [](const string &key) {
+        if (StringUtil::StartsWith(key, "model ") || StringUtil::StartsWith(key, "view ")) return string();
         auto name = key.substr(key.find(' ') + 1);
         auto dot = name.find('.');
         return dot == string::npos ? string() : name.substr(0, dot);
     };
     for (auto &entry : after) {
-        if (StringUtil::StartsWith(entry.first, "model ") && !before.count(entry.first)) created_models.insert(entry.first.substr(6));
+        auto name = relation_name(entry.first);
+        if (!name.empty() && !before.count(entry.first)) created_models.insert(name);
+        if (StringUtil::StartsWith(entry.first, "view ") && before.count(entry.first) &&
+            before.at(entry.first) != entry.second) replaced_views.insert(name);
     }
     for (auto &entry : before) {
-        if (StringUtil::StartsWith(entry.first, "model ") && !after.count(entry.first)) dropped_models.insert(entry.first.substr(6));
+        auto name = relation_name(entry.first);
+        if (!name.empty() && !after.count(entry.first)) dropped_models.insert(name);
     }
     for (auto &entry : after) {
         auto previous = before.find(entry.first);
         if (previous != before.end() && previous->second == entry.second) continue;
         auto model = model_of(entry.first);
-        if (created_models.count(model)) continue;
+        if (created_models.count(model) || replaced_views.count(model)) continue;
         if (!model.empty()) changed_models.insert(model);
         (previous == before.end() ? created : replaced).push_back(entry.first);
     }
     for (auto &entry : before) {
         if (after.count(entry.first)) continue;
         auto model = model_of(entry.first);
-        if (dropped_models.count(model)) continue;
+        if (dropped_models.count(model) || replaced_views.count(model)) continue;
         if (!model.empty()) changed_models.insert(model);
         dropped.push_back(entry.first);
     }
@@ -428,9 +509,52 @@ string DescribeCatalogChange(const string &before_payload, const string &after_p
     vector<string> parts;
     for (auto &group : {std::make_pair("Created", &created), std::make_pair("Replaced", &replaced),
                         std::make_pair("Dropped", &dropped)}) {
+        for (auto &definition : *group.second) {
+            if (StringUtil::StartsWith(definition, "view ")) definition = "semantic " + definition;
+        }
         if (!group.second->empty()) parts.push_back(string(group.first) + " " + StringUtil::Join(*group.second, ", "));
     }
     return parts.empty() ? "No semantic definitions changed" : StringUtil::Join(parts, "; ");
+}
+
+bool SqlctxIsSemanticView(ClientContext &context, const string &name, const string &catalog) {
+    auto snapshot = ReadSqlctxCatalog(context, catalog);
+    if (snapshot.payload.empty()) return false;
+    auto entries = sqlctx_snapshot_catalog(snapshot.payload.c_str(), "view", "", nullptr);
+    if (entries.error) {
+        string error(entries.error);
+        sqlctx_free_catalog_entries(entries);
+        throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
+    }
+    bool found = false;
+    for (idx_t i = 0; i < entries.count; ++i) {
+        if (StringUtil::CIEquals(entries.entries[i].name, name)) {
+            found = true;
+            break;
+        }
+    }
+    sqlctx_free_catalog_entries(entries);
+    return found;
+}
+
+bool SqlctxIsMeasureView(ClientContext &context, const string &name, const string &catalog) {
+    auto snapshot = ReadSqlctxCatalog(context, catalog);
+    if (snapshot.payload.empty()) return false;
+    auto models = sqlctx_snapshot_list_models(snapshot.payload.c_str());
+    if (models.error) {
+        string error(models.error);
+        sqlctx_free_model_list(models);
+        throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
+    }
+    bool found = false;
+    for (idx_t i = 0; i < models.count; ++i) {
+        if (StringUtil::CIEquals(models.models[i].name, name)) {
+            found = models.models[i].is_measure_view;
+            break;
+        }
+    }
+    sqlctx_free_model_list(models);
+    return found;
 }
 
 string ExecuteSqlctxMutation(ClientContext &context, const string &operation,
@@ -439,12 +563,22 @@ string ExecuteSqlctxMutation(ClientContext &context, const string &operation,
         throw InvalidInputException("sqlctx definition contains a NUL byte");
     }
     auto &catalog = SemanticCatalog(context);
-    auto snapshot = ReadSqlctxCatalog(context);
+    // Compiler snapshots also contain query-local native/store view models.
+    // Only the owning macro's durable definitions belong in a MODEL mutation.
+    auto snapshot = ReadSqlctxCatalog(context, SqlctxName(catalog.GetName()));
     SnapshotResultOwner applied(operation == "file"
         ? ImportDefinitionFiles(context, snapshot.payload, content)
         : sqlctx_snapshot_apply(snapshot.payload.c_str(), snapshot.active_model.c_str(),
                                     operation.c_str(), content.c_str(), replace));
     auto candidate = applied.Get();
+    if (operation == "measure_view") {
+        SqlctxPhysicalRelation physical;
+        if (SqlctxFindPhysicalRelation(context, candidate.active_model, physical) ||
+            SqlctxPhysicalRelationExists(context, candidate.active_model)) {
+            throw CatalogException("Cannot create measure view '%s': a physical table or view already exists",
+                                   candidate.active_model);
+        }
+    }
     if (operation != "use") {
         CreateMacroInfo info(CatalogType::MACRO_ENTRY);
 #if SQLCTX_NEW_IDENTIFIER_API
@@ -527,6 +661,513 @@ ParserExtensionPlanResult PlanSqlctxMutation(ClientContext &context, const strin
         result.modified_databases = std::move(properties.modified_databases);
     }
     return result;
+}
+
+namespace {
+
+constexpr const char *DEFINITION_TABLE_SETTING = "yardstick_definition_table";
+constexpr const char *DEFINITION_GUARD_PREFIX = "yardstick_guard_v1:";
+constexpr const char *DEFINITION_GUARD_PREDICATE = "view_catalog = '' AND view_schema = '' AND view_name = ''";
+thread_local idx_t definition_store_bypass = 0;
+
+struct DefinitionStoreBypass {
+    DefinitionStoreBypass() { ++definition_store_bypass; }
+    ~DefinitionStoreBypass() { --definition_store_bypass; }
+};
+
+string StoreIdentifier(const string &value) {
+    return "\"" + StringUtil::Replace(value, "\"", "\"\"") + "\"";
+}
+
+string StoreLiteral(const string &value) {
+    return "'" + StringUtil::Replace(value, "'", "''") + "'";
+}
+
+SqlctxStoredView StoreTableName(const string &table) {
+    Parser parser(SqlctxBuiltinParserOptions());
+    parser.ParseQuery("CREATE TABLE " + table + " (view_catalog VARCHAR)");
+    if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT ||
+        parser.statements[0]->Cast<CreateStatement>().info->type != CatalogType::TABLE_ENTRY) {
+        throw InvalidInputException("yardstick_definition_table must be a catalog.schema.table name");
+    }
+    auto &info = parser.statements[0]->Cast<CreateStatement>().info->Cast<CreateTableInfo>();
+#if SQLCTX_NEW_IDENTIFIER_API
+    auto &qualified = info.GetQualifiedName();
+    if (qualified.Path().size() != 3) {
+        throw InvalidInputException("yardstick_definition_table must be catalog.schema.table");
+    }
+    return {SqlctxName(qualified.Catalog()), SqlctxName(qualified.Schema()), SqlctxName(qualified.Name()), "", ""};
+#else
+    if (info.catalog.empty() || info.schema.empty()) {
+        throw InvalidInputException("yardstick_definition_table must be catalog.schema.table");
+    }
+    return {info.catalog, info.schema, info.table, "", ""};
+#endif
+}
+
+optional_ptr<CatalogEntry> StoreNativeEntry(ClientContext &context, const SqlctxStoredView &name) {
+    auto catalog = name.catalog;
+    if (catalog.empty() && StringUtil::CIEquals(name.schema, DEFAULT_SCHEMA)) {
+        catalog = SqlctxName(DatabaseManager::GetDefaultDatabase(context));
+    }
+#if SQLCTX_NEW_IDENTIFIER_API
+    EntryLookupInfo lookup(CatalogType::TABLE_ENTRY,
+                          QualifiedName(Identifier(catalog), Identifier(name.schema), Identifier(name.name)));
+    return Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+#else
+    EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, name.name);
+    return Catalog::GetEntry(context, catalog, name.schema, lookup, OnEntryNotFound::RETURN_NULL);
+#endif
+}
+
+// Execute a small internal scan/DML plan in the caller's transaction. Opening
+// another connection would lose uncommitted changes and transaction snapshots.
+class DefinitionRowsSink : public PhysicalOperator {
+public:
+    DefinitionRowsSink(PhysicalPlan &plan, PhysicalOperator &input, vector<vector<Value>> &rows)
+        : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1), rows(rows) {
+        children.push_back(input);
+    }
+    vector<vector<Value>> &rows;
+    bool IsSink() const override { return true; }
+    bool IsSource() const override { return true; }
+    SinkResultType Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &) const override {
+        for (idx_t row = 0; row < chunk.size(); ++row) {
+            vector<Value> values;
+            for (idx_t column = 0; column < chunk.ColumnCount(); ++column) values.push_back(chunk.GetValue(column, row));
+            rows.push_back(std::move(values));
+        }
+        return SinkResultType::NEED_MORE_INPUT;
+    }
+    SourceResultType GetDataInternal(ExecutionContext &, DataChunk &, OperatorSourceInput &) const override {
+        return SourceResultType::FINISHED;
+    }
+};
+
+struct DefinitionProfilerScope {
+    explicit DefinitionProfilerScope(ClientContext &context)
+        : data(ClientData::Get(context)), previous(data.profiler) {
+        data.profiler = make_shared_ptr<QueryProfiler>(context);
+    }
+    ~DefinitionProfilerScope() { data.profiler = std::move(previous); }
+    ClientData &data;
+    shared_ptr<QueryProfiler> previous;
+};
+
+vector<vector<Value>> ExecuteDefinitionSQL(ClientContext &context, const string &sql) {
+    DefinitionStoreBypass bypass;
+    DefinitionProfilerScope profiler(context);
+    Parser parser(SqlctxBuiltinParserOptions());
+    parser.ParseQuery(sql);
+    if (parser.statements.size() != 1) throw InternalException("Expected one definition-store operation");
+    auto binder = Binder::CreateBinder(context);
+    auto bound = binder->Bind(*parser.statements[0]);
+    PhysicalPlanGenerator generator(context);
+    auto plan = generator.Plan(std::move(bound.plan));
+    vector<vector<Value>> rows;
+    auto &sink = plan->Make<DefinitionRowsSink>(plan->Root(), rows);
+    Executor executor(context);
+    try {
+        executor.Initialize(sink);
+        while (!executor.ExecutionIsFinished()) {
+            executor.ExecuteTask();
+            if (!executor.ExecutionIsFinished()) executor.WaitForTask();
+        }
+        if (executor.HasError()) executor.ThrowException();
+    } catch (...) {
+        executor.CancelTasks();
+        throw;
+    }
+    // Workers may still be releasing their pipeline state after completion.
+    executor.CancelTasks();
+    return rows;
+}
+
+bool SameStoredName(const SqlctxStoredView &left, const SqlctxStoredView &right) {
+    return StringUtil::CIEquals(left.catalog, right.catalog) && StringUtil::CIEquals(left.schema, right.schema) &&
+           StringUtil::CIEquals(left.name, right.name);
+}
+
+string StoredKeyPredicate(const SqlctxStoredView &view) {
+    return "lower(view_catalog) = lower(" + StoreLiteral(view.catalog) + ") AND lower(view_schema) = lower(" +
+           StoreLiteral(view.schema) + ") AND lower(view_name) = lower(" + StoreLiteral(view.name) + ")";
+}
+
+void SetSqlctxDefinitionTable(ClientContext &, SetScope scope, Value &value) {
+    if (scope == SetScope::GLOBAL) throw InvalidInputException("yardstick_definition_table is a session setting");
+    if (value.IsNull() || value.GetValue<string>().empty()) return;
+    auto name = StoreTableName(value.GetValue<string>());
+    value = Value(StoreIdentifier(name.catalog) + "." + StoreIdentifier(name.schema) + "." + StoreIdentifier(name.name));
+}
+
+struct DefinitionWriteData : TableFunctionData {
+    SqlctxDefinitionStore store;
+    SqlctxStoredView view;
+    bool drop = false;
+};
+
+struct DefinitionWriteInfo : TableFunctionInfo {
+    SqlctxDefinitionStore store;
+    SqlctxStoredView view;
+    bool drop = false;
+};
+
+void RegisterDefinitionWrite(ClientContext &context, StatementProperties &properties, const SqlctxDefinitionStore &store) {
+    auto modification = store.exists ? DatabaseModificationType::UPDATE_DATA : DatabaseModificationType::CREATE_CATALOG_ENTRY;
+    properties.RegisterDBModify(SemanticCatalog(context, store.catalog), context, modification);
+    properties.always_require_rebind = true;
+}
+
+void ExecuteDefinitionWrite(ClientContext &context, const SqlctxDefinitionStore &store,
+                            const SqlctxStoredView &view, bool drop) {
+    string guard = store.guard_token;
+    if (!store.exists) {
+        auto name = StoreTableName(store.table);
+        auto create = StringUtil::CIEquals(name.catalog, "temp") ? "CREATE TEMP TABLE " : "CREATE TABLE ";
+        ExecuteDefinitionSQL(context, create + store.table +
+            " AS SELECT ''::VARCHAR AS view_catalog, ''::VARCHAR AS view_schema, ''::VARCHAR AS view_name, " +
+            StoreLiteral(DEFINITION_GUARD_PREFIX + UUID::ToString(UUID::GenerateRandomUUID())) + "::VARCHAR AS definition_sql");
+        auto rows = ExecuteDefinitionSQL(context, "SELECT definition_sql FROM " + store.table + " WHERE " + DEFINITION_GUARD_PREDICATE);
+        guard = rows.at(0).at(0).GetValue<string>();
+    }
+    if (guard.empty()) {
+        throw InvalidInputException("Yardstick definitions table %s has no concurrency guard. With exclusive writer access, "
+                                    "insert an empty-key row with a yardstick_guard_v1: UUID token", store.table);
+    }
+    auto token = DEFINITION_GUARD_PREFIX + UUID::ToString(UUID::GenerateRandomUUID());
+    ExecuteDefinitionSQL(context, "UPDATE " + store.table + " SET definition_sql = " + StoreLiteral(token) +
+        " WHERE " + DEFINITION_GUARD_PREDICATE + " AND definition_sql = " + StoreLiteral(guard));
+    // Rebind after acquiring the guard: lake catalogs can replace their
+    // transaction-local files and row identities during UPDATE.
+    auto rows = ExecuteDefinitionSQL(context,
+        "SELECT definition_sql FROM " + store.table + " WHERE " + DEFINITION_GUARD_PREDICATE);
+    if (rows.size() != 1 || rows[0][0].IsNull() || rows[0][0].GetValue<string>() != token) {
+        throw TransactionException("Conflict: concurrent Yardstick definition change; retry in a fresh transaction");
+    }
+    if (drop) {
+        ExecuteDefinitionSQL(context, "DELETE FROM " + store.table + " WHERE " + StoredKeyPredicate(view));
+        return;
+    }
+    bool existing = false;
+    for (auto &entry : store.views) existing |= SameStoredName(entry, view);
+    if (existing) {
+        ExecuteDefinitionSQL(context, "UPDATE " + store.table + " SET definition_sql = " +
+            StoreLiteral(view.definition_sql) + " WHERE " + StoredKeyPredicate(view));
+    } else {
+        ExecuteDefinitionSQL(context, "INSERT INTO " + store.table +
+            " (view_catalog, view_schema, view_name, definition_sql) VALUES (" + StoreLiteral(view.catalog) + ", " +
+            StoreLiteral(view.schema) + ", " + StoreLiteral(view.name) + ", " + StoreLiteral(view.definition_sql) + ")");
+    }
+}
+
+unique_ptr<FunctionData> BindDefinitionWriteFunction(ClientContext &context, TableFunctionBindInput &input,
+                                                     vector<LogicalType> &types, vector<SqlctxIdentifier> &names) {
+    auto data = make_uniq<DefinitionWriteData>();
+    auto &info = input.info->Cast<DefinitionWriteInfo>();
+    data->store = info.store;
+    data->view = info.view;
+    data->drop = info.drop;
+    types.push_back(LogicalType::BOOLEAN);
+    names.emplace_back("Success");
+    if (input.binder) RegisterDefinitionWrite(context, input.binder->GetStatementProperties(), data->store);
+    return std::move(data);
+}
+
+void RunDefinitionWriteFunction(ClientContext &context, TableFunctionInput &input, DataChunk &) {
+    auto &state = input.global_state->Cast<MutationGlobalState>();
+    if (state.done) return;
+    state.done = true;
+    auto &data = input.bind_data->Cast<DefinitionWriteData>();
+    ExecuteDefinitionWrite(context, data.store, data.view, data.drop);
+}
+
+struct DefinitionWriteSourceState : GlobalSourceState { bool done = false; };
+
+class DefinitionWriteSource : public PhysicalOperator {
+public:
+    DefinitionWriteSource(PhysicalPlan &plan, SqlctxDefinitionStore store, SqlctxStoredView view, bool drop)
+        : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1),
+          store(std::move(store)), view(std::move(view)), drop(drop) {}
+    SqlctxDefinitionStore store;
+    SqlctxStoredView view;
+    bool drop;
+    bool IsSource() const override { return true; }
+    unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
+        return make_uniq<DefinitionWriteSourceState>();
+    }
+    SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &, OperatorSourceInput &input) const override {
+        auto &state = input.global_state.Cast<DefinitionWriteSourceState>();
+        if (!state.done) {
+            state.done = true;
+            ExecuteDefinitionWrite(context.client, store, view, drop);
+        }
+        return SourceResultType::FINISHED;
+    }
+};
+
+class LogicalDefinitionWrite : public LogicalExtensionOperator {
+public:
+    LogicalDefinitionWrite(SqlctxDefinitionStore store, SqlctxStoredView view, bool drop)
+        : store(std::move(store)), view(std::move(view)), drop(drop) { ResolveTypes(); }
+    SqlctxDefinitionStore store;
+    SqlctxStoredView view;
+    bool drop;
+    string GetExtensionName() const override { return "sqlctx"; }
+    bool SupportSerialization() const override { return false; }
+    vector<ColumnBinding> GetColumnBindings() override {
+#if SQLCTX_NEW_IDENTIFIER_API
+        return {ColumnBinding(TableIndex(0), ProjectionIndex(0))};
+#else
+        return {ColumnBinding(0, 0)};
+#endif
+    }
+    void ResolveTypes() override { types = {LogicalType::BOOLEAN}; }
+    PhysicalOperator &CreatePlan(ClientContext &, PhysicalPlanGenerator &planner) override {
+        return planner.Make<DefinitionWriteSource>(store, view, drop);
+    }
+};
+
+} // namespace
+
+string SqlctxDefinitionTable(const ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting(DEFINITION_TABLE_SETTING, value) || value.IsNull()) return "";
+    return value.GetValue<string>();
+}
+
+string SqlctxViewModelKey(const string &catalog, const string &schema, const string &name) {
+    string key = "__sqlctx_view";
+    for (auto &part : {catalog, schema, name}) {
+        auto lowered = StringUtil::Lower(part);
+        key += "_" + to_string(lowered.size()) + "_" + lowered;
+    }
+    return key;
+}
+
+bool SqlctxDefinitionStoreBypassed() { return definition_store_bypass != 0; }
+
+void RegisterSqlctxDefinitionStore(DBConfig &config) {
+    config.AddExtensionOption(DEFINITION_TABLE_SETTING, "Fully qualified table holding semantic view definitions",
+                              LogicalType::VARCHAR, Value(""), SetSqlctxDefinitionTable);
+}
+
+SqlctxDefinitionStore ReadSqlctxDefinitionStore(ClientContext &context) {
+    SqlctxDefinitionStore store;
+    store.table = SqlctxDefinitionTable(context);
+    if (store.table.empty()) return store;
+    auto name = StoreTableName(store.table);
+    store.catalog = name.catalog;
+    store.exists = StoreNativeEntry(context, name) != nullptr;
+    if (!store.exists) return store;
+    auto rows = ExecuteDefinitionSQL(context,
+        "SELECT view_catalog, view_schema, view_name, definition_sql FROM " + store.table +
+        " ORDER BY lower(view_catalog), lower(view_schema), lower(view_name)");
+    for (auto &row : rows) {
+        for (auto &value : row) {
+            if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+                throw InvalidInputException("Yardstick definitions require non-NULL VARCHAR columns");
+            }
+        }
+        SqlctxStoredView view {row[0].GetValue<string>(), row[1].GetValue<string>(), row[2].GetValue<string>(),
+                              row[3].GetValue<string>(), ""};
+        if (view.catalog.empty() && view.schema.empty() && view.name.empty()) {
+            if (!store.guard_token.empty() || !StringUtil::StartsWith(view.definition_sql, DEFINITION_GUARD_PREFIX)) {
+                throw InvalidInputException("Invalid or duplicate Yardstick concurrency guard in %s", store.table);
+            }
+            store.guard_token = std::move(view.definition_sql);
+        } else {
+            view.key = SqlctxViewModelKey(view.catalog, view.schema, view.name);
+            for (auto &existing : store.views) {
+                if (SameStoredName(existing, view)) throw InvalidInputException("Duplicate Yardstick definition for %s", view.name);
+            }
+            store.views.push_back(std::move(view));
+        }
+    }
+    return store;
+}
+
+optional_ptr<SqlctxStoredView> FindSqlctxStoredView(ClientContext &context, SqlctxDefinitionStore &store,
+                                                  const string &input_catalog, const string &input_schema,
+                                                  const string &name) {
+    auto catalog = input_catalog;
+    auto schema = input_schema;
+    if (catalog.empty() && !schema.empty()) {
+#if SQLCTX_NEW_IDENTIFIER_API
+        Identifier catalog_id, schema_id(schema);
+        Binder::BindSchemaOrCatalog(context, catalog_id, schema_id);
+        catalog = SqlctxName(catalog_id);
+        schema = SqlctxName(schema_id);
+#else
+        Binder::BindSchemaOrCatalog(context, catalog, schema);
+#endif
+    }
+    auto &path = *ClientData::Get(context).catalog_search_path;
+    vector<SqlctxStoredView> candidates;
+    if (!catalog.empty() && !schema.empty()) candidates.push_back({catalog, schema, name, "", ""});
+    else if (!catalog.empty()) candidates.push_back({catalog, SqlctxName(path.GetDefaultSchema(SqlctxIdentifier(catalog))), name, "", ""});
+    else if (!schema.empty()) {
+        for (auto &entry : path.GetCatalogsForSchema(SqlctxIdentifier(schema))) {
+            candidates.push_back({SqlctxName(entry), schema, name, "", ""});
+        }
+        if (candidates.empty()) candidates.push_back({SqlctxName(DatabaseManager::GetDefaultDatabase(context)), schema, name, "", ""});
+    } else {
+        auto add = [&](const CatalogSearchEntry &entry) {
+#if SQLCTX_NEW_IDENTIFIER_API
+            candidates.push_back({SqlctxName(entry.GetCatalog()), SqlctxName(entry.GetSchema()), name, "", ""});
+#else
+            candidates.push_back({entry.catalog, entry.schema, name, "", ""});
+#endif
+        };
+        add(path.GetDefault());
+        for (auto &entry : path.GetSetPaths()) add(entry);
+    }
+    for (auto &candidate : candidates) {
+        if (candidate.catalog.empty()) candidate.catalog = SqlctxName(DatabaseManager::GetDefaultDatabase(context));
+        if (candidate.schema.empty()) candidate.schema = DEFAULT_SCHEMA;
+        for (auto &view : store.views) if (SameStoredName(candidate, view)) return &view;
+    }
+    return nullptr;
+}
+
+BoundStatement BindSqlctxDefinitionWrite(ClientContext &context, Binder &binder, const SqlctxDefinitionStore &store,
+                                         const SqlctxStoredView &view, bool drop) {
+    RegisterDefinitionWrite(context, binder.GetStatementProperties(), store);
+    binder.GetStatementProperties().return_type = StatementReturnType::NOTHING;
+    BoundStatement bound;
+    bound.plan = make_uniq<LogicalDefinitionWrite>(store, view, drop);
+    bound.names = {"Success"};
+    bound.types = {LogicalType::BOOLEAN};
+    return bound;
+}
+
+ParserExtensionPlanResult PlanSqlctxDefinitionWrite(ClientContext &context, const SqlctxDefinitionStore &store,
+                                                     const SqlctxStoredView &view, bool drop) {
+    ParserExtensionPlanResult result;
+    auto info = make_shared_ptr<DefinitionWriteInfo>();
+    info->store = store;
+    info->view = view;
+    info->drop = drop;
+    result.function = TableFunction("sqlctx_definition_store_write", {}, RunDefinitionWriteFunction,
+                                   BindDefinitionWriteFunction, InitMutation);
+    result.function.function_info = std::move(info);
+    result.return_type = StatementReturnType::NOTHING;
+    StatementProperties properties;
+    RegisterDefinitionWrite(context, properties, store);
+    result.modified_databases = std::move(properties.modified_databases);
+    return result;
+}
+
+namespace {
+
+SqlctxStoredView StoredTarget(const CreateViewInfo &view) {
+#if SQLCTX_NEW_IDENTIFIER_API
+    auto &name = view.GetQualifiedName();
+    return {SqlctxName(name.Catalog()), SqlctxName(name.Schema()), SqlctxName(name.Name()), "", ""};
+#else
+    return {view.catalog, view.schema, view.view_name, "", ""};
+#endif
+}
+
+SqlctxStoredView StoredTarget(const DropInfo &drop) {
+#if SQLCTX_NEW_IDENTIFIER_API
+    auto &name = drop.GetQualifiedName();
+    return {SqlctxName(name.Catalog()), SqlctxName(name.Schema()), SqlctxName(name.Name()), "", ""};
+#else
+    return {drop.catalog, drop.schema, drop.name, "", ""};
+#endif
+}
+
+void RunStoredNoop(ClientContext &, TableFunctionInput &, DataChunk &) {}
+
+ParserExtensionPlanResult StoredNoop() {
+    ParserExtensionPlanResult result;
+    result.function = TableFunction("sqlctx_stored_view_noop", {}, RunStoredNoop,
+        [](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types, vector<SqlctxIdentifier> &names)
+            -> unique_ptr<FunctionData> {
+            types.push_back(LogicalType::BOOLEAN);
+            names.emplace_back("Success");
+            return nullptr;
+        });
+    result.return_type = StatementReturnType::NOTHING;
+    return result;
+}
+
+} // namespace
+
+unique_ptr<SQLStatement> RewriteSqlctxStoredDDL(ClientContext &context, SQLStatement &statement) {
+    if (SqlctxDefinitionStoreBypassed() || SqlctxDefinitionTable(context).empty()) return nullptr;
+    if (statement.type == StatementType::EXPLAIN_STATEMENT) {
+        auto &explanation = statement.Cast<ExplainStatement>();
+        auto child = RewriteSqlctxStoredDDL(context, *explanation.stmt);
+        if (!child) return nullptr;
+        auto rewritten = statement.Copy();
+        rewritten->Cast<ExplainStatement>().stmt = std::move(child);
+        return rewritten;
+    }
+    SqlctxStoredView target;
+    string sql;
+    if (statement.type == StatementType::CREATE_STATEMENT) {
+        auto &create = statement.Cast<CreateStatement>();
+        if (create.info->type != CatalogType::VIEW_ENTRY || create.info->temporary) return nullptr;
+        auto info = create.info->Copy();
+        auto &view = info->Cast<CreateViewInfo>();
+        Binder::CreateBinder(context)->SearchSchema(view);
+        target = StoredTarget(view);
+        sql = view.ToString();
+    } else if (statement.type == StatementType::DROP_STATEMENT) {
+        auto &drop = *statement.Cast<DropStatement>().info;
+        if (drop.type != CatalogType::VIEW_ENTRY) return nullptr;
+        target = StoredTarget(drop);
+        sql = statement.ToString();
+    } else return nullptr;
+    // Respect native objects, particularly temporary views shadowing a stored
+    // permanent view. Explicit catalog qualification still selects its row.
+    if (StoreNativeEntry(context, target)) return nullptr;
+    auto store = ReadSqlctxDefinitionStore(context);
+    if (!FindSqlctxStoredView(context, store, target.catalog, target.schema, target.name)) return nullptr;
+    auto data = make_uniq<SqlctxParseData>();
+    data->operation = "stored_ddl";
+    data->content = std::move(sql);
+    return SqlctxStatement(std::move(data));
+}
+
+ParserExtensionPlanResult PlanSqlctxStoredDDL(ClientContext &context, const string &sql) {
+    Parser parser(SqlctxBuiltinParserOptions());
+    parser.ParseQuery(sql);
+    if (parser.statements.size() != 1) throw BinderException("Expected one stored view declaration");
+    auto &statement = *parser.statements[0];
+    auto store = ReadSqlctxDefinitionStore(context);
+    if (statement.type == StatementType::DROP_STATEMENT) {
+        auto &drop = *statement.Cast<DropStatement>().info;
+        auto target = StoredTarget(drop);
+        auto existing = FindSqlctxStoredView(context, store, target.catalog, target.schema, target.name);
+        if (!existing) {
+            if (drop.if_not_found == OnEntryNotFound::RETURN_NULL) return StoredNoop();
+            throw CatalogException("View '%s' does not exist", target.name);
+        }
+        return PlanSqlctxDefinitionWrite(context, store, *existing, true);
+    }
+    if (statement.type != StatementType::CREATE_STATEMENT ||
+        statement.Cast<CreateStatement>().info->type != CatalogType::VIEW_ENTRY) {
+        throw BinderException("Expected CREATE VIEW or DROP VIEW for a stored definition");
+    }
+    auto &view = statement.Cast<CreateStatement>().info->Cast<CreateViewInfo>();
+    auto binder = Binder::CreateBinder(context);
+    binder->SearchSchema(view);
+    auto target = StoredTarget(view);
+    auto existing = FindSqlctxStoredView(context, store, target.catalog, target.schema, target.name);
+    if (existing && view.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) return StoredNoop();
+    if (existing && view.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
+        throw CatalogException("View '%s' already exists", target.name);
+    }
+    // Persist the resolved source before DuckDB's native view validator strips
+    // same-catalog qualifiers for its separate native view search-path rules.
+    BindSqlctxSourceNames(context, *view.query->node);
+    target.definition_sql = view.ToString();
+    target.key = SqlctxViewModelKey(target.catalog, target.schema, target.name);
+    auto validation = view.Copy();
+    binder->BindCreateViewInfo(validation->Cast<CreateViewInfo>());
+    return PlanSqlctxDefinitionWrite(context, store, target);
 }
 
 } // namespace duckdb

@@ -65,6 +65,16 @@ def relation(query=None, source=None):
     return f"sqlctx_query_semantic_input({input_json}, {query_json})"
 
 
+def test_omitted_input_dialect_uses_duckdb_in_all_three_sql_functions():
+    source = copy.deepcopy(SOURCE)
+    del source["input_dialect"]
+    assert call(source=source) == call()
+    query = "select orders.revenue from orders"
+    assert call(source=source, sql=query) == call(sql=query)
+    assert execute(f"select * from {relation(source=source)}") == execute(f"select * from {relation()}")
+    assert "supported semantic input version" in call(source={**source, "version": 99}, error=True)
+
+
 @pytest.mark.parametrize("expression", [False, True])
 def test_graph_window_identity_shadows_same_named_local_aggregate(expression):
     source = {
