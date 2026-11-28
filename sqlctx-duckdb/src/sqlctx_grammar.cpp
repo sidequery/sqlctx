@@ -1,4 +1,5 @@
 #include "sqlctx_parser.hpp"
+#include "sqlctx_query_syntax.hpp"
 
 #if SQLCTX_GRAMMAR_EXTENSION
 #include "duckdb/main/connection.hpp"
@@ -58,6 +59,55 @@ private:
     DatabaseInstance &db;
 };
 
+// CURRENT is a normal identifier in SQL. Its prefix form belongs only to the
+// value side of an enclosing AT clause, and never to a nested query's scope.
+class ContextCurrentMatcher final : public AtomicMatcher {
+public:
+    ContextCurrentMatcher() : AtomicMatcher(MatcherType::CUSTOM) {}
+    MatcherResult MatchAtomic(MatchState &state) const override {
+        auto token = state.token_iterator.Current();
+        if (!token || !StringUtil::CIEquals(token->text, "CURRENT")) return MatcherResult::Failure();
+        struct Scope { bool context = false; bool query = false; bool assignment = false; bool value = false; };
+        vector<Scope> scopes(1);
+        string previous;
+        for (idx_t i = 0; i < state.token_iterator.Size(); ++i) {
+            auto &part = state.token_iterator.GetToken(i);
+            if (part.offset >= token->offset) break;
+            if (part.type == TokenType::COMMENT) continue;
+            auto word = StringUtil::Upper(part.text);
+            if (word == "(") {
+                Scope scope;
+                scope.context = previous == "AT";
+                scopes.push_back(scope);
+            } else if (word == ")") {
+                if (scopes.size() > 1) scopes.pop_back();
+            } else if (word == "SELECT" || word == "VALUES" || word == "WITH" || word == "FROM" ||
+                       word == "TABLE" || word == "PIVOT" || word == "UNPIVOT") {
+                scopes.back().query = true;
+            } else if (scopes.back().context) {
+                auto &scope = scopes.back();
+                if (word == "SET") { scope.assignment = true; scope.value = false; }
+                else if (word == "WHERE") { scope.assignment = false; scope.value = true; }
+                else if (word == "=" && scope.assignment) scope.value = true;
+                else if (word == "ALL" || word == "VISIBLE") { scope.assignment = false; scope.value = false; }
+            }
+            previous = word;
+        }
+        bool allowed = false;
+        for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
+            if (scope->query) break;
+            if (scope->context) { allowed = scope->value; break; }
+        }
+        if (!allowed) return MatcherResult::Failure();
+        auto result = state.AllocateParseResult<KeywordParseResult>(token->text, token->offset, token->length);
+        state.token_iterator.Advance();
+        state.UpdateMaxTokenIndex();
+        return result;
+    }
+    SuggestionType AddSuggestionInternal(MatchState &) const override { return SuggestionType::OPTIONAL; }
+    string ToString() const override { return "CURRENT in an AT value"; }
+};
+
 // Released DuckDB 2.0 owns transform results and processes in its parser arena.
 static auto StatementResult(PEGTransformer &transformer, unique_ptr<SQLStatement> statement) {
 #if SQLCTX_ARENA_TRANSFORM
@@ -109,6 +159,84 @@ static auto TransformDefinition(PEGTransformer &transformer, ParseResult &result
 
 static auto StartDefinition(PEGTransformer &transformer, ParseResult &result) {
     return StartFinalizer(transformer, result, TransformDefinition);
+}
+
+static ParseResult &UnwrapQuerySyntax(ParseResult &result) {
+    auto *node = &result;
+    while (true) {
+        if (node->type == ParseResultType::CHOICE) {
+            node = &node->Cast<ChoiceParseResult>().GetResult();
+        } else if (node->type == ParseResultType::LIST && node->Cast<ListParseResult>().GetChildren().size() == 1) {
+            node = &node->Cast<ListParseResult>().GetChild(0);
+        } else return *node;
+    }
+}
+
+static string ContextExpression(PEGTransformer &transformer, ParseResult &result,
+                                vector<unique_ptr<ParsedExpression>> &expressions) {
+    expressions.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(result));
+    return "\x1f";
+}
+
+static string ContextClauseSQL(PEGTransformer &transformer, ParseResult &result,
+                              vector<unique_ptr<ParsedExpression>> &expressions) {
+    auto &node = UnwrapQuerySyntax(result);
+    if (node.type == ParseResultType::KEYWORD) return node.Cast<KeywordParseResult>().keyword;
+    auto &list = node.Cast<ListParseResult>();
+    auto keyword = StringUtil::Upper(UnwrapQuerySyntax(list.GetChild(0)).Cast<KeywordParseResult>().keyword);
+    if (keyword == "WHERE") return "WHERE " + ContextExpression(transformer, list.GetChild(1), expressions);
+    if (keyword == "SET") {
+        auto dimension = ContextExpression(transformer, list.GetChild(1), expressions);
+        auto value = ContextExpression(transformer, list.GetChild(3), expressions);
+        return "SET " + dimension + " = " + value;
+    }
+    string sql = "ALL";
+    auto &optional = list.Child<OptionalParseResult>(1);
+    auto *tail = optional.HasResult() ? &optional.GetResult() : nullptr;
+    while (tail) {
+        auto &item = UnwrapQuerySyntax(*tail);
+        auto &head = item.type == ParseResultType::LIST ?
+            UnwrapQuerySyntax(item.Cast<ListParseResult>().GetChild(0)) : item;
+        auto keyword = head.type == ParseResultType::KEYWORD ?
+            StringUtil::Upper(head.Cast<KeywordParseResult>().keyword) : string();
+        if (keyword == "ALL" || keyword == "SET" || keyword == "WHERE" || keyword == "VISIBLE") {
+            sql += " " + ContextClauseSQL(transformer, item, expressions);
+            break;
+        }
+        auto &dimension = item.Cast<ListParseResult>();
+        sql += " " + ContextExpression(transformer, dimension.GetChild(0), expressions);
+        auto &next = dimension.Child<OptionalParseResult>(1);
+        tail = next.HasResult() ? &next.GetResult() : nullptr;
+    }
+    return sql;
+}
+
+static auto TransformContext(PEGTransformer &transformer, ParseResult &result) {
+    RequireCompatibilityOverride(transformer);
+    auto &clauses = result.Cast<ListParseResult>().Child<RepeatParseResult>(2);
+    vector<string> modifiers;
+    vector<unique_ptr<ParsedExpression>> expressions;
+    for (auto &clause : clauses.GetChildren()) {
+        modifiers.push_back(ContextClauseSQL(transformer, clause.get(), expressions));
+    }
+    unique_ptr<ParsedExpression> expression =
+        make_uniq<SqlctxAtExpression>(StringUtil::Join(modifiers, " "), std::move(expressions));
+    return transformer.MakeResult<unique_ptr<ParsedExpression>>(std::move(expression));
+}
+
+static auto StartContext(PEGTransformer &transformer, ParseResult &result) {
+    return StartFinalizer(transformer, result, TransformContext);
+}
+
+static auto TransformCurrent(PEGTransformer &transformer, ParseResult &result) {
+    vector<unique_ptr<ParsedExpression>> arguments;
+    arguments.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(result.Cast<ListParseResult>().GetChild(1)));
+    unique_ptr<ParsedExpression> expression = make_uniq<FunctionExpression>("current", std::move(arguments));
+    return transformer.MakeResult<unique_ptr<ParsedExpression>>(std::move(expression));
+}
+
+static auto StartCurrent(PEGTransformer &transformer, ParseResult &result) {
+    return StartFinalizer(transformer, result, TransformCurrent);
 }
 
 static auto TransformSemanticQuery(PEGTransformer &transformer, ParseResult &result) {
@@ -196,6 +324,19 @@ public:
             GrammarChange::AddRule("SqlctxExport <- 'EXPORT' 'SEMANTIC' 'CATALOG'", StartDefinition),
             GrammarChange::AddRule("SqlctxImport <- 'IMPORT' 'SEMANTIC' 'CATALOG' ColIdOrString", StartDefinition),
             GrammarChange::AddRule("SqlctxQuery <- 'SEMANTIC' (SelectStatement / CreateStatement / InsertStatement / DropStatement)", StartSemanticQuery),
+            GrammarChange::AddRule("SqlctxCurrentKeyword <- 'CURRENT'"),
+            GrammarChange::AddTerminalRuleOverride("SqlctxCurrentKeyword", [](const PEGKeywordHelper &) {
+                return make_uniq<ContextCurrentMatcher>();
+            }),
+            GrammarChange::AddRule("SqlctxCurrent <- SqlctxCurrentKeyword ColumnReference", StartCurrent),
+            GrammarChange::PrependChoice("SingleExpression", "SqlctxCurrent"),
+            GrammarChange::AddRule("SqlctxContext <- 'AT' '(' SqlctxContextClause+ ')'", StartContext),
+            GrammarChange::AddRule("SqlctxContextClause <- SqlctxContextAll / SqlctxContextSet / SqlctxContextWhere / 'VISIBLE'"),
+            GrammarChange::AddRule("SqlctxContextAll <- 'ALL' SqlctxContextAllTail?"),
+            GrammarChange::AddRule("SqlctxContextAllTail <- SqlctxContextClause / BaseExpression SqlctxContextAllTail?"),
+            GrammarChange::AddRule("SqlctxContextSet <- 'SET' BaseExpression '=' Expression"),
+            GrammarChange::AddRule("SqlctxContextWhere <- 'WHERE' Expression"),
+            GrammarChange::PrependChoice("Indirection", "SqlctxContext"),
             GrammarChange::AddRule("SqlctxPreparable <- SqlctxShow / SqlctxDescribe / SqlctxExport / SqlctxImport / SqlctxDropView / SqlctxDrop / SqlctxView / SqlctxMeasureView / SqlctxDefinition / SqlctxQuery"),
             GrammarChange::AddRule("SqlctxPrepare <- 'PREPARE' ColIdOrString 'AS' SqlctxPreparable", StartPrepare),
             GrammarChange::AddRule("SqlctxExplain <- 'EXPLAIN' AnalyzeKeyword? ExplainOptionList? SqlctxPreparable", StartExplain),

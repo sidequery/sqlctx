@@ -144,6 +144,11 @@ When Yardstick is also loaded, its parser handles its measure declarations.
 For an existing SQLCtx measure view in that configuration, select the metric
 directly (`SELECT region, aov FROM yard_sales`) so SQLCtx evaluates it.
 
+SQLCtx implements measure declarations, context modifiers, windows, PIVOT and
+persistent definitions in its compiler and DuckDB extension. The window, predicate,
+decoration and aggregate-state helpers include code adapted from
+[Yardstick under its MIT license](https://github.com/sidequery/yardstick/blob/2b1318402b6be22b6417de5c83523f4b558c621f/README.md#license).
+
 ## Discover and manage definitions
 
 ```sql
@@ -441,6 +446,12 @@ import/export and explicit semantic queries, including nested `PREPARE` and `EXP
 still use the shared Rust configuration parser; semantic query compilation still
 uses the Rust SQL AST.
 
+Measure context modifiers (`AT (...)`), measure windows and exported aggregate
+states require DuckDB 2.0.1. DuckDB 1.5.6 supports measure declarations and direct
+measure queries, including `AGGREGATE(metric)`, but its parser rejects `AT (...)`.
+Passing SQL through `sqlctx_query` or its `yardstick` compatibility spelling does
+not add syntax that the host parser cannot recognize.
+
 Loading sqlctx sets DuckDB's `allow_parser_override_extension` setting to
 `fallback` and enables automatic routing, including a planning hook for
 hosts with another parser override. To explicitly compose the native
@@ -681,7 +692,8 @@ rows, including equal-valued metrics on distinct customers.
   export/import, active-model selection and dependency-restricted removal.
   Use `CREATE OR REPLACE` to update definitions; there is no `ALTER MODEL` syntax.
 - In the model query compiler, explicit `GROUP BY` must repeat the selected
-  semantic dimensions.
+  semantic dimensions. Measure views also support context modifiers, correlated
+  subqueries and grouping sets.
 - Native execution tests cover derived, ratio, cumulative, time-comparison,
   conversion, retention, and cohort metrics. Retention produces a table with
   cohort date, elapsed periods, active users, cohort size, and retention percentage;
@@ -703,7 +715,8 @@ and the `sqlctx_*_semantic_input` entry points to submit a model and query toget
 Use `sqlctx_query(sql)` or `sqlctx_query_scoped(sql)` to run measure SQL supplied
 as a string. The compatibility spellings are `yardstick` and `yardstick_scoped`.
 `sqlctx_warning(message)` reports a warning. Enable `warnings_as_errors` to raise
-an error instead.
+an error instead. `sqlctx_state`, `sqlctx_combine` and `sqlctx_finalize` work with
+exported aggregate states on DuckDB 2.0.1. Their `yardstick_*` spellings also work.
 To keep measure definitions in a
 specific catalog table (including DuckLake), set `yardstick_definition_table` to a
 fully qualified `catalog.schema.table` name before creating the views.

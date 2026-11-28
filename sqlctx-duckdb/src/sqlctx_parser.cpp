@@ -5,6 +5,8 @@
 #include "sqlctx_definition_store.hpp"
 #include "sqlctx_api.hpp"
 #include "sqlctx.h"
+#include "sqlctx_aggregate_decorations.hpp"
+#include "sqlctx_pivot.hpp"
 #include "sqlctx_warnings.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -1932,6 +1934,7 @@ unique_ptr<QueryNode> CompileSemanticSelect(ClientContext &context, const Sqlctx
         throw BinderException("sqlctx rewrite must produce one SELECT statement");
     }
     auto node = std::move(parser.statements[0]->Cast<SelectStatement>().node);
+    LowerSqlctxAggregateDecorations(context, *node);
     return node;
 }
 
@@ -1968,6 +1971,7 @@ unique_ptr<SQLStatement> CompileSemanticStatement(ClientContext &context, SQLSta
     // A native VIEW validates but never executes its defining SELECT. Reject
     // strict warnings before publishing it; ordinary EXPLAIN remains inert.
     bool validate_view_warnings = IsExecutingViewDefinition(statement);
+    bool pivot = LowerSqlctxMeasurePivots(context, *query->node, snapshot);
     unique_ptr<ModelListOwner> owned_models;
     if (!cached_models) owned_models = make_uniq<ModelListOwner>(snapshot.payload);
     auto &models = cached_models ? *cached_models : owned_models->list;
@@ -1991,7 +1995,7 @@ unique_ptr<SQLStatement> CompileSemanticStatement(ClientContext &context, SQLSta
         if (attached) QualifySqlctxSources(context, *subquery.node, relation.snapshot.catalog);
     }
     if (!found) {
-        if (relations.relations.empty() && !relations.changed) return nullptr;
+        if (relations.relations.empty() && !relations.changed && !pivot) return nullptr;
         // Only semantic relations: compile each derived table and leave the
         // rest of the statement, including DESCRIBE/SUMMARIZE, to DuckDB.
         UpdateCompiledViewSQL(*rewritten);
@@ -2209,7 +2213,7 @@ void WrapQueryCarrier(SelectStatement &query, const string &source, const Parser
     if (source.empty()) return;
     RoutingReferences refs;
     refs.Query(*query.node);
-    if (!refs.Possible()) return;
+    if (!refs.Possible() && !RequiresSqlctxAggregateLowering(*query.node)) return;
     auto relation = make_uniq<TableFunctionRef>();
     vector<unique_ptr<ParsedExpression>> arguments;
 #if SQLCTX_LITERAL_API
@@ -2579,6 +2583,9 @@ unique_ptr<LogicalOperator> BindQueryCarrier(ClientContext &context, TableFuncti
             : (input.inputs.size() > 1 ? input.inputs[1].GetValue<string>() : ""), !compatibility);
     }
     auto state = context.registered_state->GetOrCreate<SqlctxRoutingState>(ROUTING_STATE, context);
+    if (auto query = QueryInStatement(*statement)) {
+        if (RequiresSqlctxAggregateLowering(*query->node)) LowerSqlctxAggregateDecorations(context, *query->node);
+    }
     auto compiled = state->Candidate(*statement);
     if (compiled) {
         statement = std::move(compiled);
@@ -2685,6 +2692,7 @@ void SqlctxPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
             CheckPeerMeasureCarriers(input.context, *query->node);
         }
         if (auto original = UnwrapQueryCarrier(*query)) query->node = std::move(original->node);
+        if (RequiresSqlctxAggregateLowering(*query->node)) LowerSqlctxAggregateDecorations(input.context, *query->node);
     }
     auto state = input.context.registered_state->GetOrCreate<SqlctxRoutingState>(ROUTING_STATE, input.context);
     auto compiled = state->Candidate(statement);
@@ -2856,6 +2864,14 @@ private:
 };
 
 } // namespace
+
+unique_ptr<QueryNode> CompileSqlctxPivotCells(ClientContext &context, unique_ptr<QueryNode> query,
+                                            const SqlctxCatalogSnapshot &snapshot) {
+    SelectStatement statement;
+    statement.node = std::move(query);
+    auto compiled = CompileSemanticStatement(context, statement, snapshot);
+    return compiled ? std::move(compiled->Cast<SelectStatement>().node) : std::move(statement.node);
+}
 
 ParserOptions SqlctxContextParserOptions(ClientContext &context) {
 #if SQLCTX_NEW_IDENTIFIER_API

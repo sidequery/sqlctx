@@ -185,8 +185,9 @@ add_custom_target(sqlctx_rust_staticlib DEPENDS "${SQLCTX_LIB}")
 # Include Rust library headers
 include_directories(${SQLCTX_INCLUDE})
 
-set(EXTENSION_SOURCES src/sqlctx_extension.cpp src/sqlctx_parser.cpp src/sqlctx_grammar.cpp src/sqlctx_catalog.cpp src/sqlctx_api.cpp src/sqlctx_discovery.cpp src/sqlctx_semantic_input.cpp src/sqlctx_explain.cpp src/sqlctx_warnings.cpp src/sqlctx_measure_catalog.cpp)
+set(EXTENSION_SOURCES src/sqlctx_extension.cpp src/sqlctx_parser.cpp src/sqlctx_grammar.cpp src/sqlctx_catalog.cpp src/sqlctx_api.cpp src/sqlctx_discovery.cpp src/sqlctx_semantic_input.cpp src/sqlctx_explain.cpp src/sqlctx_warnings.cpp src/sqlctx_aggregate_state.cpp src/sqlctx_aggregate_decorations.cpp src/sqlctx_measure_binding.cpp src/sqlctx_measure_catalog.cpp src/sqlctx_pivot.cpp)
 
+list(APPEND EXTENSION_SOURCES src/sqlctx_measure_windows.cpp src/sqlctx_context_predicates.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

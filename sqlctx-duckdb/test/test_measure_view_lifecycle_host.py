@@ -53,6 +53,38 @@ def test_direct_measure_survives_prepare_and_ordinary_view_reopen(tmp_path):
     assert execute("select * from totals;", setup="", database=database) == [[{"aov": 40}]]
 
 
+def test_ordinary_view_does_not_replay_definition_warnings(tmp_path):
+    database = tmp_path / "warnings.duckdb"
+    version = execute("select version() as version", setup="")[0][0]["version"]
+    definition = """
+        create view totals as
+        select region, aggregate(revenue) at (all region) as total
+        from sales where year = 2023 group by region;
+    """
+    if version.startswith("v1."):
+        # The legacy host has no native AT grammar. Its supported warning
+        # transport must have the same definition-time persistence boundary.
+        definition = """
+            create view totals as select * from yardstick(
+                'select region, aggregate(revenue) as total from sales group by region',
+                'measure definition warning'
+            );
+        """
+    execute(
+        definition,
+        setup="""
+        set enable_logging = false;
+        create table raw_sales(year integer, region varchar, amount integer);
+        insert into raw_sales values (2023, 'west', 10), (2023, 'east', 30), (2024, 'west', 80);
+        create view sales as select year, region, sum(amount) as measure revenue from raw_sales;
+        """,
+        database=database,
+    )
+    assert execute(
+        "set warnings_as_errors = true; select count(*) as rows from totals;", setup="", database=database
+    ) == [[{"rows": 2}]]
+
+
 @pytest.mark.parametrize("reference", ["aov", "plain.aov"])
 def test_ordinary_view_cannot_recompute_a_projected_measure(reference):
     execute(

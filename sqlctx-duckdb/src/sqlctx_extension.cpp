@@ -1,6 +1,7 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "sqlctx_extension.hpp"
+#include "sqlctx_aggregate_state.hpp"
 #include "sqlctx_explain.hpp"
 #include "sqlctx_warnings.hpp"
 #include "sqlctx_parser.hpp"
@@ -121,6 +122,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     RegisterSqlctxDiscovery(db);
     RegisterSqlctxExplain(loader);
     RegisterSqlctxWarnings(loader);
+    RegisterSqlctxAggregateStateFunctions(loader);
 
     RegisterSqlctxFunction<CreateTableFunctionInfo>(loader,
         TableFunction("sqlctx_load", {LogicalType::VARCHAR}, LoadFunction, LoadBind<false>, LoadInit), {"yaml"},
