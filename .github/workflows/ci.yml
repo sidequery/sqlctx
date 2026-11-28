@@ -859,6 +859,32 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build
 
+      - name: Install uv for SQL host acceptance
+        id: uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+          suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}
+
+      - name: Fetch unchanged upstream Yardstick tests
+        if: matrix.duckdb == 'v2.0.1'
+        uses: actions/checkout@v4
+        with:
+          repository: sidequery/yardstick
+          ref: 2b1318402b6be22b6417de5c83523f4b558c621f
+          path: sqlctx-duckdb/build/upstream-yardstick
+          sparse-checkout: test
+          persist-credentials: false
+
+      - name: Prepare the native SQLLogicTest subject and grammar fixture
+        if: matrix.duckdb == 'v2.0.1'
+        run: |
+          uv run --no-project sqlctx-duckdb/scripts/yardstick_upstream.py prepare \
+            --upstream sqlctx-duckdb/build/upstream-yardstick \
+            --duckdb-source sqlctx-duckdb/duckdb
+          echo "SQLCTX_YARDSTICK_FIXTURES=$PWD/sqlctx-duckdb/build/upstream-yardstick" >> "$GITHUB_ENV"
+          echo "EXTRA_EXTENSION_CONFIGS=$PWD/sqlctx-duckdb/test/yardstick_grammar/extension_config.cmake" >> "$GITHUB_ENV"
+
       - name: Build DuckDB extension
         working-directory: sqlctx-duckdb
         run: make
@@ -866,13 +892,6 @@ jobs:
       - name: Run extension tests
         working-directory: sqlctx-duckdb
         run: make test
-
-      - name: Install uv for SQL host acceptance
-        id: uv
-        uses: ./.github/actions/setup-uv
-        with:
-          enable-cache: true
-          suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}
 
       - name: Fetch pinned community Yardstick for parser coexistence
         if: matrix.duckdb == 'v1.5.6'
@@ -910,6 +929,34 @@ jobs:
             --output "$DUCKFLIGHT_EXTENSION"
           echo "7e0c3a624f795b6dc756483ebc8b7e7af85c13cf33c301f86bcecc626444dbf7  $DUCKFLIGHT_EXTENSION" | sha256sum --check
           uv run sqlctx-duckdb/test/test_duckflight_host.py
+
+      - name: Gate SQLCtx on every unchanged upstream Yardstick test
+        if: ${{ !cancelled() && matrix.duckdb == 'v2.0.1' }}
+        run: |
+          DUCKLAKE_ARCHIVE="$RUNNER_TEMP/ducklake.duckdb_extension.gz"
+          DUCKLAKE_EXTENSION="$RUNNER_TEMP/ducklake.duckdb_extension"
+          curl --fail --location --retry 3 \
+            https://extensions.duckdb.org/v2.0.1/linux_amd64/ducklake.duckdb_extension.gz \
+            --output "$DUCKLAKE_ARCHIVE"
+          echo "3c8d4b154527efd2ccf07e2f0294003cfcfd7087543ba667faafd9ae41c3f704  $DUCKLAKE_ARCHIVE" | sha256sum --check
+          gzip --decompress --stdout "$DUCKLAKE_ARCHIVE" > "$DUCKLAKE_EXTENSION"
+          uv run --no-project sqlctx-duckdb/scripts/yardstick_upstream.py run \
+            --upstream sqlctx-duckdb/build/upstream-yardstick \
+            --runner sqlctx-duckdb/build/release/test/unittest \
+            --runner-repository sqlctx-duckdb/build/release/repository \
+            --binary sqlctx-duckdb/build/release/duckdb \
+            --extension sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension \
+            --grammar-extension sqlctx-duckdb/build/release/extension/yardstick_test_grammar/yardstick_test_grammar.duckdb_extension \
+            --ducklake-extension "$DUCKLAKE_EXTENSION" \
+            --output-dir "$RUNNER_TEMP/yardstick-upstream-results"
+
+      - name: Upload upstream conformance records and native diagnostics
+        if: ${{ !cancelled() && matrix.duckdb == 'v2.0.1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: yardstick-upstream-native-${{ matrix.duckdb }}
+          path: ${{ runner.temp }}/yardstick-upstream-results
+          if-no-files-found: error
 
       - name: Save completed build caches
         if: ${{ !cancelled() }}

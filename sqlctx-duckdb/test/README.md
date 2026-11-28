@@ -42,6 +42,55 @@ bound predicates, result metadata, discovery, and definition transactions.
 `test_release_workflow.py` exercises the release input allowlist without building
 or publishing artifacts.
 
+## Unchanged upstream Yardstick gate
+
+DuckDB 2.0.1 CI also runs every test artifact from Yardstick commit
+`2b1318402b6be22b6417de5c83523f4b558c621f`: 36 SQLLogicTest files with
+1,681 statement/query records and one Python file with 12 unittest methods.
+`yardstick_upstream.json` pins the complete file set and SHA-256 hashes, including
+the upstream grammar helper source. Missing, modified, additional, or skipped
+tests fail the gate.
+
+`scripts/yardstick_upstream.py prepare` verifies that inventory and changes only
+DuckDB's native SQLLogicTest runner's `REQUIRE yardstick` subject to `sqlctx`.
+SQL, expected results, test settings, and fixture files remain byte-identical.
+The runner still evaluates record types, sorting, errors, hashes and connection
+lifetimes itself. Each file runs in a separate native invocation; a failed file
+does not prevent later files from running. Native events supply actual pass,
+failure and skip counts. Records after a failure are reported as not reached.
+
+The Python file runs unchanged through unittest against the matching CLI with
+`YARDSTICK_EXTENSION` bound to SQLCtx. Its twelve cases exercise cross-process
+definition-store persistence, read-only attachments, transactions, prepared
+parameters, EXPLAIN, temporary/schema shadowing, CTE source binding and writer
+guards. Its final storage case loads real DuckLake. The combined-grammar SLT
+loads the real upstream test-only grammar helper; neither case loads Yardstick's
+measure implementation.
+
+To reproduce, obtain the pinned upstream checkout, then prepare and build:
+
+```sh
+uv run --no-project sqlctx-duckdb/scripts/yardstick_upstream.py prepare \
+  --upstream /path/to/pinned-yardstick --duckdb-source sqlctx-duckdb/duckdb
+SQLCTX_YARDSTICK_FIXTURES=/path/to/pinned-yardstick \
+  EXTRA_EXTENSION_CONFIGS="$PWD/sqlctx-duckdb/test/yardstick_grammar/extension_config.cmake" \
+  DUCKDB_VERSION=v2.0.1 make -C sqlctx-duckdb
+uv run --no-project sqlctx-duckdb/scripts/yardstick_upstream.py run \
+  --upstream /path/to/pinned-yardstick \
+  --runner sqlctx-duckdb/build/release/test/unittest \
+  --runner-repository sqlctx-duckdb/build/release/repository \
+  --binary sqlctx-duckdb/build/release/duckdb \
+  --extension sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension \
+  --grammar-extension sqlctx-duckdb/build/release/extension/yardstick_test_grammar/yardstick_test_grammar.duckdb_extension \
+  --ducklake-extension /path/to/matching/ducklake.duckdb_extension \
+  --output-dir /path/to/task-results
+```
+
+The output directory contains every native/unittest diagnostic log and
+`summary.json`, including the exact first failing record and unexecuted count
+for each SQLLogicTest. The gate passes only when every SQL record and Python
+test passes with zero skips.
+
 ## Catalog benchmark
 
 From the repository root, run the same DuckDB shell with each extension binary.

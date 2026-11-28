@@ -144,8 +144,10 @@ When Yardstick is also loaded, its parser handles its measure declarations.
 For an existing SQLCtx measure view in that configuration, select the metric
 directly (`SELECT region, aov FROM yard_sales`) so SQLCtx evaluates it.
 
-SQLCtx implements measure declarations, context modifiers, windows, PIVOT and
-persistent definitions in its compiler and DuckDB extension. The window, predicate,
+The [conformance gate](test/README.md#unchanged-upstream-yardstick-gate)
+exercises measure declarations, context modifiers, windows, PIVOT and
+persistent definitions against pinned upstream tests. SQLCtx implements these
+operations in its compiler and DuckDB extension. The window, predicate,
 decoration and aggregate-state helpers include code adapted from
 [Yardstick under its MIT license](https://github.com/sidequery/yardstick/blob/2b1318402b6be22b6417de5c83523f4b558c621f/README.md#license).
 
@@ -693,7 +695,8 @@ rows, including equal-valued metrics on distinct customers.
   Use `CREATE OR REPLACE` to update definitions; there is no `ALTER MODEL` syntax.
 - In the model query compiler, explicit `GROUP BY` must repeat the selected
   semantic dimensions. Measure views also support context modifiers, correlated
-  subqueries and grouping sets.
+  subqueries and grouping sets. The [conformance suite](test/README.md#unchanged-upstream-yardstick-gate)
+  exercises these forms.
 - Native execution tests cover derived, ratio, cumulative, time-comparison,
   conversion, retention, and cohort metrics. Retention produces a table with
   cohort date, elapsed periods, active users, cohort size, and retention percentage;
