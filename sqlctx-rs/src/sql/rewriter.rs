@@ -15,6 +15,7 @@ use crate::sql::SemanticQuery;
 type QueryPreparer<'a> = &'a dyn Fn(&SemanticGraph, &mut SemanticQuery) -> Result<()>;
 
 mod binding;
+pub(crate) use binding::transform_nodes;
 mod ossie;
 mod ossie_discovery;
 mod ossie_relational;

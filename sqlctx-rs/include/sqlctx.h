@@ -64,14 +64,39 @@ typedef struct SqlctxCompiler SqlctxCompiler;
 SqlctxCompiler *sqlctx_compiler_create(const char *snapshot, char **error);
 SqlctxRewriteResult sqlctx_compiler_rewrite(const SqlctxCompiler *compiler, const char *sql);
 SqlctxRewriteResult sqlctx_compiler_explain(const SqlctxCompiler *compiler, const char *sql);
+/* Warnings are newline-separated compiler diagnostics, never emitted at bind time.
+ * Free all three owned strings with sqlctx_free_diagnostics_result. */
+typedef struct {
+    char *sql;
+    char *warnings;
+    char *error;
+} SqlctxDiagnosticsResult;
+SqlctxDiagnosticsResult sqlctx_snapshot_rewrite_with_warnings(const char *snapshot, const char *sql);
+SqlctxDiagnosticsResult sqlctx_compiler_rewrite_with_warnings(const SqlctxCompiler *compiler, const char *sql);
+void sqlctx_free_diagnostics_result(SqlctxDiagnosticsResult result);
 void sqlctx_compiler_free(SqlctxCompiler *compiler);
 /* Returns a JSON compiler report in result.sql; free with sqlctx_free_result. */
 SqlctxRewriteResult sqlctx_snapshot_explain(const char *snapshot, const char *sql);
+
+/* Host routing can compile multiple catalog-scoped parts of one query. Retain
+ * their real compiler reports while returning SQL for the host AST lowering.
+ * Free all owned strings with sqlctx_free_plan_explanation. */
+typedef struct {
+    char *sql;
+    char *report;
+    char *error;
+} SqlctxPlanExplanation;
+SqlctxPlanExplanation sqlctx_snapshot_plan_explanation(const char *snapshot, const char *sql);
+void sqlctx_free_plan_explanation(SqlctxPlanExplanation result);
+/* reports is a JSON array of the reports returned above. result.sql contains
+ * one JSON report with final host SQL and the collected compiler observations. */
+SqlctxRewriteResult sqlctx_combine_plan_explanations(const char *sql, const char *reports);
 
 typedef struct {
     char *name;
     char **fields;
     size_t field_count;
+    bool is_measure_view;
 } SqlctxModelInfo;
 
 typedef struct {
@@ -236,7 +261,8 @@ SqlctxRewriteResult sqlctx_rewrite_for_context(const char *context, const char *
 /*
  * Stateless, policy-aware SemanticInput v1 entrypoints. All arguments must be
  * non-NULL, NUL-terminated UTF-8 strings. Context is query context JSON (use
- * "{}" for no caller attributes). Neither function changes loaded YAML models.
+ * "{}" for no caller attributes). A missing input_dialect defaults to "duckdb".
+ * Neither function changes loaded YAML models.
  * Free every returned result with sqlctx_free_result(). On success sql is
  * non-NULL and was_rewritten is true; on failure error is non-NULL.
  */

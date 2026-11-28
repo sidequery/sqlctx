@@ -28,7 +28,9 @@ use super::{
 mod api;
 mod compiler;
 mod explain;
+mod measure_views;
 mod views;
+mod warnings;
 
 type CatalogResult<T> = Result<T, String>;
 
@@ -334,7 +336,7 @@ fn drop_definition(
     let names: Vec<String> = serde_json::from_str(content).map_err(|e| e.to_string())?;
     let (model_name, field) =
         match (kind, names.as_slice()) {
-            ("model" | "view", [model]) => (model.as_str(), None),
+            ("model" | "view" | "measure_view", [model]) => (model.as_str(), None),
             ("metric" | "dimension" | "segment", [model, field]) => {
                 (model.as_str(), Some(field.as_str()))
             }
@@ -361,6 +363,25 @@ fn drop_definition(
         return missing();
     };
     let model = &snapshot.models[index];
+    let is_measure_view = measure_views::is_measure_view(model);
+    if kind == "measure_view" && !is_measure_view
+        || kind != "measure_view" && is_measure_view && field.is_none()
+    {
+        return Err(format!(
+            "'{}' is {}; use DROP {}",
+            model.name,
+            if is_measure_view {
+                "a SQLCtx measure view"
+            } else {
+                "not a SQLCtx measure view"
+            },
+            if is_measure_view {
+                "VIEW"
+            } else {
+                "MODEL or SEMANTIC VIEW"
+            }
+        ));
+    }
     let is_view = views::definition(model)?.is_some();
     if kind == "view" && !is_view || kind == "model" && is_view {
         return Err(format!(
@@ -372,6 +393,11 @@ fn drop_definition(
     }
     if is_view && field.is_some() {
         return Err("semantic view fields are changed with CREATE OR REPLACE SEMANTIC VIEW".into());
+    }
+    if is_measure_view && field.is_some() {
+        return Err(
+            "measure view fields are changed with CREATE OR REPLACE VIEW AS MEASURE".into(),
+        );
     }
     let canonical_field = match kind {
         "metric" => model
@@ -944,10 +970,61 @@ fn apply_item(state: &mut FfiState, content: &str, replace: bool) -> CatalogResu
     if views::definition(&model)?.is_some() {
         return Err("semantic view fields are changed with CREATE OR REPLACE SEMANTIC VIEW".into());
     }
-    let parsed = parse_sql_model(&format!(
+    if measure_views::is_measure_view(&model) {
+        return Err(
+            "measure view fields are changed with CREATE OR REPLACE VIEW AS MEASURE".into(),
+        );
+    }
+    let mut parsed = parse_sql_model(&format!(
         "MODEL (name __definition, table dummy);\n{adjusted}"
     ))
     .map_err(|e| format!("parsing definition: {e}"))?;
+    // In catalog DDL an explicitly owner-qualified formula can be bound now:
+    // these names denote declared metrics, not physical row inputs. Keep bare
+    // expressions such as `amount * 2` on the existing raw-expression path.
+    for metric in &mut parsed.metrics {
+        let raw_expression = metric.r#type == crate::core::MetricType::Simple
+            && metric.agg == Some(crate::core::Aggregation::Expression);
+        if !raw_expression && metric.r#type != crate::core::MetricType::Derived {
+            continue;
+        }
+        let Ok(references) = crate::semantic_input::with_semantic_stack(|| {
+            crate::core::semantic_column_references(metric.sql_expr())
+        }) else {
+            // Unsupported raw SQL retains its existing parser/host behavior;
+            // only a fully resolved semantic formula changes classification.
+            continue;
+        };
+        if metric.r#type == crate::core::MetricType::Derived {
+            // This single DDL statement publishes immediately. Unlike a model
+            // file, it has no later declarations that could supply a missing
+            // semantic dependency. Aggregate inputs remain physical columns.
+            for reference in &references {
+                if !reference.aggregate_input
+                    && reference.model.as_deref() == Some(model.name.as_str())
+                    && model.get_metric(&reference.field).is_none()
+                {
+                    return Err(format!(
+                        "Unknown metric '{}' in derived metric '{}.{}'",
+                        reference.name(),
+                        model.name,
+                        declared_name.as_deref().unwrap_or(&metric.name)
+                    ));
+                }
+            }
+        }
+        if raw_expression
+            && !references.is_empty()
+            && references.iter().all(|reference| {
+                !reference.aggregate_input
+                    && reference.model.as_deref() == Some(model.name.as_str())
+                    && model.get_metric(&reference.field).is_some()
+            })
+        {
+            metric.r#type = crate::core::MetricType::Derived;
+            metric.agg = None;
+        }
+    }
     // Preserve canonical spelling on replacement and reject case-only duplicates,
     // matching DuckDB's identifier contract, including quoted identifiers.
     macro_rules! merge_items {
@@ -1010,6 +1087,17 @@ fn apply_on_semantic_worker(
     content: &str,
     replace: bool,
 ) -> CatalogResult<(String, String)> {
+    if operation == "measure_view" {
+        let mut candidate = Snapshot::from_graph(&Snapshot::parse(snapshot)?.into_graph()?);
+        let name = measure_views::create(&mut candidate, content, replace)?;
+        let graph = candidate.into_graph()?;
+        measure_views::validate(&graph, &name)?;
+        return Ok((
+            serde_json::to_string(&Snapshot::from_graph(&graph))
+                .map_err(|error| error.to_string())?,
+            name,
+        ));
+    }
     if operation == "view" {
         let mut candidate = Snapshot::from_graph(&Snapshot::parse(snapshot)?.into_graph()?);
         views::create(&mut candidate, content, replace)?;
@@ -1059,6 +1147,12 @@ fn apply_on_semantic_worker(
                 if views::definition(existing)?.is_some() {
                     return Err(format!(
                         "'{}' is a semantic view; use CREATE OR REPLACE SEMANTIC VIEW",
+                        existing.name
+                    ));
+                }
+                if measure_views::is_measure_view(existing) {
+                    return Err(format!(
+                        "'{}' is a SQLCtx measure view; use CREATE OR REPLACE VIEW AS MEASURE",
                         existing.name
                     ));
                 }
@@ -1172,15 +1266,26 @@ fn rewrite_prepared_graph_diagnostics(
     views: &views::PreparedViews,
     sql: &str,
 ) -> CatalogResult<(String, Vec<String>)> {
-    let sql = views.expand(sql)?;
-    let graph = views.graph(graph);
-    // DuckDB callers own the database; `main.orders` names the physical
-    // table even when a model is also called `orders`.
-    let rewriter = QueryRewriter::new(graph).with_qualified_tables_physical();
-    let sql = rewriter
-        .rewrite_with_dialect(&sql, polyglot_sql::DialectType::DuckDB)
-        .map_err(|error| error.to_string())?;
-    Ok((sql, rewriter.take_warnings()))
+    let rewrite = || {
+        let sql = views.expand(sql)?;
+        let graph = views.graph(graph);
+        // DuckDB callers own the database; `main.orders` names the physical
+        // table even when a model is also called `orders`.
+        let rewriter = QueryRewriter::new(graph).with_qualified_tables_physical();
+        let sql = rewriter
+            .rewrite_with_dialect(&sql, polyglot_sql::DialectType::DuckDB)
+            .map_err(|error| error.to_string())?;
+        Ok((sql, rewriter.take_warnings()))
+    };
+    // Debug AST parsing/serialization exceeds DuckDB worker stacks. Protect
+    // both FFI rewrite paths without adding thread creation to release queries.
+    #[cfg(debug_assertions)]
+    {
+        crate::semantic_input::with_semantic_stack(|| Ok(rewrite()))
+            .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(debug_assertions))]
+    rewrite()
 }
 
 #[repr(C)]
@@ -1188,6 +1293,7 @@ pub struct SqlctxModelInfo {
     pub name: *mut c_char,
     pub fields: *mut *mut c_char,
     pub field_count: usize,
+    pub is_measure_view: bool,
 }
 
 #[repr(C)]
@@ -1206,6 +1312,7 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
             .models
             .into_iter()
             .map(|model| {
+                let is_measure_view = measure_views::is_measure_view(&model);
                 let mut fields: Vec<_> = model
                     .dimensions
                     .into_iter()
@@ -1233,7 +1340,7 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
                     .collect::<CatalogResult<_>>()?;
                 let name = CString::new(model.name)
                     .map_err(|_| "model name contains a NUL byte".to_string())?;
-                Ok((name, fields))
+                Ok((name, fields, is_measure_view))
             })
             .collect::<CatalogResult<Vec<_>>>()
     });
@@ -1242,12 +1349,13 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
             // Convert ownership only after every name has passed validation.
             let models: Box<[_]> = models
                 .into_iter()
-                .map(|(name, fields)| {
+                .map(|(name, fields, is_measure_view)| {
                     let fields: Box<[_]> = fields.into_iter().map(CString::into_raw).collect();
                     SqlctxModelInfo {
                         name: name.into_raw(),
                         field_count: fields.len(),
                         fields: Box::into_raw(fields).cast(),
+                        is_measure_view,
                     }
                 })
                 .collect();

@@ -1,5 +1,105 @@
 use super::*;
 
+const COVERAGE: &str = concat!(
+    "Compiler observations; absent events do not imply safety or eligibility. ",
+    "Specialized routes may expose only their route and query. ",
+    "Database physical planning, table availability and row counts are not evaluated."
+);
+
+#[repr(C)]
+pub struct SqlctxPlanExplanation {
+    pub sql: *mut c_char,
+    pub report: *mut c_char,
+    pub error: *mut c_char,
+}
+
+#[no_mangle]
+pub extern "C" fn sqlctx_snapshot_plan_explanation(
+    snapshot: *const c_char,
+    sql: *const c_char,
+) -> SqlctxPlanExplanation {
+    let snapshot = optional_arg(snapshot, "snapshot");
+    let sql = required_arg(sql, "sql");
+    let operation = || {
+        let graph = Snapshot::parse(&snapshot?)?.into_graph()?;
+        let report = explain_graph(&graph, &sql?)?;
+        let value: serde_json::Value = serde_json::from_str(&report).map_err(|e| e.to_string())?;
+        let sql = value["sql"]
+            .as_str()
+            .ok_or("explanation has no SQL")?
+            .to_owned();
+        Ok((sql, report))
+    };
+    let result = guard(|| {
+        crate::semantic_input::with_semantic_stack(|| Ok(operation()))
+            .map_err(|error| error.to_string())?
+    });
+    match result {
+        Ok((sql, report)) => SqlctxPlanExplanation {
+            sql: super::super::to_c_string(&sql),
+            report: super::super::to_c_string(&report),
+            error: ptr::null_mut(),
+        },
+        Err(error) => SqlctxPlanExplanation {
+            sql: ptr::null_mut(),
+            report: ptr::null_mut(),
+            error: semantic_error(error),
+        },
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sqlctx_free_plan_explanation(result: SqlctxPlanExplanation) {
+    sqlctx_free(result.sql);
+    sqlctx_free(result.report);
+    sqlctx_free(result.error);
+}
+
+fn combine_reports(sql: &str, reports: &str) -> CatalogResult<String> {
+    let reports: Vec<serde_json::Value> =
+        serde_json::from_str(reports).map_err(|e| e.to_string())?;
+    let mut events = Vec::new();
+    let mut warnings = Vec::new();
+    let mut candidates = Vec::new();
+    for report in reports {
+        for (key, output, unique) in [
+            ("events", &mut events, false),
+            ("warnings", &mut warnings, true),
+            ("rollup_candidates", &mut candidates, true),
+        ] {
+            let values = report[key]
+                .as_array()
+                .ok_or_else(|| format!("invalid explanation {key}"))?;
+            for value in values {
+                if !unique || !output.contains(value) {
+                    output.push(value.clone());
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "version": 1, "sql": sql, "warnings": warnings,
+        "events": events, "rollup_candidates": candidates, "coverage": COVERAGE,
+    })
+    .to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn sqlctx_combine_plan_explanations(
+    sql: *const c_char,
+    reports: *const c_char,
+) -> SqlctxRewriteResult {
+    semantic_result(
+        guard(|| {
+            combine_reports(
+                &required_arg(sql, "sql")?,
+                &required_arg(reports, "reports")?,
+            )
+        })
+        .map_err(semantic_error),
+    )
+}
+
 #[no_mangle]
 pub extern "C" fn sqlctx_compiler_explain(
     compiler: *const compiler::SqlctxCompiler,
@@ -59,14 +159,9 @@ fn explain_prepared_graph(
             })
             .collect::<Vec<_>>();
         candidates.sort_by_key(serde_json::Value::to_string);
-        let coverage = concat!(
-            "Compiler observations; absent events do not imply safety or eligibility. ",
-            "Specialized routes may expose only their route and query. ",
-            "Database physical planning, table availability and row counts are not evaluated."
-        );
         Ok(serde_json::json!({
             "version": 1, "sql": compiled, "warnings": warnings,
-            "events": events, "rollup_candidates": candidates, "coverage": coverage,
+            "events": events, "rollup_candidates": candidates, "coverage": COVERAGE,
         })
         .to_string())
     })
@@ -144,6 +239,37 @@ mod tests {
             && event["to"] == "customers"
             && event["join_type"] == "INNER JOIN"));
         assert!(!events.iter().any(|event| event["kind"] == "fanout_guard"));
+    }
+
+    #[test]
+    fn host_routed_explanations_keep_compiler_observations_and_final_sql() {
+        let snapshot =
+            CString::new(serde_json::to_string(&Snapshot::from_graph(&graph())).unwrap()).unwrap();
+        let query = CString::new("select customers.country, orders.revenue from orders").unwrap();
+        let result = sqlctx_snapshot_plan_explanation(snapshot.as_ptr(), query.as_ptr());
+        assert!(result.error.is_null());
+        let sql = unsafe { CStr::from_ptr(result.sql) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let report: Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(result.report) }.to_str().unwrap())
+                .unwrap();
+        sqlctx_free_plan_explanation(result);
+        assert_eq!(report["sql"], sql);
+        assert!(!report["events"].as_array().unwrap().is_empty());
+        let final_sql = format!("select * from ({sql}) as scoped");
+        let combined: Value = serde_json::from_str(
+            &combine_reports(&final_sql, &serde_json::json!([report.clone()]).to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(combined["sql"], final_sql);
+        assert_eq!(combined["events"], report["events"]);
+        assert_eq!(combined["warnings"], report["warnings"]);
+        let physical: Value =
+            serde_json::from_str(&combine_reports("select * from physical", "[]").unwrap())
+                .unwrap();
+        assert_eq!(physical["events"], serde_json::json!([]));
     }
 
     #[test]

@@ -128,6 +128,8 @@ pub(super) fn create(snapshot: &mut Snapshot, content: &str, replace: bool) -> C
                 && star.except.is_none() && star.replace.is_none() && star.rename.is_none() => {
                 if let Some(view) = self::definition(source)? {
                     for field in view.fields { fields.push(source_field(source, &field.name)?); }
+                } else if let Some(order) = measure_views::projection_order(source) {
+                    for name in order { fields.push(source_field(source, name)?); }
                 } else {
                     for name in source.dimensions.iter().map(|field| &field.name).chain(source.metrics.iter().map(|field| &field.name)) {
                         fields.push(source_field(source, name)?);

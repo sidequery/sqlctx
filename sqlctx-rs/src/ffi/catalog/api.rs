@@ -56,6 +56,7 @@ fn entries(snapshot: &Snapshot, kind: &str, model: &str) -> CatalogResult<Vec<Ca
     if ![
         "",
         "model",
+        "view",
         "metric",
         "dimension",
         "segment",
@@ -85,11 +86,22 @@ fn entries(snapshot: &Snapshot, kind: &str, model: &str) -> CatalogResult<Vec<Ca
         if selected.is_some_and(|selected| selected != model.name) {
             continue;
         }
-        entries.push(CatalogEntry::new("model", None, &model.name, model)?);
         let view = views::definition(model)?;
+        entries.push(CatalogEntry::new(
+            if view.is_some() { "view" } else { "model" },
+            None,
+            &model.name,
+            model,
+        )?);
+        let measure_order = measure_views::projection_order(model);
         let position = |name: &str, fallback: usize| {
             view.as_ref()
                 .and_then(|view| view.fields.iter().position(|field| field.name == name))
+                .or_else(|| {
+                    measure_order
+                        .as_ref()
+                        .and_then(|fields| fields.iter().position(|field| *field == name))
+                })
                 .map_or(fallback, |index| index + 1)
         };
         for (index, dimension) in model.dimensions.iter().enumerate() {
@@ -154,7 +166,9 @@ fn entries(snapshot: &Snapshot, kind: &str, model: &str) -> CatalogResult<Vec<Ca
             )?);
         }
     }
-    entries.retain(|entry| kind.is_empty() || entry.kind == kind);
+    entries.retain(|entry| {
+        kind.is_empty() || entry.kind == kind || (kind == "model" && entry.kind == "view")
+    });
     entries.sort_by(|a, b| (&a.kind, &a.qualified_name).cmp(&(&b.kind, &b.qualified_name)));
     Ok(entries)
 }
@@ -383,6 +397,18 @@ mod tests {
         )
         .unwrap();
         let rows = entries(&canonical_snapshot(&snapshot).unwrap(), "", "sales").unwrap();
+        let view = rows.iter().find(|entry| entry.kind == "view").unwrap();
+        assert_eq!(view.name, "sales");
+        assert_eq!(
+            view.definition["sql"],
+            "SELECT revenue AS gross, status FROM orders"
+        );
+        let catalog = canonical_snapshot(&snapshot).unwrap();
+        assert_eq!(entries(&catalog, "view", "").unwrap().len(), 1);
+        assert!(entries(&catalog, "model", "")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "view" && entry.name == "sales"));
         assert_eq!(
             rows.iter()
                 .find(|entry| entry.name == "gross")

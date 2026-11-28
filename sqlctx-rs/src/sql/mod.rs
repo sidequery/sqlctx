@@ -8,5 +8,6 @@ mod validation;
 
 pub use generator::{SemanticQuery, SqlGenerator};
 pub(crate) use order_by::split_order_field;
+pub(crate) use rewriter::transform_nodes;
 pub use rewriter::QueryRewriter;
 pub use validation::require_query_only_sql;

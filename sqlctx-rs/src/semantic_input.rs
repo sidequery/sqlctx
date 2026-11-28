@@ -948,7 +948,21 @@ impl SemanticInput {
     }
 
     fn decode_scoped(input: &str, query_scoped: bool) -> Result<Self> {
-        let source: Value = serde_json::from_str(input).map_err(|error| invalid("input", error))?;
+        Self::decode_with_default(input, query_scoped, None)
+    }
+
+    fn decode_with_default(
+        input: &str,
+        query_scoped: bool,
+        default_dialect: Option<&str>,
+    ) -> Result<Self> {
+        let mut source: Value =
+            serde_json::from_str(input).map_err(|error| invalid("input", error))?;
+        if let (Some(dialect), Some(fields)) = (default_dialect, source.as_object_mut()) {
+            fields
+                .entry("input_dialect")
+                .or_insert_with(|| json!(dialect));
+        }
         let mut envelope: Envelope = deserialize(source.clone(), "input")?;
         if envelope.version != 1 {
             return Err(invalid("version", "supported semantic input version is 1"));
@@ -1393,7 +1407,15 @@ fn runtime_request<T: DeserializeOwned>(input: &str, path: &str) -> Result<T> {
 }
 
 pub fn compile_with_semantic_input(input_json: &str, query_json: &str) -> Result<String> {
-    with_semantic_stack(|| compile_semantic_input(input_json, query_json))
+    compile_with_default_dialect(input_json, query_json, None)
+}
+
+pub(crate) fn compile_with_default_dialect(
+    input_json: &str,
+    query_json: &str,
+    dialect: Option<&str>,
+) -> Result<String> {
+    with_semantic_stack(|| compile_semantic_input(input_json, query_json, dialect))
 }
 
 /// Compile the strict Layer 3 request without translating it into native options.
@@ -1468,8 +1490,12 @@ pub fn compile_ossie_view_definition(input_json: &str, sql: &str, dialect: &str)
     })
 }
 
-fn compile_semantic_input(input_json: &str, query_json: &str) -> Result<String> {
-    let mut input = SemanticInput::decode_scoped(input_json, true)?;
+fn compile_semantic_input(
+    input_json: &str,
+    query_json: &str,
+    default_dialect: Option<&str>,
+) -> Result<String> {
+    let mut input = SemanticInput::decode_with_default(input_json, true, default_dialect)?;
     let payload = prepare_query_input(query_input(query_json)?, &mut input)?;
     let dialect = payload
         .dialect
@@ -1623,7 +1649,17 @@ pub fn rewrite_with_semantic_input_context(
     sql: &str,
     context_json: &str,
 ) -> Result<String> {
-    rewrite_semantic_input_diagnostics(input_json, sql, context_json).map(|report| report.sql)
+    rewrite_with_default_dialect(input_json, sql, context_json, None)
+}
+
+pub(crate) fn rewrite_with_default_dialect(
+    input_json: &str,
+    sql: &str,
+    context_json: &str,
+    dialect: Option<&str>,
+) -> Result<String> {
+    rewrite_semantic_input_diagnostics(input_json, sql, context_json, dialect)
+        .map(|report| report.sql)
 }
 
 #[derive(serde::Serialize)]
@@ -1639,7 +1675,7 @@ pub fn rewrite_with_semantic_input_context_diagnostics(
     sql: &str,
     context_json: &str,
 ) -> Result<String> {
-    let report = rewrite_semantic_input_diagnostics(input_json, sql, context_json)?;
+    let report = rewrite_semantic_input_diagnostics(input_json, sql, context_json, None)?;
     serde_json::to_string(&report).map_err(|error| invalid("rewrite.diagnostics", error))
 }
 
@@ -1647,9 +1683,10 @@ fn rewrite_semantic_input_diagnostics(
     input_json: &str,
     sql: &str,
     context_json: &str,
+    default_dialect: Option<&str>,
 ) -> Result<RewriteDiagnostics> {
     with_semantic_stack(|| {
-        let input = SemanticInput::decode_scoped(input_json, true)?;
+        let input = SemanticInput::decode_with_default(input_json, true, default_dialect)?;
         let context: RewriteContext = runtime_request(context_json, "rewrite.context")?;
         let output_dialect = context
             .output_dialect

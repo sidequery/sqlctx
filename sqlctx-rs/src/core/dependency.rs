@@ -178,6 +178,9 @@ pub(crate) fn is_aggregate_ast_kind(kind: &str) -> bool {
             | "array_concat_agg"
             | "array_unique_agg"
             | "bool_xor_agg"
+            | "bitwise_and_agg"
+            | "bitwise_or_agg"
+            | "bitwise_xor_agg"
     )
 }
 
@@ -192,7 +195,7 @@ pub(crate) fn is_aggregate_ast_node(node: &serde_json::Value) -> bool {
         || (kind == "function"
             && value["quoted"].as_bool() != Some(true)
             && value["name"].as_str().is_some_and(|name| {
-                ["LIST", "APPROX_QUANTILE", "APPROX_QUANTILES", "APPROX_PERCENTILE"]
+                ["LIST", "PRODUCT", "APPROX_QUANTILE", "APPROX_QUANTILES", "APPROX_PERCENTILE"]
                     .iter().any(|aggregate| name.eq_ignore_ascii_case(aggregate))
             }))
 }

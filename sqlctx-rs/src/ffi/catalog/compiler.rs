@@ -207,6 +207,52 @@ models:
     }
 
     #[test]
+    fn measure_rewrites_fit_small_host_worker_stacks() {
+        let definition = serde_json::json!({
+            "name": "sales",
+            "source_sql": "SELECT region, amount FROM orders",
+            "dimensions": [{"name": "region", "sql": "region"}],
+            "measures": [{"name": "revenue", "sql": "SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END)"}]
+        });
+        let (snapshot, _) = apply("", "", "measure_view", &definition.to_string(), false).unwrap();
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let snapshot = CString::new(snapshot).unwrap();
+                let query =
+                    CString::new("SELECT region, AGGREGATE(revenue) FROM sales GROUP BY region")
+                        .unwrap();
+                let mut error = ptr::null_mut();
+                let compiler = sqlctx_compiler_create(snapshot.as_ptr(), &mut error);
+                assert!(error.is_null());
+                assert!(!compiler.is_null());
+                for result in [
+                    sqlctx_snapshot_rewrite(snapshot.as_ptr(), query.as_ptr()),
+                    sqlctx_compiler_rewrite(compiler, query.as_ptr()),
+                ] {
+                    assert!(result.error.is_null());
+                    let sql = unsafe { CStr::from_ptr(result.sql) }.to_str().unwrap();
+                    assert!(
+                        sql.contains("SUM(CASE") && sql.contains("GROUP BY"),
+                        "{sql}"
+                    );
+                    super::super::super::sqlctx_free_result(result);
+                }
+                let report = super::explain::sqlctx_snapshot_plan_explanation(
+                    snapshot.as_ptr(),
+                    query.as_ptr(),
+                );
+                assert!(report.error.is_null());
+                assert!(!report.sql.is_null() && !report.report.is_null());
+                super::explain::sqlctx_free_plan_explanation(report);
+                sqlctx_compiler_free(compiler);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn compiler_reports_invalid_snapshots_and_null_handles() {
         let snapshot = CString::new("{\"version\":99}").unwrap();
         let mut error = ptr::null_mut();
@@ -217,5 +263,149 @@ models:
         assert!(!result.error.is_null());
         super::super::super::sqlctx_free_result(result);
         sqlctx_compiler_free(ptr::null_mut());
+    }
+
+    #[test]
+    fn model_local_derived_metrics_do_not_depend_on_unrelated_names() {
+        for formula in ["revenue / order_count", "o2.revenue / o2.order_count"] {
+            let (source, _) = apply("", "", "model", &format!(
+                "MODEL o2 FROM orders (\n sum(amount) AS revenue\n count(*) AS order_count\n {formula} AS aov\n)"
+            ), false).unwrap();
+            let before = rewrite_graph(
+                &Snapshot::parse(&source).unwrap().into_graph().unwrap(),
+                "SELECT aov FROM o2",
+            )
+            .unwrap();
+            assert!(before.contains("SUM("), "{before}");
+            assert!(before.contains("COUNT("), "{before}");
+            let (source, _) = apply(&source, "o2", "model",
+                "MODEL o3 FROM other_orders (\n sum(other_amount) AS revenue\n count(*) AS order_count\n)", false).unwrap();
+            let graph = Snapshot::parse(&source).unwrap().into_graph().unwrap();
+            assert_eq!(rewrite_graph(&graph, "SELECT aov FROM o2").unwrap(), before);
+            let (source, _) = apply(
+                &source,
+                "o2",
+                "item",
+                &format!("METRIC o2.standalone (type derived, sql '{formula}')"),
+                false,
+            )
+            .unwrap();
+            let graph = Snapshot::parse(&source).unwrap().into_graph().unwrap();
+            let standalone = rewrite_graph(&graph, "SELECT standalone FROM o2").unwrap();
+            assert!(standalone.contains("SUM("), "{standalone}");
+            assert!(!standalone.contains("other_amount"), "{standalone}");
+            if formula.starts_with("o2.") {
+                let (source, _) = apply(
+                    &source,
+                    "o2",
+                    "item",
+                    &format!("METRIC o2.shorthand AS {formula}"),
+                    false,
+                )
+                .unwrap();
+                let graph = Snapshot::parse(&source).unwrap().into_graph().unwrap();
+                let shorthand = rewrite_graph(&graph, "SELECT shorthand FROM o2").unwrap();
+                assert!(shorthand.contains("SUM("), "{shorthand}");
+                assert!(shorthand.contains("COUNT("), "{shorthand}");
+                assert!(!shorthand.contains("other_amount"), "{shorthand}");
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_physical_scalar_metrics_keep_row_expression_semantics() {
+        let (source, active) = apply(
+            "",
+            "",
+            "model",
+            "MODEL o2 FROM orders (\n sum(amount) AS revenue\n)",
+            false,
+        )
+        .unwrap();
+        for formula in [
+            "amount * 2",
+            "o2.amount * 2",
+            "revenue * 2",
+            "o2.undeclared_physical_column * 2",
+        ] {
+            let (source, _) = apply(
+                &source,
+                &active,
+                "item",
+                &format!("METRIC o2.raw_expression AS {formula}"),
+                false,
+            )
+            .unwrap();
+            let graph = Snapshot::parse(&source).unwrap().into_graph().unwrap();
+            let metric = graph
+                .get_model("o2")
+                .unwrap()
+                .get_metric("raw_expression")
+                .unwrap();
+            assert_eq!(metric.r#type, crate::core::MetricType::Simple);
+            assert_eq!(metric.agg, Some(crate::core::Aggregation::Expression));
+        }
+    }
+
+    #[test]
+    fn derived_ddl_rejects_missing_owner_metrics_before_publication() {
+        let (source, active) = apply(
+            "",
+            "",
+            "model",
+            "MODEL o2 FROM orders (\n sum(amount) AS revenue\n)",
+            false,
+        )
+        .unwrap();
+        let result = apply(
+            &source,
+            &active,
+            "item",
+            "METRIC o2.invalid (type derived, sql 'o2.missing / o2.revenue')",
+            false,
+        );
+        assert!(result.is_err(), "missing derived dependency was accepted");
+        assert!(result.unwrap_err().contains("Unknown metric 'o2.missing'"));
+        assert!(rewrite_graph(
+            &Snapshot::parse(&source).unwrap().into_graph().unwrap(),
+            "SELECT revenue FROM o2"
+        )
+        .is_ok());
+        let (aggregate_source, _) = apply(
+            &source,
+            &active,
+            "item",
+            "METRIC o2.aggregate_input (type derived, sql 'SUM(o2.amount) * 2')",
+            false,
+        )
+        .unwrap();
+        assert!(rewrite_graph(
+            &Snapshot::parse(&aggregate_source)
+                .unwrap()
+                .into_graph()
+                .unwrap(),
+            "SELECT aggregate_input FROM o2"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn model_files_keep_forward_metric_declarations() {
+        let (source, _) = apply(
+            "",
+            "",
+            "model",
+            "
+            MODEL (name o2, table orders);
+            METRIC (name aov, type derived, sql 'o2.revenue / o2.order_count');
+            METRIC revenue AS SUM(amount);
+            METRIC order_count AS COUNT(*);
+        ",
+            false,
+        )
+        .unwrap();
+        let graph = Snapshot::parse(&source).unwrap().into_graph().unwrap();
+        let sql = rewrite_graph(&graph, "SELECT aov FROM o2").unwrap();
+        assert!(sql.contains("SUM(") && sql.contains("COUNT("), "{sql}");
     }
 }

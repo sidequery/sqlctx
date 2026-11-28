@@ -2367,8 +2367,10 @@ impl<'a> SqlGenerator<'a> {
         reference: &str,
         default_model: &str,
     ) -> Result<Option<(String, String, bool)>> {
-        if self.graph.has_strict_metric_scope()
-            && !reference.contains('.')
+        // Formulas belong to their declaring model. Resolve its unqualified
+        // dependencies before consulting globally exposed names, whose
+        // ambiguity can change when an unrelated model is added.
+        if !reference.contains('.')
             && self
                 .graph
                 .get_model(default_model)
@@ -2405,16 +2407,6 @@ impl<'a> SqlGenerator<'a> {
         if owners.len() == 1 {
             return Ok(Some((owners[0].clone(), reference.to_string(), false)));
         }
-        if let Some(default) = self.graph.get_model(default_model) {
-            if default.get_metric(reference).is_some() {
-                return Ok(Some((
-                    default_model.to_string(),
-                    reference.to_string(),
-                    false,
-                )));
-            }
-        }
-
         Ok(None)
     }
 
@@ -8293,6 +8285,41 @@ mod tests {
             sql.contains("COUNT(orders_cte.order_count_raw)"),
             "expected derived metric to aggregate count dependency: {sql}"
         );
+    }
+
+    #[test]
+    fn derived_reference_owner_precedes_global_ambiguity_but_not_qualification() {
+        let mut graph = SemanticGraph::new();
+        for name in ["orders", "other_orders"] {
+            graph
+                .add_model(
+                    Model::new(name, "id")
+                        .with_table(name)
+                        .with_metric(Metric::sum("revenue", "amount")),
+                )
+                .unwrap();
+        }
+        let generator = SqlGenerator::new(&graph);
+        assert_eq!(
+            generator
+                .resolve_metric_reference_location("revenue", "orders")
+                .unwrap(),
+            Some(("orders".into(), "revenue".into(), false))
+        );
+        assert_eq!(
+            generator
+                .resolve_metric_reference_location("other_orders.revenue", "orders")
+                .unwrap(),
+            Some(("other_orders".into(), "revenue".into(), false))
+        );
+        assert!(matches!(
+            generator.resolve_metric_reference_location("revenue", "unrelated"),
+            Err(SqlctxError::InvalidReference { .. })
+        ));
+        assert!(matches!(
+            generator.generate(&SemanticQuery::new().with_metrics(vec!["revenue".into()])),
+            Err(SqlctxError::InvalidReference { .. })
+        ));
     }
 
     #[test]

@@ -11,20 +11,33 @@ use crate::core::MetricType;
 use crate::error::{Result, SqlctxError};
 use crate::semantic_input::dialects;
 use polyglot_sql::dialects::{DialectImpl, SnowflakeDialect};
-use polyglot_sql::expressions::{GroupBy, Identifier, Select, Where};
+use polyglot_sql::expressions::{Alias, GroupBy, Identifier, Select, Where};
 use polyglot_sql::tokens::{Token, TokenType, Tokenizer};
-use polyglot_sql::{generate as polyglot_generate, Dialect, DialectType, Expression};
+use polyglot_sql::{generate as polyglot_generate, DialectType, Expression};
 use serde_json::Value;
+
+#[path = "yardstick_ergonomics.rs"]
+mod ergonomics;
+#[path = "yardstick_lineage.rs"]
+mod lineage;
+#[path = "yardstick_payloads.rs"]
+mod payloads;
+#[path = "yardstick_windows.rs"]
+mod windows;
 
 #[derive(Clone)]
 struct Call {
     argument: Expression,
     modifiers: Vec<String>,
     visible: bool,
+    decoration: Option<String>,
+    window: Option<String>,
+    output_name: Option<String>,
 }
 
 struct ContextFilter {
     predicate: Expression,
+    joined_visibility: bool,
     removed: HashSet<String>,
     position: usize,
     current_bindings: HashMap<String, Expression>,
@@ -58,7 +71,7 @@ fn tokens(sql: &str, dialect: DialectType) -> Result<Vec<Token>> {
         config.string_escapes.push('\\');
         Tokenizer::new(config).tokenize(sql)
     } else {
-        Dialect::get(dialect).tokenize(sql)
+        dialects::tokenize(sql, dialect)
     }
     .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
     // Polyglot 0.1.x spans count Unicode scalars; Rust string slices use bytes.
@@ -95,6 +108,35 @@ fn matching(tokens: &[Token], open: usize) -> Result<usize> {
     Err(invalid("Unclosed Yardstick expression"))
 }
 
+// DuckDB serializes the left side of AT with parentheses. Consume those
+// grouping delimiters only when an AT clause follows, preserving all other
+// authored parentheses (including ordinary function arguments).
+fn at_operand_bounds(tokens: &[Token], start: usize, end: usize) -> Result<(usize, usize)> {
+    let mut wrapped_start = start;
+    let mut wrapped_end = end;
+    while wrapped_start > 0
+        && tokens[wrapped_start - 1].token_type == TokenType::LParen
+        && tokens
+            .get(wrapped_end + 1)
+            .is_some_and(|token| token.token_type == TokenType::RParen)
+        && matching(tokens, wrapped_start - 1)? == wrapped_end + 1
+    {
+        wrapped_start -= 1;
+        wrapped_end += 1;
+    }
+    if tokens
+        .get(wrapped_end + 1)
+        .is_some_and(|token| token.text.eq_ignore_ascii_case("AT"))
+        && tokens
+            .get(wrapped_end + 2)
+            .is_some_and(|token| token.token_type == TokenType::LParen)
+    {
+        Ok((wrapped_start, wrapped_end))
+    } else {
+        Ok((start, end))
+    }
+}
+
 fn reference(expression: &Expression) -> Option<(Option<String>, String)> {
     match expression {
         Expression::Column(column) => Some((
@@ -106,33 +148,220 @@ fn reference(expression: &Expression) -> Option<(Option<String>, String)> {
     }
 }
 
+fn output_identifier(expression: &Expression) -> Option<Identifier> {
+    match expression {
+        Expression::Column(column) => Some(column.name.clone()),
+        Expression::Identifier(identifier) => Some(identifier.clone()),
+        _ => None,
+    }
+}
+
 /// Walk the complete serialized AST: the pinned Polyglot public walker omits
 /// some typed aggregate children. SELECT boundaries must remain scope-local.
 fn map_columns(
     value: &mut Value,
     callback: &mut impl FnMut(Expression) -> Result<Expression>,
 ) -> Result<()> {
+    map_columns_with_bindings(value, callback, &HashSet::new())
+}
+
+fn map_grouping_columns(
+    value: &mut Value,
+    callback: &mut impl FnMut(Expression) -> Result<Expression>,
+) -> Result<()> {
     match value {
         Value::Object(fields) => {
-            if fields.len() == 1 && fields.contains_key("select") {
+            if fields.contains_key("select") {
                 return Ok(());
             }
-            if fields.len() == 1 && fields.contains_key("column") {
-                *value = encode(callback(decode(value.clone())?)?)?;
-                return Ok(());
+            if fields.contains_key("grouping")
+                || fields.contains_key("grouping_id")
+                || fields
+                    .get("function")
+                    .and_then(|function| function["name"].as_str())
+                    .is_some_and(|name| {
+                        name.eq_ignore_ascii_case("GROUPING")
+                            || name.eq_ignore_ascii_case("GROUPING_ID")
+                    })
+            {
+                return map_columns(value, callback);
             }
             for child in fields.values_mut() {
-                map_columns(child, callback)?;
+                map_grouping_columns(child, callback)?;
             }
         }
         Value::Array(children) => {
             for child in children {
-                map_columns(child, callback)?;
+                map_grouping_columns(child, callback)?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn map_columns_with_bindings(
+    value: &mut Value,
+    callback: &mut impl FnMut(Expression) -> Result<Expression>,
+    bindings: &HashSet<String>,
+) -> Result<()> {
+    match value {
+        Value::Object(fields) => {
+            if fields.len() == 1 && fields.contains_key("select") {
+                return Ok(());
+            }
+            if let Some(lambda) = fields.get_mut("lambda") {
+                let mut bindings = bindings.clone();
+                bindings.extend(
+                    lambda["parameters"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|parameter| parameter["name"].as_str())
+                        .map(str::to_ascii_lowercase),
+                );
+                return map_columns_with_bindings(&mut lambda["body"], callback, &bindings);
+            }
+            // Polyglot represents bare type-keyword column names such as DATE
+            // as Identifier expressions, including when originally quoted.
+            if fields.len() == 1
+                && (fields.contains_key("column") || fields.contains_key("identifier"))
+            {
+                let column: Expression = decode(value.clone())?;
+                if reference(&column).is_some_and(|(qualifier, name)| {
+                    bindings.contains(&qualifier.unwrap_or(name).to_ascii_lowercase())
+                }) {
+                    return Ok(());
+                }
+                *value = encode(callback(column)?)?;
+                return Ok(());
+            }
+            for child in fields.values_mut() {
+                map_columns_with_bindings(child, callback, bindings)?;
+            }
+        }
+        Value::Array(children) => {
+            for child in children {
+                map_columns_with_bindings(child, callback, bindings)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Visit references to the containing query across nested scalar SELECTs while
+/// respecting their relation aliases, local columns, and lambda parameters.
+fn map_free_columns(
+    value: &mut Value,
+    callback: &mut impl FnMut(Expression, &HashSet<String>) -> Result<Expression>,
+) -> Result<()> {
+    fn visit(
+        value: &mut Value,
+        aliases: &HashSet<String>,
+        names: &HashSet<String>,
+        local_rows: bool,
+        callback: &mut impl FnMut(Expression, &HashSet<String>) -> Result<Expression>,
+    ) -> Result<()> {
+        if let Some(select) = value.get_mut("select") {
+            let mut aliases = aliases.clone();
+            let projection_names = names.clone();
+            let mut names = names.clone();
+            let mut local_rows = local_rows;
+            let relations = select["from"]["expressions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(
+                    select["joins"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|join| &join["this"]),
+                );
+            for relation in relations {
+                local_rows = true;
+                let alias = relation["alias"]["alias"]["name"]
+                    .as_str()
+                    .or_else(|| relation["subquery"]["alias"]["name"].as_str())
+                    .or_else(|| relation["table"]["alias"]["name"].as_str())
+                    .or_else(|| relation["table"]["name"]["name"].as_str());
+                if let Some(alias) = alias {
+                    aliases.insert(alias.to_ascii_lowercase());
+                }
+            }
+            names.extend(
+                select["expressions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|projection| projection["alias"]["alias"]["name"].as_str())
+                    .map(str::to_ascii_lowercase),
+            );
+            for (key, child) in select
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|fields| fields.iter_mut())
+            {
+                visit(
+                    child,
+                    &aliases,
+                    if key == "expressions" {
+                        &projection_names
+                    } else {
+                        &names
+                    },
+                    local_rows,
+                    callback,
+                )?;
+            }
+            return Ok(());
+        }
+        if let Some(lambda) = value.get_mut("lambda") {
+            let mut names = names.clone();
+            names.extend(
+                lambda["parameters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|parameter| parameter["name"].as_str())
+                    .map(str::to_ascii_lowercase),
+            );
+            return visit(&mut lambda["body"], aliases, &names, local_rows, callback);
+        }
+        if value.get("column").is_some() || value.get("identifier").is_some() {
+            let column: Expression = decode(value.clone())?;
+            let Some((qualifier, name)) = reference(&column) else {
+                unreachable!()
+            };
+            if qualifier.as_ref().map_or(
+                local_rows || names.contains(&name.to_ascii_lowercase()),
+                |qualifier| {
+                    aliases.contains(&qualifier.to_ascii_lowercase())
+                        || names.contains(&qualifier.to_ascii_lowercase())
+                },
+            ) {
+                return Ok(());
+            }
+            *value = encode(callback(column, aliases)?)?;
+            return Ok(());
+        }
+        match value {
+            Value::Object(fields) => {
+                for child in fields.values_mut() {
+                    visit(child, aliases, names, local_rows, callback)?;
+                }
+            }
+            Value::Array(children) => {
+                for child in children {
+                    visit(child, aliases, names, local_rows, callback)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    visit(value, &HashSet::new(), &HashSet::new(), false, callback)
 }
 
 impl Lowerer<'_, '_> {
@@ -186,7 +415,8 @@ impl Lowerer<'_, '_> {
         )
     }
 
-    fn register(&mut self, call: Call) -> String {
+    fn register(&mut self, mut call: Call) -> String {
+        call.output_name = reference(&call.argument).map(|(_, name)| name);
         let mut index = self.calls.len();
         loop {
             let name = format!("__sqlctx_yardstick_{index}");
@@ -213,20 +443,92 @@ impl Lowerer<'_, '_> {
             let mut end = index;
             let mut argument = None;
             let mut visible = false;
+            let mut decoration = None;
+            let mut window = None;
             if stream[index].text.eq_ignore_ascii_case("AGGREGATE")
                 && stream
                     .get(index + 1)
                     .is_some_and(|token| token.token_type == TokenType::LParen)
             {
                 end = matching(&stream, index + 1)?;
-                let candidate = &sql[stream[index + 1].span.end..stream[end].span.start];
+                let mut argument_start = index + 2;
+                if stream
+                    .get(argument_start)
+                    .is_some_and(|token| token.text.eq_ignore_ascii_case("DISTINCT"))
+                {
+                    argument_start += 1;
+                }
+                let mut argument_end = argument_start;
+                while argument_end + 2 < end
+                    && stream[argument_end + 1].token_type == TokenType::Dot
+                {
+                    argument_end += 2;
+                }
+                let candidate = if argument_start < end {
+                    &sql[stream[argument_start].span.start..stream[argument_end].span.end]
+                } else {
+                    ""
+                };
                 argument = self
                     .authored_expression(candidate)
                     .ok()
                     .filter(|expr| reference(expr).is_some());
+                if argument_end + 1 < end
+                    && !stream[argument_end + 1]
+                        .text
+                        .eq_ignore_ascii_case("ORDER BY")
+                    && !stream[argument_end + 1].text.eq_ignore_ascii_case("ORDER")
+                {
+                    argument = None;
+                }
                 visible = true;
                 if index >= 2 && stream[index - 1].token_type == TokenType::Dot {
                     start = index - 2;
+                }
+                // Keep DuckDB's complete aggregate syntax as an authored AST
+                // payload. Its native binder owns FILTER/ORDER/DISTINCT/state
+                // types; Polyglot need not understand EXPORT_STATE or frames.
+                let call_end = end;
+                if stream
+                    .get(end + 1)
+                    .is_some_and(|token| token.text.eq_ignore_ascii_case("FILTER"))
+                    && stream
+                        .get(end + 2)
+                        .is_some_and(|token| token.token_type == TokenType::LParen)
+                {
+                    end = matching(&stream, end + 2)?;
+                }
+                let decoration_end = end;
+                if stream
+                    .get(end + 1)
+                    .is_some_and(|token| token.text.eq_ignore_ascii_case("OVER"))
+                {
+                    end += 2;
+                    if stream
+                        .get(end)
+                        .is_some_and(|token| token.token_type == TokenType::LParen)
+                    {
+                        end = matching(&stream, end)?;
+                    }
+                    if end < stream.len() {
+                        window =
+                            Some(sql[stream[index].span.start..stream[end].span.end].to_owned());
+                    }
+                }
+                if stream
+                    .get(end + 1)
+                    .is_some_and(|token| token.text.eq_ignore_ascii_case("EXPORT_STATE"))
+                {
+                    end += 1;
+                }
+                if call_end != end || argument_start != index + 2 || argument_end + 1 != call_end {
+                    let last = if window.is_some() {
+                        decoration_end
+                    } else {
+                        end
+                    };
+                    decoration =
+                        Some(sql[stream[index].span.start..stream[last].span.end].to_owned());
                 }
             } else if stream[index].token_type == TokenType::LBrace {
                 end = matching(&stream, index)?;
@@ -245,11 +547,12 @@ impl Lowerer<'_, '_> {
                 {
                     end += 2;
                 }
+                let (_, operand_end) = at_operand_bounds(&stream, start, end)?;
                 if stream
-                    .get(end + 1)
+                    .get(operand_end + 1)
                     .is_some_and(|token| token.text.eq_ignore_ascii_case("AT"))
                     && stream
-                        .get(end + 2)
+                        .get(operand_end + 2)
                         .is_some_and(|token| token.token_type == TokenType::LParen)
                 {
                     argument = self
@@ -263,13 +566,17 @@ impl Lowerer<'_, '_> {
                 continue;
             };
             let mut clauses = Vec::new();
-            while stream
-                .get(end + 1)
-                .is_some_and(|token| token.text.eq_ignore_ascii_case("AT"))
-                && stream
-                    .get(end + 2)
-                    .is_some_and(|token| token.token_type == TokenType::LParen)
-            {
+            loop {
+                (start, end) = at_operand_bounds(&stream, start, end)?;
+                if !(stream
+                    .get(end + 1)
+                    .is_some_and(|token| token.text.eq_ignore_ascii_case("AT"))
+                    && stream
+                        .get(end + 2)
+                        .is_some_and(|token| token.token_type == TokenType::LParen))
+                {
+                    break;
+                }
                 let open = end + 2;
                 end = matching(&stream, open)?;
                 clauses.push(split_modifiers(
@@ -282,6 +589,9 @@ impl Lowerer<'_, '_> {
                 argument,
                 modifiers: clauses.into_iter().rev().flatten().collect(),
                 visible,
+                decoration,
+                window,
+                output_name: None,
             }));
             cursor = stream[end].span.end;
             index = end + 1;
@@ -298,13 +608,27 @@ impl Lowerer<'_, '_> {
         unqualified: bool,
     ) -> Result<Expression> {
         let mut value = encode(expression)?;
-        map_columns(&mut value, &mut |node| {
+        map_free_columns(&mut value, &mut |node, local_aliases| {
             if let Expression::Column(mut column) = node {
                 let table = column.table.as_ref().map(|table| table.name.as_str());
                 if table.is_some_and(|table| aliases.contains(&table))
                     || (table.is_none() && unqualified)
                 {
-                    column.table = (!target.is_empty()).then(|| Identifier::new(target));
+                    if local_aliases.contains(&target.to_ascii_lowercase()) {
+                        return Err(SqlctxError::YardstickBinding(format!(
+                            "Conflicting recomputation alias '{target}'"
+                        )));
+                    }
+                    column.table = (!target.is_empty()).then(|| {
+                        if target
+                            .chars()
+                            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                        {
+                            Identifier::new(target)
+                        } else {
+                            Identifier::quoted(target)
+                        }
+                    });
                 }
                 return Ok(Expression::Column(column));
             }
@@ -325,7 +649,31 @@ impl Lowerer<'_, '_> {
             }
             Ok(node)
         })?;
-        self.sql(&decode(value)?).map(|sql| sql.to_lowercase())
+        let sql = self.sql(&decode(value)?)?;
+        let stream = tokens(&sql, DialectType::DuckDB)?;
+        let mut signature = String::new();
+        let mut cursor = 0;
+        for token in stream {
+            signature.push_str(&sql[cursor..token.span.start].to_lowercase());
+            let text = &sql[token.span.start..token.span.end];
+            if matches!(
+                token.token_type,
+                TokenType::String
+                    | TokenType::DollarString
+                    | TokenType::RawString
+                    | TokenType::NationalString
+                    | TokenType::EscapeString
+                    | TokenType::TripleDoubleQuotedString
+                    | TokenType::TripleSingleQuotedString
+            ) {
+                signature.push_str(text);
+            } else {
+                signature.push_str(&text.to_lowercase());
+            }
+            cursor = token.span.end;
+        }
+        signature.push_str(&sql[cursor..].to_lowercase());
+        Ok(signature)
     }
 
     fn resolve(
@@ -349,6 +697,21 @@ impl Lowerer<'_, '_> {
                                 .metadata
                                 .as_ref()
                                 .is_some_and(|metadata| metadata.get("yardstick").is_some()))
+                            && (!implicit
+                                || !model
+                                    .metadata
+                                    .as_ref()
+                                    .and_then(|metadata| {
+                                        metadata["sqlctx_measure_view"]["materialized_measures"]
+                                            .as_array()
+                                    })
+                                    .is_some_and(|fields| {
+                                        fields.iter().any(|field| {
+                                            field.as_str().is_some_and(|field| {
+                                                field.eq_ignore_ascii_case(&name)
+                                            })
+                                        })
+                                    }))
                             && model.get_metric(&name).is_some()
                     })
             })
@@ -364,6 +727,18 @@ impl Lowerer<'_, '_> {
     }
 
     fn scopes(&mut self, value: &mut Value) -> Result<()> {
+        // A window consumer needs the authored CTE/subquery relation to recover
+        // original row identities. Lowering its children first would replace
+        // that relation with evaluated measures and discard their provenance.
+        if value.get("select").is_some() {
+            let Expression::Select(select) = decode(value.clone())? else {
+                unreachable!()
+            };
+            if let Some(select) = self.window_lineage_scope(*select)? {
+                *value = encode(Expression::Select(Box::new(select)))?;
+                return Ok(());
+            }
+        }
         match value {
             Value::Object(fields) => {
                 for child in fields.values_mut() {
@@ -386,6 +761,124 @@ impl Lowerer<'_, '_> {
         Ok(())
     }
 
+    fn grouping_dimensions(
+        &self,
+        expression: &Expression,
+        sources: &[(String, String)],
+    ) -> Result<Vec<Expression>> {
+        let mut value = encode(expression)?;
+        if !contains_kind(&value, "select") {
+            return Ok(vec![expression.clone()]);
+        }
+        // SQL disallows subqueries in GROUP BY. A scalar subquery contributes
+        // only dependencies bound to this SELECT; its own local columns and
+        // aggregates do not change the outer measure's evaluation grain.
+        let mut dimensions = Vec::new();
+        map_free_columns(&mut value, &mut |mut column, _| {
+            let Some((qualifier, name)) = reference(&column) else {
+                unreachable!()
+            };
+            let source = if let Some(qualifier) = &qualifier {
+                sources.iter().find(|(model, alias)| {
+                    qualifier.eq_ignore_ascii_case(model) || qualifier.eq_ignore_ascii_case(alias)
+                })
+            } else if sources.len() == 1 {
+                sources.first()
+            } else {
+                None
+            };
+            if let Some((_, alias)) = source {
+                if let Expression::Column(column) = &mut column {
+                    column.name = Identifier::quoted(name);
+                    column.table = Some(Identifier::quoted(alias));
+                }
+                if !dimensions.contains(&column) {
+                    dimensions.push(column.clone());
+                }
+            }
+            Ok(column)
+        })?;
+        Ok(dimensions)
+    }
+
+    fn lower_reaggregation(
+        &mut self,
+        value: &mut Value,
+        sources: &[(String, String)],
+        decorated: bool,
+    ) -> Result<()> {
+        if value.get("select").is_some() {
+            return Ok(());
+        }
+        let decorated = decorated
+            || value.get("window").is_some()
+            || value.get("window_function").is_some()
+            || value.get("filter").is_some()
+            || value.get("within_group").is_some();
+        if crate::core::is_aggregate_ast_node(value) {
+            let mut measure = None;
+            map_columns(&mut value.clone(), &mut |node| {
+                let marker = reference(&node).and_then(|(_, name)| self.calls.get(&name));
+                let argument = marker.map_or(&node, |call| &call.argument);
+                if let Some((model, _, name)) = self.resolve(argument, sources, marker.is_none())? {
+                    if self.rewriter.graph.get_model(&model).is_some_and(|model| {
+                        model
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.get("sqlctx_measure_view").is_some())
+                    }) {
+                        measure.get_or_insert((model, name, argument.clone(), marker.is_some()));
+                    }
+                }
+                Ok(node)
+            })?;
+            if let Some((model_name, name, argument, explicit)) = measure {
+                let outer: Expression = decode(value.clone())?;
+                let simple_sum = matches!(&outer, Expression::Sum(sum)
+                    if !decorated && !sum.distinct && sum.filter.is_none() && sum.order_by.is_empty()
+                        && sum.ignore_nulls.is_none() && sum.having_max.is_none() && sum.limit.is_none()
+                        && sum.this == argument);
+                let model = self.rewriter.graph.get_model(&model_name).unwrap();
+                let metric = model.get_metric(&name).unwrap();
+                let definition = self.expression(metric.sql_expr())?;
+                let additive = metric.agg == Some(crate::core::Aggregation::Sum)
+                    || matches!(&definition, Expression::Sum(sum) if !sum.distinct)
+                    || matches!(&definition, Expression::AggregateFunction(sum)
+                        if sum.name.eq_ignore_ascii_case("sum") && !sum.distinct && sum.args.len() == 1);
+                if simple_sum && additive && !explicit {
+                    let marker = self.register(Call {
+                        argument,
+                        modifiers: vec![],
+                        visible: true,
+                        decoration: None,
+                        window: None,
+                        output_name: None,
+                    });
+                    *value = encode(self.expression(&marker)?)?;
+                    return Ok(());
+                }
+                let field = format!("\"{}\"", name.replace('"', "\"\""));
+                return Err(SqlctxError::YardstickBinding(format!(
+                    "Cannot safely reaggregate measure {field} over its source rows. Use AGGREGATE({field}) at the desired grouping, or aggregate an explicitly grouped subquery. Only an undecorated SUM of a simple additive SUM measure is supported directly."
+                )));
+            }
+        }
+        match value {
+            Value::Object(fields) => {
+                for child in fields.values_mut() {
+                    self.lower_reaggregation(child, sources, decorated)?;
+                }
+            }
+            Value::Array(children) => {
+                for child in children {
+                    self.lower_reaggregation(child, sources, decorated)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn select(&mut self, mut select: Select) -> Result<Select> {
         if let Some(from) = &mut select.from {
             for source in &mut from.expressions {
@@ -395,37 +888,102 @@ impl Lowerer<'_, '_> {
         for join in &mut select.joins {
             self.table_function(&mut join.this)?;
         }
-        let mut sources = select
-            .from
-            .as_ref()
-            .map(|from| {
-                from.expressions
+        let relations = lineage::relation_leaves(&select);
+        let sources = relations
+            .iter()
+            .filter_map(|source| table_name_and_alias(source))
+            .filter(|(name, _)| self.rewriter.graph.get_model(name).is_some())
+            .map(|(name, alias)| (name.clone(), alias.unwrap_or(name)))
+            .collect::<Vec<_>>();
+        let single = sources.len() == 1 && relations.len() == 1;
+        let alias_namespace = !relations
+            .iter()
+            .filter_map(|relation| table_name_and_alias(relation))
+            .any(|(name, alias)| alias.unwrap_or(name).eq_ignore_ascii_case("alias"));
+        // SQLCtx-authored measure views have a closed, ordered projection.
+        // Expand their stars before recognizing implicit measures so dimensions
+        // participate in grain inference just as explicitly selected fields do.
+        // Imported Yardstick wildcard sources retain their existing row scope.
+        let mut projections = Vec::new();
+        for projection in select.expressions {
+            let selected = match &projection {
+                Expression::Star(star) => sources
                     .iter()
-                    .filter_map(table_name_and_alias)
-                    .filter(|(name, _)| self.rewriter.graph.get_model(name).is_some())
-                    .map(|(name, alias)| (name.clone(), alias.unwrap_or(name)))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for join in &select.joins {
-            if let Some((name, alias)) = table_name_and_alias(&join.this) {
-                if self.rewriter.graph.get_model(&name).is_some() {
-                    sources.push((name.clone(), alias.unwrap_or(name)));
+                    .find(|(model, alias)| {
+                        star.table
+                            .as_ref()
+                            .map_or(single, |table| table.name == *alias || table.name == *model)
+                            && self
+                                .rewriter
+                                .graph
+                                .get_model(model)
+                                .and_then(|model| model.metadata.as_ref())
+                                .is_some_and(|metadata| {
+                                    metadata.get("sqlctx_measure_view").is_some()
+                                })
+                    })
+                    .map(|source| (star, source)),
+                _ => None,
+            };
+            if let Some((star, (model, alias))) = selected {
+                let model = self.rewriter.graph.get_model(model).unwrap();
+                let order = model
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| {
+                        metadata["sqlctx_measure_view"]["projection_order"].as_array()
+                    })
+                    .ok_or_else(|| invalid("measure view is missing its projection order"))?;
+                for name in order {
+                    let name = name
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid measure view field name"))?;
+                    if star.except.as_ref().is_some_and(|excluded| {
+                        excluded
+                            .iter()
+                            .any(|field| field.name.eq_ignore_ascii_case(name))
+                    }) {
+                        continue;
+                    }
+                    if let Some(replacement) = star.replace.as_ref().and_then(|replacements| {
+                        replacements
+                            .iter()
+                            .find(|field| field.alias.name.eq_ignore_ascii_case(name))
+                    }) {
+                        projections.push(Expression::Alias(Box::new(replacement.clone())));
+                        continue;
+                    }
+                    let mut column = Expression::qualified_column(alias, name);
+                    if let Expression::Column(column) = &mut column {
+                        column.name = Identifier::quoted(name);
+                        column.table = Some(Identifier::quoted(alias));
+                    }
+                    if let Some((_, renamed)) = star.rename.as_ref().and_then(|renames| {
+                        renames
+                            .iter()
+                            .find(|(field, _)| field.name.eq_ignore_ascii_case(name))
+                    }) {
+                        column = column.alias(&renamed.name);
+                        if let Expression::Alias(column) = &mut column {
+                            column.alias = renamed.clone();
+                        }
+                    }
+                    projections.push(column);
                 }
+            } else {
+                projections.push(projection);
             }
         }
-        let single = sources.len() == 1
-            && select.joins.is_empty()
-            && select
-                .from
-                .as_ref()
-                .is_some_and(|from| from.expressions.len() == 1);
+        select.expressions = projections;
+        let mut reaggregation = encode(&select)?;
+        self.lower_reaggregation(&mut reaggregation, &sources, false)?;
+        select = decode(reaggregation)?;
         // Implicit measures apply to projection/HAVING/ORDER only. WHERE columns
         // remain row predicates, unless the caller used an explicit AT call.
         for projection in &mut select.expressions {
             let alias = self
                 .resolve(projection, &sources, true)?
-                .map(|(_, _, name)| name);
+                .and_then(|_| output_identifier(projection));
             let mut value = encode(&*projection)?;
             map_columns(&mut value, &mut |node| {
                 if self.resolve(&node, &sources, true)?.is_some() {
@@ -433,6 +991,9 @@ impl Lowerer<'_, '_> {
                         argument: node,
                         modifiers: vec![],
                         visible: false,
+                        decoration: None,
+                        window: None,
+                        output_name: None,
                     });
                     self.expression(&name)
                 } else {
@@ -441,19 +1002,40 @@ impl Lowerer<'_, '_> {
             })?;
             *projection = decode(value)?;
             if let Some(alias) = alias {
-                *projection = Expression::alias(projection.clone(), alias);
+                *projection = Expression::Alias(Box::new(Alias::new(projection.clone(), alias)));
             }
         }
+        let output_aliases = select
+            .expressions
+            .iter()
+            .filter_map(|projection| {
+                if let Expression::Alias(alias) = projection {
+                    Some(alias.alias.name.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect::<HashSet<_>>();
         for mut value in [encode(&select.having)?, encode(&select.order_by)?]
             .into_iter()
             .enumerate()
         {
             map_columns(&mut value.1, &mut |node| {
+                if value.0 == 1
+                    && reference(&node).is_some_and(|(qualifier, name)| {
+                        qualifier.is_none() && output_aliases.contains(&name.to_ascii_lowercase())
+                    })
+                {
+                    return Ok(node);
+                }
                 if self.resolve(&node, &sources, true)?.is_some() {
                     let name = self.register(Call {
                         argument: node,
                         modifiers: vec![],
                         visible: false,
+                        decoration: None,
+                        window: None,
+                        output_name: None,
                     });
                     self.expression(&name)
                 } else {
@@ -477,12 +1059,82 @@ impl Lowerer<'_, '_> {
             Ok(node)
         })?;
         if scope_calls.is_empty() {
+            // A measure declaration retains its raw row relation. Queries that
+            // do not evaluate measures (COUNT(*), dimension projections, joins)
+            // must not enter the ordinary model compiler's implicit grouping.
+            let raw_measure_source = sources.iter().any(|(name, _)| {
+                self.rewriter.graph.get_model(name).is_some_and(|model| {
+                    model
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.get("sqlctx_measure_view").is_some())
+                })
+            });
+            if raw_measure_source && !self.rewriter.security_controls {
+                if let Some(from) = &mut select.from {
+                    for source in &mut from.expressions {
+                        self.source(source)?;
+                    }
+                }
+                for join in &mut select.joins {
+                    self.source(&mut join.this)?;
+                }
+                self.changed = true;
+            }
             return Ok(select);
         }
         if sources.is_empty() {
             return Err(SqlctxError::YardstickBinding(
                 "Yardstick query must reference a known semantic model in FROM/JOIN".into(),
             ));
+        }
+        // A mixed projection of computed measures has one requested grain.
+        // Recompute a materialized aggregate beside its virtual sibling rather
+        // than correlating raw rows on the aggregate's visible result column.
+        // A projection of visible values alone took the row-preserving path above.
+        for projection in &mut select.expressions {
+            let field = match &*projection {
+                Expression::Alias(alias) => &alias.this,
+                field => field,
+            };
+            let Some(output) = output_identifier(field) else {
+                continue;
+            };
+            let Some((source, _, name)) = self.resolve(field, &sources, false)? else {
+                continue;
+            };
+            let model = self.rewriter.graph.get_model(&source).unwrap();
+            let Some(materialized) = model.metadata.as_ref().and_then(|metadata| {
+                metadata["sqlctx_measure_view"]["materialized_measures"].as_array()
+            }) else {
+                continue;
+            };
+            if !materialized.iter().any(|item| {
+                item.as_str()
+                    .is_some_and(|item| item.eq_ignore_ascii_case(&name))
+            }) {
+                continue;
+            }
+            let metric = model.get_metric(&name).unwrap();
+            let formula = encode(&self.expression(metric.sql.as_deref().unwrap_or(&name))?)?;
+            if contains_kind(&formula, "window") || contains_kind(&formula, "window_function") {
+                continue;
+            }
+            let marker = self.register(Call {
+                argument: field.clone(),
+                modifiers: vec![],
+                visible: false,
+                decoration: None,
+                window: None,
+                output_name: None,
+            });
+            let replacement = self.expression(&marker)?;
+            scope_calls.insert(marker);
+            if let Expression::Alias(alias) = projection {
+                alias.this = replacement;
+            } else {
+                *projection = Expression::Alias(Box::new(Alias::new(replacement, output)));
+            }
         }
         // Match transport_security: Yardstick's independent evaluation contexts
         // cannot enter a request with semantic access or row-security controls.
@@ -491,22 +1143,18 @@ impl Lowerer<'_, '_> {
                 "Yardstick SQL is not supported while semantic security controls are active".into(),
             ));
         }
-        self.changed = true;
-        let output_aliases = select
-            .expressions
+        if scope_calls
             .iter()
-            .filter_map(|projection| {
-                if let Expression::Alias(alias) = projection {
-                    Some(alias.alias.name.clone())
-                } else {
-                    None
-                }
-            })
-            .collect::<HashSet<_>>();
+            .any(|name| self.calls[name].window.is_some())
+        {
+            self.changed = true;
+            return self.window_select(select, &sources, &scope_calls);
+        }
+        self.changed = true;
         let original_names = select
             .expressions
             .iter()
-            .map(|projection| reference(projection).map(|(_, name)| name))
+            .map(output_identifier)
             .collect::<Vec<_>>();
         let wildcard_source = single
             && self.source_dialect == DialectType::DuckDB
@@ -528,45 +1176,81 @@ impl Lowerer<'_, '_> {
                 })?;
                 *projection = decode(expression)?;
             }
-            value = encode(&select)?;
         }
+        value = encode(&select)?;
         // Expand declared dimension expressions before computing context keys.
-        map_columns(&mut value, &mut |node| {
-            let Some((table, name)) = reference(&node) else {
-                return Ok(node);
-            };
-            if scope_calls.contains(&name) {
-                return Ok(node);
-            }
-            let matches = sources
-                .iter()
-                .filter(|(model, alias)| {
-                    table
-                        .as_ref()
-                        .map_or(single, |table| table == alias || table == model)
-                })
-                .collect::<Vec<_>>();
-            if let [(model_name, alias)] = matches.as_slice() {
-                let model = self.rewriter.graph.get_model(model_name).unwrap();
-                if let Some(dimension) = model.get_dimension(&name) {
-                    let expression =
-                        self.expression(&dimension.sql_expr().replace("{model}", alias))?;
-                    return self.remap(expression, &[model_name, alias], alias, true);
-                }
-                if table.is_none() && single {
-                    if output_aliases.contains(&name) {
-                        return Ok(node);
-                    }
+        // GROUPING arguments identify input grouping keys even inside ORDER BY,
+        // where ordinary column expressions prefer output aliases.
+        map_grouping_columns(&mut value, &mut |node| {
+            if let Some((None, name)) = reference(&node) {
+                let inputs = sources
+                    .iter()
+                    .filter(|(model, _)| {
+                        self.rewriter
+                            .graph
+                            .get_model(model)
+                            .is_some_and(|model| model.get_dimension(&name).is_some())
+                    })
+                    .collect::<Vec<_>>();
+                if let [(_, alias)] = inputs.as_slice() {
                     return self.remap(node, &[], alias, true);
                 }
             }
             Ok(node)
         })?;
+        for (clause, value) in value.as_object_mut().unwrap() {
+            map_columns(value, &mut |node| {
+                let Some((table, name)) = reference(&node) else {
+                    return Ok(node);
+                };
+                if scope_calls.contains(&name) {
+                    return Ok(node);
+                }
+                // ORDER BY resolves output aliases first, including inside scalar
+                // expressions. SELECT, GROUP BY and HAVING retain input precedence.
+                if clause == "order_by"
+                    && table.is_none()
+                    && output_aliases.contains(&name.to_ascii_lowercase())
+                {
+                    return Ok(node);
+                }
+                let matches =
+                    sources
+                        .iter()
+                        .filter(|(model, alias)| {
+                            table.as_ref().map_or_else(
+                                || {
+                                    single
+                                        || self.rewriter.graph.get_model(model).is_some_and(
+                                            |model| model.get_dimension(&name).is_some(),
+                                        )
+                                },
+                                |table| table == alias || table == model,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                if let [(model_name, alias)] = matches.as_slice() {
+                    let model = self.rewriter.graph.get_model(model_name).unwrap();
+                    if let Some(dimension) = model.get_dimension(&name) {
+                        let expression =
+                            self.expression(&dimension.sql_expr().replace("{model}", alias))?;
+                        return self.remap(expression, &[model_name, alias], alias, true);
+                    }
+                    if table.is_none() && single {
+                        if output_aliases.contains(&name.to_ascii_lowercase()) {
+                            return Ok(node);
+                        }
+                        return self.remap(node, &[], alias, true);
+                    }
+                }
+                Ok(node)
+            })?;
+        }
         select = decode(value)?;
         for (projection, original_name) in select.expressions.iter_mut().zip(original_names) {
             if let Some(name) = original_name {
-                if !scope_calls.contains(&name) {
-                    *projection = projection.clone().alias(name);
+                if !scope_calls.contains(&name.name) {
+                    *projection = Expression::Alias(Box::new(Alias::new(projection.clone(), name)));
                 }
             }
         }
@@ -578,6 +1262,34 @@ impl Lowerer<'_, '_> {
             })?;
             Ok(found)
         };
+        // DuckDB supports aliases in later SELECT expressions, but not when
+        // the aliased expression contains the scalar subqueries used below.
+        // Resolve these references before lowering, which also prevents ratio
+        // expressions over measure aliases becoming grouping dimensions.
+        let mut earlier_aliases: HashMap<String, Expression> = HashMap::new();
+        for projection in &mut select.expressions {
+            let mut value = encode(&*projection)?;
+            map_columns(&mut value, &mut |node| {
+                if let Some((None, name)) = reference(&node) {
+                    let input_dimension = sources.iter().any(|(model, _)| {
+                        self.rewriter
+                            .graph
+                            .get_model(model)
+                            .is_some_and(|model| model.get_dimension(&name).is_some())
+                    });
+                    if !input_dimension {
+                        if let Some(expression) = earlier_aliases.get(&name) {
+                            return Ok(expression.clone());
+                        }
+                    }
+                }
+                Ok(node)
+            })?;
+            *projection = decode(value)?;
+            if let Expression::Alias(alias) = projection {
+                earlier_aliases.insert(alias.alias.name.clone(), alias.this.clone());
+            }
+        }
         let mut scalar_aggregate = false;
         if select.group_by.is_none()
             && select
@@ -592,12 +1304,13 @@ impl Lowerer<'_, '_> {
                     other => other,
                 };
                 if !contains_call(expression)?
+                    && !has_scope_aggregate(&encode(expression)?)
                     && !matches!(
                         expression,
                         Expression::Literal(_) | Expression::Null(_) | Expression::Boolean(_)
                     )
                 {
-                    groups.push(expression.clone());
+                    groups.extend(self.grouping_dimensions(expression, &sources)?);
                 }
             }
             if groups.is_empty() {
@@ -627,13 +1340,13 @@ impl Lowerer<'_, '_> {
                     other => other,
                 };
                 if !contains_call(expression)?
-                    && !has_aggregate_semantics(&encode(expression)?)
+                    && !has_scope_aggregate(&encode(expression)?)
                     && !matches!(
                         expression,
                         Expression::Literal(_) | Expression::Null(_) | Expression::Boolean(_)
                     )
                 {
-                    groups.push(expression.clone());
+                    groups.extend(self.grouping_dimensions(expression, &sources)?);
                 }
             }
             if !groups.is_empty() {
@@ -647,19 +1360,21 @@ impl Lowerer<'_, '_> {
         }
         if let Some(group) = &mut select.group_by {
             for expression in &mut group.expressions {
-                if let Ok(index) = self.sql(expression)?.parse::<usize>() {
-                    if let Some(projection) = index
-                        .checked_sub(1)
-                        .and_then(|index| select.expressions.get(index))
-                    {
-                        *expression = match projection {
-                            Expression::Alias(alias) => alias.this.clone(),
-                            other => other.clone(),
-                        };
-                    }
-                } else if let Some((None, name)) = reference(expression) {
-                    if let Some(Expression::Alias(alias)) = select.expressions.iter().find(|projection| matches!(projection, Expression::Alias(alias) if alias.alias.name == name)) {
-                        *expression = if wildcard_source && contains_call(&alias.this)? {
+                *expression = map_group_items(expression.clone(), &mut |expression| {
+                    let mut expression = expression;
+                    if let Ok(index) = self.sql(&expression)?.parse::<usize>() {
+                        if let Some(projection) = index
+                            .checked_sub(1)
+                            .and_then(|index| select.expressions.get(index))
+                        {
+                            expression = match projection {
+                                Expression::Alias(alias) => alias.this.clone(),
+                                other => other.clone(),
+                            };
+                        }
+                    } else if let Some((None, name)) = reference(&expression) {
+                        if let Some(Expression::Alias(alias)) = select.expressions.iter().find(|projection| matches!(projection, Expression::Alias(alias) if alias.alias.name == name)) {
+                        expression = if wildcard_source && contains_call(&alias.this)? {
                             // A wildcard input column wins over a measure alias
                             // with the same name, just as it does in SELECT.
                             self.remap(expression.clone(), &[], &sources[0].1, true)?
@@ -667,7 +1382,9 @@ impl Lowerer<'_, '_> {
                             alias.this.clone()
                         };
                     }
-                }
+                    }
+                    Ok(expression)
+                })?;
             }
         }
         let groups = select
@@ -729,6 +1446,7 @@ impl Lowerer<'_, '_> {
                     ))
                 })?;
             let mut correlated = false;
+            let joined_visibility = self.joined_visibility(&select, &model, &alias, single)?;
             let mut expression = self.measure(
                 &model,
                 &alias,
@@ -736,6 +1454,7 @@ impl Lowerer<'_, '_> {
                 call,
                 &groups,
                 select.where_clause.as_ref(),
+                joined_visibility.as_deref(),
                 single,
                 if having_calls.contains(name) {
                     &no_aliases
@@ -753,6 +1472,7 @@ impl Lowerer<'_, '_> {
             }
             replacements.insert(name.clone(), expression);
         }
+        self.label_measure_outputs(&mut select)?;
         let mut value = encode(&select)?;
         map_columns(&mut value, &mut |node| {
             if let Some((None, name)) = reference(&node) {
@@ -771,25 +1491,35 @@ impl Lowerer<'_, '_> {
             };
             select.group_by = global.group_by.clone();
         }
-        let aliases = select
-            .expressions
-            .iter()
-            .filter_map(|projection| {
-                if let Expression::Alias(alias) = projection {
-                    Some((alias.alias.name.clone(), alias.this.clone()))
-                } else {
-                    None
+        let mut aliases = HashMap::new();
+        for projection in &select.expressions {
+            if let Expression::Alias(alias) = projection {
+                // Only scalar-subquery aliases need substitution. Keeping
+                // ordinary aliases avoids re-evaluating volatile values
+                // such as random() in the ordering expression.
+                if contains_kind(&encode(&alias.this)?, "select") {
+                    aliases.insert(alias.alias.name.to_ascii_lowercase(), alias.this.clone());
                 }
+            }
+        }
+        let output_reference = |node: &Expression| {
+            reference(node).and_then(|(qualifier, name)| {
+                (qualifier.is_none()
+                    || (alias_namespace
+                        && qualifier
+                            .as_deref()
+                            .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case("alias"))))
+                .then(|| name.to_ascii_lowercase())
             })
-            .collect::<HashMap<_, _>>();
+        };
         if let Some(order) = &mut select.order_by {
             for ordered in &mut order.expressions {
-                if reference(&ordered.this).is_some_and(|(_, name)| aliases.contains_key(&name)) {
+                if output_reference(&ordered.this).is_some_and(|name| aliases.contains_key(&name)) {
                     continue;
                 }
                 let mut value = encode(&ordered.this)?;
                 map_columns(&mut value, &mut |node| {
-                    if let Some((None, name)) = reference(&node) {
+                    if let Some(name) = output_reference(&node) {
                         if let Some(expression) = aliases.get(&name) {
                             return Ok(expression.clone());
                         }
@@ -812,19 +1542,103 @@ impl Lowerer<'_, '_> {
         Ok(select)
     }
 
+    fn joined_visibility(
+        &self,
+        select: &Select,
+        model_name: &str,
+        alias: &str,
+        single: bool,
+    ) -> Result<Option<String>> {
+        let model = self.rewriter.graph.get_model(model_name).unwrap();
+        if single
+            || !model
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.get("sqlctx_measure_view").is_some())
+        {
+            return Ok(None);
+        }
+        // Test the original joined row context for each measure input row.
+        // EXISTS preserves duplicate source rows without multiplying them by
+        // join matches. The native AST hook preserves the measure source via
+        // outer joins and applies the eventual AT dimension exclusions.
+        let mut visible = Select::new();
+        visible.expressions = vec![self.expression("1")?];
+        visible.from = select.from.clone();
+        visible.joins = select.joins.clone();
+        let mut predicates = vec![select
+            .where_clause
+            .as_ref()
+            .map(|predicate| self.sql(&predicate.this))
+            .transpose()?
+            .unwrap_or_else(|| "TRUE".into())];
+        for dimension in &model.dimensions {
+            let mut outer = Expression::qualified_column(alias, &dimension.name);
+            if let Expression::Column(column) = &mut outer {
+                column.table = Some(Identifier::quoted(alias));
+                column.name = Identifier::quoted(&dimension.name);
+            }
+            let inner = self.remap(
+                self.expression(dimension.sql_expr())?,
+                &[model_name, alias],
+                "_inner",
+                true,
+            )?;
+            predicates.push(format!(
+                "({}) IS NOT DISTINCT FROM ({})",
+                self.sql(&outer)?,
+                self.sql(&inner)?
+            ));
+        }
+        visible.where_clause = Some(Where {
+            this: self.expression(
+                &predicates
+                    .iter()
+                    .map(|predicate| format!("({predicate})"))
+                    .collect::<Vec<_>>()
+                    .join(" AND "),
+            )?,
+        });
+        if let Some(from) = &mut visible.from {
+            for relation in &mut from.expressions {
+                self.source(relation)?;
+            }
+        }
+        for join in &mut visible.joins {
+            self.source(&mut join.this)?;
+        }
+        self.sql(&Expression::Select(Box::new(visible))).map(Some)
+    }
+
     fn source(&self, source: &mut Expression) -> Result<()> {
+        match source {
+            Expression::JoinedTable(joined) => {
+                self.source(&mut joined.left)?;
+                for join in &mut joined.joins {
+                    self.source(&mut join.this)?;
+                }
+                return Ok(());
+            }
+            Expression::Paren(paren) => return self.source(&mut paren.this),
+            _ => {}
+        }
         let Some((name, alias)) = table_name_and_alias(source) else {
             return Ok(());
         };
         let Some(model) = self.rewriter.graph.get_model(&name) else {
             return Ok(());
         };
-        let source_sql = model
-            .sql
+        let visible_source = model
+            .metadata
             .as_ref()
+            .and_then(|metadata| metadata.get("sqlctx_measure_view"))
+            .and_then(|metadata| metadata.get("visible_source_sql"))
+            .and_then(Value::as_str);
+        let source_sql = visible_source
+            .or(model.sql.as_deref())
             .map(|sql| format!("({sql})"))
             .unwrap_or_else(|| model.table_name().to_owned());
-        let alias = Identifier::new(alias.unwrap_or(name));
+        let alias = Identifier::quoted(alias.unwrap_or(name));
         let alias_sql = self.sql(&Expression::Identifier(alias))?;
         let parsed = parse_sql_with_dialect(
             &format!("SELECT * FROM {source_sql} AS {alias_sql}"),
@@ -838,13 +1652,27 @@ impl Lowerer<'_, '_> {
     }
 
     fn table_function(&mut self, source: &mut Expression) -> Result<()> {
+        match source {
+            Expression::JoinedTable(joined) => {
+                self.table_function(&mut joined.left)?;
+                for join in &mut joined.joins {
+                    self.table_function(&mut join.this)?;
+                }
+                return Ok(());
+            }
+            Expression::Paren(paren) => return self.table_function(&mut paren.this),
+            _ => {}
+        }
         if let Expression::Alias(alias) = source {
             return self.table_function(&mut alias.this);
         }
         let Expression::Function(function) = source else {
             return Ok(());
         };
-        if !function.name.eq_ignore_ascii_case("yardstick") {
+        if !function.name.eq_ignore_ascii_case("yardstick")
+            && !function.name.eq_ignore_ascii_case("sqlctx_query")
+            && !function.name.eq_ignore_ascii_case("sqlctx_query_scoped")
+        {
             return Ok(());
         }
         if self.rewriter.security_controls {
@@ -917,16 +1745,33 @@ impl Lowerer<'_, '_> {
         call: &Call,
         groups: &[Expression],
         outer_where: Option<&Where>,
+        joined_visibility: Option<&str>,
         single: bool,
         context_aliases: &HashMap<String, String>,
         visiting: &mut HashSet<String>,
         correlated: &mut bool,
     ) -> Result<Expression> {
         let model = self.rewriter.graph.get_model(model_name).unwrap();
+        let public_name = model
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("sqlctx_measure_view"))
+            .and_then(|metadata| metadata.get("public_name"))
+            .and_then(Value::as_str)
+            .unwrap_or(model_name);
         let metric = model
             .get_metric(name)
             .ok_or_else(|| invalid(format!("Unknown measure '{name}'")))?;
         if !visiting.insert(name.to_owned()) {
+            if model
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.get("sqlctx_measure_view").is_some())
+            {
+                return Err(invalid(format!(
+                    "Cyclic AS MEASURE declaration reference '{model_name}.{name}'"
+                )));
+            }
             return Err(invalid(format!(
                 "Circular derived measure reference '{model_name}.{name}'"
             )));
@@ -952,6 +1797,7 @@ impl Lowerer<'_, '_> {
                             call,
                             groups,
                             outer_where,
+                            joined_visibility,
                             single,
                             context_aliases,
                             visiting,
@@ -964,6 +1810,32 @@ impl Lowerer<'_, '_> {
             visiting.remove(name);
             return decode(value);
         }
+        let declaration = model
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("sqlctx_measure_view"));
+        let materialized_source =
+            declaration.and_then(|declaration| declaration["visible_source_sql"].as_str());
+        let materialized_window = call.visible
+            && call.modifiers.is_empty()
+            && materialized_source.is_some()
+            && declaration
+                .and_then(|declaration| declaration["materialized_measures"].as_array())
+                .is_some_and(|fields| {
+                    fields.iter().any(|field| {
+                        field
+                            .as_str()
+                            .is_some_and(|field| field.eq_ignore_ascii_case(name))
+                    })
+                })
+            && (contains_kind(&encode(&expression)?, "window")
+                || contains_kind(&encode(&expression)?, "window_function"));
+        if materialized_window {
+            // Plain AGGREGATE sums the view's materialized window values. AT
+            // instead recomputes the defining window in its evaluation context.
+            expression =
+                self.expression(&format!("SUM(_inner.\"{}\")", name.replace('"', "\"\"")))?;
+        }
         expression = self.remap(
             expression,
             &[model_name, alias, &format!("{model_name}_cte")],
@@ -971,7 +1843,7 @@ impl Lowerer<'_, '_> {
             true,
         )?;
         let expression_sql = self.sql(&expression)?;
-        let aggregate = match &metric.agg {
+        let mut aggregate = match &metric.agg {
             Some(crate::core::Aggregation::Expression) | None => expression_sql,
             Some(crate::core::Aggregation::Count)
                 if metric.sql.is_none() || metric.sql.as_deref() == Some("*") =>
@@ -983,6 +1855,26 @@ impl Lowerer<'_, '_> {
             }
             Some(aggregation) => format!("{}({expression_sql})", aggregation.as_sql()),
         };
+        if let Some(decoration) = &call.decoration {
+            let mut arguments = vec![
+                aggregate,
+                decoration.clone(),
+                model_name.to_owned(),
+                alias.to_owned(),
+            ];
+            for dimension in &model.dimensions {
+                arguments.push(dimension.name.clone());
+                arguments.push(dimension.sql_expr().replace("{model}", "_inner"));
+            }
+            aggregate = format!(
+                "__sqlctx_decorated_measure({})",
+                arguments
+                    .into_iter()
+                    .map(|value| format!("'{}'", value.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         let wildcard_source = single
             && self.source_dialect == DialectType::DuckDB
             && self.has_wildcard_source(model_name)?;
@@ -1078,20 +1970,21 @@ impl Lowerer<'_, '_> {
         let mut has_all = false;
         let mut has_global_all = false;
         let mut has_set = false;
-        if implicit_visible {
-            if let Some(predicate) = outer_where {
-                filters.push(ContextFilter {
-                    predicate: self.remap(
-                        predicate.this.clone(),
-                        &[model_name, alias],
-                        "_inner",
-                        single,
-                    )?,
-                    removed: HashSet::new(),
-                    position: 0,
-                    current_bindings: HashMap::new(),
-                });
-            }
+        if implicit_visible && (outer_where.is_some() || joined_visibility.is_some()) {
+            filters.push(ContextFilter {
+                joined_visibility: joined_visibility.is_some(),
+                predicate: self.remap(
+                    outer_where
+                        .map(|predicate| predicate.this.clone())
+                        .unwrap_or(self.expression("TRUE")?),
+                    &[model_name, alias],
+                    "_inner",
+                    single,
+                )?,
+                removed: HashSet::new(),
+                position: 0,
+                current_bindings: HashMap::new(),
+            });
         }
         for (position, modifier) in call.modifiers.iter().enumerate() {
             let stream = tokens(modifier, self.source_dialect)?;
@@ -1140,6 +2033,13 @@ impl Lowerer<'_, '_> {
                 "ALL" => {
                     has_all = true;
                     for target in self.all_targets(body)? {
+                        let target = self.validate_all_dimension(
+                            model_name,
+                            alias,
+                            target,
+                            groups,
+                            context_aliases,
+                        )?;
                         let key = self.signature(target)?;
                         active.retain(|(signature, _, _, _)| signature != &key);
                         set_predicates.remove(&key);
@@ -1153,10 +2053,13 @@ impl Lowerer<'_, '_> {
                 }
                 "VISIBLE" => {
                     visible = true;
-                    if let Some(predicate) = outer_where {
+                    if outer_where.is_some() || joined_visibility.is_some() {
                         filters.push(ContextFilter {
+                            joined_visibility: joined_visibility.is_some(),
                             predicate: self.remap(
-                                predicate.this.clone(),
+                                outer_where
+                                    .map(|predicate| predicate.this.clone())
+                                    .unwrap_or(self.expression("TRUE")?),
                                 &[model_name, alias],
                                 "_inner",
                                 single,
@@ -1179,10 +2082,12 @@ impl Lowerer<'_, '_> {
                     // An explicit query alias in authored WHERE is an outer
                     // correlation. Only the model name and unqualified columns
                     // bind to the inner measure source; VISIBLE maps both aliases.
-                    let predicate = self.remap(expression, &[model_name], "_inner", single)?;
+                    let predicate =
+                        self.remap(expression, &[model_name, public_name], "_inner", single)?;
                     // CURRENT is a captured context value, not another input
                     // dimension. Keep it opaque until filter projection finishes.
                     filters.push(ContextFilter {
+                        joined_visibility: false,
                         predicate,
                         removed: HashSet::new(),
                         position,
@@ -1230,14 +2135,14 @@ impl Lowerer<'_, '_> {
                     }
                     match expression {
                         Expression::Eq(eq) => {
-                            let left =
-                                self.remap(eq.left, &[model_name, alias], "_inner", single)?;
+                            let left = self.remap(eq.left, &[model_name, alias], "_inner", true)?;
                             let mut right = encode(eq.right)?;
                             map_columns(&mut right, &mut |node| {
                                 if let Some((table, name)) = reference(&node) {
-                                    if table.as_deref().map_or(single, |table| {
-                                        table == alias || table == model_name
-                                    }) {
+                                    if table
+                                        .as_deref()
+                                        .is_none_or(|table| table == alias || table == model_name)
+                                    {
                                         if let Some(dimension) = model.get_dimension(&name) {
                                             let expression = self.expression(
                                                 &dimension.sql_expr().replace("{model}", alias),
@@ -1288,6 +2193,25 @@ impl Lowerer<'_, '_> {
         }
         let mut base = Vec::new();
         for filter in filters {
+            if filter.joined_visibility {
+                if !filter.removed.is_empty()
+                    && declaration.is_some_and(|declaration| {
+                        declaration["wildcard_projection"].as_bool() == Some(true)
+                    })
+                {
+                    return Err(invalid("AT (VISIBLE SET ...) across a join needs the measure view to list its columns instead of SELECT *"));
+                }
+                let mut removed = filter.removed.into_iter().collect::<Vec<_>>();
+                removed.sort();
+                let args = [alias, joined_visibility.unwrap()]
+                    .into_iter()
+                    .chain(removed.iter().map(String::as_str))
+                    .map(|value| format!("'{}'", value.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                base.push(format!("__sqlctx_visible_join({args})"));
+                continue;
+            }
             if let Some(predicate) =
                 self.project_at_filter(filter.predicate, &filter.removed, &filter.current_bindings)?
             {
@@ -1334,9 +2258,9 @@ impl Lowerer<'_, '_> {
                 None => equality,
             }
         }));
-        let source = model
-            .sql
-            .as_ref()
+        let source = materialized_source
+            .filter(|_| materialized_window)
+            .or(model.sql.as_deref())
             .map(|sql| format!("({sql})"))
             .unwrap_or_else(|| model.table_name().to_owned());
         let mut predicates = base.clone();
@@ -1493,6 +2417,9 @@ impl Lowerer<'_, '_> {
         match expression {
             Expression::Literal(_) | Expression::Null(_) | Expression::Boolean(_) => true,
             Expression::Paren(paren) => Self::fixed_value(&paren.this, bindings),
+            Expression::Cast(cast) | Expression::TryCast(cast) | Expression::SafeCast(cast) => {
+                Self::fixed_value(&cast.this, bindings)
+            }
             Expression::Neg(neg) => Self::fixed_value(&neg.this, bindings),
             Expression::Add(binary)
             | Expression::Sub(binary)
@@ -1548,10 +2475,26 @@ impl Lowerer<'_, '_> {
         let mut cursor = 0;
         let mut index = 0;
         while index + 1 < stream.len() {
-            if !matches!(
+            // A nested query owns its own CURRENT namespace, including a
+            // caller-defined current() macro. Only the containing AT expression
+            // can capture its evaluation context.
+            if stream[index].token_type == TokenType::LParen
+                && matches!(
+                    stream[index + 1].token_type,
+                    TokenType::Select | TokenType::From | TokenType::Values | TokenType::With
+                )
+            {
+                index = matching(&stream, index)? + 1;
+                continue;
+            }
+            if !(matches!(
                 stream[index].token_type,
                 TokenType::Current | TokenType::Var
-            ) || !stream[index].text.eq_ignore_ascii_case("CURRENT")
+            ) || (matches!(
+                stream[index].token_type,
+                TokenType::Identifier | TokenType::QuotedIdentifier
+            ) && stream[index + 1].token_type == TokenType::LParen))
+                || !stream[index].text.eq_ignore_ascii_case("CURRENT")
             {
                 index += 1;
                 continue;
@@ -1602,7 +2545,28 @@ impl Lowerer<'_, '_> {
             index = end + 1;
         }
         output.push_str(&sql[cursor..]);
-        Ok((self.authored_expression(&output)?, bindings))
+        // Modifier text is outside the enclosing SELECT AST. Lower its own
+        // subqueries before context remapping, otherwise decorated AGGREGATE
+        // calls reach DuckDB as its unrelated scalar list function.
+        let expression = if stream
+            .iter()
+            .any(|token| token.token_type == TokenType::Select)
+        {
+            let mut nested = Lowerer {
+                rewriter: self.rewriter,
+                source_dialect: self.source_dialect,
+                calls: self.calls.clone(),
+                reserved: self.reserved.clone(),
+                changed: false,
+            };
+            let (normalized, _) = nested.normalize(&output)?;
+            let mut value = encode(nested.authored_expression(&normalized)?)?;
+            nested.scopes(&mut value)?;
+            decode(value)?
+        } else {
+            self.authored_expression(&output)?
+        };
+        Ok((expression, bindings))
     }
 
     fn replace_current(
@@ -1957,6 +2921,56 @@ fn has_aggregate_semantics(value: &Value) -> bool {
     }
 }
 
+fn has_scope_aggregate(value: &Value) -> bool {
+    if value.get("select").is_some() {
+        return false;
+    }
+    if crate::core::is_aggregate_ast_node(value)
+        || value.get("window").is_some()
+        || value.get("window_function").is_some()
+    {
+        return true;
+    }
+    match value {
+        Value::Object(fields) => fields.values().any(has_scope_aggregate),
+        Value::Array(children) => children.iter().any(has_scope_aggregate),
+        _ => false,
+    }
+}
+
+fn map_group_items(
+    mut expression: Expression,
+    callback: &mut impl FnMut(Expression) -> Result<Expression>,
+) -> Result<Expression> {
+    if let Expression::Function(function) = &mut expression {
+        if ["ROLLUP", "CUBE", "GROUPING SETS"]
+            .iter()
+            .any(|name| function.name.eq_ignore_ascii_case(name))
+        {
+            for argument in &mut function.args {
+                *argument = map_group_items(argument.clone(), callback)?;
+            }
+            return Ok(expression);
+        }
+    }
+    let mut value = encode(&expression)?;
+    if let Some(fields) = value.as_object_mut() {
+        for kind in ["rollup", "cube", "grouping_sets", "tuple"] {
+            if let Some(children) = fields
+                .get_mut(kind)
+                .and_then(|group| group.get_mut("expressions"))
+                .and_then(Value::as_array_mut)
+            {
+                for child in children {
+                    *child = encode(map_group_items(decode(child.clone())?, callback)?)?;
+                }
+                return decode(value);
+            }
+        }
+    }
+    callback(expression)
+}
+
 fn expand_groups(
     expression: &Expression,
     optional: bool,
@@ -2065,9 +3079,11 @@ impl QueryRewriter<'_> {
         };
         let (normalized, semantic) = lowerer.normalize(sql)?;
         if lowerer.calls.is_empty()
-            && !tokens(sql, input)?
-                .iter()
-                .any(|token| token.text.eq_ignore_ascii_case("yardstick"))
+            && !tokens(sql, input)?.iter().any(|token| {
+                ["yardstick", "sqlctx_query", "sqlctx_query_scoped"]
+                    .iter()
+                    .any(|name| token.text.eq_ignore_ascii_case(name))
+            })
             && !self.graph.models().any(|model| {
                 model
                     .metadata
@@ -2087,8 +3103,9 @@ impl QueryRewriter<'_> {
         if statements.len() != 1 {
             return Err(invalid("Yardstick requires a single statement"));
         }
-        let statement = self.rename_user_ctes(statements.remove(0))?;
+        let statement = lowerer.rename_payload_ctes(statements.remove(0))?;
         let mut value = encode(statement)?;
+        lowerer.inline_identity_ctes(&mut value, &HashMap::new())?;
         lowerer.scopes(&mut value)?;
         if !lowerer.changed {
             if semantic {
@@ -2218,6 +3235,63 @@ mod tests {
     }
 
     #[test]
+    fn parenthesized_at_operands_match_unwrapped_evaluation() {
+        let graph = at_graph();
+        let rewriter = QueryRewriter::new(&graph);
+        for (plain, wrapped) in [
+            (
+                "AGGREGATE(revenue) AT (ALL)",
+                "(AGGREGATE(revenue)) AT (ALL)",
+            ),
+            ("revenue AT (VISIBLE)", "((revenue)) AT (VISIBLE)"),
+            (
+                "AGGREGATE(revenue) AT (ALL) AT (SET year=2024)",
+                "((AGGREGATE(revenue)) AT (ALL)) AT (SET year=2024)",
+            ),
+        ] {
+            let query = |expression| {
+                rewriter
+                    .rewrite(&format!(
+                        "SELECT {expression} AS result FROM orders_v WHERE year=2023"
+                    ))
+                    .unwrap()
+            };
+            assert_eq!(query(plain), query(wrapped));
+        }
+    }
+
+    #[test]
+    fn order_expressions_prefer_output_alias_but_group_and_having_prefer_input() {
+        let mut model = Model::new("orders_v", "id")
+            .with_table("raw_orders")
+            .with_dimension(crate::core::Dimension::categorical("year"))
+            .with_dimension(crate::core::Dimension::categorical("amount"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        model.metadata = Some(serde_json::json!({"yardstick": {}}));
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        let sql = QueryRewriter::new(&graph).rewrite(
+            "SELECT year, AGGREGATE(revenue) AS amount FROM orders_v GROUP BY year, amount HAVING amount=15 ORDER BY amount+1"
+        ).unwrap();
+        let Expression::Select(select) =
+            &parse_sql_with_dialect(&sql, DialectType::DuckDB).unwrap()[0]
+        else {
+            panic!("expected SELECT: {sql}");
+        };
+        let order = polyglot_generate(
+            &select.order_by.as_ref().unwrap().expressions[0].this,
+            DialectType::DuckDB,
+        )
+        .unwrap();
+        assert!(order.contains("SELECT SUM("), "{sql}");
+        assert!(
+            sql.contains("GROUP BY orders_v.year, orders_v.amount"),
+            "{sql}"
+        );
+        assert!(sql.contains("HAVING orders_v.amount = 15"), "{sql}");
+    }
+
+    #[test]
     fn at_current_uses_prior_binding_and_filter_projection_is_ordered() {
         let graph = at_graph();
         let rewriter = QueryRewriter::new(&graph);
@@ -2227,6 +3301,10 @@ mod tests {
         assert!(sql.contains("2024 - 1"), "{sql}");
         assert!(sql.contains("_inner.region = 'N'"), "{sql}");
         assert!(!sql.contains("_inner.year = 2024"), "{sql}");
+        let serialized = rewriter.rewrite(
+            "SELECT (AGGREGATE(revenue)) AT (WHERE year=2024 SET year=(\"current\"(year)-1)) FROM orders_v",
+        ).unwrap();
+        assert!(serialized.contains("2024 - 1"), "{serialized}");
         let mixed = rewriter.rewrite(
             "SELECT AGGREGATE(revenue) AT (VISIBLE SET year=2024) FROM orders_v WHERE year=2023 OR region='N'",
         ).unwrap_err();
@@ -2242,6 +3320,218 @@ mod tests {
                 .unwrap();
             assert!(sql.contains(&format!("_inner.region = '{word}'")), "{sql}");
         }
+    }
+
+    #[test]
+    fn context_signatures_preserve_literal_case_and_grouping_uses_input() {
+        let graph = at_graph();
+        let rewriter = QueryRewriter::new(&graph);
+        let sql = rewriter.rewrite(
+            "SELECT CASE WHEN region='US' THEN 1 ELSE 2 END, AGGREGATE(revenue) AT (ALL CASE WHEN region='us' THEN 1 ELSE 2 END) FROM orders_v"
+        ).unwrap();
+        assert!(sql.contains("_inner.region = 'US'"), "{sql}");
+        let sql = rewriter.rewrite(
+            "SELECT upper(region) AS region, AGGREGATE(revenue), GROUPING(region) FROM orders_v GROUP BY ROLLUP(region) ORDER BY GROUPING(region), region"
+        ).unwrap();
+        assert!(!sql.contains("GROUPING(UPPER("), "{sql}");
+        assert!(!sql.contains("GROUPING(upper("), "{sql}");
+        assert!(sql.contains("ORDER BY GROUPING(orders_v.region)"), "{sql}");
+    }
+
+    #[test]
+    fn duckdb_integer_division_survives_native_serialization() {
+        let graph = at_graph();
+        let sql = QueryRewriter::new(&graph)
+            .rewrite_with_output_dialect(
+                "SELECT AGGREGATE(revenue) FROM orders_v WHERE year=(4045 // 2)",
+                DialectType::DuckDB,
+                DialectType::DuckDB,
+            )
+            .unwrap();
+        assert!(sql.contains("4045 // 2"), "{sql}");
+        assert!(sql.contains("_inner.year"), "{sql}");
+    }
+
+    #[test]
+    fn native_public_name_in_at_where_recomputes_but_query_alias_correlates() {
+        let mut model = Model::new("internal_key", "id")
+            .with_table("raw_orders")
+            .with_dimension(crate::core::Dimension::categorical("region"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        model.metadata = Some(
+            serde_json::json!({"yardstick": {}, "sqlctx_measure_view": {"public_name": "sales_v"}}),
+        );
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        let rewriter = QueryRewriter::new(&graph);
+        let sql = rewriter.rewrite("SELECT s.region, AGGREGATE(revenue) AT (WHERE sales_v.region='US') FROM internal_key s").unwrap();
+        assert!(sql.contains("_inner.region = 'US'"), "{sql}");
+        let sql = rewriter
+            .rewrite(
+                "SELECT s.region, AGGREGATE(revenue) AT (WHERE s.region='US') FROM internal_key s",
+            )
+            .unwrap();
+        assert!(sql.contains("s.region = 'US'"), "{sql}");
+        assert!(!sql.contains("_inner.region = 'US'"), "{sql}");
+    }
+
+    #[test]
+    fn current_proves_cast_constants_and_joined_model_dimensions_set_grain() {
+        let graph = at_graph();
+        let rewriter = QueryRewriter::new(&graph);
+        let sql = rewriter.rewrite("SELECT AGGREGATE(revenue) AT (SET year=CURRENT(year)-1) FROM orders_v WHERE CAST(2023 AS BIGINT)=year").unwrap();
+        assert!(sql.contains("CAST(2023 AS BIGINT) - 1"), "{sql}");
+        let sql = rewriter.rewrite("SELECT year, AGGREGATE(revenue) AT (VISIBLE SET year=year-1) FROM orders_v JOIN (VALUES ('N')) regions(region) USING(region) WHERE year=2024").unwrap();
+        assert!(sql.contains("GROUP BY orders_v.year"), "{sql}");
+        assert!(sql.contains("orders_v.year - 1"), "{sql}");
+    }
+
+    #[test]
+    fn nested_queries_keep_their_own_current_function_namespace() {
+        let graph = at_graph();
+        let rewriter = QueryRewriter::new(&graph);
+        for nested in [
+            "(VALUES (current(year)))",
+            "(SELECT current(year))",
+            "(FROM (SELECT 2023 AS current) SELECT \"current\"(current))",
+        ] {
+            let sql = rewriter
+                .rewrite_with_output_dialect(
+                    &format!(
+                        "SELECT year, AGGREGATE(revenue) AT (SET year={nested}) FROM orders_v"
+                    ),
+                    DialectType::DuckDB,
+                    DialectType::DuckDB,
+                )
+                .unwrap();
+            assert!(!sql.contains("__ys_at_current_"), "{sql}");
+            assert!(sql.to_ascii_lowercase().contains("current("), "{sql}");
+        }
+    }
+
+    #[test]
+    fn order_alias_namespace_expands_only_subquery_aliases_in_current_scope() {
+        let graph = at_graph();
+        let rewriter = QueryRewriter::new(&graph);
+        for expression in ["alias.total + 1", "total IN (SELECT total FROM allowed)"] {
+            let sql = rewriter.rewrite(&format!("SELECT o.year, o.region, AGGREGATE(revenue) AT (ALL region) AS total FROM orders_v o ORDER BY {expression}, o.region, o.year")).unwrap();
+            let order = sql.rsplit_once("ORDER BY ").unwrap().1;
+            assert!(order.contains("SELECT SUM("), "{sql}");
+            assert!(!order.contains("alias.total"), "{sql}");
+        }
+        let sql = rewriter.rewrite("SELECT random() AS r, year, AGGREGATE(revenue) AT (ALL year) AS total FROM orders_v ORDER BY r / total").unwrap();
+        let order = sql.rsplit_once("ORDER BY ").unwrap().1;
+        assert!(order.starts_with("r / "), "{sql}");
+        assert!(!order.contains("RANDOM()"), "{sql}");
+        let sql = rewriter.rewrite("SELECT o.year, AGGREGATE(revenue) AS total FROM orders_v o ORDER BY (SELECT total FROM allowed a WHERE a.year=o.year), o.year").unwrap();
+        let order = sql.rsplit_once("ORDER BY ").unwrap().1;
+        assert!(order.contains("SELECT total FROM allowed"), "{sql}");
+        assert!(!order.contains("SUM("), "{sql}");
+        let sql = rewriter.rewrite("SELECT alias.year, AGGREGATE(revenue) AS year FROM orders_v alias GROUP BY alias.year ORDER BY ANY_VALUE(alias.year)+1").unwrap();
+        assert!(
+            sql.rsplit_once("ORDER BY ")
+                .unwrap()
+                .1
+                .contains("ANY_VALUE(alias.year)"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn wildcard_join_visibility_cannot_release_one_dimension() {
+        let mut model = Model::new("orders_v", "id")
+            .with_table("raw_orders")
+            .with_dimension(crate::core::Dimension::categorical("year"))
+            .with_dimension(crate::core::Dimension::categorical("region"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        model.metadata = Some(
+            serde_json::json!({"yardstick": {}, "sqlctx_measure_view": {"wildcard_projection": true}}),
+        );
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        let error = QueryRewriter::new(&graph).rewrite("SELECT year, AGGREGATE(revenue) AT (VISIBLE SET year=year-1) FROM orders_v JOIN (SELECT 'North' AS region) r ON r.region=orders_v.region GROUP BY year").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("needs the measure view to list its columns"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn native_measure_sum_recomputes_additive_input_and_rejects_unsafe_wrappers() {
+        let mut revenue = Metric::new("revenue");
+        revenue.sql = Some("SUM(amount)".into());
+        revenue.agg = None;
+        let mut average = Metric::new("average");
+        average.sql = Some("AVG(amount)".into());
+        average.agg = None;
+        let mut model = Model::new("sales", "id")
+            .with_table("orders")
+            .with_dimension(crate::core::Dimension::categorical("region"))
+            .with_metric(revenue)
+            .with_metric(average);
+        model.metadata = Some(serde_json::json!({"yardstick": {}, "sqlctx_measure_view": {}}));
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        let rewriter = QueryRewriter::new(&graph);
+        let sql = rewriter
+            .rewrite("SELECT region, SUM(revenue) AS total FROM sales GROUP BY region")
+            .unwrap();
+        assert!(sql.contains("SELECT SUM(_inner.amount)"), "{sql}");
+        assert!(!sql.contains("SUM((SELECT"), "{sql}");
+        let quoted = rewriter
+            .rewrite("SELECT region, \"sum\"(revenue) AS total FROM sales GROUP BY region")
+            .unwrap();
+        assert_eq!(sql, quoted);
+        for expression in [
+            "SUM(average)",
+            "AVG(revenue)",
+            "\"avg\"(revenue)",
+            "COUNT(revenue)",
+            "SUM(DISTINCT revenue)",
+            "SUM(revenue + 1)",
+            "SUM(AGGREGATE(revenue))",
+            "SUM(revenue) OVER ()",
+            "SUM(revenue) FILTER (WHERE region='west')",
+        ] {
+            let error = rewriter
+                .rewrite(&format!("SELECT {expression} FROM sales"))
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot safely reaggregate measure"),
+                "{expression}: {error}"
+            );
+            assert!(error.to_string().contains("AGGREGATE("), "{error}");
+        }
+    }
+
+    #[test]
+    fn joined_visible_predicates_preserve_row_context_and_pass_at_exclusions() {
+        let mut model = Model::new("orders_v", "id")
+            .with_table("raw_orders")
+            .with_dimension(crate::core::Dimension::categorical("year"))
+            .with_dimension(crate::core::Dimension::categorical("region"))
+            .with_dimension(crate::core::Dimension::categorical("amount"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        model.metadata = Some(serde_json::json!({"yardstick": {}, "sqlctx_measure_view": {}}));
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        let rewriter = QueryRewriter::new(&graph);
+        let sql = rewriter.rewrite("SELECT year, AGGREGATE(revenue) FROM orders_v JOIN (SELECT region, AVG(amount) AS avg_amount FROM raw_orders GROUP BY region) av USING(region) WHERE amount>avg_amount").unwrap();
+        assert!(
+            sql.contains("__SQLCTX_VISIBLE_JOIN('orders_v', 'SELECT 1 FROM"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("IS NOT DISTINCT FROM (_inner.amount)"),
+            "{sql}"
+        );
+        let sql = rewriter.rewrite("SELECT year, AGGREGATE(revenue) AT (VISIBLE SET year=year-1) FROM orders_v JOIN (VALUES ('N',1),('S',0)) regions(region,keep) USING(region) WHERE year=2024 AND keep=1").unwrap();
+        assert!(sql.contains("__SQLCTX_VISIBLE_JOIN("), "{sql}");
+        assert!(sql.contains(", 'year')"), "{sql}");
     }
     #[test]
     fn at_projection_separates_deterministic_predicates_but_not_volatile_disjunctions() {

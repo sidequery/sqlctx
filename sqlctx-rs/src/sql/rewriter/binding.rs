@@ -13,7 +13,7 @@ use polyglot_sql::expressions::Column;
 /// typed function children. This transforms AST nodes, never SQL source text.
 /// Returning a replacement stops descent into that node, preserving SQL scopes
 /// and preventing already-bound expressions from being bound a second time.
-pub(super) fn transform_nodes(
+pub(crate) fn transform_nodes(
     expression: Expression,
     replace: &mut impl FnMut(&Expression) -> Result<Option<Expression>>,
 ) -> Result<Expression> {
