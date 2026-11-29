@@ -1,12 +1,18 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "sqlctx_extension.hpp"
+#include "sqlctx_aggregate_state.hpp"
+#include "sqlctx_explain.hpp"
+#include "sqlctx_warnings.hpp"
 #include "sqlctx_parser.hpp"
 #include "sqlctx_catalog.hpp"
+#include "sqlctx_definition_store.hpp"
+#include "sqlctx_measure_catalog.hpp"
+#include "sqlctx_semantic_input.hpp"
+#include "sqlctx_function_metadata.hpp"
 #include "sqlctx.h"
 #include "duckdb/function/table_function.hpp"
-#include "duckdb/common/vector_operations/binary_executor.hpp"
-#include "duckdb/common/vector_operations/ternary_executor.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 
 namespace duckdb {
 
@@ -68,7 +74,11 @@ static unique_ptr<GlobalTableFunctionState> ModelsInit(ClientContext &context, T
         sqlctx_free_model_list(models);
         throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
     }
-    for (idx_t i = 0; i < models.count; ++i) state->names.emplace_back(models.models[i].name);
+    auto public_names = SqlctxMeasureModelNames(context, snapshot);
+    for (idx_t i = 0; i < models.count; ++i) {
+        auto named = public_names.find(models.models[i].name);
+        state->names.emplace_back(named == public_names.end() ? models.models[i].name : named->second);
+    }
     sqlctx_free_model_list(models);
     return std::move(state);
 }
@@ -76,110 +86,64 @@ static unique_ptr<GlobalTableFunctionState> ModelsInit(ClientContext &context, T
 static void ModelsFunction(ClientContext &, TableFunctionInput &input, DataChunk &output) {
     auto &state = input.global_state->Cast<ModelsState>();
     auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.names.size() - state.offset);
-    for (idx_t i = 0; i < count; ++i) output.SetValue(0, i, Value(state.names[state.offset + i]));
+    for (idx_t i = 0; i < count; ++i) {
+#if SQLCTX_VECTOR_APPEND
+        output.data[0].Append(Value(state.names[state.offset + i]));
+#else
+        output.SetValue(0, i, Value(state.names[state.offset + i]));
+#endif
+    }
     state.offset += count;
+#if SQLCTX_VECTOR_APPEND
+    output.CheckCardinality(count);
+#else
     output.SetCardinality(count);
+#endif
 }
 
 static void RewriteFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-    auto snapshot = ReadSqlctxCatalog(state.GetContext());
     UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
-        auto sql = input.GetString();
-        if (sql.find('\0') != string::npos) throw InvalidInputException("sqlctx SQL contains a NUL byte");
-        auto rewritten = sqlctx_snapshot_rewrite(snapshot.payload.c_str(), sql.c_str());
-        if (rewritten.error) {
-            string error(rewritten.error);
-            sqlctx_free_result(rewritten);
-            throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
-        }
-        if (!rewritten.sql) {
-            sqlctx_free_result(rewritten);
-            throw InternalException("sqlctx returned no SQL");
-        }
-        string sql_result(rewritten.sql);
-        sqlctx_free_result(rewritten);
-        return StringVector::AddString(result, sql_result);
+        auto plan = PlanSqlctxPublicQuery(state.GetContext(), input.GetString(), false);
+        return StringVector::AddString(result, plan.sql);
     });
 }
-
-// Stateless SemanticInput entrypoints retain policies in the canonical input.
-// Reject NULs before crossing the C string boundary instead of truncating input.
-static string SemanticInputArgument(string_t value) {
-    auto text = value.GetString();
-    if (text.find('\0') != string::npos) {
-        throw InvalidInputException("SemanticInput argument contains a NUL byte");
-    }
-    return text;
-}
-
-static string_t SemanticInputResult(Vector &result, SqlctxRewriteResult compiled) {
-    if (compiled.error) {
-        string message(compiled.error);
-        sqlctx_free_result(compiled);
-        throw InvalidInputException("SemanticInput failed: %s", message);
-    }
-    if (!compiled.sql) {
-        sqlctx_free_result(compiled);
-        throw InvalidInputException("SemanticInput returned no SQL");
-    }
-    string sql(compiled.sql);
-    sqlctx_free_result(compiled);
-    return StringVector::AddString(result, sql);
-}
-
-static void SqlctxCompileSemanticInputFunction(DataChunk &args, ExpressionState &state,
-                                                  Vector &result) {
-    BinaryExecutor::Execute<string_t, string_t, string_t>(
-        args.data[0], args.data[1], result, args.size(), [&](string_t input, string_t query) {
-            auto input_json = SemanticInputArgument(input);
-            auto query_json = SemanticInputArgument(query);
-            return SemanticInputResult(result,
-                sqlctx_compile_semantic_input(input_json.c_str(), query_json.c_str()));
-        });
-}
-
-static void SqlctxRewriteSemanticInputFunction(DataChunk &args, ExpressionState &state,
-                                                  Vector &result) {
-    TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
-        args.data[0], args.data[1], args.data[2], result, args.size(),
-        [&](string_t input, string_t sql, string_t context) {
-            auto input_json = SemanticInputArgument(input);
-            auto sql_text = SemanticInputArgument(sql);
-            auto context_json = SemanticInputArgument(context);
-            return SemanticInputResult(result, sqlctx_rewrite_semantic_input(
-                input_json.c_str(), sql_text.c_str(), context_json.c_str()));
-        });
-}
-
 
 static void LoadInternal(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     auto &config = DBConfig::GetConfig(db);
+    RegisterSqlctxDefinitionStore(config);
     config.SetOptionByName("allow_parser_override_extension", Value("fallback"));
     SqlctxParserExtension parser;
     parser.parser_info = RegisterSqlctxGrammar(db);
     ParserExtension::Register(config, parser);
     OperatorExtension::Register(config, make_shared_ptr<SqlctxOperatorExtension>());
     RegisterSqlctxRouting(db);
+    RegisterSqlctxQueryCarrier(loader);
     RegisterSqlctxDiscovery(db);
+    RegisterSqlctxExplain(loader);
+    RegisterSqlctxWarnings(loader);
+    RegisterSqlctxAggregateStateFunctions(loader);
 
-    loader.RegisterFunction(TableFunction("sqlctx_load", {LogicalType::VARCHAR}, LoadFunction, LoadBind<false>, LoadInit));
-    loader.RegisterFunction(TableFunction("sqlctx_load_file", {LogicalType::VARCHAR}, LoadFunction, LoadBind<true>, LoadInit));
-    loader.RegisterFunction(TableFunction("sqlctx_models", {}, ModelsFunction, ModelsBind, ModelsInit));
+    RegisterSqlctxFunction<CreateTableFunctionInfo>(loader,
+        TableFunction("sqlctx_load", {LogicalType::VARCHAR}, LoadFunction, LoadBind<false>, LoadInit), {"yaml"},
+        "Load YAML semantic models into the current catalog transaction and return a summary.",
+        "sqlctx_load('models: [{name: sales, table: raw_sales, primary_key: id}]')");
+    RegisterSqlctxFunction<CreateTableFunctionInfo>(loader,
+        TableFunction("sqlctx_load_file", {LogicalType::VARCHAR}, LoadFunction, LoadBind<true>, LoadInit), {"path"},
+        "Load semantic definitions from a file or directory into the current catalog transaction.",
+        "sqlctx_load_file('models.yaml')");
+    RegisterSqlctxFunction<CreateTableFunctionInfo>(loader,
+        TableFunction("sqlctx_models", {}, ModelsFunction, ModelsBind, ModelsInit), {},
+        "List public semantic model and selection names visible in the current catalog transaction.",
+        "sqlctx_models()");
 
     auto rewrite = ScalarFunction("sqlctx_rewrite_sql", {LogicalType::VARCHAR}, LogicalType::VARCHAR, RewriteFunction);
     rewrite.SetStability(FunctionStability::VOLATILE);
     rewrite.SetFallible();
-    loader.RegisterFunction(rewrite);
-    auto compile_input = ScalarFunction("sqlctx_compile_semantic_input",
-        {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR, SqlctxCompileSemanticInputFunction);
-    compile_input.SetFallible();
-    loader.RegisterFunction(compile_input);
-    auto rewrite_input = ScalarFunction("sqlctx_rewrite_semantic_input",
-        {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-        SqlctxRewriteSemanticInputFunction);
-    rewrite_input.SetFallible();
-    loader.RegisterFunction(rewrite_input);
+    RegisterSqlctxFunction<CreateScalarFunctionInfo>(loader, std::move(rewrite), {"sql"},
+        "Compile one semantic SELECT using the caller's catalog, schemas, aliases, and physical name precedence; return SQL without executing it.",
+        "sqlctx_rewrite_sql('select region, revenue from sales')");
+    RegisterSqlctxSemanticInput(loader);
 }
 
 void SqlctxExtension::Load(ExtensionLoader &loader) { LoadInternal(loader); }

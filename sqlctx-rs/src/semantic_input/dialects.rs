@@ -17,6 +17,41 @@ pub(crate) fn parse_dialect(name: &str) -> Result<DialectType> {
         .map_err(|error| SqlctxError::Validation(format!("Invalid SQL dialect '{name}': {error}")))
 }
 
+pub(crate) fn tokenize(
+    sql: &str,
+    dialect: DialectType,
+) -> polyglot_sql::Result<Vec<polyglot_sql::tokens::Token>> {
+    use polyglot_sql::dialects::{DialectImpl, DuckDBDialect};
+    use polyglot_sql::tokens::{TokenType, Tokenizer};
+    if dialect == DialectType::DuckDB {
+        let mut config = DuckDBDialect.tokenizer_config();
+        // DuckDB's doubled identifier quotes are not Python-style strings:
+        // """surrounded""" names the identifier `"surrounded"`.
+        config.quotes.remove("\"\"\"");
+        let tokens = Tokenizer::new(config).tokenize(sql)?;
+        let mut normalized = Vec::with_capacity(tokens.len());
+        let mut tokens = tokens.into_iter().peekable();
+        while let Some(mut token) = tokens.next() {
+            // The pinned generator emits DuckDB's //, but its parser accepts
+            // integer division only as DIV. Keep the original source span.
+            if token.token_type == TokenType::Slash
+                && tokens.peek().is_some_and(|next| {
+                    next.token_type == TokenType::Slash && token.span.end == next.span.start
+                })
+            {
+                let next = tokens.next().unwrap();
+                token.token_type = TokenType::Div;
+                token.text = "DIV".into();
+                token.span.end = next.span.end;
+            }
+            normalized.push(token);
+        }
+        Ok(normalized)
+    } else {
+        Dialect::get(dialect).tokenize(sql)
+    }
+}
+
 /// The pinned transpiler preserves bracket text instead of translating array
 /// positions. Apply this correction only at Ossie's declared-dialect boundaries;
 /// ordinary native graph compilation retains its existing behavior.
@@ -445,8 +480,22 @@ pub(crate) fn parse_many(sql: &str, dialect: DialectType) -> Result<Vec<Expressi
         prepared.push_str(&sql[cursor..]);
     }
     let prepared = explicit_seed_aliases(&prepared, dialect)?;
-    let statements = polyglot_sql::parse(&prepared, dialect)
-        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+    let statements = if dialect == DialectType::DuckDB {
+        let tokens = tokenize(&prepared, dialect)
+            .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+        polyglot_sql::parser::Parser::with_source(
+            tokens,
+            polyglot_sql::parser::ParserConfig {
+                dialect: Some(dialect),
+                ..Default::default()
+            },
+            prepared.clone(),
+        )
+        .parse()
+    } else {
+        polyglot_sql::parse(&prepared, dialect)
+    }
+    .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
     let complete_conditionals =
         dialect == DialectType::DuckDB && prepared.to_ascii_uppercase().contains("IF");
     if replacements.is_empty() && !complete_conditionals {

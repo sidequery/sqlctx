@@ -71,7 +71,7 @@ select * from sqlctx_load({literal(DEFINITIONS)});
 """
 
 
-def execute(sql, *, setup=SETUP, database=":memory:", readonly=False, error=None):
+def execute(sql, *, setup=SETUP, database=":memory:", readonly=False, error=None, error_excludes=()):
     binary = Path(os.environ["SQLCTX_DUCKDB_BINARY"]).resolve()
     extension = Path(os.environ["SQLCTX_DUCKDB_EXTENSION"]).resolve()
     args = [str(binary), "-unsigned", "-no-init", "-json", "-bail"]
@@ -89,6 +89,8 @@ def execute(sql, *, setup=SETUP, database=":memory:", readonly=False, error=None
         assert result.returncode != 0, result.stdout
         assert "INTERNAL Error" not in result.stderr, result.stderr
         assert error in result.stderr, result.stderr
+        for excluded in error_excludes:
+            assert excluded not in result.stderr, result.stderr
         return []
     assert result.returncode == 0, result.stderr
     decoder = json.JSONDecoder()
@@ -236,6 +238,57 @@ def test_prefixless_physical_collision_and_prepared_catalog_changes():
     assert int(results[1][0]["semantic_total"]) == 40
     totals = [int(rows[0]["semantic_total"]) for rows in results[2:] if rows and "semantic_total" in rows[0]]
     assert totals == [40, 2, 40]
+
+
+@pytest.mark.parametrize("formula", ["revenue / order_count", "o2.revenue / o2.order_count"])
+def test_derived_metrics_bind_to_the_declaring_model(formula):
+    results = execute(
+        f"""
+        select aov from o2;
+        MODEL o3 FROM other_orders (
+          sum(other_amount) AS revenue
+          count(*) AS order_count
+        );
+        select aov from o2;
+        METRIC o2.standalone (type derived, sql '{formula}');
+        select standalone as aov from o2;
+        METRIC o2.shorthand AS o2.revenue / o2.order_count;
+        select shorthand as aov from o2;
+        """,
+        setup=f"""
+        create table orders(id integer, amount integer);
+        insert into orders values (1, 10), (2, 30), (3, 80);
+        create table other_orders(id integer, other_amount integer);
+        insert into other_orders values (1, 900);
+        MODEL o2 FROM orders (
+          sum(amount) AS revenue
+          count(*) AS order_count
+          {formula} AS aov
+        );
+        """,
+    )
+    assert [rows for rows in results if rows and "aov" in rows[0]] == [[{"aov": 40.0}]] * 4
+
+
+def test_derived_metric_ddl_rejects_missing_semantic_dependencies():
+    setup = """
+        create table orders(id integer, amount integer);
+        MODEL o2 FROM orders (
+          sum(amount) AS revenue
+        );
+    """
+    execute(
+        "METRIC o2.invalid (type derived, sql 'o2.missing / o2.revenue');",
+        setup=setup,
+        error="Unknown metric 'o2.missing'",
+    )
+    execute(
+        """
+        METRIC o2.raw_amount AS o2.amount * 2;
+        METRIC o2.aggregate_input (type derived, sql 'SUM(o2.amount) * 2');
+        """,
+        setup=setup,
+    )
 
 
 def test_standard_catalog_discovery():

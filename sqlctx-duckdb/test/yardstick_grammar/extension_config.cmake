@@ -1,0 +1,1 @@
+duckdb_extension_load(yardstick_test_grammar SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR})

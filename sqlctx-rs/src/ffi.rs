@@ -1499,7 +1499,8 @@ pub extern "C" fn sqlctx_compile_semantic_input(
     semantic_result((|| {
         let input = c_string_arg(input_json, "input_json")?;
         let query = c_string_arg(query_json, "query_json")?;
-        crate::semantic_input::compile_with_semantic_input(&input, &query).map_err(semantic_error)
+        crate::semantic_input::compile_with_default_dialect(&input, &query, Some("duckdb"))
+            .map_err(semantic_error)
     })())
 }
 
@@ -1515,7 +1516,7 @@ pub extern "C" fn sqlctx_rewrite_semantic_input(
         let input = c_string_arg(input_json, "input_json")?;
         let sql = c_string_arg(sql, "sql")?;
         let context = c_string_arg(context_json, "context_json")?;
-        crate::semantic_input::rewrite_with_semantic_input_context(&input, &sql, &context)
+        crate::semantic_input::rewrite_with_default_dialect(&input, &sql, &context, Some("duckdb"))
             .map_err(semantic_error)
     })())
 }

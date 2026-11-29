@@ -16,16 +16,19 @@ A DuckDB extension that adds a SQL-first semantic layer. Define metrics and dime
 
 ## Installation
 
-Build locally against DuckDB 2.0.1:
+From the `sqlctx-duckdb` directory, build against DuckDB 2.0.1:
 
 ```bash
 make deps DUCKDB_VERSION=v2.0.1
-make
-SQLCTX_NATIVE_PEG=1 make test
+make DUCKDB_VERSION=v2.0.1
+SQLCTX_NATIVE_PEG=1 make test DUCKDB_VERSION=v2.0.1
 ./build/release/duckdb -unsigned -cmd "LOAD '$PWD/build/release/extension/sqlctx/sqlctx.duckdb_extension';"
 ```
 
 For embedded clients, set DuckDB's `allow_unsigned_extensions` database configuration before opening the connection. Community extension installation is planned, but this repository does not yet publish the signed multi-platform artifacts required for `INSTALL sqlctx FROM community`.
+
+The [community registry submission guide](community/README.md) prepares an immutable
+descriptor for both release lines and documents the registry's monorepo build contract.
 
 The release workflow builds unsigned DuckDB 2.0.1 and 1.5.6 packages for Linux and macOS
 on AMD64 and ARM64. Linux builds use a glibc 2.28 baseline. When installing a
@@ -40,29 +43,23 @@ Semantic queries use ordinary `SELECT`, including in shells that preload
 Define your semantic layer entirely in SQL, no YAML required:
 
 ```sql
--- 1. Create your data table
+-- Create your data table
 CREATE TABLE orders (order_id INT, status VARCHAR, amount DECIMAL(10,2));
 INSERT INTO orders VALUES
     (1, 'completed', 100.00),
     (2, 'completed', 150.00),
     (3, 'pending', 75.00);
 
--- 2. Define a semantic model
-MODEL (
-    name orders_model,
-    table orders,
-    primary_key order_id
+-- Keep the dimensions and their metrics together in one definition.
+MODEL orders_model FROM orders (
+    primary key (order_id)
+    status
+    sum(amount) AS revenue
+    count(*) AS order_count
+    avg(amount) AS avg_order_value
 );
 
--- 3. Define metrics (aggregations)
-METRIC revenue AS SUM(amount);
-METRIC order_count AS COUNT(*);
-METRIC avg_order_value AS AVG(amount);
-
--- 4. Define dimensions (grouping attributes)
-DIMENSION (name status, type categorical);
-
--- 5. Query using semantic layer: revenue is summed per status
+-- Selecting status gives one total per status.
 SELECT orders_model.status, orders_model.revenue FROM orders_model ORDER BY 1;
 
 -- ┌───────────┬───────────────┐
@@ -85,10 +82,80 @@ Released Ossie `0.1.1` and flat `0.3.0.dev0` logical models load through
 `select total_sales from metrics` for the upstream TPC-DS model.
 [Ossie file examples and supported draft semantics](../docs/duckdb-extension.md#ossie-files)
 
+### Choose a definition
+
+| What you want to publish | SQL | What a later query sees |
+| --- | --- | --- |
+| A model with keys, relationships and business metrics | `MODEL` | Dimensions and metrics through `semantic.model_name`. The selected dimensions determine grouping. |
+| Measures directly over the rows of a table, join or subquery | `CREATE VIEW … AS SELECT … AS MEASURE …` | A DuckDB view with measures that SQLCtx can recompute. Use `AGGREGATE(metric)` for the caller's filtered population. |
+| A named selection of model fields | `CREATE SEMANTIC VIEW … AS SELECT …` | A live projection that follows changes to the underlying metric. Manage it with `DROP SEMANTIC VIEW`. |
+| The result of a fixed semantic query | Ordinary `CREATE VIEW … AS SELECT …` | DuckDB stores the compiled query. Recreate the view to pick up a changed metric definition. |
+
+### Define measures directly on rows
+
+With only `sqlctx` loaded, use `AS MEASURE` to declare an aggregate over a
+table, join or subquery. Other named projections become dimensions. For example:
+
+```sql
+LOAD sqlctx;
+CREATE TABLE regional_orders(region VARCHAR, amount INTEGER);
+INSERT INTO regional_orders VALUES ('west', 10), ('west', 30), ('east', 80);
+
+CREATE VIEW yard_sales AS
+SELECT region, avg(amount) AS MEASURE aov FROM regional_orders;
+
+SELECT region, aggregate(aov) AS aov FROM yard_sales ORDER BY region;
+-- east 80, west 20
+SELECT aggregate(aov) AS aov FROM yard_sales;
+-- 40 across the three source rows
+
+SELECT aggregate(aov) AS west_aov, aov AS overall_aov
+FROM yard_sales WHERE region = 'west';
+-- west_aov = 20, overall_aov = 40
+```
+
+Use `AGGREGATE(aov)` when a caller's `WHERE` should filter the rows used to
+compute the measure. A bare `aov` uses the dimensions in the query for grouping
+and evaluates the measure over its declared source. In a dashboard, removing
+`region` from a West-only table to make a single KPI changes bare `aov` from 20
+to 40. `AGGREGATE(aov)` stays at 20 in both layouts. For BI clients that only
+emit ordinary field references, publish the metric on a `MODEL` and connect to
+`semantic.model_name` so dimension filters apply before aggregation.
+
+If a BI tool emits `SUM(revenue)` for a measure declared as `SUM(amount)`,
+SQLCtx sums the underlying amounts once at the requested grain. For an average
+or ratio, use `AGGREGATE(aov)`. To average a set of regional results, first
+compute one row per region in a subquery and then apply `AVG` to its output.
+
+The declaration creates a DuckDB view with a SQLCtx measure definition. Run
+`SHOW METRICS FROM yard_sales` to inspect it. Use `CREATE OR REPLACE VIEW` to
+update its definition and `DROP VIEW yard_sales` to remove it.
+
+Opening a database without SQLCtx still lets DuckDB describe the view. Selecting
+a virtual measure raises an error directing the reader to load SQLCtx. For views
+created by an earlier development build that stored virtual measures as `NULL`,
+rerun the original `CREATE OR REPLACE VIEW` declaration once to update the stored SQL.
+
+A declaration can use a qualified view name, an explicit column-name list or
+`SELECT *`. `WHERE` filters the source rows. A view can expose grouped rows
+while retaining the original inputs used to recompute a measure at another
+grain, for example a distinct customer count across regions.
+When Yardstick is also loaded, its parser handles its measure declarations.
+For an existing SQLCtx measure view in that configuration, select the metric
+directly (`SELECT region, aov FROM yard_sales`) so SQLCtx evaluates it.
+
+The [conformance gate](test/README.md#unchanged-upstream-yardstick-gate)
+exercises measure declarations, context modifiers, windows, PIVOT and
+persistent definitions against pinned upstream tests. SQLCtx implements these
+operations in its compiler and DuckDB extension. The window, predicate,
+decoration and aggregate-state helpers include code adapted from
+[Yardstick under its MIT license](https://github.com/sidequery/yardstick/blob/2b1318402b6be22b6417de5c83523f4b558c621f/README.md#license).
+
 ## Discover and manage definitions
 
 ```sql
 SHOW MODELS;
+SHOW SEMANTIC VIEWS;
 SHOW METRICS FROM orders_model;
 SHOW DIMENSIONS FROM orders_model;
 SHOW RELATIONSHIPS FROM orders_model;
@@ -112,6 +179,9 @@ the JSON definition. Definition statements and file loads report what they
 created, replaced or dropped. `DESCRIBE MODEL` includes the model and all its
 fields. `SHOW DIMENSIONS FOR` checks each dimension with the query compiler;
 use `EXPLAIN SELECT` to validate a complete combination of metrics and dimensions.
+Segments can be selected by qualified name in a SemanticInput query's
+`segments` array. In ordinary SQL, use a `WHERE` predicate on the model
+dimensions. `SHOW SEGMENTS FROM model_name` displays each segment's SQL.
 `SHOW SEMANTIC METRICS`, and the corresponding forms for other kinds, are also
 accepted.
 
@@ -145,6 +215,10 @@ DESCRIBE semantic.orders_model;
   one row per distinct combination of all dimensions.
 - `WHERE` predicates that read only one relation's dimensions filter the model
   before grouping and do not add to the grain.
+- A predicate on a metric compares the computed value at the query grain.
+  For example, `SELECT status, revenue FROM semantic.orders_model WHERE revenue > 100`
+  keeps statuses whose total revenue exceeds 100. To filter individual orders
+  before summing, put a predicate on the source rows or in the metric definition.
 - Aggregating a metric again is allowed when each group holds one row of the
   relation, or when the aggregation composes: `sum` of a `sum` or `count`
   metric, `min` of `min`, `max` of `max`. Other cases, such as `avg` of a ratio
@@ -179,30 +253,64 @@ metadata. Import validates the complete candidate and merges it atomically into
 the selected database. A definition with the same name is replaced. Export and
 discovery work on read-only databases and observe the current transaction.
 
-## Versioned SemanticInput
+### Named semantic views
 
-The stateless SQL functions `sqlctx_compile_semantic_input(input_json, query_json)`
-and `sqlctx_rewrite_semantic_input(input_json, sql, context_json)` accept the
-same SemanticInput v1 contract as the Python and WASM hosts. They return executable
-SQL and do not change models loaded through the session APIs.
+Publish a selection of fields from a model or another semantic view. Each query
+of the saved selection chooses its grouping dimensions:
 
 ```sql
-select sqlctx_compile_semantic_input(
+CREATE SEMANTIC VIEW order_report AS
+SELECT status, revenue AS gross_revenue FROM orders_model;
+
+SELECT status, gross_revenue FROM order_report ORDER BY status;
+SELECT gross_revenue FROM order_report;
+```
+
+The view retains measure definitions, including filters and ratio components.
+`CREATE OR REPLACE SEMANTIC VIEW` and `DROP SEMANTIC VIEW` use the same
+transaction and dependency rules as models. See the [extension guide](../docs/duckdb-extension.md)
+for attached catalogs and ordinary DuckDB views.
+
+## Versioned SemanticInput
+
+The DuckDB functions default a missing `input_dialect` to `"duckdb"`.
+For imported definitions, set it to the dialect used to write the model expressions.
+
+The table function `sqlctx_query_semantic_input(input_json, query_json)` accepts
+the same SemanticInput v1 contract as the Python and WASM hosts and returns its
+query result directly. Its columns and types follow the requested metrics and
+dimensions, including retention's cohort table. It does not change models loaded
+through the session APIs.
+
+```sql
+select * from sqlctx_query_semantic_input(
     '{"version":1,"input_dialect":"duckdb","models":[{"name":"sales","table":"orders","primary_key":"order_id",
       "metrics":[{"name":"revenue","agg":"sum","sql":"amount"}]}]}',
     '{"metrics":["sales.revenue"]}'
 );
 ```
 
-Pass `user_attributes` and `enforce_visibility` in query JSON for compilation, or
-in the third argument for rewriting. Policies and invariant filters in the input
-apply when generating SQL; missing policy attributes, visibility denials and
-invalid contracts raise SQL errors. SQL NULL arguments return NULL; embedded NUL
+Use this relation in joins, CTEs, views and outer filters. DuckDB binds the
+generated query in the calling connection, so temporary tables, uncommitted writes
+and rollback have their normal SQL behavior. Arguments must be available at bind
+time: literals, constant expressions or bound prepared-statement parameters;
+per-row request columns are not supported. Dimensions in the query JSON determine
+the aggregation grain; an outer projection does not change that grain.
+
+The scalar functions `sqlctx_compile_semantic_input(input_json, query_json)` and
+`sqlctx_rewrite_semantic_input(input_json, sql, context_json)` return generated SQL
+for inspection or execution elsewhere. Pass `user_attributes` and
+`enforce_visibility` in query JSON for compilation and direct queries, or in the
+third argument for rewriting. Policies and invariant filters apply to all three
+entrypoints; missing policy attributes, visibility denials and invalid contracts
+raise SQL errors. The scalar functions return NULL for SQL NULL arguments; the
+relation rejects NULL because it cannot determine a result schema. Embedded NUL
 bytes are rejected. Each call uses its own caller context.
 
 CI runs `test/test_semantic_input_host.py` against the freshly built DuckDB shell
-and loaded extension, executes the returned SQL over real rows, and checks policy
-isolation, invalid contracts and argument handling. To run it locally after a build:
+and loaded extension. It checks direct relations and returned SQL over real rows,
+policy isolation, prepared parameters, transactions, temporary tables, retention,
+invalid contracts and argument handling. To run it locally after a build:
 
 ```bash
 SQLCTX_DUCKDB_BINARY=build/release/duckdb \
@@ -340,7 +448,14 @@ import/export and explicit semantic queries, including nested `PREPARE` and `EXP
 still use the shared Rust configuration parser; semantic query compilation still
 uses the Rust SQL AST.
 
-Loading sqlctx enables automatic routing, including a planning hook for
+Measure context modifiers (`AT (...)`), measure windows and exported aggregate
+states require DuckDB 2.0.1. DuckDB 1.5.6 supports measure declarations and direct
+measure queries, including `AGGREGATE(metric)`, but its parser rejects `AT (...)`.
+Passing SQL through `sqlctx_query` or its `yardstick` compatibility spelling does
+not add syntax that the host parser cannot recognize.
+
+Loading sqlctx sets DuckDB's `allow_parser_override_extension` setting to
+`fallback` and enables automatic routing, including a planning hook for
 hosts with another parser override. To explicitly compose the native
 grammar with other installed grammars, include it in `active_grammar_extensions`:
 
@@ -578,13 +693,14 @@ rows, including equal-valued metrics on distinct customers.
 - Semantic definitions support creation, replacement, loading, discovery,
   export/import, active-model selection and dependency-restricted removal.
   Use `CREATE OR REPLACE` to update definitions; there is no `ALTER MODEL` syntax.
-- Semantic queries support a subset of DuckDB SQL. Correlated semantic subqueries
-  and grouping modifiers such as `ROLLUP` are rejected; explicit `GROUP BY` must
-  repeat the selected semantic dimensions.
+- In the model query compiler, explicit `GROUP BY` must repeat the selected
+  semantic dimensions. Measure views also support context modifiers, correlated
+  subqueries and grouping sets. The [conformance suite](test/README.md#unchanged-upstream-yardstick-gate)
+  exercises these forms.
 - Native execution tests cover derived, ratio, cumulative, time-comparison,
   conversion, retention, and cohort metrics. Retention produces a table with
   cohort date, elapsed periods, active users, cohort size, and retention percentage;
-  use `sqlctx_compile_semantic_input` and execute its returned SQL. A scalar projection such as
+  use `select * from sqlctx_query_semantic_input(input_json, query_json)`. A scalar projection such as
   `SEMANTIC SELECT events.retention FROM events` is rejected. These contracts
   do not establish full parity with every Python adapter or API.
 - DuckDB 1.5.6 uses the compatibility frontend. Native PEG support targets
@@ -594,6 +710,39 @@ rows, including equal-valued metrics on distinct customers.
   Signed community installation is not yet provided by this repository.
 
 ## Utility Functions
+
+For interactive SQL, start with `SHOW MODELS`, `SHOW METRICS FROM model_name` and
+`EXPLAIN SELECT`. Applications can use `sqlctx_models()` to get one model name per row,
+and the `sqlctx_*_semantic_input` entry points to submit a model and query together.
+
+Use `sqlctx_query(sql)` or `sqlctx_query_scoped(sql)` to run measure SQL supplied
+as a string. The compatibility spellings are `yardstick` and `yardstick_scoped`.
+`sqlctx_warning(message)` reports a warning. Enable `warnings_as_errors` to raise
+an error instead. `sqlctx_state`, `sqlctx_combine` and `sqlctx_finalize` work with
+exported aggregate states on DuckDB 2.0.1. Their `yardstick_*` spellings also work.
+To share measure definitions across DuckDB processes, set `yardstick_definition_table`
+to a fully qualified `catalog.schema.table` before creating the views. A reader loads
+SQLCtx, attaches the same catalogs under the same names, sets the same definition
+table, and queries the view. The DuckDB 2.0.1 integration tests cover DuckLake and
+a writable Iceberg REST catalog.
+
+`sqlctx_explain(sql)` returns a JSON report from the same Rust compiler and current
+catalog snapshot used by `sqlctx_rewrite_sql`:
+
+```sql
+select sqlctx_explain('select customers.country, orders.revenue from orders');
+```
+
+The report includes compiled SQL, warnings, and ordered compiler observations:
+effective grouping expressions, emitted relationship edges and join kinds,
+population preservation, detected fanout risk and the guards actually emitted,
+independent aggregate populations, and selected rollups where routing is enabled.
+`rollup_candidates` lists declarations, not a claim that each candidate is eligible.
+The catalog SQL rewrite route currently leaves materialized rollup routing disabled;
+its query events expose that setting. Specialized compiler routes may expose fewer
+events, as indicated by the report's `coverage` field. An absent guard event is not
+a safety guarantee. Explanation compiles without executing the query or checking
+physical table availability; ordinary DuckDB `explain` remains the physical plan.
 
 ### sqlctx_models()
 
@@ -611,7 +760,7 @@ Manually rewrite a SQL query (useful for debugging).
 
 ```sql
 SELECT sqlctx_rewrite_sql('SELECT orders.revenue FROM orders');
--- Returns: SELECT SUM(orders.amount) FROM orders
+-- Returns the executable SQL that computes revenue at the requested grain.
 ```
 
 ## How It Works
@@ -680,4 +829,7 @@ version string and `source_id` the commit prefix.
 
 ## License
 
-MIT
+The DuckDB extension template carries the [MIT license](LICENSE). The embedded
+`sqlctx-rs` compiler is licensed under [AGPL-3.0-only](../LICENSE), as declared in
+its [Cargo manifest](../sqlctx-rs/Cargo.toml). Distributed binaries include that
+compiler; the release workflow includes both license texts.

@@ -1,99 +1,18 @@
-# sqlctx DuckDB Extension Documentation
+# SQLCtx DuckDB extension reference
 
-## Overview
+Start with the [DuckDB quick start](../README.md#quick-start-pure-sql) for an
+executable model and measure queries. The [definition guide](../README.md#choose-a-definition)
+covers models, measure views, reusable semantic views and ordinary DuckDB views.
 
-sqlctx is a DuckDB extension that provides a SQL-first semantic layer. It allows you to define business metrics and dimensions once, then query them with automatic SQL generation.
-
-## Core Concepts
-
-### Models
-A model maps to a physical table and defines:
-- **Dimensions**: Attributes for grouping and filtering (categorical, time, boolean, numeric)
-- **Metrics**: Aggregations like sum, count, avg, min, max
-- **Relationships**: Joins to other models
-- **Segments**: Reusable named filters
-
-### Query Rewriting
-When you write:
-```sql
-SEMANTIC SELECT orders.revenue, orders.status FROM orders
-```
-
-sqlctx rewrites it to:
-```sql
-SELECT SUM(orders.amount), orders.status FROM orders GROUP BY 2
-```
-
-## API Reference
-
-### Table Functions
-
-#### `sqlctx_load(yaml VARCHAR) -> TABLE(result VARCHAR)`
-Loads semantic model definitions from a YAML string.
-
-**Parameters:**
-- `yaml`: YAML string containing model definitions
-
-**Returns:** Single row with success message
-
-**Example:**
-```sql
-SELECT * FROM sqlctx_load('
-models:
-  - name: orders
-    table: orders
-    primary_key: order_id
-    dimensions:
-      - name: status
-        type: categorical
-    metrics:
-      - name: revenue
-        agg: sum
-        sql: amount
-');
-```
-
-#### `sqlctx_models() -> TABLE(model_name VARCHAR)`
-Lists all currently loaded semantic models.
-
-**Returns:** One row per loaded model
-
-**Example:**
-```sql
-SELECT * FROM sqlctx_models();
--- ┌────────────┐
--- │ model_name │
--- ├────────────┤
--- │ orders     │
--- │ customers  │
--- └────────────┘
-```
-
-### Scalar Functions
-
-#### `sqlctx_rewrite_sql(sql VARCHAR) -> VARCHAR`
-Rewrites a SQL query using semantic definitions without executing it.
-
-**Parameters:**
-- `sql`: SQL query string to rewrite
-
-**Returns:** Rewritten SQL string
-
-**Example:**
-```sql
-SELECT sqlctx_rewrite_sql('SELECT orders.revenue FROM orders');
--- Returns: SELECT SUM(orders.amount) FROM orders
-```
-
-### Parser Extension
-
-#### `SEMANTIC` Keyword
-Prefix any SELECT statement with `SEMANTIC` to trigger automatic query rewriting.
-
-**Example:**
-```sql
-SEMANTIC SELECT orders.revenue, orders.status FROM orders;
-```
+| Task | Reference |
+| --- | --- |
+| Install or build the matching extension | [Installation](../README.md#installation) |
+| Load SQL, native YAML, Cube or Ossie definitions | [Definition files](../README.md#alternative-definition-files) |
+| Inspect measures, compatible dimensions and relationships | [Catalog discovery](../README.md#discover-and-manage-definitions) |
+| Understand grouping and filter context | [Measures over rows](../README.md#define-measures-directly-on-rows) |
+| Inspect a compiled query | [Explain and rewrite](../README.md#utility-functions) |
+| Persist definitions, query attachments or use a BI client | [DuckDB guide](../../docs/duckdb-extension.md) |
+| Submit a versioned query from an application | [SemanticInput](../README.md#versioned-semanticinput) |
 
 ## YAML Schema
 
@@ -159,36 +78,3 @@ cubes:
       - name: string
         sql: string        # Use ${CUBE} for table reference
 ```
-
-## Building
-
-### Prerequisites
-- Rust toolchain (for sqlctx-rs)
-- CMake 3.5+
-- C++11 compiler
-
-### Build Steps
-
-```bash
-# 1. Build the Rust library
-cd sqlctx-rs
-cargo build --release
-
-# 2. Build the DuckDB extension
-cd sqlctx-duckdb
-git submodule update --init --recursive
-make
-
-# 3. Run tests
-make test
-```
-
-### Output Files
-- `build/release/duckdb` - DuckDB shell with extension
-- `build/release/unittest` - Test runner
-
-## Limitations
-
-- Parser extension requires `SEMANTIC` keyword prefix (DuckDB's parser handles valid SQL first)
-- Single-statement queries only
-- State is global (models persist across queries in same session)

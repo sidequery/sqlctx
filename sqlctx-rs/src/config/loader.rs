@@ -113,7 +113,7 @@ pub fn load_from_string_with_metadata(content: &str) -> Result<LoadedGraphMetada
 
 /// Parse caller-supplied YAML literally, without access to process environment variables.
 pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetadata> {
-    let format = detect_format(content);
+    let format = detect_format(content)?;
     let parsed = parse_literal_content_with_extends(content, format)?;
     let ParsedConfig {
         models,
@@ -513,7 +513,9 @@ fn load_sources_with_metadata(
 
         match ext.as_deref() {
             Some("yml") | Some("yaml") => {
-                let format = detect_format(&content);
+                let format = detect_format(&content).map_err(|error| {
+                    SqlctxError::Validation(format!("Cannot load {path}: {error}"))
+                })?;
                 let parsed = if expand_environment {
                     parse_content(&content, format)?
                 } else {
@@ -682,21 +684,34 @@ fn deep_merge_json(target: &mut serde_json::Value, incoming: serde_json::Value) 
 }
 
 /// Detect the config format from content
-fn detect_format(content: &str) -> ConfigFormat {
-    let Ok(serde_yaml::Value::Mapping(root)) = serde_yaml::from_str(content) else {
-        return ConfigFormat::Sqlctx;
+fn detect_format(content: &str) -> Result<ConfigFormat> {
+    let root = serde_yaml::from_str(content)
+        .map_err(|e| SqlctxError::Validation(format!("YAML parse error: {e}")))?;
+    let root = match root {
+        serde_yaml::Value::Mapping(root) => root,
+        serde_yaml::Value::Null => return Ok(ConfigFormat::Sqlctx),
+        _ => {
+            // A text file can be a valid YAML scalar. Deserializing that scalar
+            // into SqlctxConfig would include its entire contents in the error.
+            return Err(SqlctxError::Validation(
+                "Expected a YAML mapping with a model definition (for example, models: or cubes:)"
+                    .into(),
+            ));
+        }
     };
-    if root.get("version").and_then(serde_yaml::Value::as_str) == Some("0.3.0.dev0") {
-        ConfigFormat::Ossie
-    } else if root.contains_key("cubes") {
-        ConfigFormat::Cube
-    } else if root.contains_key("semantic_model") || root.contains_key("ontology_mappings") {
-        ConfigFormat::Osi
-    } else if root.contains_key("datasets") {
-        ConfigFormat::Ossie
-    } else {
-        ConfigFormat::Sqlctx
-    }
+    Ok(
+        if root.get("version").and_then(serde_yaml::Value::as_str) == Some("0.3.0.dev0") {
+            ConfigFormat::Ossie
+        } else if root.contains_key("cubes") {
+            ConfigFormat::Cube
+        } else if root.contains_key("semantic_model") || root.contains_key("ontology_mappings") {
+            ConfigFormat::Osi
+        } else if root.contains_key("datasets") {
+            ConfigFormat::Ossie
+        } else {
+            ConfigFormat::Sqlctx
+        },
+    )
 }
 
 /// Parse content based on detected format
@@ -1325,25 +1340,35 @@ mod tests {
     #[test]
     fn test_detect_format_sqlctx() {
         let content = "models:\n  - name: orders";
-        assert_eq!(detect_format(content), ConfigFormat::Sqlctx);
+        assert_eq!(detect_format(content).unwrap(), ConfigFormat::Sqlctx);
     }
 
     #[test]
     fn test_detect_format_cube() {
         let content = "cubes:\n  - name: orders";
-        assert_eq!(detect_format(content), ConfigFormat::Cube);
+        assert_eq!(detect_format(content).unwrap(), ConfigFormat::Cube);
     }
 
     #[test]
     fn test_detect_format_osi() {
         assert_eq!(
-            detect_format("semantic_model:\n  - name: m"),
+            detect_format("semantic_model:\n  - name: m").unwrap(),
             ConfigFormat::Osi
         );
         assert_eq!(
-            detect_format("ontology_mappings:\n  - name: m"),
+            detect_format("ontology_mappings:\n  - name: m").unwrap(),
             ConfigFormat::Osi
         );
+    }
+
+    #[test]
+    fn unrelated_text_is_not_returned_in_yaml_import_error() {
+        let contents = "example private file contents\nsecond line";
+        let error = load_literal_yaml_with_metadata(contents)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Expected a YAML mapping"), "{error}");
+        assert!(!error.contains("private file contents"), "{error}");
     }
 
     #[test]

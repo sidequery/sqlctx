@@ -1,0 +1,158 @@
+{
+  "repository": "https://github.com/sidequery/yardstick",
+  "revision": "2b1318402b6be22b6417de5c83523f4b558c621f",
+  "duckdb_revision": "8d78114e90a53823803660bf821f6073ac87da8c",
+  "files": {
+    "test/extension/yardstick_test_grammar.cpp": {
+      "sha256": "4952b08c5272728fa28e655d9b6f156baa66b49d7c2118041218a88307371fa7"
+    },
+    "test/python/test_definition_store.py": {
+      "sha256": "4d026975e67ac63cd2d16525cf80efbf6e18944e4189227c0d6be47a5bd023c6",
+      "tests": 12
+    },
+    "test/sql/definition_store.test": {
+      "sha256": "0253674f6952a02041835a2d973b9eae3b4a46984f67d6b95f671cce9144b896",
+      "records": 104
+    },
+    "test/sql/issue_extension_regressions.test": {
+      "sha256": "adc7fd4e9f1ae4a0887368aca868c142a93196e857740a307c1df9c86d264e5b",
+      "records": 29
+    },
+    "test/sql/issue_grouping_sets.test": {
+      "sha256": "cd5df0c2a51debbf07dd6ad579b518d99fdda8278a50c4d980280df7ead8b8ed",
+      "records": 9
+    },
+    "test/sql/issue_pivot.test": {
+      "sha256": "df3c3f6f7f3d93e6c453cc7bb8801ae08d4aa58703e3b118ae68fc784d50cde9",
+      "records": 37
+    },
+    "test/sql/issue_rewrite_regressions.test": {
+      "sha256": "19c39d272dc029c82105ebb097cb25c0f4fc56ea9928c3b1a967729cb93bf6d7",
+      "records": 38
+    },
+    "test/sql/issue_star_grouping.test": {
+      "sha256": "21a6039dbe7f9c35738ed29ce9fee39bbc9fb5ca9d800886f95f23dc7c59b291",
+      "records": 7
+    },
+    "test/sql/measures.test": {
+      "sha256": "b9fa195f8fab4e0b681cde3dae83d0c07b1485480a2948ae7008e3ff54ecbd11",
+      "records": 450
+    },
+    "test/sql/native_aggregate_decorations.test": {
+      "sha256": "c96249d7704923b1e75418308a6a173f3fe42bfe4c257e1a7e982fbdc7fd4044",
+      "records": 33
+    },
+    "test/sql/native_aggregate_detection.test": {
+      "sha256": "08c9a2f51680af517dabfddcb7bfe7032d888ce780e4ecd1e59f81bc13f2c282",
+      "records": 14
+    },
+    "test/sql/native_aggregate_errors.test": {
+      "sha256": "40d4867de19e96fe9e169f4084a97e601e6b19f706629c2f57874da37042516c",
+      "records": 34
+    },
+    "test/sql/native_aggregate_state_helpers.test": {
+      "sha256": "23ef57339fdfbb59b7dd4b8e56332b153e9d716ffc065d39df73a160ae6fdce8",
+      "records": 29
+    },
+    "test/sql/native_aggregate_statements.test": {
+      "sha256": "2ee614903f0ba8ed29fca394be4768a3cbb5eaa3d79807a696e06c5213d41078",
+      "records": 19
+    },
+    "test/sql/native_aggregate_windows.test": {
+      "sha256": "697b150c89f698ee2616aa23a7cff8b365890665a7c738e9bc3ae1d6669ecbd1",
+      "records": 87
+    },
+    "test/sql/native_combined_grammar.test": {
+      "sha256": "62e8f145ca011e573c1e448eb7f25e8c9534f7b0dd2c68cf10b2eac2a54a592a",
+      "records": 18
+    },
+    "test/sql/native_current.test": {
+      "sha256": "c5401d081d2b9957fac16fdc74660fe7bbed91361746a20099fb679c78d6f008",
+      "records": 30
+    },
+    "test/sql/native_definition_store.test": {
+      "sha256": "9b228867c3fa2f06a014f37f118e1014a6f6b11a1d116636f0801dc1ec6d1c98",
+      "records": 15
+    },
+    "test/sql/native_implicit_measures.test": {
+      "sha256": "ae6dc30afe0a420a25fc42e539f08d2272aa11966210f4e5309770e372707848",
+      "records": 23
+    },
+    "test/sql/native_measure_declarations.test": {
+      "sha256": "452518d7f59d9f56455d4f6db9b2735c1f6cfc99f7fa15cc9420c2288926ae87",
+      "records": 34
+    },
+    "test/sql/native_mixed_aggregate.test": {
+      "sha256": "9623f9d67b20b3a393544cf2e8e878dc93a492c9ebf8ff8a940128d58c156421",
+      "records": 12
+    },
+    "test/sql/native_modifier_dimensions.test": {
+      "sha256": "8d5abc0037ac1be9c942fe210e0a491aeb14b814e1651f32e05ba05809160eab",
+      "records": 25
+    },
+    "test/sql/native_parser_settings.test": {
+      "sha256": "546591f4a9b1962fad9fbbfaa6e77d7d05a6592ac34b2b768b10775645c8c9b4",
+      "records": 17
+    },
+    "test/sql/native_peg.test": {
+      "sha256": "bb6fc9771a44dee8ebc503f937eec16c4f09e5df7fa32599f7594766b1d286c8",
+      "records": 35
+    },
+    "test/sql/native_query_scopes.test": {
+      "sha256": "13f7cdbac572b514e6b5b05cda66f91a00d89c362e2b465f503658d96ff87829",
+      "records": 31
+    },
+    "test/sql/native_star_view_aliases.test": {
+      "sha256": "4b15d5e1c2c569eefae7d842279fbd1f03ee13cf973e3c7ab6e3c9ab9ae2c230",
+      "records": 45
+    },
+    "test/sql/native_subquery_dimensions.test": {
+      "sha256": "7ea3547f9f9ce9489718ac78364ddb1a1a83cda22bd4e659949c7829d0dfa7a9",
+      "records": 16
+    },
+    "test/sql/native_view_column_aliases.test": {
+      "sha256": "bac781e351cc09a30722716ec691d15acd1e17e379cf65a7c2cf6d7f789580b4",
+      "records": 42
+    },
+    "test/sql/no_semantic_prefix.test": {
+      "sha256": "7ca9ad5eaa65a12326cf7ad4402c7296fe01a498920faa93629658c4e9668581",
+      "records": 272
+    },
+    "test/sql/peg_parser.test": {
+      "sha256": "0dbedd9a3d443f0d37dcafb8772a6eecd6d7a662c9dae62859ed41ed27ca4a19",
+      "records": 10
+    },
+    "test/sql/percentile.test": {
+      "sha256": "a95288d887364f9f520cc684b4d3a3ba723a19f700ded940fdb55105782ef17f",
+      "records": 7
+    },
+    "test/sql/review_grouping_alias_settings.test": {
+      "sha256": "abff92d1504b7228fa8e4cf7dad05b3cb1b2b9679aa3adf0103284d320218d04",
+      "records": 55
+    },
+    "test/sql/review_modifier_regressions.test": {
+      "sha256": "0014241017ff2530033a9104258f0f181f2af76c8c2e868329090717e71b1842",
+      "records": 27
+    },
+    "test/sql/review_pivot_regressions.test": {
+      "sha256": "36a7a8598fa96e133a9a84879adb92bf233461adeab86f388967dfcd68af196a",
+      "records": 26
+    },
+    "test/sql/review_temporary_alias_batches.test": {
+      "sha256": "c415788a1c8e641ff393c585af28cebef6ce824fe5f2d665f44478d7d5299bed",
+      "records": 11
+    },
+    "test/sql/review_temporary_pivot_batches.test": {
+      "sha256": "58c63df6f2e1fe354deff3b95e635bf3a2d76ebb56580b4af15f15aec15449ee",
+      "records": 25
+    },
+    "test/sql/scalar_context_collapse.test": {
+      "sha256": "76ea211b4e32148762799fa468093041940a123970fa35d6dd012028959c07de",
+      "records": 10
+    },
+    "test/sql/yardstick_column_names.test": {
+      "sha256": "97cff910062fb4636a35099994bf3316ebfbcc7d389b1a31e6ab4974fa3f3d4d",
+      "records": 5
+    }
+  }
+}

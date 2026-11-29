@@ -1,10 +1,15 @@
 #include "sqlctx_api.hpp"
 #include "sqlctx_catalog.hpp"
+#include "sqlctx_compiler.hpp"
+#include "sqlctx_measure_catalog.hpp"
 #include "sqlctx_compat.hpp"
 #include "sqlctx.h"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/binder.hpp"
 
 namespace duckdb {
@@ -14,8 +19,6 @@ struct CatalogBindData : TableFunctionData {
     string kind;
     string model;
     string metric;
-    // Result types of fields without a declared data type, by qualified name.
-    case_insensitive_map_t<string> result_types;
 };
 
 struct CatalogState : GlobalTableFunctionState {
@@ -23,30 +26,44 @@ struct CatalogState : GlobalTableFunctionState {
     idx_t offset = 0;
 };
 
-// Report the type a field produces, as information_schema does, when its
-// definition declares none. Fields whose source cannot bind stay NULL.
-static void BindResultTypes(ClientContext &context, CatalogBindData &data) {
-    auto snapshot = ReadSqlctxCatalog(context);
-    if (snapshot.payload.empty()) return;
-    struct CatalogResult {
-        SqlctxCatalogEntries result;
-        ~CatalogResult() { sqlctx_free_catalog_entries(result); }
-    } result {sqlctx_snapshot_catalog(snapshot.payload.c_str(), data.kind.c_str(), data.model.c_str(),
-                                          data.metric.empty() ? nullptr : data.metric.c_str())};
-    if (result.result.error) return;
-    for (idx_t i = 0; i < result.result.count; ++i) {
-        auto &entry = result.result.entries[i];
-        string kind(entry.kind);
-        if (entry.data_type || !entry.model_name || (kind != "dimension" && kind != "metric")) continue;
-        try {
-            data.result_types[entry.qualified_name] =
-                SqlctxFieldType(context, snapshot.payload, entry.model_name, entry.name).ToString();
-        } catch (const std::exception &exception) {
-            auto error = ErrorData(exception);
-            if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
-                error.Type() == ExceptionType::FATAL) throw;
+string JsonName(const string &name) {
+    string quoted = "\"";
+    static constexpr const char *hex = "0123456789abcdef";
+    for (unsigned char character : name) {
+        if (character < 0x20) {
+            quoted += "\\u00";
+            quoted += hex[character >> 4];
+            quoted += hex[character & 15];
+        } else {
+            if (character == '"' || character == '\\') quoted += '\\';
+            quoted += static_cast<char>(character);
         }
     }
+    return quoted + '"';
+}
+
+string CatalogMetric(ClientContext &context, const SqlctxCatalogSnapshot &snapshot, const string &name) {
+    if (name.empty()) return name;
+    Parser parser(SqlctxBuiltinParserOptions());
+    parser.ParseQuery("SELECT " + name);
+    auto &fields = parser.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>().select_list;
+    if (fields.size() != 1 || fields[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+        throw ParserException("SHOW DIMENSIONS FOR expects model.metric");
+    }
+    auto &column = fields[0]->Cast<ColumnRefExpression>();
+#if SQLCTX_NEW_EXPRESSION_API
+    auto &parts = column.ColumnNames();
+#else
+    auto &parts = column.column_names;
+#endif
+    if (parts.size() < 2 || parts.size() > 4) throw ParserException("SHOW DIMENSIONS FOR expects model.metric");
+    string model;
+    for (idx_t i = 0; i + 1 < parts.size(); ++i) {
+        if (i) model += '.';
+        model += "\"" + StringUtil::Replace(SqlctxName(parts[i]), "\"", "\"\"") + "\"";
+    }
+    auto key = ResolveSqlctxCatalogModel(context, snapshot, model);
+    return "[" + JsonName(key) + "," + JsonName(SqlctxName(parts.back())) + "]";
 }
 
 static unique_ptr<FunctionData> CatalogBind(ClientContext &context, TableFunctionBindInput &input,
@@ -70,7 +87,6 @@ static unique_ptr<FunctionData> CatalogBind(ClientContext &context, TableFunctio
     types.emplace_back(LogicalType::BOOLEAN);
     names.emplace_back("definition");
     types.emplace_back(LogicalType::VARCHAR);
-    BindResultTypes(context, *data);
     return std::move(data);
 }
 
@@ -90,12 +106,16 @@ static unique_ptr<GlobalTableFunctionState> CatalogInit(ClientContext &context, 
         state->rows.push_back({Value(definition)});
         return std::move(state);
     }
+    auto model = ResolveSqlctxCatalogModel(context, snapshot, data.model);
+    auto metric = CatalogMetric(context, snapshot, data.metric);
+    auto public_names = SqlctxMeasureModelNames(context, snapshot);
     struct CatalogResult {
         SqlctxCatalogEntries result;
         ~CatalogResult() { sqlctx_free_catalog_entries(result); }
-    } result {sqlctx_snapshot_catalog(snapshot.payload.c_str(), data.kind.c_str(), data.model.c_str(),
-                                          data.metric.empty() ? nullptr : data.metric.c_str())};
+    } result {sqlctx_snapshot_catalog(snapshot.payload.c_str(), data.kind.c_str(), model.c_str(),
+                                          metric.empty() ? nullptr : metric.c_str())};
     if (result.result.error) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(result.result.error));
+    unique_ptr<SqlctxCompilerOwner> compiler;
     for (idx_t i = 0; i < result.result.count; ++i) {
         auto &entry = result.result.entries[i];
         vector<Value> row;
@@ -104,8 +124,25 @@ static unique_ptr<GlobalTableFunctionState> CatalogInit(ClientContext &context, 
                           entry.target_model, entry.relationship_type, entry.granularity}) {
             row.push_back(value ? Value(value) : Value(LogicalType::VARCHAR));
         }
-        auto result_type = data.result_types.find(entry.qualified_name);
-        if (!entry.data_type && result_type != data.result_types.end()) row[7] = Value(result_type->second);
+        // Bind against the live caller transaction on every execution, after
+        // selecting the requested model/kind. Retain only the decoded graph.
+        string kind(entry.kind);
+        auto public_model = public_names.find(kind == "model" ? entry.name : entry.model_name ? entry.model_name : "");
+        if (public_model != public_names.end()) {
+            row[1] = Value(public_model->second);
+            if (kind == "model") row[2] = Value(public_model->second);
+            row[3] = Value(kind == "model" ? public_model->second : public_model->second + "." + entry.name);
+        }
+        if (!entry.data_type && entry.model_name && (kind == "dimension" || kind == "metric")) {
+            if (!compiler) compiler = make_uniq<SqlctxCompilerOwner>(snapshot.payload);
+            try {
+                row[7] = Value(SqlctxFieldType(context, *compiler, entry.model_name, entry.name, snapshot.catalog).ToString());
+            } catch (const std::exception &exception) {
+                auto error = ErrorData(exception);
+                if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
+                    error.Type() == ExceptionType::FATAL) throw;
+            }
+        }
         row.push_back(Value::BOOLEAN(entry.is_public));
         row.push_back(Value(entry.definition));
         state->rows.push_back(std::move(row));
@@ -118,10 +155,20 @@ static void CatalogFunction(ClientContext &, TableFunctionInput &input, DataChun
     auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
     for (idx_t row = 0; row < count; ++row) {
         auto &values = state.rows[state.offset + row];
-        for (idx_t column = 0; column < values.size(); ++column) output.SetValue(column, row, values[column]);
+        for (idx_t column = 0; column < values.size(); ++column) {
+#if SQLCTX_VECTOR_APPEND
+            output.data[column].Append(values[column]);
+#else
+            output.SetValue(column, row, values[column]);
+#endif
+        }
     }
     state.offset += count;
+#if SQLCTX_VECTOR_APPEND
+    output.CheckCardinality(count);
+#else
     output.SetCardinality(count);
+#endif
 }
 
 } // namespace

@@ -28,9 +28,9 @@ SELECT * FROM sqlctx_models();
 ----
 orders
 
-# Test manual rewrite function - should contain SUM
+# Test manual rewrite function - aggregate function names are case-insensitive
 query I
-SELECT sqlctx_rewrite_sql('SELECT orders.revenue FROM orders') LIKE '%SUM%';
+SELECT sqlctx_rewrite_sql('SELECT orders.revenue FROM orders') ILIKE '%SUM(%';
 ----
 true
 
