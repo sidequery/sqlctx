@@ -69,15 +69,17 @@ def test_public_helper_metadata_exposes_named_arguments_and_examples():
         names += ["sqlctx_state", "sqlctx_finalize", "sqlctx_combine"]
     rows = execute(
         f"""
-        select function_name, parameters, description, examples
+        select function_name, parameters = ['sql'] as sql_only,
+               parameters = ['sql', 'warnings'] as sql_with_warnings,
+               len(parameters) as parameter_count, description, len(examples) as example_count
         from duckdb_functions() where function_name in ({",".join(literal(name) for name in names)})
         order by function_name, array_length(parameters);
         """,
         setup="",
     )[0]
     assert {row["function_name"] for row in rows} == set(names)
-    assert [row["parameters"] for row in rows if row["function_name"] == "sqlctx_query"] == [
-        ["sql"],
-        ["sql", "warnings"],
+    assert [(row["sql_only"], row["sql_with_warnings"]) for row in rows if row["function_name"] == "sqlctx_query"] == [
+        (True, False),
+        (False, True),
     ]
-    assert all(row["description"] and row["examples"] and row["parameters"] for row in rows)
+    assert all(row["description"] and row["example_count"] > 0 and row["parameter_count"] > 0 for row in rows)
