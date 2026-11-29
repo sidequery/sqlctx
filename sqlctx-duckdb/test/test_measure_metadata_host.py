@@ -1,10 +1,9 @@
 """Native catalog metadata and unloaded readers must not misrepresent measures."""
 
-import json
-import os
-import subprocess
-from pathlib import Path
+import re
 
+import duckdb
+import pytest
 from test_catalog_host import execute
 
 SETUP = """
@@ -18,19 +17,21 @@ create view distinct_sales as select region, count(distinct amount) as measure a
 
 
 def without_extension(database, sql, *, error=None):
-    result = subprocess.run(
-        [str(Path(os.environ["SQLCTX_DUCKDB_BINARY"]).resolve()), "-no-init", "-json", "-bail", str(database)],
-        input=sql,
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-    if error:
-        assert result.returncode != 0
-        assert error in result.stderr
-        return None
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
+    # CI's shell statically links SQLCtx, and DuckDB 1.5 loads linked extensions
+    # at startup. The matching Python wheel provides a genuinely unloaded host.
+    with duckdb.connect(
+        str(database), config={"autoload_known_extensions": "false", "autoinstall_known_extensions": "false"}
+    ) as connection:
+        assert connection.execute(
+            "select count(*) from duckdb_extensions() where extension_name = 'sqlctx' and loaded"
+        ).fetchone() == (0,)
+        if error:
+            with pytest.raises(duckdb.Error, match=re.escape(error)):
+                connection.execute(sql).fetchall()
+            return None
+        result = connection.execute(sql)
+        names = [column[0] for column in result.description]
+        return [dict(zip(names, row)) for row in result.fetchall()]
 
 
 def test_native_measure_column_types_match_describe_and_survive_reopen(tmp_path):

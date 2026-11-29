@@ -137,13 +137,20 @@ def test_public_function_metadata_names_arguments_and_documents_behavior():
         "sqlctx_rewrite_semantic_input": ["input_json", "sql", "context_json"],
         "sqlctx_query_semantic_input": ["input_json", "query_json"],
     }
-    names = ", ".join(literal(name) for name in parameters)
+    expected = ", ".join(
+        f"({literal(name)}, [{', '.join(literal(parameter) for parameter in names)}]::varchar[])"
+        for name, names in parameters.items()
+    )
+    # Hosts built without the JSON extension emit LIST columns using DuckDB's
+    # SQL display syntax in -json mode. Compare the complete lists in SQL.
     rows = execute(
-        f"select function_name, parameters, description, examples from duckdb_functions() "
-        f"where function_name in ({names}) order by function_name",
+        f"select function_name, actual.parameters = expected.parameters as parameters_match, "
+        f"description, len(examples) as example_count from duckdb_functions() actual "
+        f"join (values {expected}) expected(name, parameters) on function_name = expected.name "
+        f"order by function_name",
         setup="",
     )[0]
     assert {row["function_name"] for row in rows} == set(parameters)
     for row in rows:
-        assert row["parameters"] == parameters[row["function_name"]]
-        assert row["description"] and row["examples"]
+        assert row["parameters_match"], row["function_name"]
+        assert row["description"] and row["example_count"] > 0
