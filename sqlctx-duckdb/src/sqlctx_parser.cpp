@@ -4,7 +4,7 @@
 #include "sqlctx_measure_catalog.hpp"
 #include "sqlctx_definition_store.hpp"
 #include "sqlctx_api.hpp"
-#include "sqlctx.h"
+#include "sqlctx_compiler_api.hpp"
 #include "sqlctx_aggregate_decorations.hpp"
 #include "sqlctx_pivot.hpp"
 #include "sqlctx_warnings.hpp"
@@ -2901,7 +2901,7 @@ SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string
     vector<string> reports;
     SqlctxCompileCallback compile = [&](const SqlctxCatalogSnapshot &snapshot, const string &query) {
         if (explain) {
-            auto result = sqlctx_snapshot_plan_explanation(snapshot.payload.c_str(), query.c_str());
+            auto result = ExplainSqlctxHostSnapshot(snapshot.payload.c_str(), query.c_str());
             string error = result.error ? result.error : "";
             string compiled = result.sql ? result.sql : "";
             if (result.report) reports.emplace_back(result.report);
@@ -2910,7 +2910,7 @@ SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string
             if (compiled.empty()) throw InternalException("sqlctx returned no explained SQL");
             return compiled;
         }
-        auto result = sqlctx_snapshot_rewrite(snapshot.payload.c_str(), query.c_str());
+        auto result = RewriteSqlctxHostSnapshot(snapshot.payload.c_str(), query.c_str());
         string error = result.error ? result.error : "";
         string compiled = result.sql ? result.sql : "";
         sqlctx_free_result(result);

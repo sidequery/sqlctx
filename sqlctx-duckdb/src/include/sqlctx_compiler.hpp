@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sqlctx.h"
+#include "sqlctx_compiler_api.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
 
@@ -12,7 +12,7 @@ class SqlctxCompilerOwner {
 public:
     explicit SqlctxCompilerOwner(const string &snapshot) {
         char *error = nullptr;
-        compiler = sqlctx_compiler_create(snapshot.c_str(), &error);
+        compiler = CreateSqlctxHostCompiler(snapshot.c_str(), &error);
         if (!compiler) {
             string message = error ? error : "cannot create semantic compiler";
             sqlctx_free(error);

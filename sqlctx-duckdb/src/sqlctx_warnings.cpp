@@ -1,6 +1,6 @@
 #include "sqlctx_warnings.hpp"
 #include "sqlctx_parser.hpp"
-#include "sqlctx.h"
+#include "sqlctx_compiler_api.hpp"
 
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/execution/expression_executor_state.hpp"
@@ -42,7 +42,7 @@ string WrapSqlctxQueryWarnings(const string &query_sql, const string &warnings) 
 
 string CompileSqlctxWithWarnings(const SqlctxCatalogSnapshot &snapshot, const string &sql,
                                 string *collected_warnings, bool wrap_runtime_warnings) {
-    auto result = sqlctx_snapshot_rewrite_with_warnings(snapshot.payload.c_str(), sql.c_str());
+    auto result = RewriteSqlctxHostSnapshotWithWarnings(snapshot.payload.c_str(), sql.c_str());
     string compiled = result.sql ? result.sql : "";
     string warnings = result.warnings ? result.warnings : "";
     string error = result.error ? result.error : "";

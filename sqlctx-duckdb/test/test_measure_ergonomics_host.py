@@ -1,5 +1,7 @@
 """Public measure field names and context-dimension diagnostics."""
 
+import json
+
 import pytest
 from test_catalog_host import execute as execute_host
 from test_catalog_host import literal
@@ -111,3 +113,23 @@ def test_window_measure_names_and_unknown_context_dimension(native_measure_gramm
         setup=SETUP,
         error="Unknown dimension 'nope'",
     )
+
+
+@pytest.mark.parametrize("route", ["direct", "yardstick", "rewrite", "explain"])
+def test_native_measure_helper_capability_matches_host(route, native_measure_grammar):
+    query = "select aggregate(revenue) filter (where region = 'west') as revenue from sales_v"
+    if route == "yardstick":
+        query = f"select * from yardstick({literal(query)})"
+    elif route == "rewrite":
+        query = f"select sqlctx_rewrite_sql({literal(query)}) as sql"
+    elif route == "explain":
+        query = f"select sqlctx_explain({literal(query)}) as plan"
+    if not native_measure_grammar:
+        execute(query, setup=SETUP, error="requires a DuckDB host with native measure helpers enabled")
+    else:
+        result = execute(query, setup=SETUP)
+        if route in ("direct", "yardstick"):
+            assert result == [[{"revenue": 50}]]
+        else:
+            sql = result[0][0]["sql"] if route == "rewrite" else json.loads(result[0][0]["plan"])["sql"]
+            assert "__sqlctx_decorated_measure" not in sql.lower()
