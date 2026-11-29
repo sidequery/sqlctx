@@ -932,8 +932,11 @@ SqlctxMeasureDefinition BuildMeasureDefinition(ClientContext *context, const str
         auto &selection = probe->Cast<SelectNode>();
         selection.select_list.push_back(std::move(projections[i]));
         auto bound = Binder::CreateBinder(*context)->Bind(*probe);
-        for (const auto &column : bound.names) {
-            fields.push_back(make_uniq<ColumnRefExpression>(SqlctxIdentifier(SqlctxName(column))));
+        // DuckDB retains the expanded parsed expressions with source qualifiers,
+        // REPLACE expressions and RENAME aliases. Output names alone cannot
+        // reconstruct these projections (and may be ambiguous across joins).
+        for (auto &expression : bound.extra_info.original_expressions) {
+            fields.push_back(std::move(expression));
         }
     }
     if (info.aliases.size() > fields.size()) throw BinderException("More VIEW aliases than columns in query result");

@@ -117,6 +117,56 @@ def test_star_preserves_interleaved_view_fields():
     assert rows == [{"aov": 80, "region": "east", "n": 1}, {"aov": 20, "region": "west", "n": 2}]
 
 
+@pytest.mark.parametrize(
+    ("projection", "expected"),
+    [
+        (
+            "o.*",
+            [
+                {"id": 1, "region": "west", "amount": 10},
+                {"id": 2, "region": "west", "amount": 30},
+                {"id": 3, "region": "east", "amount": 80},
+            ],
+        ),
+        (
+            "o.* replace (upper(o.region) as region)",
+            [
+                {"id": 1, "region": "WEST", "amount": 10},
+                {"id": 2, "region": "WEST", "amount": 30},
+                {"id": 3, "region": "EAST", "amount": 80},
+            ],
+        ),
+        (
+            "o.* rename (region as area)",
+            [
+                {"id": 1, "area": "west", "amount": 10},
+                {"id": 2, "area": "west", "amount": 30},
+                {"id": 3, "area": "east", "amount": 80},
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("joined", [False, True])
+def test_declaration_wildcards_preserve_expressions_and_qualifiers(tmp_path, projection, expected, joined):
+    database = tmp_path / "wildcards.duckdb"
+    columns = ", ".join(expected[0])
+    query = f"select {columns} from summary order by id; select aov, n from summary;"
+    source = "orders o join adjustments a on o.id = a.id" if joined else "orders o"
+    results = execute(
+        query,
+        database=database,
+        setup=ORDERS
+        + f"""
+        create table adjustments as select id, 999 as amount from orders;
+        create view summary as select avg(o.amount) as measure aov, {projection}, count(*) as measure n
+            from {source};
+        """,
+    )
+    assert results == [expected, [{"aov": 40, "n": 3}]]
+    # Expanded expressions, aliases and measure positions must also survive storage.
+    assert execute(query, setup="", database=database, readonly=True) == results
+
+
 def test_bi_sum_recomputes_additive_measure_at_requested_grain():
     results = execute(
         """
