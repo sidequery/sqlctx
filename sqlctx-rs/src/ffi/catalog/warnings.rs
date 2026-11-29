@@ -35,12 +35,29 @@ pub extern "C" fn sqlctx_snapshot_rewrite_with_warnings(
     snapshot: *const c_char,
     sql: *const c_char,
 ) -> SqlctxDiagnosticsResult {
+    snapshot_rewrite_with_warnings(snapshot, sql, false)
+}
+
+#[no_mangle]
+pub extern "C" fn sqlctx_snapshot_rewrite_with_warnings_native(
+    snapshot: *const c_char,
+    sql: *const c_char,
+) -> SqlctxDiagnosticsResult {
+    snapshot_rewrite_with_warnings(snapshot, sql, true)
+}
+
+fn snapshot_rewrite_with_warnings(
+    snapshot: *const c_char,
+    sql: *const c_char,
+    native_measure_helpers: bool,
+) -> SqlctxDiagnosticsResult {
     // Copy FFI inputs before entering the protected worker stack.
     let snapshot = optional_arg(snapshot, "snapshot");
     let sql = required_arg(sql, "sql");
     diagnostics_result(|| {
         let graph = Snapshot::parse(&snapshot?)?.into_graph()?;
-        rewrite_graph_diagnostics(&graph, &sql?)
+        let views = views::PreparedViews::new(&graph)?;
+        rewrite_prepared_graph_diagnostics(&graph, &views, &sql?, native_measure_helpers)
     })
 }
 
@@ -53,7 +70,12 @@ pub extern "C" fn sqlctx_compiler_rewrite_with_warnings(
     let sql = required_arg(sql, "sql");
     diagnostics_result(|| {
         let compiler = compiler?;
-        rewrite_prepared_graph_diagnostics(&compiler.graph, &compiler.views, &sql?)
+        rewrite_prepared_graph_diagnostics(
+            &compiler.graph,
+            &compiler.views,
+            &sql?,
+            compiler.native_measure_helpers,
+        )
     })
 }
 

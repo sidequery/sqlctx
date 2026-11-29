@@ -88,6 +88,18 @@ typedef struct {
 } SqlctxPlanExplanation;
 SqlctxPlanExplanation sqlctx_snapshot_plan_explanation(const char *snapshot, const char *sql);
 void sqlctx_free_plan_explanation(SqlctxPlanExplanation result);
+
+/* Explicit capability opt-in for DuckDB hosts implementing the native measure
+ * window, aggregate-decoration and joined-visibility AST lowerers. These calls
+ * may return internal __sqlctx_* payloads, not standalone executable SQL.
+ * Original entrypoints reject unsupported native operations. A native compiler
+ * retains this capability for rewrite, diagnostics and explanation calls.
+ * Ownership and error handling are identical to the original entrypoints. */
+SqlctxCompiler *sqlctx_compiler_create_native(const char *snapshot, char **error);
+SqlctxRewriteResult sqlctx_snapshot_rewrite_native(const char *snapshot, const char *sql);
+SqlctxDiagnosticsResult sqlctx_snapshot_rewrite_with_warnings_native(const char *snapshot, const char *sql);
+SqlctxPlanExplanation sqlctx_snapshot_plan_explanation_native(const char *snapshot, const char *sql);
+
 /* reports is a JSON array of the reports returned above. result.sql contains
  * one JSON report with final host SQL and the collected compiler observations. */
 SqlctxRewriteResult sqlctx_combine_plan_explanations(const char *sql, const char *reports);

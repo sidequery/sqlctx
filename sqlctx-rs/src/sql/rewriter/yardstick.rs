@@ -879,6 +879,113 @@ impl Lowerer<'_, '_> {
         Ok(())
     }
 
+    fn require_native_measure_helpers(&self, feature: &str) -> Result<()> {
+        if !self.rewriter.native_measure_helpers
+            || !matches!(
+                self.rewriter.emitted_dialect.get(),
+                Some(DialectType::DuckDB | DialectType::Generic)
+            )
+        {
+            return Err(invalid(format!(
+                "{feature} requires a DuckDB host with native measure helpers enabled"
+            )));
+        }
+        Ok(())
+    }
+
+    fn expand_dimensions(
+        &self,
+        select: &mut Select,
+        sources: &[(String, String)],
+        single: bool,
+        scope_calls: &HashSet<String>,
+        output_aliases: &HashSet<String>,
+    ) -> Result<()> {
+        let original_names = select
+            .expressions
+            .iter()
+            .map(output_identifier)
+            .collect::<Vec<_>>();
+        let mut value = encode(&*select)?;
+        // Expand declared dimension expressions before computing context keys.
+        // GROUPING arguments identify input grouping keys even inside ORDER BY,
+        // where ordinary column expressions prefer output aliases.
+        map_grouping_columns(&mut value, &mut |node| {
+            if let Some((None, name)) = reference(&node) {
+                let inputs = sources
+                    .iter()
+                    .filter(|(model, _)| {
+                        self.rewriter
+                            .graph
+                            .get_model(model)
+                            .is_some_and(|model| model.get_dimension(&name).is_some())
+                    })
+                    .collect::<Vec<_>>();
+                if let [(_, alias)] = inputs.as_slice() {
+                    return self.remap(node, &[], alias, true);
+                }
+            }
+            Ok(node)
+        })?;
+        for (clause, value) in value.as_object_mut().unwrap() {
+            map_columns(value, &mut |node| {
+                let Some((table, name)) = reference(&node) else {
+                    return Ok(node);
+                };
+                if scope_calls.contains(&name) {
+                    return Ok(node);
+                }
+                // ORDER BY resolves output aliases first, including inside scalar
+                // expressions. SELECT, GROUP BY and HAVING retain input precedence.
+                if clause == "order_by"
+                    && table.is_none()
+                    && output_aliases.contains(&name.to_ascii_lowercase())
+                {
+                    return Ok(node);
+                }
+                let matches =
+                    sources
+                        .iter()
+                        .filter(|(model, alias)| {
+                            table.as_ref().map_or_else(
+                                || {
+                                    single
+                                        || self.rewriter.graph.get_model(model).is_some_and(
+                                            |model| model.get_dimension(&name).is_some(),
+                                        )
+                                },
+                                |table| table == alias || table == model,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                if let [(model_name, alias)] = matches.as_slice() {
+                    let model = self.rewriter.graph.get_model(model_name).unwrap();
+                    if let Some(dimension) = model.get_dimension(&name) {
+                        let expression =
+                            self.expression(&dimension.sql_expr().replace("{model}", alias))?;
+                        return self.remap(expression, &[model_name, alias], alias, true);
+                    }
+                    if table.is_none() && single {
+                        if output_aliases.contains(&name.to_ascii_lowercase()) {
+                            return Ok(node);
+                        }
+                        return self.remap(node, &[], alias, true);
+                    }
+                }
+                Ok(node)
+            })?;
+        }
+        *select = decode(value)?;
+        for (projection, original_name) in select.expressions.iter_mut().zip(original_names) {
+            if let Some(name) = original_name {
+                if !scope_calls.contains(&name.name) {
+                    *projection = Expression::Alias(Box::new(Alias::new(projection.clone(), name)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn select(&mut self, mut select: Select) -> Result<Select> {
         if let Some(from) = &mut select.from {
             for source in &mut from.expressions {
@@ -1071,6 +1178,33 @@ impl Lowerer<'_, '_> {
                 })
             });
             if raw_measure_source && !self.rewriter.security_controls {
+                // Visible sources already expose the declared projection. Raw
+                // sources still need their dimension formulas, even when this
+                // query never evaluates a measure or requests grouping.
+                let raw_sources = sources
+                    .iter()
+                    .filter(|(name, _)| {
+                        self.rewriter.graph.get_model(name).is_some_and(|model| {
+                            model
+                                .metadata
+                                .as_ref()
+                                .and_then(|metadata| metadata.get("sqlctx_measure_view"))
+                                .is_some_and(|declaration| {
+                                    declaration["visible_source_sql"].as_str().is_none()
+                                })
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !raw_sources.is_empty() {
+                    self.expand_dimensions(
+                        &mut select,
+                        &raw_sources,
+                        single,
+                        &scope_calls,
+                        &output_aliases,
+                    )?;
+                }
                 if let Some(from) = &mut select.from {
                     for source in &mut from.expressions {
                         self.source(source)?;
@@ -1151,11 +1285,6 @@ impl Lowerer<'_, '_> {
             return self.window_select(select, &sources, &scope_calls);
         }
         self.changed = true;
-        let original_names = select
-            .expressions
-            .iter()
-            .map(output_identifier)
-            .collect::<Vec<_>>();
         let wildcard_source = single
             && self.source_dialect == DialectType::DuckDB
             && self.has_wildcard_source(&sources[0].0)?;
@@ -1177,83 +1306,7 @@ impl Lowerer<'_, '_> {
                 *projection = decode(expression)?;
             }
         }
-        value = encode(&select)?;
-        // Expand declared dimension expressions before computing context keys.
-        // GROUPING arguments identify input grouping keys even inside ORDER BY,
-        // where ordinary column expressions prefer output aliases.
-        map_grouping_columns(&mut value, &mut |node| {
-            if let Some((None, name)) = reference(&node) {
-                let inputs = sources
-                    .iter()
-                    .filter(|(model, _)| {
-                        self.rewriter
-                            .graph
-                            .get_model(model)
-                            .is_some_and(|model| model.get_dimension(&name).is_some())
-                    })
-                    .collect::<Vec<_>>();
-                if let [(_, alias)] = inputs.as_slice() {
-                    return self.remap(node, &[], alias, true);
-                }
-            }
-            Ok(node)
-        })?;
-        for (clause, value) in value.as_object_mut().unwrap() {
-            map_columns(value, &mut |node| {
-                let Some((table, name)) = reference(&node) else {
-                    return Ok(node);
-                };
-                if scope_calls.contains(&name) {
-                    return Ok(node);
-                }
-                // ORDER BY resolves output aliases first, including inside scalar
-                // expressions. SELECT, GROUP BY and HAVING retain input precedence.
-                if clause == "order_by"
-                    && table.is_none()
-                    && output_aliases.contains(&name.to_ascii_lowercase())
-                {
-                    return Ok(node);
-                }
-                let matches =
-                    sources
-                        .iter()
-                        .filter(|(model, alias)| {
-                            table.as_ref().map_or_else(
-                                || {
-                                    single
-                                        || self.rewriter.graph.get_model(model).is_some_and(
-                                            |model| model.get_dimension(&name).is_some(),
-                                        )
-                                },
-                                |table| table == alias || table == model,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                if let [(model_name, alias)] = matches.as_slice() {
-                    let model = self.rewriter.graph.get_model(model_name).unwrap();
-                    if let Some(dimension) = model.get_dimension(&name) {
-                        let expression =
-                            self.expression(&dimension.sql_expr().replace("{model}", alias))?;
-                        return self.remap(expression, &[model_name, alias], alias, true);
-                    }
-                    if table.is_none() && single {
-                        if output_aliases.contains(&name.to_ascii_lowercase()) {
-                            return Ok(node);
-                        }
-                        return self.remap(node, &[], alias, true);
-                    }
-                }
-                Ok(node)
-            })?;
-        }
-        select = decode(value)?;
-        for (projection, original_name) in select.expressions.iter_mut().zip(original_names) {
-            if let Some(name) = original_name {
-                if !scope_calls.contains(&name.name) {
-                    *projection = Expression::Alias(Box::new(Alias::new(projection.clone(), name)));
-                }
-            }
-        }
+        self.expand_dimensions(&mut select, &sources, single, &scope_calls, &output_aliases)?;
         let contains_call = |expression: &Expression| -> Result<bool> {
             let mut found = false;
             map_columns(&mut encode(expression)?, &mut |node| {
@@ -1856,6 +1909,7 @@ impl Lowerer<'_, '_> {
             Some(aggregation) => format!("{}({expression_sql})", aggregation.as_sql()),
         };
         if let Some(decoration) = &call.decoration {
+            self.require_native_measure_helpers("Decorated AGGREGATE")?;
             let mut arguments = vec![
                 aggregate,
                 decoration.clone(),
@@ -2201,6 +2255,7 @@ impl Lowerer<'_, '_> {
                 {
                     return Err(invalid("AT (VISIBLE SET ...) across a join needs the measure view to list its columns instead of SELECT *"));
                 }
+                self.require_native_measure_helpers("Joined visible measure contexts")?;
                 let mut removed = filter.removed.into_iter().collect::<Vec<_>>();
                 removed.sort();
                 let args = [alias, joined_visibility.unwrap()]
@@ -3519,7 +3574,7 @@ mod tests {
         model.metadata = Some(serde_json::json!({"yardstick": {}, "sqlctx_measure_view": {}}));
         let mut graph = SemanticGraph::new();
         graph.add_model(model).unwrap();
-        let rewriter = QueryRewriter::new(&graph);
+        let rewriter = QueryRewriter::new(&graph).with_native_measure_helpers();
         let sql = rewriter.rewrite("SELECT year, AGGREGATE(revenue) FROM orders_v JOIN (SELECT region, AVG(amount) AS avg_amount FROM raw_orders GROUP BY region) av USING(region) WHERE amount>avg_amount").unwrap();
         assert!(
             sql.contains("__SQLCTX_VISIBLE_JOIN('orders_v', 'SELECT 1 FROM"),

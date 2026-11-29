@@ -1239,11 +1239,29 @@ pub extern "C" fn sqlctx_snapshot_rewrite(
     snapshot: *const c_char,
     sql: *const c_char,
 ) -> SqlctxRewriteResult {
+    snapshot_rewrite(snapshot, sql, false)
+}
+
+/// Opt in only when the caller implements the native measure AST helpers.
+#[no_mangle]
+pub extern "C" fn sqlctx_snapshot_rewrite_native(
+    snapshot: *const c_char,
+    sql: *const c_char,
+) -> SqlctxRewriteResult {
+    snapshot_rewrite(snapshot, sql, true)
+}
+
+fn snapshot_rewrite(
+    snapshot: *const c_char,
+    sql: *const c_char,
+    native: bool,
+) -> SqlctxRewriteResult {
     semantic_result(
         guard(|| {
             let graph = Snapshot::parse(&optional_arg(snapshot, "snapshot")?)?.into_graph()?;
             let sql = required_arg(sql, "sql")?;
-            rewrite_graph(&graph, &sql)
+            let views = views::PreparedViews::new(&graph)?;
+            rewrite_prepared_graph_diagnostics(&graph, &views, &sql, native).map(|(sql, _)| sql)
         })
         .map_err(semantic_error),
     )
@@ -1258,20 +1276,24 @@ fn rewrite_graph_diagnostics(
     sql: &str,
 ) -> CatalogResult<(String, Vec<String>)> {
     let views = views::PreparedViews::new(graph)?;
-    rewrite_prepared_graph_diagnostics(graph, &views, sql)
+    rewrite_prepared_graph_diagnostics(graph, &views, sql, false)
 }
 
 fn rewrite_prepared_graph_diagnostics(
     graph: &SemanticGraph,
     views: &views::PreparedViews,
     sql: &str,
+    native_measure_helpers: bool,
 ) -> CatalogResult<(String, Vec<String>)> {
     let rewrite = || {
         let sql = views.expand(sql)?;
         let graph = views.graph(graph);
         // DuckDB callers own the database; `main.orders` names the physical
         // table even when a model is also called `orders`.
-        let rewriter = QueryRewriter::new(graph).with_qualified_tables_physical();
+        let mut rewriter = QueryRewriter::new(graph).with_qualified_tables_physical();
+        if native_measure_helpers {
+            rewriter = rewriter.with_native_measure_helpers();
+        }
         let sql = rewriter
             .rewrite_with_dialect(&sql, polyglot_sql::DialectType::DuckDB)
             .map_err(|error| error.to_string())?;

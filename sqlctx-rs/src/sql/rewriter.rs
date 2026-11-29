@@ -32,6 +32,7 @@ pub struct QueryRewriter<'a> {
     rename_only: bool,
     security_controls: bool,
     qualified_tables_physical: bool,
+    native_measure_helpers: bool,
     warnings: std::cell::RefCell<Vec<String>>,
     used_preaggregation: std::cell::Cell<bool>,
     /// Dialect of the statement being emitted, for its generated leaves.
@@ -47,6 +48,7 @@ impl<'a> QueryRewriter<'a> {
             rename_only: false,
             security_controls: false,
             qualified_tables_physical: false,
+            native_measure_helpers: false,
             warnings: std::cell::RefCell::new(Vec::new()),
             used_preaggregation: std::cell::Cell::new(false),
             emitted_dialect: std::cell::Cell::new(None),
@@ -77,6 +79,14 @@ impl<'a> QueryRewriter<'a> {
     /// semantic compilation.
     pub(crate) fn with_qualified_tables_physical(mut self) -> Self {
         self.qualified_tables_physical = true;
+        self
+    }
+
+    /// Enable internal measure AST payloads for a DuckDB host that implements
+    /// their lowering. The returned SQL requires that host's native hooks;
+    /// ordinary callers should retain the default executable-SQL contract.
+    pub fn with_native_measure_helpers(mut self) -> Self {
+        self.native_measure_helpers = true;
         self
     }
 

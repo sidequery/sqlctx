@@ -638,7 +638,10 @@ mod tests {
 
     fn payload(sql: &str) -> Vec<String> {
         let graph = graph();
-        let rewritten = QueryRewriter::new(&graph).rewrite(sql).unwrap();
+        let rewritten = QueryRewriter::new(&graph)
+            .with_native_measure_helpers()
+            .rewrite(sql)
+            .unwrap();
         let parsed = parse_sql_with_dialect(&rewritten, DialectType::DuckDB).unwrap();
         let Expression::Select(select) = &parsed[0] else {
             panic!("{rewritten}")
@@ -712,7 +715,7 @@ mod tests {
     #[test]
     fn parenthesized_join_retains_semantic_sources_and_derived_scopes() {
         let graph = graph();
-        let rewriter = QueryRewriter::new(&graph);
+        let rewriter = QueryRewriter::new(&graph).with_native_measure_helpers();
         for source in [
             "orders_v s INNER JOIN (SELECT DISTINCT year FROM raw_orders) y ON s.year=y.year",
             "(orders_v s INNER JOIN (SELECT DISTINCT year FROM raw_orders) y ON s.year=y.year)",

@@ -18,11 +18,28 @@ pub extern "C" fn sqlctx_snapshot_plan_explanation(
     snapshot: *const c_char,
     sql: *const c_char,
 ) -> SqlctxPlanExplanation {
+    snapshot_plan_explanation(snapshot, sql, false)
+}
+
+#[no_mangle]
+pub extern "C" fn sqlctx_snapshot_plan_explanation_native(
+    snapshot: *const c_char,
+    sql: *const c_char,
+) -> SqlctxPlanExplanation {
+    snapshot_plan_explanation(snapshot, sql, true)
+}
+
+fn snapshot_plan_explanation(
+    snapshot: *const c_char,
+    sql: *const c_char,
+    native_measure_helpers: bool,
+) -> SqlctxPlanExplanation {
     let snapshot = optional_arg(snapshot, "snapshot");
     let sql = required_arg(sql, "sql");
     let operation = || {
         let graph = Snapshot::parse(&snapshot?)?.into_graph()?;
-        let report = explain_graph(&graph, &sql?)?;
+        let views = views::PreparedViews::new(&graph)?;
+        let report = explain_prepared_graph(&graph, &views, &sql?, native_measure_helpers)?;
         let value: serde_json::Value = serde_json::from_str(&report).map_err(|e| e.to_string())?;
         let sql = value["sql"]
             .as_str()
@@ -109,7 +126,12 @@ pub extern "C" fn sqlctx_compiler_explain(
         guard(|| {
             let compiler = unsafe { compiler.as_ref() }.ok_or("null compiler pointer")?;
             let sql = required_arg(sql, "sql")?;
-            explain_prepared_graph(&compiler.graph, &compiler.views, &sql)
+            explain_prepared_graph(
+                &compiler.graph,
+                &compiler.views,
+                &sql,
+                compiler.native_measure_helpers,
+            )
         })
         .map_err(semantic_error),
     )
@@ -134,17 +156,18 @@ pub extern "C" fn sqlctx_snapshot_explain(
 
 pub(super) fn explain_graph(graph: &SemanticGraph, sql: &str) -> CatalogResult<String> {
     let views = views::PreparedViews::new(graph)?;
-    explain_prepared_graph(graph, &views, sql)
+    explain_prepared_graph(graph, &views, sql, false)
 }
 
 fn explain_prepared_graph(
     graph: &SemanticGraph,
     views: &views::PreparedViews,
     sql: &str,
+    native_measure_helpers: bool,
 ) -> CatalogResult<String> {
     crate::semantic_input::with_semantic_stack(|| {
         let ((compiled, warnings), events) = crate::sql::explain::capture(|| {
-            rewrite_prepared_graph_diagnostics(graph, views, sql)
+            rewrite_prepared_graph_diagnostics(graph, views, sql, native_measure_helpers)
                 .map_err(crate::error::SqlctxError::Validation)
         })?;
         let mut candidates = graph

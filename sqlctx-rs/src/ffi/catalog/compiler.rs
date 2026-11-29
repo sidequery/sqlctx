@@ -5,13 +5,18 @@ use super::*;
 pub struct SqlctxCompiler {
     pub(super) graph: SemanticGraph,
     pub(super) views: views::PreparedViews,
+    pub(super) native_measure_helpers: bool,
 }
 
 impl SqlctxCompiler {
-    fn new(snapshot: &str) -> CatalogResult<Self> {
+    fn new(snapshot: &str, native_measure_helpers: bool) -> CatalogResult<Self> {
         let graph = Snapshot::parse(snapshot)?.into_graph()?;
         let views = views::PreparedViews::new(&graph)?;
-        Ok(Self { graph, views })
+        Ok(Self {
+            graph,
+            views,
+            native_measure_helpers,
+        })
     }
 }
 
@@ -20,14 +25,33 @@ pub extern "C" fn sqlctx_compiler_create(
     snapshot: *const c_char,
     error: *mut *mut c_char,
 ) -> *mut SqlctxCompiler {
+    compiler_create(snapshot, error, false)
+}
+
+/// Create a compiler for a host that lowers internal native measure payloads.
+#[no_mangle]
+pub extern "C" fn sqlctx_compiler_create_native(
+    snapshot: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut SqlctxCompiler {
+    compiler_create(snapshot, error, true)
+}
+
+fn compiler_create(
+    snapshot: *const c_char,
+    error: *mut *mut c_char,
+    native_measure_helpers: bool,
+) -> *mut SqlctxCompiler {
     if error.is_null() {
         return ptr::null_mut();
     }
     unsafe { *error = ptr::null_mut() };
     let result = guard(|| {
         let source = optional_arg(snapshot, "snapshot")?;
-        crate::semantic_input::with_semantic_stack(|| Ok(SqlctxCompiler::new(&source)))
-            .map_err(|error| error.to_string())?
+        crate::semantic_input::with_semantic_stack(|| {
+            Ok(SqlctxCompiler::new(&source, native_measure_helpers))
+        })
+        .map_err(|error| error.to_string())?
     });
     match result {
         Ok(compiler) => Box::into_raw(Box::new(compiler)),
@@ -47,8 +71,13 @@ pub extern "C" fn sqlctx_compiler_rewrite(
         guard(|| {
             let compiler = unsafe { compiler.as_ref() }.ok_or("null compiler pointer")?;
             let sql = required_arg(sql, "sql")?;
-            rewrite_prepared_graph_diagnostics(&compiler.graph, &compiler.views, &sql)
-                .map(|(sql, _)| sql)
+            rewrite_prepared_graph_diagnostics(
+                &compiler.graph,
+                &compiler.views,
+                &sql,
+                compiler.native_measure_helpers,
+            )
+            .map(|(sql, _)| sql)
         })
         .map_err(semantic_error),
     )
@@ -250,6 +279,104 @@ models:
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn native_measure_payloads_require_explicit_host_capability() {
+        fn take(result: SqlctxRewriteResult) -> Result<String, String> {
+            let value = if result.error.is_null() {
+                Ok(unsafe { CStr::from_ptr(result.sql) }
+                    .to_string_lossy()
+                    .into_owned())
+            } else {
+                assert!(result.sql.is_null());
+                Err(unsafe { CStr::from_ptr(result.error) }
+                    .to_string_lossy()
+                    .into_owned())
+            };
+            super::super::super::sqlctx_free_result(result);
+            value
+        }
+        let definition = serde_json::json!({
+            "name": "sales",
+            "source_sql": "SELECT region, amount FROM orders",
+            "dimensions": [{"name": "region", "sql": "region"}],
+            "measures": [{"name": "revenue", "sql": "SUM(amount)"}],
+            "window_source_sql": "SELECT region, amount FROM orders",
+            "window_dimensions": [{"name": "region", "sql": "region"}],
+            "window_measures": [{"name": "revenue", "sql": "SUM(amount)"}]
+        });
+        let (snapshot, _) = apply("", "", "measure_view", &definition.to_string(), false).unwrap();
+        let graph = Snapshot::parse(&snapshot).unwrap().into_graph().unwrap();
+        let snapshot = CString::new(snapshot).unwrap();
+        let mut error = ptr::null_mut();
+        let ordinary = sqlctx_compiler_create(snapshot.as_ptr(), &mut error);
+        assert!(!ordinary.is_null() && error.is_null());
+        let native = sqlctx_compiler_create_native(snapshot.as_ptr(), &mut error);
+        assert!(!native.is_null() && error.is_null());
+        for (query, marker) in [
+            ("SELECT AGGREGATE(revenue) FILTER (WHERE region='west') FROM sales", "__SQLCTX_DECORATED_MEASURE"),
+            ("SELECT AGGREGATE(revenue) OVER (PARTITION BY region) FROM sales", "__SQLCTX_MEASURE_WINDOWS"),
+            ("SELECT AGGREGATE(revenue) FROM sales s JOIN (VALUES ('west')) allowed(region) ON s.region=allowed.region", "__SQLCTX_VISIBLE_JOIN"),
+        ] {
+            let query = CString::new(query).unwrap();
+            let rust_error = QueryRewriter::new(&graph).rewrite(query.to_str().unwrap()).unwrap_err();
+            assert!(rust_error.to_string().contains("native measure helpers enabled"), "{rust_error}");
+            for result in [
+                sqlctx_snapshot_rewrite(snapshot.as_ptr(), query.as_ptr()),
+                sqlctx_compiler_rewrite(ordinary, query.as_ptr()),
+                explain::sqlctx_compiler_explain(ordinary, query.as_ptr()),
+            ] {
+                let error = take(result).unwrap_err();
+                assert!(error.contains("native measure helpers enabled"), "{error}");
+            }
+            for result in [
+                sqlctx_snapshot_rewrite_native(snapshot.as_ptr(), query.as_ptr()),
+                sqlctx_compiler_rewrite(native, query.as_ptr()),
+                explain::sqlctx_compiler_explain(native, query.as_ptr()),
+            ] {
+                let sql = take(result).unwrap();
+                assert!(sql.contains(marker), "{sql}");
+            }
+            for result in [
+                warnings::sqlctx_snapshot_rewrite_with_warnings(snapshot.as_ptr(), query.as_ptr()),
+                warnings::sqlctx_compiler_rewrite_with_warnings(ordinary, query.as_ptr()),
+            ] {
+                assert!(!result.error.is_null() && result.sql.is_null());
+                warnings::sqlctx_free_diagnostics_result(result);
+            }
+            for result in [
+                warnings::sqlctx_snapshot_rewrite_with_warnings_native(snapshot.as_ptr(), query.as_ptr()),
+                warnings::sqlctx_compiler_rewrite_with_warnings(native, query.as_ptr()),
+            ] {
+                assert!(result.error.is_null());
+                assert!(unsafe { CStr::from_ptr(result.sql) }.to_str().unwrap().contains(marker));
+                warnings::sqlctx_free_diagnostics_result(result);
+            }
+            let report = explain::sqlctx_snapshot_plan_explanation(snapshot.as_ptr(), query.as_ptr());
+            assert!(!report.error.is_null() && report.sql.is_null());
+            explain::sqlctx_free_plan_explanation(report);
+            let report = explain::sqlctx_snapshot_plan_explanation_native(snapshot.as_ptr(), query.as_ptr());
+            assert!(report.error.is_null());
+            assert!(unsafe { CStr::from_ptr(report.sql) }.to_str().unwrap().contains(marker));
+            explain::sqlctx_free_plan_explanation(report);
+        }
+        let query =
+            CString::new("SELECT region, AGGREGATE(revenue) FROM sales GROUP BY region").unwrap();
+        assert_eq!(
+            take(sqlctx_compiler_rewrite(ordinary, query.as_ptr())).unwrap(),
+            take(sqlctx_compiler_rewrite(native, query.as_ptr())).unwrap(),
+        );
+        let error = QueryRewriter::new(&graph)
+            .with_native_measure_helpers()
+            .rewrite_with_dialect(
+                "SELECT AGGREGATE(revenue) FILTER (WHERE region='west') FROM sales",
+                polyglot_sql::DialectType::PostgreSQL,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("DuckDB host"));
+        sqlctx_compiler_free(ordinary);
+        sqlctx_compiler_free(native);
     }
 
     #[test]

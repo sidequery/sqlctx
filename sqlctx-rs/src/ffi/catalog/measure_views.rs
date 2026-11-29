@@ -329,7 +329,7 @@ pub(super) fn validate(graph: &SemanticGraph, name: &str) -> CatalogResult<()> {
             quote(&metric.name),
             quote(name)
         );
-        rewrite_prepared_graph_diagnostics(graph, &prepared, &sql)
+        rewrite_prepared_graph_diagnostics(graph, &prepared, &sql, false)
             .map_err(|error| format!("measure view '{}.{}': {error}", name, metric.name))?;
     }
     Ok(())
@@ -561,6 +561,46 @@ mod tests {
     }
 
     #[test]
+    fn row_queries_expand_raw_dimensions_without_changing_grain() {
+        let mut value = declaration();
+        value["source_sql"] = json!("SELECT region_code, region, amount FROM raw_orders");
+        value["dimensions"] = json!([{"name": "region", "sql": "UPPER(region_code)"}]);
+        value["measures"] = json!([{"name": "revenue", "sql": "SUM(amount)"}]);
+        let snapshot = apply_view("", &value, false).unwrap();
+        for query in [
+            "SELECT region FROM sales WHERE region = 'WEST' ORDER BY region",
+            "SELECT s.region FROM sales s WHERE s.region = 'WEST' ORDER BY s.region",
+            "SELECT region AS label FROM sales WHERE region = 'WEST' ORDER BY label",
+            "SELECT COUNT(*) FROM sales WHERE region = 'WEST'",
+            "SELECT s.region FROM sales s JOIN (VALUES ('WEST')) allowed(region) ON s.region = allowed.region",
+        ] {
+            let sql = compile(&snapshot, query).unwrap();
+            assert!(!sql.contains("GROUP BY"), "{sql}");
+            assert!(sql.contains("UPPER("), "{sql}");
+            let ast = crate::semantic_input::dialects::parse(&sql, DialectType::DuckDB).unwrap();
+            let Expression::Select(select) = ast else { panic!("expected SELECT") };
+            if let Some(predicate) = select.where_clause {
+                let predicate = polyglot_sql::generate(&predicate.this, DialectType::DuckDB).unwrap();
+                assert!(predicate.contains("UPPER("), "{sql}");
+                assert!(predicate.contains("region_code"), "{sql}");
+            }
+            if !query.contains("COUNT(*)") {
+                let Expression::Alias(projection) = &select.expressions[0] else { panic!("missing output name: {sql}") };
+                assert_eq!(projection.alias.name, if query.contains("AS label") { "label" } else { "region" });
+                let expression = polyglot_sql::generate(&projection.this, DialectType::DuckDB).unwrap();
+                assert!(expression.contains("UPPER("), "{sql}");
+            }
+        }
+        // A host-authored visible relation has already applied the formula and
+        // no longer exposes region_code. Do not expand it a second time.
+        value["visible_source_sql"] = json!("SELECT UPPER(region_code) AS region FROM raw_orders");
+        let snapshot = apply_view("", &value, false).unwrap();
+        let sql = compile(&snapshot, "SELECT region FROM sales WHERE region = 'WEST'").unwrap();
+        assert_eq!(sql.matches("UPPER(").count(), 1, "{sql}");
+        assert!(!sql.contains("GROUP BY"), "{sql}");
+    }
+
+    #[test]
     fn measure_view_rewrites_nested_selects_in_statement_wrappers() {
         let snapshot = apply_view("", &declaration(), false).unwrap();
         for query in [
@@ -586,7 +626,9 @@ mod tests {
             "SELECT region AS r, AGGREGATE(revenue), GROUPING(region) FROM sales GROUP BY ROLLUP(r) ORDER BY GROUPING(region), r NULLS LAST",
             "SELECT region, AGGREGATE(revenue), GROUPING(region) FROM sales GROUP BY ROLLUP(1) ORDER BY GROUPING(region), region NULLS LAST",
         ] {
-            let sql = compile(&snapshot, query).unwrap();
+            let graph = Snapshot::parse(&snapshot).unwrap().into_graph().unwrap();
+            let sql = QueryRewriter::new(&graph).with_native_measure_helpers()
+                .rewrite_with_dialect(query, DialectType::DuckDB).unwrap();
             assert!(sql.contains("GROUPING("), "{sql}");
             assert!(!sql.contains("_inner.r)") && !sql.contains("ROLLUP (1)"), "{sql}");
             if query.contains("ROLLUP") {

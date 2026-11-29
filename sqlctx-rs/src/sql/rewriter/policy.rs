@@ -124,6 +124,7 @@ impl QueryRewriter<'_> {
             rename_only: true,
             security_controls: false,
             qualified_tables_physical: false,
+            native_measure_helpers: false,
             warnings: std::cell::RefCell::new(Vec::new()),
             used_preaggregation: std::cell::Cell::new(false),
             emitted_dialect: std::cell::Cell::new(None),

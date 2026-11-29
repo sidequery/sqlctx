@@ -15,6 +15,7 @@ impl Lowerer<'_, '_> {
         sources: &[(String, String)],
         scope_calls: &HashSet<String>,
     ) -> Result<Select> {
+        self.require_native_measure_helpers("Window AGGREGATE")?;
         // Keep projected source rows intact for lineage, while evaluating
         // independent CTEs that explicitly compute a measure. Otherwise their
         // private call markers reach the native schema probe as column names.
