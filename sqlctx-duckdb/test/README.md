@@ -42,6 +42,26 @@ bound predicates, result metadata, discovery, and definition transactions.
 `test_release_workflow.py` exercises the release input allowlist without building
 or publishing artifacts.
 
+## Iceberg definition-store reopen
+
+The SQLCtx-specific Iceberg reopen test runs independently of the upstream suite.
+It starts an Apache Iceberg REST catalog with a disposable warehouse. One DuckDB
+process writes the orders and measure definition to Iceberg and exits. A second
+process loads SQLCtx, reattaches the catalog and checks the stored definition,
+regional averages and overall average. The fixture uses a local warehouse with
+`STAGE_CREATE_TABLES false` so the REST catalog creates the metadata directory
+before DuckDB writes the first manifest.
+
+From the repository root, with Docker available and `SQLCTX_DUCKDB_BINARY` and
+`SQLCTX_DUCKDB_EXTENSION` pointing at the 2.0.1 build:
+
+```sh
+"$SQLCTX_DUCKDB_BINARY" -no-init -bail :memory: -c 'install httpfs; install avro; install iceberg;'
+sqlctx-duckdb/test/iceberg/run-with-catalog.sh \
+  uv run --no-project --python 3.12 --with pytest pytest -q -o addopts= \
+    sqlctx-duckdb/test/test_iceberg_reopen_host.py
+```
+
 ## Unchanged upstream Yardstick gate
 
 DuckDB 2.0.1 CI also runs every test artifact from Yardstick commit

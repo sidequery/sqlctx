@@ -720,9 +720,11 @@ as a string. The compatibility spellings are `yardstick` and `yardstick_scoped`.
 `sqlctx_warning(message)` reports a warning. Enable `warnings_as_errors` to raise
 an error instead. `sqlctx_state`, `sqlctx_combine` and `sqlctx_finalize` work with
 exported aggregate states on DuckDB 2.0.1. Their `yardstick_*` spellings also work.
-To keep measure definitions in a
-specific catalog table (including DuckLake), set `yardstick_definition_table` to a
-fully qualified `catalog.schema.table` name before creating the views.
+To share measure definitions across DuckDB processes, set `yardstick_definition_table`
+to a fully qualified `catalog.schema.table` before creating the views. A reader loads
+SQLCtx, attaches the same catalogs under the same names, sets the same definition
+table, and queries the view. The DuckDB 2.0.1 integration tests cover DuckLake and
+a writable Iceberg REST catalog.
 
 `sqlctx_explain(sql)` returns a JSON report from the same Rust compiler and current
 catalog snapshot used by `sqlctx_rewrite_sql`:

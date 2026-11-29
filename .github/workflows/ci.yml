@@ -914,7 +914,20 @@ jobs:
           SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
         run: |
           uv run --no-project --python 3.12 --with pytest --with pyyaml --with "duckdb==${DUCKDB_VERSION#v}" \
-            pytest -q -o addopts= sqlctx-duckdb/test --ignore=sqlctx-duckdb/test/test_duckflight_host.py
+            pytest -q -o addopts= sqlctx-duckdb/test \
+              --ignore=sqlctx-duckdb/test/test_duckflight_host.py \
+              --ignore=sqlctx-duckdb/test/test_iceberg_reopen_host.py
+
+      - name: Reopen a measure view from Iceberg in a second DuckDB process
+        if: matrix.duckdb == 'v2.0.1'
+        env:
+          SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
+          SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
+        run: |
+          "$SQLCTX_DUCKDB_BINARY" -no-init -bail :memory: -c 'install httpfs; install avro; install iceberg;'
+          sqlctx-duckdb/test/iceberg/run-with-catalog.sh \
+            uv run --no-project --python 3.12 --with pytest pytest -q -o addopts= \
+              sqlctx-duckdb/test/test_iceberg_reopen_host.py
 
       - name: Exercise PostgreSQL BI discovery through released DuckFlight
         if: matrix.duckdb == 'v2.0.1'
