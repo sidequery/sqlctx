@@ -117,7 +117,9 @@ def test_window_measure_names_and_unknown_context_dimension(native_measure_gramm
 
 @pytest.mark.parametrize("route", ["direct", "yardstick", "rewrite", "explain"])
 def test_native_measure_helper_capability_matches_host(route, native_measure_grammar):
-    query = "select aggregate(revenue) filter (where region = 'west') as revenue from sales_v"
+    # Route through the compiler on both pins. The legacy binder checks FILTER
+    # on the physical view before SQLCtx can handle its unqualified name.
+    query = "select aggregate(revenue) filter (where region = 'west') as revenue from semantic.sales_v"
     if route == "yardstick":
         query = f"select * from yardstick({literal(query)})"
     elif route == "rewrite":
