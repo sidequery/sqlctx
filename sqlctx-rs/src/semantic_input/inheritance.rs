@@ -12,12 +12,23 @@ pub(super) fn resolve(models: &[Value]) -> Result<Vec<Value>> {
     let mut names = Vec::new();
     for (index, model) in models.iter().enumerate() {
         let path = format!("models[{index}]");
-        let raw = object(model.clone(), &path)?;
+        let mut raw = object(model.clone(), &path)?;
         let name = raw
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid(&path, "model requires a name"))?
             .to_owned();
+        for policy in ["required_filters", "required_filters_or_groups"] {
+            if let Some(entries) = raw.get_mut(policy).and_then(Value::as_array_mut) {
+                for entry in entries {
+                    let field = entry
+                        .as_str()
+                        .ok_or_else(|| invalid(&path, "expected a field name"))?;
+                    *entry =
+                        Value::String(crate::core::Model::required_field(&name, field)?.to_owned());
+                }
+            }
+        }
         if declarations.insert(name.clone(), raw).is_some() {
             return Err(invalid(&path, format!("duplicate model '{name}'")));
         }
@@ -78,6 +89,8 @@ fn merge(
         "segments",
         "pre_aggregations",
         "invariant_filters",
+        "required_filters",
+        "required_filters_or_groups",
     ] {
         let path = format!("models.{name}.{field}");
         let mut items = Vec::<Value>::new();
@@ -90,7 +103,10 @@ fn merge(
                 .as_array()
                 .ok_or_else(|| invalid(&path, "expected an array"))?;
             for entry in entries {
-                if field == "invariant_filters" {
+                if matches!(
+                    field,
+                    "invariant_filters" | "required_filters" | "required_filters_or_groups"
+                ) {
                     items.push(entry.clone());
                     continue;
                 }
@@ -126,6 +142,13 @@ fn merge(
     ] {
         if let Some(value) = child.remove(field) {
             parent.insert(field.to_owned(), value);
+        }
+    }
+    // A child cannot clear the access gate of its parent, but a gate on a
+    // previously unrestricted model must never be silently discarded.
+    if parent.get("security").is_none_or(Value::is_null) {
+        if let Some(security) = child.remove("security") {
+            parent.insert("security".into(), security);
         }
     }
     // Python retains these fields from the parent, including inherited policy.
@@ -172,6 +195,18 @@ mod tests {
             json!([{"name":"id"},{"name":"amount","sql":"net_amount"},{"name":"region"}])
         );
         assert!(leaf.get("extends").is_none());
+    }
+
+    #[test]
+    fn child_rebinds_required_fields_and_can_add_a_security_gate() {
+        let models = vec![
+            json!({"name":"base", "required_filters":["base.tenant"]}),
+            json!({"name":"child", "extends":"base", "security":{"access":false},
+                   "required_filters":["status"]}),
+        ];
+        let output = resolve(&models).unwrap();
+        assert_eq!(output[1]["required_filters"], json!(["tenant", "status"]));
+        assert_eq!(output[1]["security"]["access"], false);
     }
 
     #[test]

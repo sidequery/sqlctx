@@ -119,6 +119,19 @@ def test_row_filter_on_joined_model_lands_in_that_models_cte(db):
     assert "WHERE" in customers_cte
 
 
+def test_disjunctions_cannot_bypass_row_or_invariant_filters(db):
+    layer = _layer(db)
+    model = _customers_model(access=True, row_filters=["region = '{{ user.region }}' OR region = 'CA'"])
+    model.invariant_filters = ["id <> 2"]
+    layer.add_model(model)
+    sql = layer.compile(
+        metrics=["customers.customer_count"],
+        filters=["customers.region = 'EU' OR customers.region = 'US'"],
+        user_attributes={"region": "US"},
+    )
+    assert db.execute(sql).fetchall() == [(1,)]
+
+
 def test_access_false_raises_before_sql(db):
     """access evaluating falsy raises SecurityError naming the model, before any SQL."""
     layer = _layer(db)

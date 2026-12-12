@@ -4,7 +4,7 @@
 """Reproduce catalog and routing costs with a matching DuckDB shell/extension.
 
 uv run --no-project sqlctx-duckdb/scripts/benchmark_catalog.py --binary /path/duckdb \
-    --extension /path/sqlctx.duckdb_extension
+    --extension /path/sqlctx.duckdb_extension --measure-views 100
 
 Times come from the shell, excluding process startup/model loading. CPU samples
 retain sub-millisecond precision where the shell rounds wall time to milliseconds.
@@ -16,6 +16,7 @@ import json
 import re
 import statistics
 import subprocess
+import tempfile
 from decimal import Decimal
 from pathlib import Path
 
@@ -24,18 +25,20 @@ def literal(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def setup(models, metrics):
+def setup(models, metrics, measure_views):
     declarations = []
     for model in range(models):
         fields = "\n".join(f"sum(amount) AS metric_{metric}" for metric in range(metrics))
         declarations.append(f"MODEL model_{model} FROM facts (\nprimary key(id)\ncategory\n{fields}\n);")
+    for view in range(measure_views):
+        declarations.append(f"CREATE VIEW sales_{view} AS SELECT category, sum(amount) AS MEASURE revenue FROM facts;")
     return "\n".join(declarations)
 
 
 def validate_results(results, models, metrics):
     if results["ordinary_constant"] != [{"42": 42}]:
         raise RuntimeError(f"Incorrect ordinary constant: {results['ordinary_constant']}")
-    for name in ("ordinary_aggregate", "one_metric"):
+    for name in ("ordinary_aggregate", "one_metric", "one_measure"):
         if name not in results:
             continue
         rows = results[name]
@@ -61,7 +64,7 @@ def validate_results(results, models, metrics):
         raise RuntimeError(f"Incorrect show_metrics: expected {expected_metrics}, received {actual_metrics}")
 
 
-def run(binary, extension, models, metrics, repeats, warmups):
+def run(binary, extension, models, metrics, repeats, warmups, measure_views=0):
     queries = {
         "ordinary_constant": "select 42;",
         "ordinary_aggregate": "select sum(amount) from facts;",
@@ -77,6 +80,8 @@ def run(binary, extension, models, metrics, repeats, warmups):
             one_metric="select metric_0 from semantic.model_0;",
             show_metrics="show metrics from model_0;",
         )
+        if measure_views:
+            queries["one_measure"] = f"select aggregate(revenue) as revenue from sales_{measure_views - 1};"
     statements = [
         ".output /dev/null",
         "set threads = 1;",
@@ -84,7 +89,7 @@ def run(binary, extension, models, metrics, repeats, warmups):
         "from range(1000) t(i);",
     ]
     if extension:
-        statements.extend([f"load {literal(extension)};", setup(models, metrics)])
+        statements.extend([f"load {literal(extension)};", setup(models, metrics, measure_views)])
     # Execute the exact timed queries with visible results in the same session.
     # A truncated metadata scan must fail validation, not count as a speedup.
     statements.extend([".mode json", ".output stdout", *queries.values(), ".output /dev/null"])
@@ -93,13 +98,17 @@ def run(binary, extension, models, metrics, repeats, warmups):
     statements.extend(query for _ in range(warmups) for query in queries.values())
     statements.append(".timer on")
     statements.extend(query for _ in range(repeats) for query in queries.values())
-    result = subprocess.run(
-        [str(binary), "-unsigned", "-no-init", "-batch", "-bail", ":memory:"],
-        input="\n".join(statements) + "\n",
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    # Keep long scripts out of the shell's input pipe while it writes results.
+    with tempfile.TemporaryFile(mode="w+") as script:
+        script.write("\n".join(statements) + "\n")
+        script.seek(0)
+        result = subprocess.run(
+            [str(binary), "-unsigned", "-no-init", "-batch", "-bail", ":memory:"],
+            stdin=script,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
     if result.returncode:
         raise RuntimeError(result.stderr)
     decoder = json.JSONDecoder()
@@ -138,9 +147,12 @@ def main():
     parser.add_argument("--extension", type=Path, required=True)
     parser.add_argument("--models", type=int, default=25)
     parser.add_argument("--metrics", type=int, default=8)
+    parser.add_argument("--measure-views", type=int, default=0, help="Additional AS MEASURE views in the same catalog")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--warmups", type=int, default=2)
     args = parser.parse_args()
+    if args.measure_views < 0:
+        parser.error("--measure-views must be nonnegative")
     version = subprocess.check_output([str(args.binary), "--version"], text=True).strip()
     print(
         json.dumps(
@@ -149,11 +161,18 @@ def main():
                 "extension": str(args.extension.resolve()),
                 "models": args.models,
                 "metrics_per_model": args.metrics,
+                "measure_views": args.measure_views,
                 "repeats": args.repeats,
                 "warmups": args.warmups,
                 "without_extension": run(args.binary, None, args.models, args.metrics, args.repeats, args.warmups),
                 "with_extension": run(
-                    args.binary, args.extension, args.models, args.metrics, args.repeats, args.warmups
+                    args.binary,
+                    args.extension,
+                    args.models,
+                    args.metrics,
+                    args.repeats,
+                    args.warmups,
+                    args.measure_views,
                 ),
             },
             indent=2,

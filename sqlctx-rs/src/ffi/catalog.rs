@@ -29,6 +29,7 @@ mod api;
 mod compiler;
 mod explain;
 mod measure_views;
+mod ossie_wide;
 mod views;
 mod warnings;
 
@@ -36,7 +37,51 @@ type CatalogResult<T> = Result<T, String>;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Session {
+    user_attributes: Option<serde_json::Map<String, serde_json::Value>>,
+    enforce_visibility: bool,
+}
+
+/// The query-only envelope is part of the compiler cache key. It cannot be
+/// serialized into a durable snapshot, exported model or catalog mutation.
+#[no_mangle]
+pub extern "C" fn sqlctx_snapshot_with_session(
+    snapshot: *const c_char,
+    attributes: *const c_char,
+    enforce_visibility: bool,
+) -> SqlctxRewriteResult {
+    semantic_result(
+        guard(|| {
+            let source = optional_arg(snapshot, "snapshot")?;
+            let attributes = optional_arg(attributes, "user attributes")?;
+            let user_attributes = if attributes.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_str(&attributes).map_err(|error| {
+                    format!("sqlctx_user_attributes requires a JSON object: {error}")
+                })?)
+            };
+            let session = serde_json::to_string(&Session {
+                user_attributes,
+                enforce_visibility,
+            })
+            .map_err(|error| error.to_string())?;
+            let payload = if source.trim().is_empty() {
+                r#"{"version":1}"#
+            } else {
+                &source
+            };
+            Ok(format!("[{session},{payload}]"))
+        })
+        .map_err(semantic_error),
+    )
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Snapshot {
+    #[serde(skip)]
+    session: Session,
     version: u32,
     #[serde(default)]
     models: Vec<Model>,
@@ -58,8 +103,14 @@ impl Snapshot {
                 ..Self::default()
             });
         }
-        let snapshot: Self =
-            serde_json::from_str(json).map_err(|e| format!("invalid catalog snapshot: {e}"))?;
+        let snapshot: Self = if json.trim_start().starts_with('[') {
+            let (session, mut snapshot): (Session, Self) =
+                serde_json::from_str(json).map_err(|e| format!("invalid query snapshot: {e}"))?;
+            snapshot.session = session;
+            snapshot
+        } else {
+            serde_json::from_str(json).map_err(|e| format!("invalid catalog snapshot: {e}"))?
+        };
         if snapshot.version != 1 {
             return Err(format!(
                 "unsupported catalog snapshot version {}",
@@ -71,6 +122,10 @@ impl Snapshot {
 
     fn from_graph(graph: &SemanticGraph) -> Self {
         let mut snapshot = Self {
+            session: Session {
+                user_attributes: graph.user_attributes.clone(),
+                enforce_visibility: graph.enforce_visibility,
+            },
             version: 1,
             models: graph.models().cloned().collect(),
             metrics: graph.graph_metrics().cloned().collect(),
@@ -90,6 +145,9 @@ impl Snapshot {
     fn into_graph(mut self) -> CatalogResult<SemanticGraph> {
         views::refresh(&mut self.models)?;
         let mut graph = SemanticGraph::new();
+        graph.user_attributes = self.session.user_attributes;
+        graph.enforce_visibility = self.session.enforce_visibility;
+        graph.enable_catalog_aggregates();
         // Register globals before model indexes, then validate dependencies once
         // the full graph exists. Declaration order must not affect reconstruction.
         for metric in self.metrics {
@@ -124,7 +182,10 @@ impl Snapshot {
             check_import_name(
                 "model",
                 &model.name,
-                self.models.iter().map(|item| item.name.as_str()),
+                ossie_scope_name(&model.metadata),
+                self.models
+                    .iter()
+                    .map(|item| (item.name.as_str(), ossie_scope_name(&item.metadata))),
             )?;
             self.models
                 .retain(|current| !current.name.eq_ignore_ascii_case(&model.name));
@@ -134,7 +195,10 @@ impl Snapshot {
             check_import_name(
                 "metric",
                 &metric.name,
-                self.metrics.iter().map(|item| item.name.as_str()),
+                ossie_scope_name(&metric.metadata),
+                self.metrics
+                    .iter()
+                    .map(|item| (item.name.as_str(), ossie_scope_name(&item.metadata))),
             )?;
             self.metrics
                 .retain(|current| !current.name.eq_ignore_ascii_case(&metric.name));
@@ -144,7 +208,10 @@ impl Snapshot {
             check_import_name(
                 "parameter",
                 &parameter.name,
-                self.parameters.iter().map(|item| item.name.as_str()),
+                None,
+                self.parameters
+                    .iter()
+                    .map(|item| (item.name.as_str(), None)),
             )?;
             self.parameters
                 .retain(|current| !current.name.eq_ignore_ascii_case(&parameter.name));
@@ -154,9 +221,10 @@ impl Snapshot {
             check_import_name(
                 "calculation",
                 &calculation.name,
+                None,
                 self.table_calculations
                     .iter()
-                    .map(|item| item.name.as_str()),
+                    .map(|item| (item.name.as_str(), None)),
             )?;
             self.table_calculations
                 .retain(|current| !current.name.eq_ignore_ascii_case(&calculation.name));
@@ -172,19 +240,36 @@ impl Snapshot {
     }
 }
 
+fn ossie_scope_name(metadata: &Option<serde_json::Value>) -> Option<&str> {
+    metadata.as_ref()?.get("ossie_scope_name")?.as_str()
+}
+
 // DDL resolves identifiers case-insensitively, while definitions may contain
 // references using their original spelling. Reject case-only replacements so
 // imports cannot create ambiguous names or silently invalidate those references.
 fn check_import_name<'a>(
     kind: &str,
     name: &str,
-    existing: impl Iterator<Item = &'a str>,
+    incoming_scope: Option<&str>,
+    existing: impl Iterator<Item = (&'a str, Option<&'a str>)>,
 ) -> CatalogResult<()> {
-    for current in existing {
-        if current.eq_ignore_ascii_case(name) && current != name {
+    for (current, scope) in existing {
+        if !current.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if current != name {
             return Err(format!(
                 "{kind} '{name}' conflicts with existing '{current}'; use the existing spelling to replace it"
             ));
+        }
+        // Exact names can be refreshed in place, but two Ossie scopes
+        // cannot both own an unqualified name in the host catalog.
+        if let (Some(previous), Some(incoming)) = (scope, incoming_scope) {
+            if previous != incoming {
+                return Err(format!(
+                    "{kind} '{name}' in Ossie scope '{incoming}' conflicts with existing Ossie scope '{previous}'"
+                ));
+            }
         }
     }
     Ok(())
@@ -1291,6 +1376,23 @@ fn rewrite_prepared_graph_diagnostics(
         // DuckDB callers own the database; `main.orders` names the physical
         // table even when a model is also called `orders`.
         let mut rewriter = QueryRewriter::new(graph).with_qualified_tables_physical();
+        let policies = crate::semantic_input::policies::catalog_policies(graph);
+        let prepare = |scope: &SemanticGraph, query: &mut crate::sql::SemanticQuery| {
+            query.prepared_policies = crate::semantic_input::policies::prepare_for_rewrite(
+                scope,
+                &policies,
+                query,
+                graph.user_attributes.as_ref(),
+                graph.enforce_visibility,
+                polyglot_sql::DialectType::DuckDB,
+            )?;
+            Ok(())
+        };
+        let definitions;
+        if graph.enforce_visibility || !policies.is_empty() {
+            definitions = serde_json::to_string(&policies).map_err(|error| error.to_string())?;
+            rewriter = rewriter.with_query_preparer(&prepare, &definitions, true);
+        }
         if native_measure_helpers {
             rewriter = rewriter.with_native_measure_helpers();
         }
@@ -1316,6 +1418,7 @@ pub struct SqlctxModelInfo {
     pub fields: *mut *mut c_char,
     pub field_count: usize,
     pub is_measure_view: bool,
+    pub ossie_scope_name: *mut c_char,
 }
 
 #[repr(C)]
@@ -1335,9 +1438,18 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
             .into_iter()
             .map(|model| {
                 let is_measure_view = measure_views::is_measure_view(&model);
+                let ossie_scope_name = model
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("ossie_scope_name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(CString::new)
+                    .transpose()
+                    .map_err(|_| "Ossie scope name contains a NUL byte".to_string())?;
                 let mut fields: Vec<_> = model
                     .dimensions
                     .into_iter()
+                    .filter(|field| !api::is_ossie_internal_dimension(field))
                     .map(|field| field.name)
                     .chain(model.metrics.into_iter().map(|field| field.name))
                     .chain(model.segments.into_iter().map(|field| field.name))
@@ -1362,7 +1474,7 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
                     .collect::<CatalogResult<_>>()?;
                 let name = CString::new(model.name)
                     .map_err(|_| "model name contains a NUL byte".to_string())?;
-                Ok((name, fields, is_measure_view))
+                Ok((name, fields, is_measure_view, ossie_scope_name))
             })
             .collect::<CatalogResult<Vec<_>>>()
     });
@@ -1371,13 +1483,15 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
             // Convert ownership only after every name has passed validation.
             let models: Box<[_]> = models
                 .into_iter()
-                .map(|(name, fields, is_measure_view)| {
+                .map(|(name, fields, is_measure_view, ossie_scope_name)| {
                     let fields: Box<[_]> = fields.into_iter().map(CString::into_raw).collect();
                     SqlctxModelInfo {
                         name: name.into_raw(),
                         field_count: fields.len(),
                         fields: Box::into_raw(fields).cast(),
                         is_measure_view,
+                        ossie_scope_name: ossie_scope_name
+                            .map_or(ptr::null_mut(), CString::into_raw),
                     }
                 })
                 .collect();
@@ -1402,6 +1516,7 @@ pub extern "C" fn sqlctx_free_model_list(result: SqlctxModelList) {
             unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(result.models, result.count)) };
         for model in models {
             sqlctx_free(model.name);
+            sqlctx_free(model.ossie_scope_name);
             let fields = unsafe {
                 Box::from_raw(ptr::slice_from_raw_parts_mut(
                     model.fields,

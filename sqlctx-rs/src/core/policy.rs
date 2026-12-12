@@ -18,6 +18,9 @@ use thiserror::Error as ThisError;
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct PreparedPolicies {
+    /// A policy-aware boundary validated this semantic population, even if
+    /// the only controls were access gates or caller filter obligations.
+    pub(crate) checked: bool,
     pub row_filters: HashMap<String, Vec<String>>,
     pub invariant_filters: HashMap<String, Vec<String>>,
 }

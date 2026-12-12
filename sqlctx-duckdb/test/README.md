@@ -29,6 +29,18 @@ TPC-DS files, queries their metrics against seeded physical tables, and repeats
 the results after a read-only reopen. Provenance and licenses live beside the
 fixtures under `tests/ossie-fixtures/upstream/{faf5810,d27a6be}`; CI needs no network.
 
+`test_ossie_upstream_host.py` verifies the checksums of the Apache `ba526df`
+fixtures and executes the original Layer 2 SQL and Layer 3 JSON. Run it with
+the matching DuckDB Python wheel and `SQLCTX_DUCKDB_EXTENSION` set to the
+built binary. It checks the rows, column positions, duplicate names and
+required errors, including four cases skipped by the upstream expander.
+
+`test_native_fixtures_host.py` runs the shared native manifest through the
+loaded extension. It checks 32 structured results and 30 corresponding
+`SEMANTIC SELECT` queries. Retention and selected table calculations use
+the structured interface. `test_native_population_host.py` and `test_temporal_host.py`
+compare semantic results with independent SQL over the same source rows.
+
 `test_client_routing_host.py` additionally requires the Python `duckdb` wheel
 matching the built host version. It exercises `con.sql().show()` and fetches,
 relation composition, parameters, physical-name collisions, transaction rollback,

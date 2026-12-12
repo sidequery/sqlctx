@@ -3933,6 +3933,25 @@ class QueryRewriter:
         if scalar_aggregate:
             from sqlglot.optimizer.scope import build_scope
 
+            visible_rows = None
+            if single_model_scope and default_alias:
+                model = self.graph.get_model(source_models[default_alias])
+                metadata = (model.metadata or {}).get("yardstick", {})
+                if metadata.get("grouped"):
+                    # A grouped view with no surviving groups has no count.
+                    # Test the declared relation before caller WHERE/AT, which
+                    # may legitimately produce an empty aggregate input.
+                    relation = select_scope.args["from_"].this
+                    source_sql = metadata.get("measure_source_sql") or model.sql
+                    if isinstance(relation, exp.Table) and relation.db:
+                        visible_rows = relation.copy()
+                    elif not model.dimensions:
+                        visible_rows = parse_fragment(metadata["view_sql"], self.dialect).subquery("__ys_rows")
+                    elif source_sql:
+                        visible_rows = parse_fragment(source_sql, self.dialect).subquery("__ys_rows")
+                    else:
+                        visible_rows = self._parse_relation_factor(model.table)
+
             for placeholder, expression in replacement_expr_cache.items():
                 scope = build_scope(exp.select(expression.copy()))
                 if scope and scope.external_columns:
@@ -3944,6 +3963,9 @@ class QueryRewriter:
                         if self.dialect == "duckdb"
                         else exp.Max(this=expression)
                     )
+                elif visible_rows is not None:
+                    present = exp.Exists(this=exp.select("1").from_(visible_rows.copy()))
+                    replacement_expr_cache[placeholder] = exp.Case().when(present, expression)
 
         def replace_placeholder(node: exp.Expression) -> exp.Expression:
             if isinstance(node, exp.Column) and not node.table and node.name in replacement_expr_cache:
@@ -4505,8 +4527,9 @@ class QueryRewriter:
                     f"Model '{model_name}' contains DAX table expression but has no SQL/table translation. "
                     "DAX table lowering is not available in this build."
                 )
-            if model.sql:
-                return self._parse_relation_factor(f"({model.sql}) AS {alias}")
+            source_sql = (model.metadata or {}).get("yardstick", {}).get("measure_source_sql") or model.sql
+            if source_sql:
+                return self._parse_relation_factor(f"({source_sql}) AS {alias}")
             if model.table:
                 return self._parse_relation_factor(f"{model.table} AS {alias}")
             return self._parse_relation_factor(f"{model_name} AS {alias}")
@@ -5090,7 +5113,8 @@ class QueryRewriter:
 
         predicates = list(base_predicates) + list(set_modifier_predicates) + list(correlation_predicates)
         where_clause = f" WHERE {' AND '.join(predicates)}" if predicates else ""
-        source_sql = f"({model.sql})" if model.sql else model.table
+        measure_source = (model.metadata or {}).get("yardstick", {}).get("measure_source_sql") or model.sql
+        source_sql = f"({measure_source})" if measure_source else model.table
 
         if measure.sql and not measure.agg and self._is_window_measure_expression(measure.sql):
             pre_where_clause = f" WHERE {' AND '.join(base_predicates)}" if base_predicates else ""
@@ -6603,13 +6627,27 @@ class QueryRewriter:
 
             joined_alias = join.this.alias_or_name
             on_expr = join.args.get("on")
-            if on_expr and not self._join_on_matches_relationship(on_expr, joined_model, source_aliases, known_aliases):
+            using = join.args.get("using")
+            if using:
+                # USING names both sides of every equality. Only one prior
+                # source may supply the entire declared relationship.
+                pairs = {(key.name, key.name) for key in using}
+                matches = sum(
+                    self._direct_relationship_key_pairs(source, joined_model) == pairs
+                    for source in set(known_aliases.values())
+                )
+                valid = len(pairs) == len(using) and matches == 1
+            elif on_expr:
+                valid = self._join_on_matches_relationship(on_expr, joined_model, source_aliases, known_aliases)
+            else:
+                valid = True
+            if not valid:
                 raise ValueError(
                     f"Explicit JOIN from semantic model '{base_model}' to '{joined_model}' does not match a declared relationship"
                 )
 
-            if not on_expr:
-                # No ON clause: still require that a modeled path exists.
+            if not on_expr and not using:
+                # No authored predicate: still require a modeled path.
                 try:
                     self.graph.find_relationship_path(base_model, joined_model)
                 except ValueError as exc:
@@ -6708,7 +6746,7 @@ class QueryRewriter:
             path = self.graph.find_relationship_path(from_model, to_model)
         except ValueError:
             return set()
-        if len(path) != 1:
+        if len(path) != 1 or path[0].custom_condition is not None:
             return set()
         hop = path[0]
         return set(zip(hop.from_columns, hop.to_columns, strict=False))

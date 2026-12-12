@@ -80,6 +80,7 @@ SELECT sqlctx_rewrite_sql('SELECT orders_model.status, orders_model.revenue FROM
 Released Ossie `0.1.1` and flat `0.3.0.dev0` logical models load through
 `sqlctx_load_file`. Query model metrics with ordinary SQL, for example
 `select total_sales from metrics` for the upstream TPC-DS model.
+Use `sqlctx_ossie_query(model_name, query_json)` for strict Layer 3 requests.
 [Ossie file examples and supported draft semantics](../docs/duckdb-extension.md#ossie-files)
 
 ### Choose a definition
@@ -140,6 +141,13 @@ A declaration can use a qualified view name, an explicit column-name list or
 `SELECT *`. `WHERE` filters the source rows. A view can expose grouped rows
 while retaining the original inputs used to recompute a measure at another
 grain, for example a distinct customer count across regions.
+SQLCtx keeps the physical source chosen at declaration time. Changing
+the current schema later does not redirect the measure to a new table.
+When a grouped view uses `HAVING`, `LIMIT` or `OFFSET`, only the surviving
+groups contribute to its measures. An empty grouped view has no group to
+count and returns `NULL` for a scalar measure. An ungrouped count of zero
+rows returns zero. Combining those restrictions with multiple grouping
+sets is unsupported.
 When Yardstick is also loaded, its parser handles its measure declarations.
 For an existing SQLCtx measure view in that configuration, select the metric
 directly (`SELECT region, aov FROM yard_sales`) so SQLCtx evaluates it.
@@ -179,13 +187,13 @@ the JSON definition. Definition statements and file loads report what they
 created, replaced or dropped. `DESCRIBE MODEL` includes the model and all its
 fields. `SHOW DIMENSIONS FOR` checks each dimension with the query compiler;
 use `EXPLAIN SELECT` to validate a complete combination of metrics and dimensions.
-Segments can be selected by qualified name in a SemanticInput query's
-`segments` array. In ordinary SQL, use a `WHERE` predicate on the model
-dimensions. `SHOW SEGMENTS FROM model_name` displays each segment's SQL.
+Select a named segment in a SemanticInput query's `segments` array or use
+it as a predicate, for example `semantic select o.revenue from orders o
+where o.high_value`. `SHOW SEGMENTS FROM model_name` displays each segment's SQL.
 `SHOW SEMANTIC METRICS`, and the corresponding forms for other kinds, are also
 accepted.
 
-Standard SQL clients can also discover loaded models as virtual views in the
+Standard SQL clients can discover models and named semantic views in the
 current database's `semantic` schema through `information_schema.tables`,
 `information_schema.columns`, and the corresponding `pg_catalog` relations.
 Query them with ordinary SQL, for example
@@ -196,6 +204,11 @@ If a source cannot bind, its fields remain visible with `NULL` data types and
 table or view takes precedence. Discovery observes transactions and creates no
 persistent schema or views; `SET schema = 'semantic'` requires an actual schema
 created by the user.
+
+Use `catalog.semantic.model` for an attached database. A caller CTE or
+temporary table with the same name as the model's backing table cannot
+redirect this relation, including after `USE catalog`. Bare table names
+in ordinary SQL continue to follow DuckDB's search path.
 
 A `semantic.<model>` relation is grouped by the model dimensions the surrounding
 query uses, so it can be joined, filtered, aggregated, described and summarized
@@ -219,6 +232,10 @@ DESCRIBE semantic.orders_model;
   For example, `SELECT status, revenue FROM semantic.orders_model WHERE revenue > 100`
   keeps statuses whose total revenue exceeds 100. To filter individual orders
   before summing, put a predicate on the source rows or in the metric definition.
+- When joining model names directly, `ON` and `USING` must match the full
+  declared relationship key. When joining `semantic.model` results to
+  physical rows, ordinary SQL multiplicity applies. A duplicate match
+  on the physical side can repeat a metric.
 - Aggregating a metric again is allowed when each group holds one row of the
   relation, or when the aggregation composes: `sum` of a `sum` or `count`
   metric, `min` of `min`, `max` of `max`. Other cases, such as `avg` of a ratio
@@ -248,8 +265,11 @@ EXPORT SEMANTIC CATALOG;
 IMPORT SEMANTIC CATALOG '<snapshot returned by EXPORT>';
 ```
 
-Export includes models, global metrics, parameters, table calculations and
-metadata. Import validates the complete candidate and merges it atomically into
+Export includes the selected database's models, named semantic views, global
+metrics, parameters, table calculations and metadata. DuckDB measure views
+belong to their native catalog or shared definition table. Export excludes
+those views, temporary views and definitions from other attached databases.
+Import validates the complete candidate and merges it atomically into
 the selected database. A definition with the same name is replaced. Export and
 discovery work on read-only databases and observe the current transaction.
 
@@ -415,6 +435,17 @@ semantic SQL still raises an error; the extension does not implement every DuckD
 query construct in the Rust compiler.
 
 ## Transactions and persistence
+
+Each connection reuses the parsed measure definitions while the visible
+view declarations and base model snapshot are unchanged. Lookup still
+resolves physical names on every query. Replacing a view, rolling back DDL,
+or advancing a reader's snapshot changes which definitions it sees.
+Use [the catalog benchmark](scripts/benchmark_catalog.py) with
+`--measure-views 100` to measure ordinary and semantic queries together.
+
+For models with access rules, configure the
+[session policy settings](../docs/duckdb-extension.md#model-policies-and-caller-identity)
+on every connection before querying.
 
 Definitions and loaded files are stored in the selected DuckDB database as a
 versioned snapshot in the `main.__sqlctx_catalog()` macro. This reserved macro
@@ -721,8 +752,11 @@ as a string. The compatibility spellings are `yardstick` and `yardstick_scoped`.
 an error instead. `sqlctx_state`, `sqlctx_combine` and `sqlctx_finalize` work with
 exported aggregate states on DuckDB 2.0.1. Their `yardstick_*` spellings also work.
 To share measure definitions across DuckDB processes, set `yardstick_definition_table`
-to a fully qualified `catalog.schema.table` before creating the views. A reader loads
-SQLCtx, attaches the same catalogs under the same names, sets the same definition
+to a fully qualified `catalog.schema.table` before creating the views. This
+selects the shared table as the source of persistent measure views. You can
+still query models and named semantic views in the selected database, along
+with temporary measure views in your session. A reader loads SQLCtx, attaches
+the same catalogs under the same names, sets the same definition
 table, and queries the view. The DuckDB 2.0.1 integration tests cover DuckLake and
 a writable Iceberg REST catalog.
 

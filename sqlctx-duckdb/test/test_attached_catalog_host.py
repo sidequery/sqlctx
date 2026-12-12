@@ -55,6 +55,35 @@ def test_attached_catalog_qualification_aliases_and_source_ownership():
     ]
 
 
+def test_use_does_not_redirect_model_sources_to_caller_ctes_or_temporary_tables():
+    results = execute(
+        """
+        prepare totals as
+            with sales as (select 1 as id, 333 as amount)
+            select revenue from finance.semantic.sales;
+        execute totals;
+        use finance;
+        execute totals;
+        create temp table sales as select 1 as id, 456 as amount;
+        select revenue from finance.semantic.sales;
+        select revenue from semantic.sales;
+        with sales as (select 1 as id, 333 as amount)
+            select revenue from semantic.summary_view;
+        select amount from sales;
+        use memory;
+        execute totals;
+        """,
+        setup=ATTACHED_SETUP
+        + """
+        use finance;
+        create semantic view summary_view as select revenue from sales;
+        use memory;
+        """,
+    )
+    assert [int(rows[0]["revenue"]) for rows in results if rows and "revenue" in rows[0]] == [45] * 6
+    assert [{"amount": 456}] in results
+
+
 def test_attached_catalog_prepared_definition_and_data_rollback():
     results = execute(
         """

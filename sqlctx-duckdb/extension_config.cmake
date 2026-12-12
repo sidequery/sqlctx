@@ -1,7 +1,12 @@
 # This file is included by DuckDB's build system. It specifies which extension to load
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/VERSION")
+file(READ "${CMAKE_CURRENT_LIST_DIR}/VERSION" SQLCTX_EXTENSION_VERSION)
+string(STRIP "${SQLCTX_EXTENSION_VERSION}" SQLCTX_EXTENSION_VERSION)
+
 # Extension from this repo
 duckdb_extension_load(sqlctx
     SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}
+    EXTENSION_VERSION "${SQLCTX_EXTENSION_VERSION}"
     LOAD_TESTS
 )

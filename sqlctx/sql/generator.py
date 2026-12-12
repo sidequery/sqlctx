@@ -742,7 +742,16 @@ class SQLGenerator:
         buckets on local-time boundaries. Raises for dialects without timezone support.
         """
         tz = self.timezone
-        if self.dialect in {"duckdb", "postgres"}:
+        if self.dialect == "duckdb":
+            # DuckDB resolves typeof at bind time. DATE already represents a
+            # calendar day and TIMESTAMPTZ already represents an instant.
+            return (
+                f"(CASE typeof({column_expr}) "
+                f"WHEN 'DATE' THEN CAST(({column_expr}) AS TIMESTAMP) "
+                f"WHEN 'TIMESTAMP WITH TIME ZONE' THEN CAST(({column_expr}) AS TIMESTAMPTZ) AT TIME ZONE '{tz}' "
+                f"ELSE CAST(({column_expr}) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE '{tz}' END)"
+            )
+        if self.dialect == "postgres":
             return f"((({column_expr}) AT TIME ZONE 'UTC') AT TIME ZONE '{tz}')"
         if self.dialect == "snowflake":
             return f"CONVERT_TIMEZONE('UTC', '{tz}', {column_expr})"
@@ -767,16 +776,14 @@ class SQLGenerator:
         Returns:
             Time truncation SQL expression appropriate for the dialect
         """
-        # LIMITATION: query-timezone localization assumes a TIMESTAMP-backed time dimension.
-        # It correctly shifts timestamps into the requested zone (an event at 02:00 UTC falls on
-        # the previous local day), which is a required, tested behavior. It cannot, however,
-        # detect a DATE-backed column at compile time (the semantic model does not track column
-        # storage types), and localizing a bare DATE shifts it to the previous day/month in a
-        # negative-offset zone. Do NOT set a query timezone for DATE-backed time dimensions;
-        # cast them to TIMESTAMP in the dimension SQL if zone-aware bucketing is needed.
+        # Other than DuckDB, localization assumes naive UTC timestamps because
+        # the model does not track the storage type of each time dimension.
         if self.timezone:
             column_expr = self._localize_to_timezone(column_expr)
+        return self._truncate_local_time(granularity, column_expr)
 
+    def _truncate_local_time(self, granularity: str, column_expr: str) -> str:
+        """Truncate a wall-clock value without applying another timezone shift."""
         if self.dialect == "bigquery":
             return f"DATE_TRUNC({column_expr}, {bigquery_trunc_part(granularity)})"
 
@@ -1051,6 +1058,15 @@ class SQLGenerator:
                 "no primary key. Declare a primary key (for a TMDL model, mark a unique column with "
                 "isKey) so rows can be de-duplicated across the join."
             )
+
+    def _entity_key(self, columns: list[str]) -> str:
+        if len(columns) == 1:
+            return columns[0]
+        if self.dialect == "duckdb":
+            # Values can contain the delimiter. Preserve tuple identity in
+            # both distinct counts and fan-out deduplication.
+            return f"ROW({', '.join(columns)})"
+        return "CONCAT(" + ", '|', ".join(f"CAST({column} AS VARCHAR)" for column in columns) + ")"
 
     def _cte_name(self, model_name: str) -> str:
         """Get the CTE identifier name for a model."""
@@ -1687,6 +1703,7 @@ class SQLGenerator:
         # classification/pushdown injects them into each model's own CTE (scoping rows before
         # joins and aggregation, which is what makes them fan-out-safe).
         security_model_names = self._find_required_models(metrics, dimensions, filters)
+        caller_filter_count = len(filters)
         if security_model_names:
             participating_models = self._participating_models(security_model_names)
             invariant_filters = self._invariant_filters(participating_models)
@@ -1867,31 +1884,43 @@ class SQLGenerator:
                     # No join path found
                     pass
 
-        # Classify filters for pushdown optimization
+        # Caller WHERE predicates see the joined row. Mandatory restrictions
+        # always scope the source, even when they contain several conjuncts.
         pushdown_filters, main_query_filters, window_dim_filters = self._classify_filters_for_pushdown(
-            filters or [], all_models
+            filters[:caller_filter_count], all_models
         )
+        if caller_filter_count and len(all_models) > 1:
+            paths = self._query_join_paths(base_model_name, model_names[1:])
+            kinds = {hop.to_model: self._explicit_join_type_for_path(hop) for hop in paths}
+            preserves_right = any(kind in {"right", "full"} for kind in kinds.values())
+            for owner, predicates in pushdown_filters.items():
+                if owner == base_model_name and not preserves_right:
+                    continue
+                local = []
+                for predicate in predicates:
+                    # An inferred LEFT JOIN can become INNER only when
+                    # an unmatched row could never satisfy the predicate.
+                    if (
+                        preserves_right
+                        or kinds.get(owner) == "left"
+                        or not self._rejects_null_row(_parse_fragment(predicate, self.dialect), owner)
+                    ):
+                        main_query_filters.append(predicate)
+                    else:
+                        local.append(predicate)
+                pushdown_filters[owner] = local
+        if len(filters) > caller_filter_count:
+            mandatory, shared, windows = self._classify_filters_for_pushdown(filters[caller_filter_count:], all_models)
+            for model_name in all_models:
+                pushdown_filters[model_name].extend(mandatory[model_name])
+                window_dim_filters[model_name].extend(windows[model_name])
+            main_query_filters.extend(shared)
         # In the standard (non-preagg) path, window-dim filters belong in the
         # outer query WHERE, so merge them into main_query_filters.
         for wf_list in window_dim_filters.values():
             main_query_filters.extend(wf_list)
 
-        # Determine which models have filters (for join type decision)
-        models_with_filters = set()
-        for model_name, model_filters in pushdown_filters.items():
-            if model_filters:
-                models_with_filters.add(model_name)
-        # Also check main query filters
-        for filter_expr in main_query_filters:
-            try:
-                parsed = _parse_fragment(filter_expr, self.dialect)
-                for column in parsed.find_all(exp.Column):
-                    if column.table:
-                        # Remove _cte suffix if present
-                        model_name = column.table.replace("_cte", "")
-                        models_with_filters.add(model_name)
-            except SqlglotError:
-                logging.debug("Failed to parse filter for model extraction: %s", filter_expr, exc_info=True)
+        models_with_filters = {name for name, predicates in pushdown_filters.items() if predicates}
 
         # Extract columns needed for metric-level filters (before building CTEs)
         metric_filter_cols_by_model = self._extract_metric_filter_columns(metrics)
@@ -2278,6 +2307,23 @@ class SQLGenerator:
                 collect(resolved[1], resolved[0])
 
         return models
+
+    def _rejects_null_row(self, expression: exp.Expression, owner: str) -> bool:
+        """Prove strictness for common comparisons, leaving unfamiliar SQL after the join."""
+
+        def is_owner_column(operand):
+            return isinstance(operand, exp.Column) and operand.table in {owner, f"{owner}_cte"}
+
+        expression = expression.unnest()
+        if isinstance(expression, exp.And):
+            return self._rejects_null_row(expression.left, owner) or self._rejects_null_row(expression.right, owner)
+        if isinstance(expression, exp.Or):
+            return self._rejects_null_row(expression.left, owner) and self._rejects_null_row(expression.right, owner)
+        if isinstance(expression, (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)):
+            return is_owner_column(expression.left) or is_owner_column(expression.right)
+        if isinstance(expression, exp.Between) or (isinstance(expression, exp.In) and expression.expressions):
+            return is_owner_column(expression.this)
+        return False
 
     def _classify_filters_for_pushdown(
         self, filters: list[str], all_models: set[str]
@@ -3051,13 +3097,7 @@ class SQLGenerator:
                 elif measure.agg in ("count_distinct", "approx_count_distinct") and not measure.sql:
                     pk_cols = model.primary_key_columns
                     self._require_primary_key(model.name, pk_cols, "for a primary-key count-distinct")
-                    if len(pk_cols) == 1:
-                        base_sql = key_source(pk_cols[0])
-                    else:
-                        # For composite keys, concatenate columns for uniqueness
-                        base_sql = (
-                            "CONCAT(" + ", '|', ".join(f"CAST({key_source(c)} AS VARCHAR)" for c in pk_cols) + ")"
-                        )
+                    base_sql = self._entity_key([key_source(c) for c in pk_cols])
                 else:
                     base_sql = replace_model_placeholder(measure.sql_expr)
                     # The raw source may be a subquery aliased as t, rather
@@ -4812,17 +4852,7 @@ class SQLGenerator:
                             self._require_primary_key(
                                 model_name, pk_cols, "across a fan-out (many-to-many or one-to-many) join"
                             )
-                            # For composite keys, concatenate columns for hashing
-                            if len(pk_cols) == 1:
-                                pk = self._key_cte_ref(model_name, pk_cols[0])
-                            else:
-                                pk = (
-                                    "CONCAT("
-                                    + ", '|', ".join(
-                                        f"CAST({self._key_cte_ref(model_name, c)} AS VARCHAR)" for c in pk_cols
-                                    )
-                                    + ")"
-                                )
+                            pk = self._entity_key([self._key_cte_ref(model_name, c) for c in pk_cols])
 
                             agg_expr = build_symmetric_aggregate_sql(
                                 measure_expr=self._cte_ref(model_name, f"{measure_name}_raw"),
@@ -5017,7 +5047,7 @@ class SQLGenerator:
         except ValueError:
             return None
         unit = parts[1].lower().rstrip("s")
-        if amount <= 0 or unit not in {"day", "week", "month", "quarter", "year"}:
+        if amount <= 0 or unit not in {"second", "minute", "hour", "day", "week", "month", "quarter", "year"}:
             return None
         if unit == "quarter":
             return amount * 3, "month"
@@ -5078,11 +5108,20 @@ class SQLGenerator:
         except ValueError:
             return 1
         unit = unit.lower().rstrip("s")
-        grain_days = {"day": 1, "week": 7, "month": 30, "quarter": 90, "year": 365}
-        if unit not in grain_days:
+        grain_seconds = {
+            "second": 1,
+            "minute": 60,
+            "hour": 3600,
+            "day": 86400,
+            "week": 7 * 86400,
+            "month": 30 * 86400,
+            "quarter": 90 * 86400,
+            "year": 365 * 86400,
+        }
+        if unit not in grain_seconds:
             return 1
-        grain = time_granularity if time_granularity in grain_days else "month"
-        return max(round(num * grain_days[unit] / grain_days[grain]), 1)
+        grain = time_granularity if time_granularity in grain_seconds else "month"
+        return max(round(num * grain_seconds[unit] / grain_seconds[grain]), 1)
 
     def _wrap_with_fill_nulls(self, sql_expr: str, metric) -> str:
         """Wrap SQL expression with COALESCE if fill_nulls_with is specified.
@@ -6758,15 +6797,17 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
 
             return None, model_context
 
-        # A cumulative filter defines a private input population. Clone its
+        # A window metric's filter defines a private input population. Clone its
         # dependency tree on a query-local graph so sibling metrics keep their
         # original aggregates and the caller's graph never gains private fields.
-        filtered_cumulative = []
+        filtered_windows = []
         for reference in metrics:
             metric, owner = resolve_metric_ref(reference)
-            if metric and metric.type == "cumulative" and metric.filters:
-                filtered_cumulative.append((reference, metric, owner))
-        if filtered_cumulative:
+            if not metric or not metric.filters:
+                continue
+            if metric.type in ("cumulative", "time_comparison") or (metric.type == "ratio" and metric.offset_window):
+                filtered_windows.append((reference, metric, owner))
+        if filtered_windows:
             graph = copy(self.graph)
             graph.models = self.graph.models.copy()
             graph.metrics = self.graph.metrics.copy()
@@ -6875,10 +6916,19 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
                 graph.metrics[name] = cloned
                 return name
 
-            for reference, metric, owner in filtered_cumulative:
+            for reference, metric, owner in filtered_windows:
                 updates = {"filters": []}
                 predicates = qualify_predicates(metric.filters, owner)
-                if metric.sql:
+                if metric.type == "time_comparison":
+                    updates["base_metric"] = clone_filtered_input(metric.base_metric, owner, predicates, set())
+                elif metric.type == "ratio":
+                    updates["numerator"] = clone_filtered_input(metric.numerator, owner, predicates, set())
+                    updates["denominator"] = (
+                        updates["numerator"]
+                        if metric.denominator == metric.numerator
+                        else clone_filtered_input(metric.denominator, owner, predicates, set())
+                    )
+                elif metric.sql:
                     updates["sql"] = clone_filtered_input(metric.sql, owner, predicates, set())
                 if metric.window_expression:
                     expression = _parse_fragment(metric.window_expression, self.dialect)
@@ -7531,7 +7581,7 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
                 # Grain-to-date: MTD, QTD, YTD
                 # Partition by the grain period and order within it
                 grain = metric.grain_to_date
-                partition = ", ".join([*partition_cols, self._date_trunc(grain, time_dim)])
+                partition = ", ".join([*partition_cols, self._truncate_local_time(grain, time_dim)])
 
                 window_value = f"{agg_func}({base_col}) OVER (PARTITION BY {partition} ORDER BY {time_dim} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
             elif metric.window:

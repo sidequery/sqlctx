@@ -73,6 +73,32 @@ fn count_aggregate(expression: &Expression) -> bool {
     }
 }
 
+/// A missing child of an outer join has zero rows. Restore count leaves before
+/// evaluating formulas or defaults, while preserving NULL for nullable sums.
+pub(super) fn restore_absent_count(metric: &Metric, output: String) -> Result<String> {
+    let count = if metric.sql_is_complete {
+        match metric.sql.as_deref() {
+            Some(sql) => {
+                let sql = crate::core::replace_model_placeholder(sql, None)?;
+                count_aggregate(&parse_semantic_expression(&sql)?)
+            }
+            None => false,
+        }
+    } else {
+        matches!(
+            metric.agg,
+            Some(
+                Aggregation::Count | Aggregation::CountDistinct | Aggregation::ApproxCountDistinct
+            )
+        )
+    };
+    Ok(if count {
+        format!("COALESCE({output}, 0)")
+    } else {
+        output
+    })
+}
+
 impl<'a, 'g> Plan<'a, 'g> {
     fn population(&mut self, mut sources: Vec<String>) -> String {
         sources.sort();
@@ -424,21 +450,7 @@ impl<'a, 'g> Plan<'a, 'g> {
                         .quote_identifier(&format!("{population}_preagg")),
                     self.generator.quote_identifier(&alias)
                 );
-                // A restored outer-join group has no source rows: COUNT is
-                // zero there, before metric defaults or downstream arithmetic.
-                // SUM/MIN and other nullable aggregates retain their NULL value.
-                if matches!(
-                    metric.agg,
-                    Some(
-                        Aggregation::Count
-                            | Aggregation::CountDistinct
-                            | Aggregation::ApproxCountDistinct
-                    )
-                ) {
-                    format!("COALESCE({output}, 0)")
-                } else {
-                    output
-                }
+                restore_absent_count(metric, output)?
             }
             MetricType::Ratio => {
                 let numerator = metric.numerator.as_deref().ok_or_else(|| {
@@ -640,9 +652,8 @@ pub(super) fn try_generate(
             .get_metric(reference)
             .is_some_and(is_osi_model_calculation)
     });
-    if query.metrics.is_empty()
-        || (!generator.graph.has_strict_metric_scope() && !has_osi_calculation)
-    {
+    let scoped = generator.graph.has_strict_metric_scope() || has_osi_calculation;
+    if query.metrics.is_empty() || (!scoped && !generator.graph.uses_catalog_aggregates()) {
         return Ok(None);
     }
     let mut plan = Plan {
@@ -703,18 +714,6 @@ pub(super) fn try_generate(
         query
     };
     let dimensions = generator.parse_dimension_refs(&query.dimensions)?;
-    // Inline splitting exists to combine independent sources. The ordinary
-    // single-source compiler binds semantic dimension inputs and owns authored
-    // aggregate/window expressions without manufacturing physical columns.
-    if plan.inline_aggregates
-        && plan.models.len() < 2
-        && !plan
-            .leaves
-            .iter()
-            .any(|leaf| has_logical_inputs(&leaf.metric))
-    {
-        return Ok(None);
-    }
     // Cartesian products require every participating source even in a child
     // selecting only one source's measure: an empty sibling annihilates rows.
     // Keyed independent aggregates keep their existing separate populations.
@@ -755,10 +754,24 @@ pub(super) fn try_generate(
             fanout_models.insert(model.clone());
         }
     }
+    // Inline aggregates normally keep the original single-source binding.
+    // A join can still multiply that one source before the formula runs.
+    if plan.inline_aggregates
+        && plan.models.len() < 2
+        && fanout_models.is_empty()
+        && !plan
+            .leaves
+            .iter()
+            .any(|leaf| has_logical_inputs(&leaf.metric))
+    {
+        return Ok(None);
+    }
     if plan.models.len() < 2
         && !plan.cross_source_calculation
         && fanout_models.is_empty()
-        && !plan.leaves.iter().any(|leaf| leaf.metric.sql_is_complete)
+        // Catalog SQL already binds single-source aggregate expressions,
+        // including DuckDB-specific syntax, directly in the grouped SELECT.
+        && (!scoped || !plan.leaves.iter().any(|leaf| leaf.metric.sql_is_complete))
     {
         return Ok(None);
     }
@@ -1286,6 +1299,69 @@ mod tests {
             .with_filters(filters.iter().map(|s| s.to_string()).collect());
         try_generate(&SqlGenerator::new(graph), &query)?
             .ok_or_else(|| unsupported("test_not_planned"))
+    }
+
+    #[test]
+    fn catalog_fanout_calculates_ratios_from_deduplicated_inputs() {
+        let mut catalog = SemanticGraph::new();
+        catalog.enable_catalog_aggregates();
+        for model in graph().models() {
+            catalog.add_model(model.clone()).unwrap();
+        }
+        let mut customers = catalog.get_model("customers").unwrap().clone();
+        customers.metrics.push(Metric::sum("credit", "balance"));
+        customers
+            .metrics
+            .push(Metric::ratio("average", "credit", "customer_count"));
+        customers.metrics.push(Metric::derived(
+            "inline_average",
+            "SUM(balance) / NULLIF(COUNT(*), 0)",
+        ));
+        catalog.replace_model(customers).unwrap();
+        assert!(!catalog.has_strict_metric_scope());
+        for name in ["average", "inline_average"] {
+            let query = SemanticQuery::new()
+                .with_metrics(vec![format!("customers.{name}")])
+                .with_dimensions(vec!["orders.region".into()]);
+            let sql = try_generate(&SqlGenerator::new(&catalog), &query)
+                .unwrap()
+                .unwrap();
+            assert!(sql.contains("SELECT DISTINCT *"), "{sql}");
+            assert!(sql.contains("NULLIF") && sql.contains("COALESCE("), "{sql}");
+            assert_valid_sql(&sql);
+        }
+    }
+
+    #[test]
+    fn unsupported_filtered_fanout_formula_does_not_expand_over_repeated_rows() {
+        let mut graph = graph();
+        let mut customers = graph.get_model("customers").unwrap().clone();
+        let mut formula = Metric::derived("double_count", "customer_count * 2");
+        formula.filters.push("region = 'west'".into());
+        customers.metrics.push(formula);
+        graph.replace_model(customers).unwrap();
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["customers.double_count".into()])
+            .with_dimensions(vec!["orders.region".into()]);
+        assert!(matches!(
+            SqlGenerator::new(&graph).generate(&query),
+            Err(SqlctxError::UnsupportedSemanticFeatures { capabilities })
+                if capabilities == ["aggregation.fanout_calculation"]
+        ));
+    }
+
+    #[test]
+    fn missing_complete_count_restores_zero_without_coalescing_other_expressions() {
+        for (sql, expected) in [
+            ("COUNT(*)", "COALESCE(v, 0)"),
+            ("COUNT(DISTINCT {model}.id)", "COALESCE(v, 0)"),
+            ("SUM(amount)", "v"),
+            ("SUM(amount) / NULLIF(COUNT(*), 0)", "v"),
+        ] {
+            let mut metric = Metric::derived("value", sql);
+            metric.sql_is_complete = true;
+            assert_eq!(restore_absent_count(&metric, "v".into()).unwrap(), expected);
+        }
     }
 
     #[test]

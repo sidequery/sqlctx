@@ -1517,6 +1517,36 @@ impl Lowerer<'_, '_> {
                 &mut HashSet::new(),
                 &mut correlated,
             )?;
+            if scalar_aggregate && single && !correlated && call.decoration.is_none() {
+                let source = self.rewriter.graph.get_model(&model).unwrap();
+                if let Some(metadata) = &source.metadata {
+                    let native = &metadata["sqlctx_measure_view"];
+                    let imported = &metadata["yardstick"];
+                    if native["grouped"] == true || imported["grouped"] == true {
+                        // A grouped view can have no visible groups, even with
+                        // nonempty inputs. In that case there is no count to
+                        // return. An ungrouped COUNT, by contrast, returns 0.
+                        // Check the declaration independently of caller filters
+                        // so e.g. AT (ALL) can still reset the outer WHERE.
+                        let existence = if source.dimensions.is_empty() {
+                            native["visible_source_sql"]
+                                .as_str()
+                                .or_else(|| imported["view_sql"].as_str())
+                        } else {
+                            imported["measure_source_sql"]
+                                .as_str()
+                                .or(source.sql.as_deref())
+                        };
+                        let relation = existence
+                            .map(|sql| format!("({sql}) AS __ys_rows"))
+                            .unwrap_or_else(|| source.table_name().to_owned());
+                        expression = self.expression(&format!(
+                            "CASE WHEN EXISTS (SELECT 1 FROM {relation}) THEN {} END",
+                            self.sql(&expression)?
+                        ))?;
+                    }
+                }
+            }
             if scalar_aggregate && correlated {
                 // Preserve Yardstick's maximum across correlated contexts,
                 // including LIST values that MAX(subquery) cannot bind in 2.0.
@@ -1688,6 +1718,7 @@ impl Lowerer<'_, '_> {
             .and_then(|metadata| metadata.get("visible_source_sql"))
             .and_then(Value::as_str);
         let source_sql = visible_source
+            .or_else(|| model.metadata.as_ref()?["yardstick"]["measure_source_sql"].as_str())
             .or(model.sql.as_deref())
             .map(|sql| format!("({sql})"))
             .unwrap_or_else(|| model.table_name().to_owned());
@@ -2315,6 +2346,7 @@ impl Lowerer<'_, '_> {
         }));
         let source = materialized_source
             .filter(|_| materialized_window)
+            .or_else(|| model.metadata.as_ref()?["yardstick"]["measure_source_sql"].as_str())
             .or(model.sql.as_deref())
             .map(|sql| format!("({sql})"))
             .unwrap_or_else(|| model.table_name().to_owned());

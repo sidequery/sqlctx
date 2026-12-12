@@ -15,11 +15,17 @@ struct SqlctxCatalogSnapshot {
     shared_ptr<SqlctxDefinitionStore> definitions;
     // Public discovery names for compiler-only measure-view identities.
     case_insensitive_map_t<string> measure_names;
+    // Ordinary CREATE VIEW stores compiled SQL. Do not specialize it to the
+    // caller's attributes. Empty for sessions without attributes.
+    string view_payload;
 };
 
 // Resolve definitions against the caller's current catalog transaction. Legacy
 // sidecars are read only when no native snapshot exists and are never modified.
-SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &catalog = "");
+// Only the durable snapshot can be exported or used as a mutation base. The
+// query snapshot can also contain private models for DuckDB and shared views.
+SqlctxCatalogSnapshot ReadSqlctxDurableCatalog(ClientContext &context, const string &catalog = "");
+SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &catalog = "", bool durable_only = false);
 vector<string> SqlctxCatalogNames(ClientContext &context);
 bool SqlctxIsMeasureView(ClientContext &context, const string &name, const string &catalog = "");
 bool SqlctxIsSemanticView(ClientContext &context, const string &name, const string &catalog = "");

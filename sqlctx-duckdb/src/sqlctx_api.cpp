@@ -92,7 +92,7 @@ static unique_ptr<FunctionData> CatalogBind(ClientContext &context, TableFunctio
 
 static unique_ptr<GlobalTableFunctionState> CatalogInit(ClientContext &context, TableFunctionInitInput &input) {
     auto &data = input.bind_data->Cast<CatalogBindData>();
-    auto snapshot = ReadSqlctxCatalog(context);
+    auto snapshot = data.kind == "export" ? ReadSqlctxDurableCatalog(context) : ReadSqlctxCatalog(context);
     auto state = make_uniq<CatalogState>();
     if (data.kind == "export") {
         auto result = sqlctx_snapshot_export(snapshot.payload.c_str());

@@ -61,5 +61,9 @@ fn junction_policies_filter_links_without_changing_source_preservation() {
             "{sql}"
         );
     }
-    assert_eq!(sql.matches("tenant = 'a' AND enabled").count(), 2, "{sql}");
+    assert_eq!(
+        sql.matches("(tenant = 'a') AND (enabled)").count(),
+        2,
+        "{sql}"
+    );
 }

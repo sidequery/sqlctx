@@ -218,6 +218,37 @@ fn expr(sql: &str) -> Result<Expression> {
     }
     Ok(select.expressions.remove(0))
 }
+
+// DuckDB's AST printer encloses every explicit join in parentheses. Polyglot
+// parses those as JoinedTable instead of Select.joins. Restore the left spine
+// in evaluation order, retaining each ON/USING and every right-hand boundary.
+fn normalize_relational_input(expression: Expression) -> Result<Expression> {
+    polyglot_sql::traversal::transform_map(expression, &|node| {
+        let Expression::Select(mut select) = node else {
+            return Ok(crate::adapters::ossie_sql::duckdb_iso_weekday(node));
+        };
+        if let Some(from) = &mut select.from {
+            if let [source] = from.expressions.as_mut_slice() {
+                loop {
+                    match source {
+                        Expression::Paren(paren) => *source = paren.this.clone(),
+                        Expression::JoinedTable(joined)
+                            if joined.alias.is_none() && joined.lateral_views.is_empty() =>
+                        {
+                            joined.joins.append(&mut select.joins);
+                            select.joins = std::mem::take(&mut joined.joins);
+                            *source = joined.left.clone();
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        Ok(Expression::Select(select))
+    })
+    .map_err(|err| error(err.to_string()))
+}
+
 fn ossie_input(source: &str, dialect: DialectType) -> Result<Vec<Expression>> {
     // A target generator may quote a keyword (rows -> "rows") even when the
     // author did not. Preserve identifier identity until Ossie name binding.
@@ -336,6 +367,14 @@ fn ossie_input(source: &str, dialect: DialectType) -> Result<Vec<Expression>> {
             _ => {}
         }
     }
+    // Polyglot uses large recursive frames for its typed AST visitor. Keep
+    // that work on the same large-stack worker used for parsing.
+    let normalized = run_parser(move || {
+        normalized
+            .into_iter()
+            .map(normalize_relational_input)
+            .collect()
+    })?;
     normalized
         .into_iter()
         .map(|expression| {
@@ -3344,7 +3383,24 @@ impl QueryRewriter<'_> {
         if !self.ossie_relational_query_relevant(&statements[0], input)? {
             return Ok(None);
         }
-        let zero_rows = matches!(&statements[0],Expression::Select(select) if select.limit.as_ref().is_some_and(|limit|matches!(&limit.this,Expression::Literal(Literal::Number(number)) if number=="0"))||select.where_clause.as_ref().is_some_and(|filter|sql(&filter.this).is_ok_and(|value|value.eq_ignore_ascii_case("FALSE"))));
+        // DuckDB 1.5 serializes FALSE as CAST('f' AS BOOLEAN). Only a
+        // guaranteed empty result can expose measures without evaluating AGG.
+        let zero_rows = match &statements[0] {
+            Expression::Select(select) => select.limit.as_ref().is_some_and(
+                |limit| matches!(&limit.this, Expression::Literal(Literal::Number(n)) if n == "0"),
+            ) || select.where_clause.as_ref().is_some_and(|filter| {
+                match &filter.this {
+                    Expression::Boolean(value) => !value.value,
+                    Expression::Cast(cast)
+                        if cast.to == polyglot_sql::expressions::DataType::Boolean =>
+                    {
+                        matches!(&cast.this, Expression::Literal(Literal::String(s)) if s == "f")
+                    }
+                    _ => false,
+                }
+            }),
+            _ => false,
+        };
         let relation = compiler.query(statements.remove(0), &HashMap::new(), None)?;
         if relation.has_measures() && !zero_rows {
             return Err(error("top-level unevaluated measures require AGG"));

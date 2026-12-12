@@ -85,7 +85,8 @@ SELECT * FROM sqlctx_load_file('/path/to/models.yml');
 ### Ossie files
 
 The same loader accepts the released wrapped `0.1.1` format and the flat
-`0.3.0.dev0` logical draft pinned at Apache Ossie commit `d27a6be`.
+`0.3.0.dev0` logical draft pinned at Apache Ossie commit `ba526df`.
+Earlier `d27a6be` files remain readable. The two drafts share a version string.
 In a database containing the TPC-DS physical tables named in the model, run:
 
 ```sql
@@ -106,11 +107,40 @@ the OSI reader. Flat files use the Rust Ossie importer and its offline schema.
 Draft dataset metrics that require source measure-relation metadata
 (`AGG(source.measure)`) are currently unsupported.
 
+#### Relational and wide-table queries
+
+Use `model_name.dataset` to select a dataset in its declared scope.
+Physical relations of the same name take precedence. `DESCRIBE` and
+`information_schema.columns` distinguish measures from ordinary fields.
+Relational SQL preserves the order of joins. Explicit right-nested join
+groups that cannot be preserved are rejected.
+
+For a Layer 3 request, pass the logical model name and the original JSON
+to `sqlctx_ossie_query`. This keeps dimensions and metrics separate and
+preserves duplicate output names in the top-level result. For example,
+with the [Apache retail fixture](../tests/ossie-fixtures/upstream/ba526df/compliance/wide_table/retail)
+loaded in DuckDB, run
+
+```sql
+select * from sqlctx_ossie_query('retail_model', '{
+  "dimensions": ["customers.region"],
+  "metrics": ["orders.total_revenue"]
+}') order by region;
+```
+
+Use the draft's `filters` array. Apply presentation options such as
+`limit` in the surrounding SQL. A request can reference only the selected
+model's fields. Unsupported requests return the draft's diagnostic codes.
+The [offline release gate](../sqlctx-duckdb/test/test_ossie_upstream_host.py)
+checks 55 relational cases and 53 wide-table cases, including diagnostics.
+Use the [Python interchange adapter](compatibility/ossie.md) for ontology,
+mapping and source-preserving conversion.
+
 #### Windowed metrics in plain SQL
 
 Selecting any of the TPC-DS draft's three windowed metrics by name from
 `metrics` returns `E_DEFERRED_WINDOWED_METRIC`, as required by the
-[pinned Ossie wide-table specification](https://github.com/apache/ossie/blob/d27a6beab519c8d3bf08ad5fc901c293205134eb/core-spec/wide_table_semantics.md#52-metric-components).
+[pinned Ossie wide-table specification](https://github.com/apache/ossie/blob/ba526df64bb16ef8e18f72e4f60b20366a0f7572/core-spec/wide_table_semantics.md#52-metric-components).
 To calculate them in plain SQL, select `total_sales` with the grouping
 dimensions in a CTE, then apply the DuckDB window function to those rows.
 
@@ -239,9 +269,59 @@ with `from finance.semantic.orders`. Unqualified physical sources of a model in
 another catalog resolve in that catalog's default schema. Explicitly qualified
 sources retain their catalog.
 
+### Model policies and caller identity
+
+Native YAML models can declare `security.access`, `security.row_filters`,
+`invariant_filters`, `required_filters` and `required_filters_or_groups`.
+For example, a model with a `tenant` column and a `status` dimension might use
+
+```yaml
+security:
+  access: user.allowed
+  row_filters: ["tenant = {{ user.tenant }}"]
+invariant_filters: ["active"]
+required_filters: [status]
+```
+
+A trusted host sets the caller's attributes on its DuckDB connection before
+issuing semantic SQL. Security policies require an explicit JSON object. Use
+`'{}'` for an empty set. A missing identity or failed access check denies the
+query. Row and invariant predicates apply at the source, before aggregation.
+Required fields must occur in caller filters or selected segments. Only
+`required_filters_or_groups` also accepts a grouping dimension. These checks
+require a field reference and do not prove that a predicate narrows the rows.
+
+```sql
+set sqlctx_user_attributes = '{"tenant":"north","allowed":true}';
+set sqlctx_enforce_visibility = true;
+select revenue from sales where status = 'paid';
+reset sqlctx_user_attributes;
+reset sqlctx_enforce_visibility;
+```
+
+Visibility enforcement defaults to false. When enabled, private fields are
+omitted from semantic discovery and direct references fail. Set both options
+on every checkout from a connection pool, clear them even on errors and never
+share an active connection between identities. Prepared semantic queries
+rebind to the current session. A semantic view retains field bindings and
+reapplies source policies on each query. An ordinary DuckDB view cannot store
+a query requiring caller attributes. Materialized results, rewritten SQL and
+explanations can contain caller-specific values. Keep them scoped to that caller.
+
+Treat the DuckDB connection as privileged. A SQL client can set its own
+attributes, query physical tables directly, edit models and export complete
+definitions including private fields. Restrict access to these operations in
+the host. The separate SemanticInput functions take their identity and
+visibility settings from the request JSON. Native policies on unsupported
+Ossie query paths cause an error.
+
 ## Release Path
 
-Use `.github/workflows/duckdb-extension-release.yml`.
+Set the independent version in `sqlctx-duckdb/VERSION`. Run
+`gh workflow run duckdb-extension-release.yml --ref <branch> -f duckdb_version=v2.0.1`
+for qualification without publication. A tag such as `sqlctx-duckdb-v0.2.0`
+must match the version on the tested commit. Tag publication builds both hosts.
+Legacy-only manual builds are for verification.
 
 The workflow:
 
@@ -251,7 +331,12 @@ The workflow:
 - uploads a separate extension artifact for each DuckDB version and platform with its checksum,
 - on a `sqlctx-duckdb-v*` tag push (or a manual run with `create_github_release`), creates the GitHub release with the artifacts, `SHA256SUMS`, and both license notices. It never overwrites an existing release.
 
-It does not publish to the DuckDB community extension registry.
+Publication requires the packaged Linux AMD64 DuckDB 2.0.1 binary to pass the
+shared native manifest and Apache Ossie query and wide-table suites. Releases leave the Python latest
+release unchanged. Rename a downloaded binary to `sqlctx.duckdb_extension`
+after checking its SHA256SUMS entry. The binaries are unsigned.
+Follow the [community submission steps](../sqlctx-duckdb/community/README.md)
+for DuckDB's separate signing and deployment process.
 
 ## Compatibility
 
@@ -259,7 +344,7 @@ It does not publish to the DuckDB community extension registry.
 |---|---:|
 | Native format | `1` |
 | Rust runtime crate | `0.1.0` |
-| DuckDB extension release | `0.1.0` |
+| DuckDB extension target | `0.2.0` |
 | DuckDB version | `2.0.1` or `1.5.6` |
 
 DuckDB extension artifacts are ABI-sensitive. Rebuild the extension when changing the DuckDB target version or the Rust native runtime version.

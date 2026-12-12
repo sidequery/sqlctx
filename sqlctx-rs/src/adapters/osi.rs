@@ -27,7 +27,10 @@ use crate::core::{
 };
 use crate::error::{Result, SqlctxError};
 
-use super::{Adapter, ParsedDocument};
+use super::{
+    Adapter, OssieConsumerProfile, OssieForwardAdapter, OssieSerialization, OssieTarget,
+    ParsedDocument,
+};
 
 /// OSI spec version emitted on export.
 pub const OSI_VERSION: &str = "0.2.0.dev0";
@@ -83,9 +86,7 @@ impl OsiAdapter {
         // Register all graph-level metrics before validating, so a derived/ratio
         // metric declared before the metrics it references still loads.
         for metric in &doc.graph_metrics {
-            if graph.get_metric(&metric.name).is_none() {
-                graph.add_metric_unvalidated(metric.clone())?;
-            }
+            graph.add_metric_unvalidated(metric.clone())?;
         }
         for metric in &doc.graph_metrics {
             graph.validate_metric_dependencies(metric)?;
@@ -127,16 +128,64 @@ impl Adapter for OsiAdapter {
             }
         }
 
-        for (sm_def, source, mapping_def) in iter_semantic_models(root) {
-            remember_semantic_model_metadata(&mut osi_meta, sm_def, source, mapping_def);
-            parse_semantic_model(sm_def, &mut doc)?;
-        }
-
-        if root.get("version").and_then(Json::as_str) == Some("0.1.1") {
-            for metric in &mut doc.graph_metrics {
-                // A released model metric may combine aggregates at several dataset grains.
-                metric.metadata.get_or_insert_with(|| serde_json::json!({}))["osi_model_metric"] =
-                    Json::Bool(true);
+        // Only unversioned OSI and our legacy export format use permissive
+        // decoding. In particular, never flatten a released multi-scope file.
+        if root.get("version").is_some_and(|v| v != OSI_VERSION) {
+            let scope = OssieForwardAdapter.select_scope(
+                content,
+                OssieSerialization::Yaml,
+                OssieConsumerProfile::OssieCore,
+                OssieTarget::DuckDb,
+                None,
+            )?;
+            scope.clone().into_graph()?;
+            let sm = &data["semantic_model"][scope.semantic_model_index];
+            remember_semantic_model_metadata(&mut osi_meta, sm, "semantic_model".into(), None);
+            doc.models = scope.models;
+            for (index, model) in doc.models.iter_mut().enumerate() {
+                let dataset = &sm["datasets"][index];
+                model.meta = dataset.as_object().and_then(build_meta);
+                for (i, field) in model.dimensions.iter_mut().enumerate() {
+                    field.meta = dataset["fields"][i].as_object().and_then(build_meta);
+                    if field.r#type == DimensionType::Time {
+                        field.granularity = Some("day".into());
+                        model
+                            .default_time_dimension
+                            .get_or_insert_with(|| field.name.clone());
+                    }
+                }
+                for rel in &mut model.relationships {
+                    if let Some(source) = sm["relationships"]
+                        .as_array()
+                        .and_then(|rels| {
+                            rels.iter()
+                                .find(|r| r["name"].as_str() == rel.edge_id.as_deref())
+                        })
+                        .and_then(Json::as_object)
+                    {
+                        rel.metadata = relationship_metadata(source);
+                    }
+                }
+            }
+            for (index, metric) in scope.metrics.into_iter().enumerate() {
+                // Keep the released metric representation, including aggregate
+                // inference and multi-grain calculations, using validated SQL.
+                let mut parsed = metric_from_sql_expression(
+                    metric.name,
+                    metric.sql,
+                    metric.description,
+                    sm["metrics"][index].as_object().and_then(build_meta),
+                );
+                parsed.metadata = Some(serde_json::json!({
+                    "osi_model_metric": true,
+                    "ossie_scope_name": scope.scope_id,
+                }));
+                doc.graph_metrics.push(parsed);
+            }
+        } else {
+            for (sm_def, source, mapping_def) in iter_semantic_models(root) {
+                remember_semantic_model_metadata(&mut osi_meta, sm_def, source, mapping_def);
+                parse_semantic_model(sm_def, &mut doc)?;
             }
         }
         let mut graph_metadata = JsonMap::new();
@@ -473,20 +522,6 @@ fn add_relationship_to_model(rel_def: &Json, models: &mut [Model]) {
         to_columns
     };
 
-    let mut metadata = JsonMap::new();
-    if let Some(name) = rel.get("name").and_then(Json::as_str) {
-        metadata.insert("osi_name".to_string(), Json::String(name.to_string()));
-    }
-    if rel.contains_key("ai_context") {
-        metadata.insert(
-            "ai_context".to_string(),
-            rel.get("ai_context").cloned().unwrap_or(Json::Null),
-        );
-    }
-    if let Some(custom) = decode_custom_extensions(rel.get("custom_extensions")) {
-        metadata.insert("custom_extensions".to_string(), custom);
-    }
-
     let relationship = Relationship {
         name: to_model.to_string(),
         target_model: None,
@@ -503,14 +538,18 @@ fn add_relationship_to_model(rel_def: &Json, models: &mut [Model]) {
         related_foreign_key: None,
         related_foreign_key_columns: None,
         sql: None,
-        metadata: if metadata.is_empty() {
-            None
-        } else {
-            Some(Json::Object(metadata))
-        },
+        metadata: relationship_metadata(rel),
     };
 
     model.relationships.push(relationship);
+}
+
+fn relationship_metadata(rel: &JsonMap<String, Json>) -> Option<Json> {
+    let mut metadata = build_meta(rel);
+    if let Some(name) = rel.get("name").and_then(Json::as_str) {
+        metadata.get_or_insert_with(|| serde_json::json!({}))["osi_name"] = name.into();
+    }
+    metadata
 }
 
 /// Build the `meta` payload from `ai_context` and `custom_extensions` keys.
@@ -1043,6 +1082,51 @@ fn json_to_yaml(value: &Json) -> Yaml {
 mod tests {
     use super::*;
     use crate::core::Aggregation;
+
+    #[test]
+    fn released_import_preserves_metadata_and_binds_logical_fields() {
+        let yaml = r#"
+version: 0.1.1
+semantic_model:
+  - name: shop
+    datasets:
+      - name: orders
+        source: raw_orders
+        primary_key: [physical_id, line_id]
+        unique_keys: [[physical_id, line_id]]
+        ai_context: Customer orders
+        fields:
+          - name: amount
+            expression:
+              dialects: [{dialect: ANSI_SQL, expression: price}]
+    metrics:
+      - name: gross
+        ai_context: Before tax
+        expression:
+          dialects: [{dialect: ANSI_SQL, expression: "SUM(amount)"}]
+"#;
+        let graph = OsiAdapter::new().parse_str(yaml).unwrap();
+        let orders = graph.get_model("orders").unwrap();
+        assert_eq!(orders.primary_key_columns, ["physical_id", "line_id"]);
+        assert_eq!(
+            orders.unique_keys.as_ref().unwrap()[0],
+            ["physical_id", "line_id"]
+        );
+        assert_eq!(
+            orders.metadata.as_ref().unwrap()["ossie_scope_name"],
+            "shop"
+        );
+        assert_eq!(
+            orders.meta.as_ref().unwrap()["ai_context"],
+            "Customer orders"
+        );
+        let gross = graph.get_metric("gross").unwrap();
+        assert_eq!(gross.meta.as_ref().unwrap()["ai_context"], "Before tax");
+        assert_eq!(gross.agg, Some(Aggregation::Sum));
+        assert_eq!(gross.sql.as_deref(), Some("orders.amount"));
+        assert_eq!(gross.metadata.as_ref().unwrap()["osi_model_metric"], true);
+        assert_eq!(gross.metadata.as_ref().unwrap()["ossie_scope_name"], "shop");
+    }
 
     fn export_to_json(graph: &SemanticGraph, dialects: Vec<String>) -> Json {
         let yaml = OsiAdapter::new()

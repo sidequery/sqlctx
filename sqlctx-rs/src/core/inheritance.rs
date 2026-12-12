@@ -120,6 +120,16 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
         pre_aggs_map.insert(pre_agg.name.clone(), pre_agg.clone());
     }
     let pre_aggregations: Vec<_> = pre_aggs_map.into_values().collect();
+    // An inherited model may narrow its population, never drop an obligation.
+    let inherited = |base: &[String], additions: &[String]| {
+        let mut fields = base.to_vec();
+        for field in additions {
+            if !fields.contains(field) {
+                fields.push(field.clone());
+            }
+        }
+        fields
+    };
 
     Model {
         name: child.name.clone(),
@@ -134,6 +144,13 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
         metrics,
         relationships,
         segments,
+        security: parent.security.clone().or_else(|| child.security.clone()),
+        invariant_filters: inherited(&parent.invariant_filters, &child.invariant_filters),
+        required_filters: inherited(&parent.required_filters, &child.required_filters),
+        required_filters_or_groups: inherited(
+            &parent.required_filters_or_groups,
+            &child.required_filters_or_groups,
+        ),
         pre_aggregations,
         default_time_dimension,
         default_grain,

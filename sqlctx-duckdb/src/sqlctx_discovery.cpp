@@ -66,10 +66,12 @@ struct SemanticColumn {
     string name;
     idx_t ordinal = 0;
     Value comment;
+    bool ossie_measure = false;
 };
 
 struct SemanticRelation {
     string name;
+    string schema;
     Value comment;
     int64_t oid = 0;
     vector<SemanticColumn> columns;
@@ -79,8 +81,8 @@ struct SemanticMetadata {
     string database;
     string snapshot;
     int64_t database_oid = 0;
-    int64_t schema_oid = 0;
-    bool physical_schema = false;
+    case_insensitive_map_t<int64_t> schemas;
+    case_insensitive_set_t physical_schemas;
     vector<SemanticRelation> relations;
 };
 
@@ -103,9 +105,7 @@ LogicalType SqlctxFieldType(ClientContext &context, const SqlctxCompilerOwner &c
     Parser parser(SqlctxBuiltinParserOptions());
     parser.ParseQuery(compiled);
     if (parser.statements.size() != 1) throw BinderException("Semantic field must compile to one query");
-    if (!catalog_name.empty() && !StringUtil::CIEquals(catalog_name, SqlctxName(DatabaseManager::GetDefaultDatabase(context)))) {
-        QualifySqlctxSources(context, *parser.statements[0]->Cast<SelectStatement>().node, catalog_name);
-    }
+    QualifySqlctxSources(context, *parser.statements[0]->Cast<SelectStatement>().node, catalog_name);
     auto binder = Binder::CreateBinder(context);
     auto bound = binder->Bind(*parser.statements[0]);
     if (bound.types.size() != 1) throw BinderException("Semantic field must produce one column");
@@ -123,31 +123,35 @@ SemanticMetadata ReadMetadata(ClientContext &context, const string &catalog_name
     if (snapshot.payload.empty()) return metadata;
     metadata.snapshot = snapshot.payload;
     CatalogEntriesOwner entries(snapshot.payload);
-    case_insensitive_set_t physical_relations;
+    case_insensitive_map_t<case_insensitive_set_t> physical_relations;
+    physical_relations[SEMANTIC_SCHEMA];
+    for (idx_t i = 0; i < entries.result.count; ++i) {
+        auto &entry = entries.result.entries[i];
+        if (entry.ossie_scope_name) physical_relations[entry.ossie_scope_name];
+    }
     for (auto &schema_ref : Catalog::GetAllSchemas(context)) {
         auto &schema = schema_ref.get();
         used.insert(NumericCast<int64_t>(schema.oid));
-        bool same_schema = &schema.catalog == &catalog && StringUtil::CIEquals(SqlctxName(schema.name), SEMANTIC_SCHEMA);
+        auto name = SqlctxName(schema.name);
+        bool same_schema = &schema.catalog == &catalog && physical_relations.count(name);
         if (same_schema) {
-            metadata.physical_schema = true;
-            metadata.schema_oid = NumericCast<int64_t>(schema.oid);
+            metadata.physical_schemas.insert(name);
+            metadata.schemas[name] = NumericCast<int64_t>(schema.oid);
         }
         for (auto type : {CatalogType::TABLE_ENTRY, CatalogType::SEQUENCE_ENTRY, CatalogType::INDEX_ENTRY}) {
             schema.Scan(context, type, [&](CatalogEntry &entry) {
                 used.insert(NumericCast<int64_t>(entry.oid));
-                if (same_schema && type == CatalogType::TABLE_ENTRY) physical_relations.insert(SqlctxName(entry.name));
+                if (same_schema && type == CatalogType::TABLE_ENTRY) physical_relations[name].insert(SqlctxName(entry.name));
             });
         }
     }
-    if (!metadata.physical_schema) metadata.schema_oid = StableOid(metadata.database + ".semantic", used);
     // The Rust catalog is deterministically sorted, including across restarts.
     for (idx_t i = 0; i < entries.result.count; ++i) {
         auto &entry = entries.result.entries[i];
-        if (string(entry.kind) != "model" || physical_relations.count(entry.name)) continue;
+        if (string(entry.kind) != "model" && string(entry.kind) != "view") continue;
         SemanticRelation relation;
         relation.name = entry.name;
         relation.comment = entry.description ? Value(entry.description) : Value();
-        relation.oid = StableOid(metadata.database + ".semantic." + relation.name, used);
         for (idx_t j = 0; j < entries.result.count; ++j) {
             auto &field = entries.result.entries[j];
             if (!field.model_name || relation.name != field.model_name) continue;
@@ -157,11 +161,25 @@ SemanticMetadata ReadMetadata(ClientContext &context, const string &catalog_name
             column.name = field.name;
             column.ordinal = field.column_index;
             column.comment = field.description ? Value(field.description) : Value();
+            column.ossie_measure = field.is_ossie_measure;
             relation.columns.push_back(std::move(column));
         }
         std::sort(relation.columns.begin(), relation.columns.end(),
                   [](const SemanticColumn &left, const SemanticColumn &right) { return left.ordinal < right.ordinal; });
-        metadata.relations.push_back(std::move(relation));
+        // The wide-table namespace exposes scalar results. The model schema
+        // exposes the same dataset's fields and unevaluated measure columns.
+        auto publish = [&](const string &schema) {
+            if (physical_relations[schema].count(relation.name)) return;
+            auto key = metadata.database + "." + schema;
+            if (!metadata.schemas.count(schema)) metadata.schemas[schema] = StableOid(key, used);
+            relation.schema = schema;
+            relation.oid = StableOid(key + "." + relation.name, used);
+            metadata.relations.push_back(relation);
+        };
+        publish(SEMANTIC_SCHEMA);
+        if (entry.ossie_scope_name && !StringUtil::CIEquals(entry.ossie_scope_name, SEMANTIC_SCHEMA)) {
+            publish(entry.ossie_scope_name);
+        }
     }
     return metadata;
 }
@@ -243,19 +261,22 @@ unique_ptr<DiscoveryRows> BuildRows(const SemanticMetadata &metadata, const stri
     };
     unordered_map<string, Value> common {
         {"database_name", Value(metadata.database)}, {"database_oid", Value::BIGINT(metadata.database_oid)},
-        {"schema_name", Value(SEMANTIC_SCHEMA)}, {"schema_oid", Value::BIGINT(metadata.schema_oid)},
         {"internal", Value::BOOLEAN(false)},
         {"tags", Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, {}, {})}
     };
     if (function == "duckdb_schemas") {
-        if (!metadata.relations.empty() && !metadata.physical_schema) {
-            common["oid"] = Value::BIGINT(metadata.schema_oid);
+        for (auto &schema : metadata.schemas) {
+            if (metadata.physical_schemas.count(schema.first)) continue;
+            common["schema_name"] = Value(schema.first);
+            common["oid"] = Value::BIGINT(schema.second);
             append(common);
         }
         return result;
     }
     for (auto &relation : metadata.relations) {
         auto values = common;
+        values["schema_name"] = Value(relation.schema);
+        values["schema_oid"] = Value::BIGINT(metadata.schemas.at(relation.schema));
         if (function == "duckdb_views") {
             values["view_name"] = Value(relation.name);
             values["view_oid"] = Value::BIGINT(relation.oid);
@@ -276,6 +297,9 @@ unique_ptr<DiscoveryRows> BuildRows(const SemanticMetadata &metadata, const stri
                 row["column_name"] = Value(column.name);
                 row["column_index"] = Value::INTEGER(i + 1);
                 row["comment"] = column.comment;
+                if (column.ossie_measure && relation.schema != SEMANTIC_SCHEMA) {
+                    row["data_type"] = Value("MEASURE");
+                }
                 append(row);
             }
         }
@@ -367,7 +391,7 @@ unique_ptr<GlobalTableFunctionState> InitDiscovery(ClientContext &context, Table
                 if (!compiler) compiler = make_uniq<SqlctxCompilerOwner>(metadata.snapshot);
                 if (data.function == "duckdb_views") {
                     for (auto &relation : metadata.relations) {
-                        if (relation.name != model) continue;
+                        if (relation.name != model || relation.schema != row[indexes.at("schema_name")].GetValue<string>()) continue;
                         bool bound = true;
                         for (auto &column : relation.columns) {
                             if (BindFieldType(context, metadata, *compiler, model, column.name).id() == LogicalTypeId::INVALID) {
@@ -381,7 +405,8 @@ unique_ptr<GlobalTableFunctionState> InitDiscovery(ClientContext &context, Table
                     auto field = row[indexes.at("column_name")].GetValue<string>();
                     auto type = BindFieldType(context, metadata, *compiler, model, field);
                     if (type.id() != LogicalTypeId::INVALID) {
-                        row[indexes.at("data_type")] = Value(type.ToString());
+                        auto &data_type = row[indexes.at("data_type")];
+                        data_type = Value(type.ToString() + (data_type.IsNull() ? "" : " MEASURE"));
                         row[indexes.at("data_type_id")] = Value::BIGINT(static_cast<int>(type.id()));
                         NumericMetadata(type, row[indexes.at("numeric_precision")],
                             row[indexes.at("numeric_precision_radix")], row[indexes.at("numeric_scale")]);

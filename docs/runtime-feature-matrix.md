@@ -10,8 +10,8 @@ status is meaningful only within the lifecycle and scope of its runtime.
 | Runtime | Lifecycle | Scope |
 |---|---|---|
 | Python | Stable | Canonical import, migration, orchestration, and full semantic-query runtime. |
-| Rust native runtime | Experimental | Native format runtime; not an external-format compatibility layer. |
-| DuckDB extension | Experimental | DuckDB-native wrapper around selected sqlctx-rs contracts. |
+| Rust native runtime | Experimental | Native models and selected external imports, including Ossie logical models. |
+| DuckDB extension | Experimental | Persistent models, measure views, discovery, Ossie queries and structured execution in DuckDB. |
 | WASM | Experimental | Browser-safe sqlctx-rs subset; not the Python/Pyodide product surface. |
 
 Rust, DuckDB extension, and WASM surfaces are experimental even where an individual
@@ -21,16 +21,16 @@ capability is fixture-backed. `Supported` does not promote an experimental runti
 
 | Capability | Python | Rust native runtime | DuckDB extension | WASM |
 |---|---|---|---|---|
-| Shared native YAML/SQL fixture contract | Supported | Supported | Partial — Dedicated extension cases, not the complete shared manifest. | Partial — Curated parity subset, not the complete shared manifest. |
+| Shared native YAML/SQL fixture contract | Supported | Supported | Supported — Loads files into the catalog and runs structured results via SemanticInput. | Partial — Curated parity subset, not the complete shared manifest. |
 | Native YAML load | Supported | Supported | Supported | Supported |
 | Native SQL and frontmatter definitions | Supported | Supported | Partial | Partial |
 | Structured metric/dimension query compilation | Supported | Supported | Partial | Partial |
 | Semantic SQL rewrite | Supported | Partial — Native subset; Python remains the full rewrite implementation. | Partial | Partial |
 | Relationships, composite keys, and multi-hop joins | Supported | Supported | Partial | Partial |
-| Cumulative, comparison, conversion, retention, and cohort metrics | Supported | Supported | Unsupported | Partial |
-| Pre-aggregation routing | Supported | Supported | Unsupported | Partial |
+| Cumulative, comparison, conversion, retention, and cohort metrics | Supported | Supported | Partial — Retention uses the structured table interface. | Partial |
+| Pre-aggregation routing | Supported | Supported | Partial — SemanticInput can select a rollup. Catalog SQL reads the base tables. | Partial |
 | DuckDB query execution | Supported | Supported | Supported | Unsupported |
-| External format import and migration | Supported | Unsupported | Unsupported | Unsupported |
+| External format import and migration | Supported | Partial — Selected Ossie logical profiles. | Partial — Ossie logical models and query execution. Use Python for interchange. | Unsupported |
 | Python semantic definition files | Supported | Unsupported | Unsupported | Unsupported |
 | HTTP, PostgreSQL wire, MCP, notebook, and widget surfaces | Supported | Partial — Experimental native HTTP/MCP binaries; no Python widget/notebook parity. | Unsupported | Unsupported |
 
@@ -40,7 +40,7 @@ capability is fixture-backed. `Supported` does not promote an experimental runti
 
 - Python: status: `supported`; evidence: [`tests/native_compat/test_basic_model_fixture.py`](../tests/native_compat/test_basic_model_fixture.py); fixtures: `all` shared fixtures.
 - Rust native runtime: status: `supported`; evidence: [`sqlctx-rs/tests/native_fixtures.rs`](../sqlctx-rs/tests/native_fixtures.rs); fixtures: `all` shared fixtures.
-- DuckDB extension: status: `partial`; evidence: [`sqlctx-duckdb/test/sql/sqlctx_native_contract.test`](../sqlctx-duckdb/test/sql/sqlctx_native_contract.test).
+- DuckDB extension: status: `supported`; evidence: [`sqlctx-duckdb/test/test_native_fixtures_host.py`](../sqlctx-duckdb/test/test_native_fixtures_host.py), [`sqlctx-duckdb/test/sql/sqlctx_native_contract.test`](../sqlctx-duckdb/test/sql/sqlctx_native_contract.test); fixtures: `all` shared fixtures.
 - WASM: status: `partial`; evidence: [`sqlctx-rs/tests/wasm_parity_subset.rs`](../sqlctx-rs/tests/wasm_parity_subset.rs).
 
 ### Native YAML load
@@ -82,14 +82,14 @@ capability is fixture-backed. `Supported` does not promote an experimental runti
 
 - Python: status: `supported`; evidence: [`tests/native_compat/test_basic_model_fixture.py`](../tests/native_compat/test_basic_model_fixture.py); fixtures: `advanced_metrics`.
 - Rust native runtime: status: `supported`; evidence: [`sqlctx-rs/tests/native_fixtures.rs`](../sqlctx-rs/tests/native_fixtures.rs); fixtures: `advanced_metrics`.
-- DuckDB extension: status: `unsupported`.
+- DuckDB extension: status: `partial`; evidence: [`sqlctx-duckdb/test/test_native_fixtures_host.py`](../sqlctx-duckdb/test/test_native_fixtures_host.py), [`sqlctx-duckdb/test/test_temporal_host.py`](../sqlctx-duckdb/test/test_temporal_host.py); fixtures: `advanced_metrics`.
 - WASM: status: `partial`; evidence: [`sqlctx-rs/tests/wasm_parity_subset.rs`](../sqlctx-rs/tests/wasm_parity_subset.rs).
 
 ### Pre-aggregation routing
 
 - Python: status: `supported`; evidence: [`tests/native_compat/test_basic_model_fixture.py`](../tests/native_compat/test_basic_model_fixture.py); fixtures: `preaggregation_routing`.
 - Rust native runtime: status: `supported`; evidence: [`sqlctx-rs/tests/native_fixtures.rs`](../sqlctx-rs/tests/native_fixtures.rs); fixtures: `preaggregation_routing`.
-- DuckDB extension: status: `unsupported`.
+- DuckDB extension: status: `partial`; evidence: [`sqlctx-duckdb/test/test_native_fixtures_host.py`](../sqlctx-duckdb/test/test_native_fixtures_host.py); fixtures: `preaggregation_routing`.
 - WASM: status: `partial`; evidence: [`sqlctx-rs/tests/wasm_parity_subset.rs`](../sqlctx-rs/tests/wasm_parity_subset.rs).
 
 ### DuckDB query execution
@@ -102,8 +102,8 @@ capability is fixture-backed. `Supported` does not promote an experimental runti
 ### External format import and migration
 
 - Python: status: `supported`; evidence: [`tests/adapters/test_fixture_functionality_contracts.py`](../tests/adapters/test_fixture_functionality_contracts.py).
-- Rust native runtime: status: `unsupported`.
-- DuckDB extension: status: `unsupported`.
+- Rust native runtime: status: `partial`; evidence: [`sqlctx-rs/tests/ossie_forward.rs`](../sqlctx-rs/tests/ossie_forward.rs).
+- DuckDB extension: status: `partial`; evidence: [`sqlctx-duckdb/test/test_catalog_host.py`](../sqlctx-duckdb/test/test_catalog_host.py), [`sqlctx-duckdb/test/test_ossie_upstream_host.py`](../sqlctx-duckdb/test/test_ossie_upstream_host.py).
 - WASM: status: `unsupported`.
 
 ### Python semantic definition files

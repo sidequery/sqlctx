@@ -23,7 +23,7 @@ pub(crate) mod dialects;
 mod fragments;
 mod inheritance;
 mod literals;
-mod policies;
+pub(crate) mod policies;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -717,7 +717,10 @@ fn decode_model(value: Value, path: &str) -> Result<Model> {
             .collect::<Result<Vec<_>>>()?;
         raw.insert("segments".into(), json!(segments));
     }
-    let mut model = project(raw, Model::new("", ""), path)?;
+    let mut exemplar = Model::new("", "");
+    exemplar.required_filters.push(String::new());
+    exemplar.required_filters_or_groups.push(String::new());
+    let mut model = project(raw, exemplar, path)?;
     let primary_keys = model.primary_keys();
     for key in &primary_keys {
         crate::core::key_expression(&model, key, None, DialectType::DuckDB)?;
@@ -992,6 +995,8 @@ impl SemanticInput {
                         | "relationship.inactive"
                         | "model.security"
                         | "model.invariant_filters"
+                        | "model.required_filters"
+                        | "model.required_filters_or_groups"
                         | "model.schema_exposure"
                         | "preaggregation.lambda"
                         | "visibility"
@@ -1455,8 +1460,11 @@ pub fn compile_ossie_wide_with_semantic_input(
             ));
         }
         let input = SemanticInput::decode(input_json)?;
-        let query: Value = serde_json::from_str(query_json)
-            .map_err(|error| SqlctxError::Validation(format!("E_INVALID_QUERY: {error}")))?;
+        let query = crate::adapters::ossie::parse_ossie_content(
+            query_json,
+            crate::adapters::ossie::OssieSerialization::Json,
+        )
+        .map_err(|error| SqlctxError::Validation(format!("E_INVALID_QUERY: {error}")))?;
         let dialect = dialect
             .parse::<DialectType>()
             .map_err(|error| invalid("query.dialect", error))?;
@@ -1469,10 +1477,11 @@ pub fn compile_ossie_wide_with_semantic_input(
 pub fn compile_ossie_view_definition(input_json: &str, sql: &str, dialect: &str) -> Result<Value> {
     with_semantic_stack(|| {
         let input = SemanticInput::decode(input_json)?;
-        if input
-            .policies
-            .values()
-            .any(|policy| policy.security.is_some() || !policy.invariant_filters.is_empty())
+        if input.graph.models().any(Model::has_policies)
+            || input
+                .policies
+                .values()
+                .any(|policy| policy.security.is_some() || !policy.invariant_filters.is_empty())
         {
             return Err(SqlctxError::Validation(
                 "Ossie measure views over native security/filter policies are not supported".into(),
@@ -1701,6 +1710,7 @@ fn rewrite_semantic_input_diagnostics(
             .transpose()?
             .unwrap_or(input.input_dialect);
         let security_controls = context.enforce_visibility
+            || input.graph.models().any(Model::has_policies)
             || input
                 .policies
                 .values()
@@ -2894,7 +2904,7 @@ mod tests {
         )
         .unwrap();
         assert!(sql.contains("COUNT(DISTINCT"), "{sql}");
-        assert!(sql.contains("CONCAT"), "{sql}");
+        assert!(sql.contains("ROW(") && !sql.contains("CONCAT"), "{sql}");
         assert!(sql.contains("tenant_id + 10"), "{sql}");
         assert!(sql.contains("order_id + 100"), "{sql}");
     }

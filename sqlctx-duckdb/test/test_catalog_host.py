@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from decimal import Decimal
 from pathlib import Path
 
@@ -78,13 +79,19 @@ def execute(sql, *, setup=SETUP, database=":memory:", readonly=False, error=None
     if readonly:
         args.append("-readonly")
     args.append(str(database))
-    result = subprocess.run(
-        args,
-        input=f".output /dev/null\nset threads = 2;\nload {literal(str(extension))};\n{setup}\n.output stdout\n{sql}\n",
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
+    # Keep long scripts out of the shell's input pipe while it writes results.
+    with tempfile.TemporaryFile(mode="w+") as script:
+        script.write(
+            f".output /dev/null\nset threads = 2;\nload {literal(str(extension))};\n{setup}\n.output stdout\n{sql}\n"
+        )
+        script.seek(0)
+        result = subprocess.run(
+            args,
+            stdin=script,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
     if error:
         assert result.returncode != 0, result.stdout
         assert "INTERNAL Error" not in result.stderr, result.stderr
@@ -485,6 +492,69 @@ def test_standard_catalog_numeric_metadata_matches_host():
     assert native == semantic
 
 
+def test_catalog_joins_validate_relationship_keys_without_exposing_them_as_fields():
+    query = "select o.revenue, c.country from orders o join customers c"
+    for prefix in ["", "semantic "]:
+        execute(f"{prefix}{query} using (id);", error="does not match a declared relationship")
+        execute(f"{prefix}{query} on o.id = c.id;", error="does not match a declared relationship")
+        (rows,) = execute(f"{prefix}{query} on O.CUSTOMER_ID = C.id order by c.country;")
+        assert rows == [{"revenue": "5.00", "country": "CA"}, {"revenue": "40.00", "country": "US"}]
+
+    (rows,) = execute(
+        f"semantic {query} using (ID) order by c.country;",
+        setup=SETUP.replace("foreign_key: customer_id", "foreign_key: id"),
+    )
+    assert rows == [{"revenue": "30.00", "country": "CA"}, {"revenue": "10.00", "country": "US"}]
+
+    # Same-name physical tables keep ordinary SQL semantics, even when
+    # the join would have been rejected against the semantic relationship.
+    rows = execute("""
+        create table orders as select 1 as id, 20 as revenue;
+        create table customers as select 1 as id, 'UK' as country;
+        select o.revenue, c.country from orders o join customers c using (id);
+    """)
+    assert rows[-1] == [{"revenue": 20, "country": "UK"}]
+
+
+def native_orders_setup(name):
+    fixture = Path(__file__).resolve().parents[2] / "tests/native-fixtures" / name
+    seed = (fixture / "seed/duckdb.sql").read_text()
+    definitions = (fixture / "models/orders.yml").read_text()
+    return f"{seed}\nselect * from sqlctx_load({literal(definitions)});"
+
+
+def test_semantic_named_segment_keeps_boolean_scope():
+    grouped, combined = execute(
+        """
+        semantic select orders.status, cast(orders.total_revenue as bigint) as revenue
+        from orders where orders.high_value order by orders.status;
+        semantic select cast(o.total_revenue as bigint) as revenue
+        from orders o where not o.high_value or o.status = 'pending';
+        """,
+        setup=native_orders_setup("segments_metric_filters"),
+    )
+    assert grouped == [
+        {"status": "cancelled", "revenue": 300},
+        {"status": "completed", "revenue": 300},
+        {"status": "pending", "revenue": 200},
+    ]
+    assert combined == [{"revenue": 280}]
+
+
+def test_semantic_quoted_dotted_global_metric():
+    (rows,) = execute(
+        """
+        semantic select orders.status, "finance.revenue_per_order"
+        from metrics where orders.amount >= 10 order by orders.status;
+        """,
+        setup=native_orders_setup("top_level_metric_contract"),
+    )
+    assert rows == [
+        {"status": "paid", "finance.revenue_per_order": 75.0},
+        {"status": "refunded", "finance.revenue_per_order": 25.0},
+    ]
+
+
 def test_prefixless_metrics_namespace_respects_duckdb_tables_and_ctes():
     totals = execute("select orders.revenue from metrics;")
     assert totals == [[{"revenue": "45.00"}]]
@@ -495,6 +565,66 @@ def test_prefixless_metrics_namespace_respects_duckdb_tables_and_ctes():
         select revenue from metrics union all select orders.revenue from orders order by revenue;
     """)
     assert rows[-3:] == [[{"revenue": 7}], [{"revenue": 9}], [{"revenue": "7.00"}, {"revenue": "45.00"}]]
+
+
+@pytest.mark.parametrize(
+    ("version", "metrics", "error"),
+    [
+        ("9.9.9", [], "ossie.schema.profile_unsupported"),
+        ("0.1.1", [{"name": "gross"}], "ossie.schema.required"),
+    ],
+)
+def test_invalid_wrapped_ossie_rejected(version, metrics, error):
+    scope = {"name": "shop", "datasets": [{"name": "sales", "source": "raw_sales"}], "metrics": metrics}
+    document = json.dumps({"version": version, "semantic_model": [scope]})
+    execute(f"select * from sqlctx_load({literal(document)});", setup="", error=error)
+
+
+def wrapped_scope(scope, dataset, source):
+    def expression(sql):
+        return {"dialects": [{"dialect": "ANSI_SQL", "expression": sql}]}
+
+    return {
+        "name": scope,
+        "datasets": [
+            {"name": dataset, "source": source, "fields": [{"name": "amount", "expression": expression("amount")}]}
+        ],
+        "metrics": [{"name": "gross", "expression": expression(f"sum({dataset}.amount)")}],
+    }
+
+
+def test_wrapped_ossie_ambiguous_scopes_rejected(tmp_path):
+    scopes = [wrapped_scope(name, name, f"raw_{name}") for name in ("sales", "returns")]
+    path = tmp_path / "ambiguous.yaml"
+    for order in (scopes, scopes[::-1]):
+        path.write_text(json.dumps({"version": "0.1.1", "semantic_model": order}))
+        execute(
+            f"select * from sqlctx_load_file({literal(str(path))});",
+            setup="",
+            error="scope selection is ambiguous",
+        )
+
+
+@pytest.mark.parametrize(("other_dataset", "kind"), [("sales", "model 'sales'"), ("returns", "metric 'gross'")])
+def test_wrapped_ossie_scope_collisions_across_loads(tmp_path, other_dataset, kind):
+    def load(scope, dataset, source):
+        document = json.dumps({"version": "0.1.1", "semantic_model": [wrapped_scope(scope, dataset, source)]})
+        return f"select * from sqlctx_load({literal(document)});"
+
+    database = tmp_path / "shop.duckdb"
+    setup = """
+        create table raw_sales as select 23 as amount;
+        create table raw_returns as select 230 as amount;
+    """ + load("shop", "sales", "raw_sales")
+    execute(
+        load("refunds", other_dataset, "raw_returns"),
+        setup=setup,
+        database=database,
+        error=f"{kind} in Ossie scope 'refunds' conflicts with existing Ossie scope 'shop'",
+    )
+    query = "select gross from metrics;"
+    assert execute(query, setup="", database=database) == [[{"gross": "23"}]]
+    assert execute(query, setup=load("shop", "sales", "raw_returns"), database=database) == [[{"gross": "230"}]]
 
 
 TPCDS_SETUP = """

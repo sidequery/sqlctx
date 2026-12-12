@@ -38,15 +38,23 @@ impl SqlGenerator<'_> {
             }))
         };
         let localized = match self.dialect {
-            DialectType::DuckDB | DialectType::PostgreSQL => {
-                Expression::AtTimeZone(Box::new(AtTimeZone {
-                    this: Expression::AtTimeZone(Box::new(AtTimeZone {
-                        this: column,
-                        zone: utc,
-                    })),
-                    zone,
-                }))
+            DialectType::DuckDB => {
+                // DuckDB resolves typeof at bind time. A date is already a calendar
+                // value, and a zoned timestamp already represents an instant.
+                return Ok(format!(
+                    "(CASE typeof({column_expr}) \
+                     WHEN 'DATE' THEN CAST(({column_expr}) AS TIMESTAMP) \
+                     WHEN 'TIMESTAMP WITH TIME ZONE' THEN CAST(({column_expr}) AS TIMESTAMPTZ) AT TIME ZONE '{timezone}' \
+                     ELSE CAST(({column_expr}) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE '{timezone}' END)"
+                ));
             }
+            DialectType::PostgreSQL => Expression::AtTimeZone(Box::new(AtTimeZone {
+                this: Expression::AtTimeZone(Box::new(AtTimeZone {
+                    this: column,
+                    zone: utc,
+                })),
+                zone,
+            })),
             DialectType::Snowflake => function("CONVERT_TIMEZONE", vec![utc, zone, column]),
             DialectType::BigQuery => function("DATETIME", vec![column, zone]),
             DialectType::Spark | DialectType::Databricks => {

@@ -6,7 +6,7 @@ on:
       duckdb_version:
         description: "Stable DuckDB release to package (v1.5.6 or v2.0.1)"
         required: true
-        default: "v1.5.6"
+        default: "v2.0.1"
         type: string
       create_github_release:
         description: "Publish a new release; the matching extension version tag must already point to this commit"
@@ -21,6 +21,10 @@ on:
     paths:
       - ".github/actions/**"
       - ".github/workflows/duckdb-extension-release.yml"
+      - "sqlctx-duckdb/VERSION"
+      - "sqlctx-duckdb/extension_config.cmake"
+      - "sqlctx-duckdb/community/description.yml.in"
+      - "scripts/duckdb_community_descriptor.py"
 
 permissions:
   contents: read
@@ -43,12 +47,17 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REQUESTED_VERSION: ${{ inputs.duckdb_version }}
+          PUBLISH: ${{ inputs.create_github_release }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             case "$REQUESTED_VERSION" in
               v1.5.6|v2.0.1) ;;
               *) echo "Unsupported DuckDB version" >&2; exit 1 ;;
             esac
+            if [ "$PUBLISH" = true ] && [ "$REQUESTED_VERSION" != v2.0.1 ]; then
+              echo "A release requires DuckDB 2.0.1 qualification" >&2
+              exit 1
+            fi
             printf 'versions=["%s"]\n' "$REQUESTED_VERSION" >> "$GITHUB_OUTPUT"
           else
             echo 'versions=["v1.5.6","v2.0.1"]' >> "$GITHUB_OUTPUT"
@@ -118,6 +127,9 @@ jobs:
           VERSION=$(./build/release/duckdb -unsigned -csv -noheader :memory: -c \
             "LOAD 'build/release/extension/sqlctx/sqlctx.duckdb_extension'; SELECT version();")
           test "$VERSION" = "$EXPECTED_VERSION"
+          EXTENSION_VERSION=$(./build/release/duckdb -unsigned -csv -noheader :memory: -c \
+            "LOAD 'build/release/extension/sqlctx/sqlctx.duckdb_extension'; SELECT extension_version FROM duckdb_extensions() WHERE extension_name='sqlctx' AND loaded;")
+          test "$EXTENSION_VERSION" = "$(cat VERSION)"
           make test
 
       - name: Package extension artifact
@@ -150,9 +162,36 @@ jobs:
         with:
           rust-key: ${{ steps.rust-cache.outputs.key }}
 
+  qualify:
+    name: Verify packaged DuckDB 2.0.1 extension against native and Apache Ossie fixtures
+    needs: [versions, build]
+    if: contains(fromJSON(needs.versions.outputs.versions), 'v2.0.1')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sqlctx-duckdb-extension-v2.0.1-linux_amd64
+          path: dist
+      - uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: 'false'
+          suffix: duckdb-release-ossie
+      - name: Run the native manifest and unchanged Apache query and wide-table cases
+        run: |
+          set -euo pipefail
+          ASSET=sqlctx-duckdb-2.0.1-linux_amd64.duckdb_extension
+          (cd dist && sha256sum --check "$ASSET.sha256")
+          # DuckDB derives the entrypoint name from the binary filename.
+          cp "dist/$ASSET" dist/sqlctx.duckdb_extension
+          export SQLCTX_DUCKDB_EXTENSION="$PWD/dist/sqlctx.duckdb_extension"
+          uv run --no-project --python 3.12 --with pytest --with pyyaml --with duckdb==2.0.1 \
+            pytest -q -o addopts= sqlctx-duckdb/test/test_native_fixtures_host.py \
+              sqlctx-duckdb/test/test_ossie_upstream_host.py
+
   github-release:
     name: Attach extension artifact to GitHub release
-    needs: [versions, build]
+    needs: [versions, build, qualify]
     if: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.create_github_release == true) }}
     runs-on: ubuntu-latest
     permissions:
@@ -174,11 +213,11 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "$REF_TYPE" = "tag" ]; then
-            TAG="$REF_NAME"
-          else
-            VERSION=$(grep '^version = ' sqlctx-rs/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-            TAG="sqlctx-duckdb-v${VERSION}"
+          VERSION=$(cat sqlctx-duckdb/VERSION)
+          TAG="sqlctx-duckdb-v${VERSION}"
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "$TAG" ]; then
+            echo "Tag does not match sqlctx-duckdb/VERSION" >&2
+            exit 1
           fi
 
           if [[ ! "$TAG" =~ ^sqlctx-duckdb-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -204,16 +243,18 @@ jobs:
             exit 1
           fi
           cd dist
+          ASSETS=()
           for VERSION in $DUCKDB_VERSIONS; do
             for PLATFORM in linux_amd64 linux_arm64 osx_amd64 osx_arm64; do
               ASSET="sqlctx-duckdb-${VERSION#v}-${PLATFORM}.duckdb_extension"
               test -s "$ASSET"
-              sha256sum --check "$ASSET.sha256"
+              sha256sum "$ASSET" | cmp - "$ASSET.sha256"
+              ASSETS+=("$ASSET")
             done
           done
-          cat *.sha256 > SHA256SUMS
+          sha256sum "${ASSETS[@]}" > SHA256SUMS
           cp ../LICENSE .
           cp ../sqlctx-duckdb/LICENSE LICENSE.duckdb-extension
           # Creation fails if the tag already has a release; never overwrite published bytes.
-          gh release create "$TAG" *.duckdb_extension SHA256SUMS LICENSE LICENSE.duckdb-extension \
-            --verify-tag --target "$RELEASE_COMMIT" --title "$TAG" --generate-notes
+          gh release create "$TAG" "${ASSETS[@]}" SHA256SUMS LICENSE LICENSE.duckdb-extension \
+            --verify-tag --target "$RELEASE_COMMIT" --title "$TAG" --generate-notes --latest=false

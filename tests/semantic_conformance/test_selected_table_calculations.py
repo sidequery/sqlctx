@@ -77,6 +77,80 @@ def test_postprocess_keeps_paginated_calculations(layer):
     assert_rows(actual, layer.query(**query).fetchall())
 
 
+def test_calculation_windows_use_only_displayed_rows_and_keep_display_order(layer):
+    layer.adapter.execute(
+        "insert into samples values (9,'a',500), (10,'a',10), (11,NULL,5), (12,'a',20), "
+        "(13,NULL,15), (14,'a',20), (15,NULL,NULL), (16,'a',1000)"
+    )
+    window = {"partition_by": ["bucket"], "order_by": ["Sample ID desc"]}
+    calculations = [
+        TableCalculation(name="running", type="running_total", field="value", **window),
+        TableCalculation(name="growth", type="percent_of_previous", field="value", **window),
+        TableCalculation(name="moving", type="moving_average", field="value", window_size=2, **window),
+        TableCalculation(name="position", type="row_number", **window),
+        TableCalculation(name="ascending", type="rank", order_by=["value asc nulls last"], partition_by=["bucket"]),
+        TableCalculation(name="descending", type="rank", field="value", partition_by=["bucket"]),
+        TableCalculation(name="median", type="percentile", field="value", partition_by=["bucket"], percentile=0.5),
+        TableCalculation(name="share", type="percent_of_total", field="value", partition_by=["bucket"]),
+    ]
+    for calc in calculations:
+        layer.graph.table_calculations[calc.name] = calc
+    sql = layer.compile(
+        dimensions=["samples.id", "samples.bucket"],
+        metrics=["samples.value"],
+        aliases={"samples.id": "Sample ID"},
+        order_by=["samples.id"],
+        filters=["samples.id >= 9"],
+        offset=1,
+        limit=6,
+        table_calculations=[calc.name for calc in calculations],
+    )
+    assert_rows(
+        layer.adapter.execute(sql).fetchall(),
+        [
+            (10, "a", 10, 50, -50, 15, 3, 1, 3, 20, 20),
+            (11, None, 5, 20, -200 / 3, 10, 3, 1, 2, 10, 25),
+            (12, "a", 20, 40, 0, 20, 2, 2, 1, 20, 40),
+            (13, None, 15, 15, None, 7.5, 2, 2, 1, 10, 75),
+            (14, "a", 20, 20, None, 20, 1, 2, 1, 20, 40),
+            (15, None, None, 0, None, 0, 1, 3, 3, 10, 0),
+        ],
+    )
+
+
+def test_calculation_order_without_query_order(layer):
+    running = layer.graph.table_calculations["running"]
+    running.order_by = ["id desc"]
+    actual = layer.query(metrics=["samples.value"], dimensions=["samples.id"], table_calculations=["running"])
+    assert sorted(actual.fetchall()) == [
+        (1, 10, 20),
+        (2, None, 10),
+        (3, 0, 10),
+        (4, None, 10),
+        (5, 0, 10),
+        (6, -2, 10),
+        (7, 2, 12),
+        (8, 10, 10),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("calculation", "control", "value"),
+    [
+        ("running", "order_by", "id DESC, value"),
+        ("running", "order_by", "id NULLS UNKNOWN"),
+        ("running", "partition_by", "bucket ASC"),
+        ("formula", "partition_by", "bucket"),
+        ("total", "order_by", "id"),
+        ("median", "order_by", "id"),
+    ],
+)
+def test_calculation_controls_reject_expressions_and_inapplicable_options(layer, calculation, control, value):
+    setattr(layer.graph.table_calculations[calculation], control, [value])
+    with pytest.raises(ValueError):
+        layer.compile(**DATA["query"])
+
+
 @pytest.mark.parametrize("alias", ["gross", "Gross Revenue"])
 @pytest.mark.parametrize("qualified", [True, False])
 def test_sequential_calculations_order_by_custom_output_aliases(layer, alias, qualified):
@@ -138,7 +212,7 @@ def test_invalid_selections_fail_before_execution(layer, mutation):
     elif mutation == "no_order":
         query["order_by"] = []
     elif mutation in {"partition", "order"}:
-        setattr(layer.graph.table_calculations["running"], mutation + "_by", ["id"])
+        setattr(layer.graph.table_calculations["running"], mutation + "_by", ["unselected"])
     elif mutation == "window":
         layer.graph.table_calculations["moving"].window_size = 0
     elif mutation == "percentile":

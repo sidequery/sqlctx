@@ -296,12 +296,12 @@ mod tests {
     }
 
     #[test]
-    fn fanout_explanation_records_symmetric_guard_and_physical_passthrough_is_empty() {
+    fn fanout_explanation_records_entity_guard_and_physical_passthrough_is_empty() {
         let report = explain("select orders.status, customers.customers_count from customers");
         let events = report["events"].as_array().unwrap();
         assert!(events.iter().any(|event| event["kind"] == "fanout_guard"
             && event["model"] == "customers"
-            && event["strategy"] == "count_distinct_entity"
+            && event["strategy"] == "distinct_entity_rows"
             && event["entity_keys"] == serde_json::json!(["id"])));
         assert_eq!(
             explain("select * from main.orders")["events"],

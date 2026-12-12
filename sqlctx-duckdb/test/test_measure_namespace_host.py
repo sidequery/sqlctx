@@ -13,6 +13,53 @@ create view sales as select sum(amount) as measure revenue from raw_sales;
 """
 
 
+def test_measure_snapshot_observes_local_rollback_and_concurrent_reader():
+    duckdb = pytest.importorskip("duckdb")
+    extension = str(Path(os.environ["SQLCTX_DUCKDB_EXTENSION"]).resolve()).replace("'", "''")
+    with duckdb.connect(config={"allow_unsigned_extensions": "true", "threads": "2"}) as writer:
+        writer.execute(f"load '{extension}'")
+        writer.execute(ROWS)
+        total = "select aggregate(revenue) from sales"
+        replace = "create or replace view sales as select sum(amount * {}) as measure revenue from raw_sales"
+        with writer.cursor() as reader:
+            reader.execute("begin")
+            assert reader.execute(total).fetchall() == [(40,)]
+            assert reader.execute(total).fetchall() == [(40,)]
+            writer.execute(replace.format(10))
+            assert writer.execute(total).fetchall() == [(400,)]
+            assert reader.execute(total).fetchall() == [(40,)]
+            reader.execute("commit")
+            assert reader.execute(total).fetchall() == [(400,)]
+            reader.execute("begin")
+            reader.execute(replace.format(100))
+            assert reader.execute(total).fetchall() == [(4000,)]
+            assert writer.execute(total).fetchall() == [(400,)]
+            reader.execute("rollback")
+            assert reader.execute(total).fetchall() == [(400,)]
+
+
+def test_measure_cache_tracks_native_model_changes_without_replacing_view():
+    rows = execute(
+        """
+        select aggregate(revenue) as total from sales;
+        model counts from raw_sales (
+            primary key(id)
+            sum(amount) as gross
+        );
+        select gross from semantic.counts;
+        begin;
+        create or replace metric counts.gross as sum(amount * 2);
+        select gross from semantic.counts;
+        rollback;
+        select gross from semantic.counts;
+        select aggregate(revenue) as total from sales;
+        """,
+        setup=ROWS,
+    )
+    assert [int(row[0]["gross"]) for row in rows if row and "gross" in row[0]] == [40, 80, 40]
+    assert [int(row[0]["total"]) for row in rows if row and "total" in row[0]] == [40, 40]
+
+
 def test_temporary_measure_shadowing_qualified_lookup_and_rollback():
     results = execute(
         """

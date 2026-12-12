@@ -4973,6 +4973,15 @@ fn serialize_decorated_payload(payload: LoadedGraphPayload) -> Result<String> {
 }
 
 impl SqlctxRuntime {
+    fn validate_runtime_policies(graph: &SemanticGraph) -> Result<()> {
+        if graph.models().any(Model::has_policies) {
+            return Err(SqlctxError::Security(
+                "Native materialization cannot enforce security, invariant_filters or required_filters. Use a policy-aware query context.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn from_graph(graph: SemanticGraph) -> Self {
         Self {
             graph,
@@ -4986,6 +4995,7 @@ impl SqlctxRuntime {
 
     pub fn from_yaml(yaml: &str) -> Result<Self> {
         let loaded = load_from_string_with_metadata(yaml)?;
+        Self::validate_runtime_policies(&loaded.graph)?;
         let query_validation =
             QueryValidationContext::from_top_level_metrics(&loaded.top_level_metrics);
         Ok(Self {
@@ -5000,6 +5010,7 @@ impl SqlctxRuntime {
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let loaded = load_from_file_with_metadata(path)?;
+        Self::validate_runtime_policies(&loaded.graph)?;
         let query_validation =
             QueryValidationContext::from_top_level_metrics(&loaded.top_level_metrics);
         Ok(Self {
@@ -5014,6 +5025,7 @@ impl SqlctxRuntime {
 
     pub fn from_directory(path: impl AsRef<Path>) -> Result<Self> {
         let loaded = load_from_directory_with_metadata(path)?;
+        Self::validate_runtime_policies(&loaded.graph)?;
         let query_validation =
             QueryValidationContext::from_top_level_metrics(&loaded.top_level_metrics);
         Ok(Self {

@@ -33,6 +33,16 @@ use crate::error::{Result, SqlctxError};
 type CtePushdownClassification = (HashMap<String, Vec<String>>, Vec<String>);
 const SOURCE_DIALECT: DialectType = DialectType::DuckDB;
 
+// Each predicate is an independent SQL expression. An ungrouped OR in
+// either a query or a policy must never bypass an adjacent restriction.
+fn and_filters(filters: &[String]) -> String {
+    match filters {
+        [] => String::new(),
+        [single] => single.clone(),
+        _ => format!("({})", filters.join(") AND (")),
+    }
+}
+
 // Expressions reaching the planner have already been normalized to the source dialect.
 fn bind_population_owner(sql: &str, model: &Model) -> Result<String> {
     if !sql.contains("{model}") {
@@ -246,11 +256,21 @@ impl<'a> SqlGenerator<'a> {
 
     /// Generate SQL from a semantic query
     pub fn generate(&self, query: &SemanticQuery) -> Result<String> {
+        if !query.prepared_policies.checked && self.graph.models().any(Model::has_policies) {
+            return Err(SqlctxError::Security(
+                "Models with policies require a policy-aware query context".into(),
+            ));
+        }
         // Native callers can use this API without the SemanticInput host. Keep
         // parsing, AST transformation, serialization and destruction on the same
         // protected stack instead of returning a deep AST to the caller stack.
         crate::semantic_input::with_semantic_stack(|| {
             super::explain::query(query);
+            if let Some(scope) = self.selected_ossie_scope(query)? {
+                return SqlGenerator::new(&scope)
+                    .with_dialect(self.dialect)
+                    .generate_latest_ossie(query);
+            }
             if self.uses_latest_ossie() {
                 super::explain::record(
                     || serde_json::json!({"kind": "route", "name": "latest_ossie"}),
@@ -489,8 +509,36 @@ impl<'a> SqlGenerator<'a> {
         }
         let (where_filters, mut having_filters) =
             self.split_filters(&all_filters, &alias_collisions)?;
-        let (cte_where_filters, where_filters) =
+        let (mut cte_where_filters, mut where_filters) =
             self.classify_filters_for_cte_pushdown(&where_filters, &cte_models)?;
+        // A filter on the nullable side must see rows introduced by the join.
+        // Only a null-rejecting predicate permits replacing LEFT with INNER.
+        // Keep policy filters separate: they govern the source itself.
+        if !cte_where_filters.is_empty() && cte_models.len() > 1 {
+            let mut explicit_left = HashSet::new();
+            let mut preserves_right = false;
+            for step in join_paths.values().flat_map(|path| &path.steps) {
+                match join_kind::explicit_join_type(self.graph, step)? {
+                    Some("LEFT JOIN") => {
+                        explicit_left.insert(&step.to_model);
+                    }
+                    Some("RIGHT JOIN" | "FULL JOIN") => preserves_right = true,
+                    _ => {}
+                }
+            }
+            for (owner, filters) in &mut cte_where_filters {
+                for predicate in std::mem::take(filters) {
+                    if preserves_right
+                        || explicit_left.contains(owner)
+                        || (owner != &base_model && !Self::rejects_null_row(&predicate))
+                    {
+                        where_filters.push(predicate);
+                    } else {
+                        filters.push(predicate);
+                    }
+                }
+            }
+        }
         let mut raw_metric_dependencies = HashSet::new();
         for metric_ref in &metric_refs {
             self.collect_simple_metric_dependencies(
@@ -758,13 +806,10 @@ impl<'a> SqlGenerator<'a> {
                         });
                     }
                     // Use symmetric aggregate to prevent fan-out inflation
-                    if self.graph.has_strict_metric_scope() && model.primary_keys().len() != 1 {
-                        if model.primary_keys().is_empty() {
-                            return Err(SqlctxError::Validation(format!(
-                                "Model '{}' has no primary key for fanout-safe aggregation",
-                                model.name
-                            )));
-                        }
+                    if self.graph.has_strict_metric_scope()
+                        && model.primary_keys().len() > 1
+                        && self.emitted_dialect.unwrap_or(self.dialect) != DialectType::DuckDB
+                    {
                         return Err(SqlctxError::UnsupportedSemanticFeatures {
                             capabilities: vec![
                                 "aggregation.requires_single_primary_key".to_string()
@@ -845,6 +890,18 @@ impl<'a> SqlGenerator<'a> {
                     }
                     _ => metric.to_sql(Some(&self.quote_identifier(&alias))),
                 },
+                // If the independent planner declined this formula, expanding
+                // it over the multiplied rows would silently change its value.
+                MetricType::Derived | MetricType::Ratio
+                    if use_symmetric
+                        && !query.ungrouped
+                        && (self.graph.uses_catalog_aggregates()
+                            || self.graph.has_strict_metric_scope()) =>
+                {
+                    return Err(SqlctxError::UnsupportedSemanticFeatures {
+                        capabilities: vec!["aggregation.fanout_calculation".into()],
+                    });
+                }
                 MetricType::Derived => {
                     // For derived metrics, we need to expand referenced metrics
                     self.expand_derived_metric(
@@ -968,8 +1025,8 @@ impl<'a> SqlGenerator<'a> {
         }
 
         if !where_filters.is_empty() {
-            let filter_sql = self.expand_filters(&where_filters)?;
-            sql.push_str(&format!("WHERE {}\n", filter_sql.join(" AND ")));
+            let filter_sql = self.expand_filters(&where_filters, &base_model, &join_paths)?;
+            sql.push_str(&format!("WHERE ({})\n", filter_sql.join(") AND (")));
         }
 
         // BSL all() aggregates the same filtered, joined population before
@@ -1019,7 +1076,7 @@ impl<'a> SqlGenerator<'a> {
         }
 
         if !having_filters.is_empty() {
-            sql.push_str(&format!("HAVING {}\n", having_filters.join(" AND ")));
+            sql.push_str(&format!("HAVING {}\n", and_filters(&having_filters)));
         }
 
         // ORDER BY clause
@@ -1096,7 +1153,7 @@ impl<'a> SqlGenerator<'a> {
                     if filter_sql.is_empty() {
                         String::new()
                     } else {
-                        format!("\n  WHERE {}", filter_sql.join(" AND "))
+                        format!("\n  WHERE {}", and_filters(&filter_sql))
                     }
                 };
                 let cte_name = self.quote_identifier(&self.model_alias(model_name));
@@ -2549,14 +2606,25 @@ impl<'a> SqlGenerator<'a> {
         alias: Option<&str>,
     ) -> Result<String> {
         let primary_keys = model.primary_keys();
-        if primary_keys.len() <= 1 {
-            return primary_keys
-                .first()
-                .map(|column| self.key_sql(model, column, alias))
-                .unwrap_or_else(|| Ok(model.primary_key.clone()));
+        if primary_keys.is_empty() || primary_keys.iter().any(|key| key.trim().is_empty()) {
+            return Err(SqlctxError::Validation(format!(
+                "Model '{}' has no primary key for entity aggregation",
+                model.name
+            )));
         }
-        // Keep the existing composite distinct-count representation, but bind
-        // each component through the same source-local key expression as joins.
+        if let [column] = primary_keys.as_slice() {
+            return self.key_sql(model, column, alias);
+        }
+        if self.emitted_dialect.unwrap_or(self.dialect) == DialectType::DuckDB {
+            // Keep values typed: delimiters and NULL components must not merge
+            // distinct entities in either COUNT(DISTINCT ...) or PARTITION BY.
+            let parts = primary_keys
+                .iter()
+                .map(|column| self.key_sql(model, column, alias))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(format!("ROW({})", parts.join(", ")));
+        }
+        // Other dialects retain their existing composite-key lowering.
         let parts = primary_keys
             .iter()
             .map(|column| {
@@ -2766,12 +2834,12 @@ impl<'a> SqlGenerator<'a> {
             } else {
                 metric_ref.name.clone()
             };
+            let metric = self.metric_for_ref(metric_ref)?;
+            let value = format!("{cte_name}.{}", self.quote_identifier(&metric_ref.name));
+            let value = aggregate_plan::restore_absent_count(metric, value)?;
             select_parts.push(format!(
                 "  {} AS {}",
-                self.fill_metric_expression(
-                    self.metric_for_ref(metric_ref)?,
-                    format!("{cte_name}.{}", self.quote_identifier(&metric_ref.name)),
-                )?,
+                self.fill_metric_expression(metric, value)?,
                 self.quote_identifier(&output_alias)
             ));
         }
@@ -2816,7 +2884,7 @@ impl<'a> SqlGenerator<'a> {
             let rewritten_filters =
                 self.rewrite_filters_for_preaggregation(&shared_filters, &model_order);
             if !rewritten_filters.is_empty() {
-                sql.push_str(&format!("\nWHERE {}", rewritten_filters.join(" AND ")));
+                sql.push_str(&format!("\nWHERE {}", and_filters(&rewritten_filters)));
             }
         }
 
@@ -2900,6 +2968,41 @@ impl<'a> SqlGenerator<'a> {
             })?;
             let metric = self.metric_for_ref(metric_ref)?;
 
+            // A filter on a window metric belongs to all its inputs, including
+            // the current and previous periods. Share a private aggregate only
+            // within that metric so unfiltered siblings retain their population.
+            let mut add_window_input = |reference: &str| -> Result<()> {
+                let qualified = self.metric_ref_for_inner_query(reference, &metric_ref.model);
+                let input = if metric.filters.is_empty() {
+                    qualified
+                } else {
+                    let key = (
+                        (
+                            metric_ref.model.clone(),
+                            metric_ref.name.clone(),
+                            metric_ref.graph_metric,
+                        ),
+                        qualified.clone(),
+                    );
+                    if filtered_inputs.contains_key(&key) {
+                        return Ok(());
+                    }
+                    let scoped = self.prepare_filtered_window_input(
+                        &qualified,
+                        &metric_ref.model,
+                        &metric.filters,
+                        &mut filtered_graph,
+                        &mut grouped_window_inputs,
+                    )?;
+                    filtered_inputs.insert(key, scoped.clone());
+                    scoped
+                };
+                if seen_metrics.insert(input.clone()) {
+                    base_metrics.push(input);
+                }
+                Ok(())
+            };
+
             match metric.r#type {
                 MetricType::Cumulative => {
                     cumulative_metrics.push(metric_ref.clone());
@@ -2907,32 +3010,7 @@ impl<'a> SqlGenerator<'a> {
                         for base_ref in
                             self.metric_refs_from_window_expression(window_expr, &metric_ref.model)?
                         {
-                            let base_ref = if metric.filters.is_empty() {
-                                base_ref
-                            } else {
-                                let scoped = self.prepare_filtered_window_input(
-                                    &base_ref,
-                                    &metric_ref.model,
-                                    &metric.filters,
-                                    &mut filtered_graph,
-                                    &mut grouped_window_inputs,
-                                )?;
-                                filtered_inputs.insert(
-                                    (
-                                        (
-                                            metric_ref.model.clone(),
-                                            metric_ref.name.clone(),
-                                            metric_ref.graph_metric,
-                                        ),
-                                        base_ref,
-                                    ),
-                                    scoped.clone(),
-                                );
-                                scoped
-                            };
-                            if seen_metrics.insert(base_ref.clone()) {
-                                base_metrics.push(base_ref);
-                            }
+                            add_window_input(&base_ref)?;
                         }
                         if metric.sql.is_none() && metric.base_metric.is_none() {
                             continue;
@@ -2948,33 +3026,7 @@ impl<'a> SqlGenerator<'a> {
                                 metric_ref.alias
                             ))
                         })?;
-                    let qualified = self.metric_ref_for_inner_query(base_ref, &metric_ref.model);
-                    let qualified = if metric.filters.is_empty() {
-                        qualified
-                    } else {
-                        let scoped = self.prepare_filtered_window_input(
-                            &qualified,
-                            &metric_ref.model,
-                            &metric.filters,
-                            &mut filtered_graph,
-                            &mut grouped_window_inputs,
-                        )?;
-                        filtered_inputs.insert(
-                            (
-                                (
-                                    metric_ref.model.clone(),
-                                    metric_ref.name.clone(),
-                                    metric_ref.graph_metric,
-                                ),
-                                qualified,
-                            ),
-                            scoped.clone(),
-                        );
-                        scoped
-                    };
-                    if seen_metrics.insert(qualified.clone()) {
-                        base_metrics.push(qualified);
-                    }
+                    add_window_input(base_ref)?;
                 }
                 MetricType::TimeComparison => {
                     time_comparison_metrics.push(metric_ref.clone());
@@ -2984,26 +3036,15 @@ impl<'a> SqlGenerator<'a> {
                             metric_ref.alias
                         ))
                     })?;
-                    let qualified = self.metric_ref_for_inner_query(base_ref, &metric_ref.model);
-                    if seen_metrics.insert(qualified.clone()) {
-                        base_metrics.push(qualified);
-                    }
+                    add_window_input(base_ref)?;
                 }
                 MetricType::Ratio if metric.offset_window.is_some() => {
                     offset_ratio_metrics.push(metric_ref.clone());
-                    if let Some(numerator) = metric.numerator.as_ref() {
-                        let qualified =
-                            self.metric_ref_for_inner_query(numerator, &metric_ref.model);
-                        if seen_metrics.insert(qualified.clone()) {
-                            base_metrics.push(qualified);
-                        }
-                    }
-                    if let Some(denominator) = metric.denominator.as_ref() {
-                        let qualified =
-                            self.metric_ref_for_inner_query(denominator, &metric_ref.model);
-                        if seen_metrics.insert(qualified.clone()) {
-                            base_metrics.push(qualified);
-                        }
+                    for reference in [&metric.numerator, &metric.denominator]
+                        .into_iter()
+                        .flatten()
+                    {
+                        add_window_input(reference)?;
                     }
                 }
                 MetricType::Conversion => {
@@ -3150,6 +3191,24 @@ impl<'a> SqlGenerator<'a> {
                 SqlctxError::Validation(format!("Unknown grouped metric output '{reference}'"))
             })
         };
+        let window_input = |metric: &MetricRef, reference: &str| {
+            let qualified = self.metric_ref_for_inner_query(reference, &metric.model);
+            filtered_inputs
+                .get(&(
+                    (
+                        metric.model.clone(),
+                        metric.name.clone(),
+                        metric.graph_metric,
+                    ),
+                    qualified.clone(),
+                ))
+                .cloned()
+                .unwrap_or(qualified)
+        };
+        let window_column = |metric: &MetricRef, reference: &str| -> Result<String> {
+            let input = window_input(metric, reference);
+            Ok(self.quote_identifier(&metric_output(&input, &metric.model)?))
+        };
         let mut output_dimensions = dimension_refs.to_vec();
         for (reference, dimension) in effective_dimensions.iter().zip(&mut output_dimensions) {
             dimension.alias = grouped_outputs[reference].clone();
@@ -3223,18 +3282,8 @@ impl<'a> SqlGenerator<'a> {
             if let Some(window_expr) = metric.window_expression.as_ref() {
                 let mut replacements = HashMap::new();
                 for name in temporal::window_output_references(window_expr)? {
-                    let reference = self.metric_ref_for_inner_query(&name, &metric_ref.model);
-                    let reference = filtered_inputs
-                        .get(&(
-                            (
-                                metric_ref.model.clone(),
-                                metric_ref.name.clone(),
-                                metric_ref.graph_metric,
-                            ),
-                            reference.clone(),
-                        ))
-                        .unwrap_or(&reference);
-                    if let Some(alias) = grouped_outputs.get(reference) {
+                    let reference = window_input(metric_ref, &name);
+                    if let Some(alias) = grouped_outputs.get(&reference) {
                         replacements.insert(
                             (Some("base".to_string()), name),
                             format!("base.\"{}\"", alias.replace('"', "\"\"")),
@@ -3281,18 +3330,7 @@ impl<'a> SqlGenerator<'a> {
                         metric_ref.alias
                     ))
                 })?;
-            let qualified = self.metric_ref_for_inner_query(base_ref, &metric_ref.model);
-            let base_ref = filtered_inputs
-                .get(&(
-                    (
-                        metric_ref.model.clone(),
-                        metric_ref.name.clone(),
-                        metric_ref.graph_metric,
-                    ),
-                    qualified.clone(),
-                ))
-                .unwrap_or(&qualified);
-            let base_alias = self.quote_identifier(&metric_output(base_ref, &metric_ref.model)?);
+            let base_alias = window_column(metric_ref, base_ref)?;
             let base_col = if metric.agg == Some(Aggregation::CountDistinct) {
                 format!("DISTINCT base.{base_alias}")
             } else {
@@ -3341,6 +3379,15 @@ impl<'a> SqlGenerator<'a> {
                 .iter()
                 .map(|name| name.to_lowercase())
                 .collect();
+            // The final comparison also needs the current filtered aggregate.
+            // Keep these private columns inside the CTE, out of lag_cte_columns.
+            for base_ref in &base_metrics {
+                if filtered_inputs.values().any(|input| input == base_ref) {
+                    let alias = metric_output(base_ref, "")?;
+                    used_names.insert(alias.to_lowercase());
+                    lag_selects.push(format!("base.{}", self.quote_identifier(&alias)));
+                }
+            }
             let mut previous_columns = HashMap::new();
             for (metrics, suffix) in [
                 (&time_comparison_metrics, "prev_value"),
@@ -3365,8 +3412,7 @@ impl<'a> SqlGenerator<'a> {
                         metric_ref.alias
                     ))
                 })?;
-                let base_alias =
-                    self.quote_identifier(&metric_output(base_ref, &metric_ref.model)?);
+                let base_alias = window_column(metric_ref, base_ref)?;
                 let lag_offset = self.calculate_lag_offset(
                     metric.comparison_type.as_ref(),
                     time_granularity.as_deref(),
@@ -3397,8 +3443,7 @@ impl<'a> SqlGenerator<'a> {
                         metric_ref.alias
                     ))
                 })?;
-                let denom_alias =
-                    self.quote_identifier(&metric_output(denominator, &metric_ref.model)?);
+                let denom_alias = window_column(metric_ref, denominator)?;
                 let prev_alias = &previous_columns[&metric_ref.alias];
                 let window_clause = self.lag_window_clause(dimension_refs, &time_col, None);
                 let lag_rows = Self::offset_window_lag_rows(
@@ -3439,8 +3484,7 @@ impl<'a> SqlGenerator<'a> {
                         metric_ref.alias
                     ))
                 })?;
-                let base_alias =
-                    self.quote_identifier(&metric_output(base_ref, &metric_ref.model)?);
+                let base_alias = window_column(metric_ref, base_ref)?;
                 let prev_value_col = &previous_columns[&metric_ref.alias];
                 let calculation = metric
                     .calculation
@@ -3472,8 +3516,7 @@ impl<'a> SqlGenerator<'a> {
                         metric_ref.alias
                     ))
                 })?;
-                let numerator_alias =
-                    self.quote_identifier(&metric_output(numerator, &metric_ref.model)?);
+                let numerator_alias = window_column(metric_ref, numerator)?;
                 let prev_denom_col = &previous_columns[&metric_ref.alias];
                 let value = self.fill_metric_expression(
                     metric,
@@ -4162,8 +4205,7 @@ impl<'a> SqlGenerator<'a> {
         } else {
             format!(
                 "\n  WHERE {}",
-                self.raw_filters_for_model(model, &all_filters)?
-                    .join(" AND ")
+                and_filters(&self.raw_filters_for_model(model, &all_filters)?)
             )
         };
 
@@ -4477,6 +4519,10 @@ impl<'a> SqlGenerator<'a> {
 
     fn date_trunc_sql(&self, granularity: &str, column_expr: &str) -> Result<String> {
         let column_expr = self.localize_to_timezone(column_expr)?;
+        self.truncate_local_time(granularity, &column_expr)
+    }
+
+    fn truncate_local_time(&self, granularity: &str, column_expr: &str) -> Result<String> {
         if self.dialect == DialectType::BigQuery {
             Ok(format!(
                 "DATE_TRUNC({}, {})",
@@ -5786,7 +5832,7 @@ impl<'a> SqlGenerator<'a> {
             select_parts.join(",\n  ")
         );
         if !filters.is_empty() {
-            sql.push_str(&format!("\nWHERE {}", filters.join(" AND ")));
+            sql.push_str(&format!("\nWHERE {}", and_filters(filters)));
         }
         if !ungrouped && !dimension_refs.is_empty() {
             let group_by: Vec<_> = (1..=dimension_refs.len())
@@ -5799,7 +5845,7 @@ impl<'a> SqlGenerator<'a> {
                 .iter()
                 .map(|filter| self.preaggregation_having(model, preagg, filter))
                 .collect::<Result<Vec<_>>>()?;
-            sql.push_str(&format!("\nHAVING {}", filters.join(" AND ")));
+            sql.push_str(&format!("\nHAVING {}", and_filters(&filters)));
         }
         if !order_by.is_empty() {
             sql.push_str(&format!("\nORDER BY {}", order_by.join(", ")));
@@ -5858,6 +5904,34 @@ impl<'a> SqlGenerator<'a> {
         }
 
         Ok((where_filters, having_filters))
+    }
+
+    /// The caller has already verified that only one model is referenced.
+    /// Be conservative about functions, NOT, and null-safe comparisons.
+    fn rejects_null_row(predicate: &str) -> bool {
+        fn rejects(expr: &Expression) -> bool {
+            match expr {
+                Expression::Paren(inner) => rejects(&inner.this),
+                Expression::And(op) => rejects(&op.left) || rejects(&op.right),
+                Expression::Or(op) => rejects(&op.left) && rejects(&op.right),
+                Expression::Eq(op)
+                | Expression::Neq(op)
+                | Expression::Lt(op)
+                | Expression::Lte(op)
+                | Expression::Gt(op)
+                | Expression::Gte(op) => {
+                    matches!(op.left, Expression::Column(_))
+                        || matches!(op.right, Expression::Column(_))
+                }
+                Expression::IsNull(test) => test.not && matches!(test.this, Expression::Column(_)),
+                Expression::Between(test) => matches!(test.this, Expression::Column(_)),
+                Expression::In(test) => {
+                    !test.expressions.is_empty() && matches!(test.this, Expression::Column(_))
+                }
+                _ => false,
+            }
+        }
+        parse_semantic_expression(predicate).is_ok_and(|expr| rejects(&expr))
     }
 
     fn classify_filters_for_cte_pushdown(
@@ -6760,10 +6834,62 @@ impl<'a> SqlGenerator<'a> {
         }
     }
 
-    fn expand_filter_with_polyglot(&self, filter: &str) -> Result<String> {
+    fn expand_filter_with_polyglot(
+        &self,
+        filter: &str,
+        base_model: &str,
+        join_paths: &HashMap<String, JoinPath>,
+    ) -> Result<String> {
         let parsed = self.parse_where_expr(filter)?;
         let mut keys = HashMap::new();
         for column in crate::core::outer_semantic_column_references(filter)? {
+            // Resolve joined columns through the same expressions as SELECT.
+            // In particular, a computed dimension must remain NULL when the
+            // join missed, even if its expression contains a default value.
+            if let Some(owner) = column.model.as_deref() {
+                if let Some(model) = self.graph.get_model(owner) {
+                    let alias = self.model_alias(owner);
+                    let (field, grain) = column
+                        .field
+                        .rsplit_once("__")
+                        .filter(|(field, _)| {
+                            model.get_dimension(&column.field).is_none()
+                                && model.get_dimension(field).is_some()
+                        })
+                        .map_or((column.field.as_str(), None), |(field, grain)| {
+                            (field, Some(grain))
+                        });
+                    let mut sql = if let Some(dim) = model.get_dimension(field) {
+                        if dim.window.is_some() {
+                            format!(
+                                "{}.{}",
+                                self.quote_identifier(&alias),
+                                self.quote_identifier(&Self::window_dimension_alias(dim))
+                            )
+                        } else {
+                            self.dimension_select_expression(dim, &alias)?
+                        }
+                    } else {
+                        format!(
+                            "{}.{}",
+                            self.quote_identifier(&alias),
+                            self.quote_identifier(field)
+                        )
+                    };
+                    if let Some(grain) = grain {
+                        sql = self.date_trunc_sql(grain, &sql)?;
+                    }
+                    let dim_ref = DimensionRef {
+                        model: owner.to_owned(),
+                        name: field.to_owned(),
+                        granularity: None,
+                        alias: column.field.clone(),
+                    };
+                    sql = self.matched_dimension_sql(sql, &dim_ref, base_model, join_paths)?;
+                    keys.insert((column.model, column.field), sql);
+                    continue;
+                }
+            }
             let matches: Vec<_> = self
                 .graph
                 .models()
@@ -6810,32 +6936,12 @@ impl<'a> SqlGenerator<'a> {
                 }
             }
         }
-        let parsed = crate::core::replace_semantic_columns(parsed, &keys)?;
-        let graph = self.graph;
+        let parsed = crate::core::replace_outer_semantic_columns(parsed, &keys)?;
 
         let rewritten = polyglot_sql::transform_map(parsed, &|node| {
             if let Expression::Literal(Literal::String(value)) = &node {
                 if let Some(sql_date) = RelativeDate::parse(value) {
                     return Ok(Expression::Raw(Raw { sql: sql_date }));
-                }
-            }
-
-            if let Expression::Column(col) = &node {
-                if let Some(table) = &col.table {
-                    if let Some(model) = graph.get_model(&table.name) {
-                        if let Some(dimension) = model.get_dimension(&col.name.name) {
-                            return Ok(Expression::Raw(Raw {
-                                sql: format!(
-                                    "{}.{}",
-                                    self.quote_identifier(&self.model_alias(&model.name)),
-                                    dimension
-                                        .sql
-                                        .clone()
-                                        .unwrap_or_else(|| self.quote_identifier(&dimension.name))
-                                ),
-                            }));
-                        }
-                    }
                 }
             }
 
@@ -6847,7 +6953,12 @@ impl<'a> SqlGenerator<'a> {
     }
 
     /// Expand filter expressions, replacing model.field references and relative dates
-    fn expand_filters(&self, filters: &[String]) -> Result<Vec<String>> {
+    fn expand_filters(
+        &self,
+        filters: &[String],
+        base_model: &str,
+        join_paths: &HashMap<String, JoinPath>,
+    ) -> Result<Vec<String>> {
         let mut expanded = Vec::new();
 
         for filter in filters {
@@ -6855,10 +6966,16 @@ impl<'a> SqlGenerator<'a> {
             if self
                 .has_computed_key_models(&self.find_filter_models(std::slice::from_ref(filter)))?
             {
-                expanded.push(self.expand_filter_with_polyglot(&relative_expanded)?);
+                expanded.push(self.expand_filter_with_polyglot(
+                    &relative_expanded,
+                    base_model,
+                    join_paths,
+                )?);
                 continue;
             }
-            if let Ok(expanded_filter) = self.expand_filter_with_polyglot(&relative_expanded) {
+            if let Ok(expanded_filter) =
+                self.expand_filter_with_polyglot(&relative_expanded, base_model, join_paths)
+            {
                 expanded.push(expanded_filter);
                 continue;
             }
@@ -8994,7 +9111,7 @@ models:
         let generator = SqlGenerator::new(&graph);
 
         let rewritten = generator
-            .expand_filter_with_polyglot("orders.order_date >= 'today'")
+            .expand_filter_with_polyglot("orders.order_date >= 'today'", "orders", &HashMap::new())
             .unwrap();
 
         assert_eq!(rewritten, "orders_cte.created_at >= CURRENT_DATE");
@@ -9072,6 +9189,23 @@ models:
     }
 
     #[test]
+    fn implicit_distinct_requires_a_real_entity_key() {
+        let mut graph = SemanticGraph::new();
+        let mut model = Model::new("events", "")
+            .with_table("raw_events")
+            .with_metric(Metric::count_distinct("people", "*"))
+            .with_metric(Metric::count("rows"));
+        model.primary_key_columns.clear();
+        graph.add_model(model).unwrap();
+        let generator = SqlGenerator::new(&graph);
+        let distinct = SemanticQuery::new().with_metrics(vec!["events.people".into()]);
+        let error = generator.generate(&distinct).unwrap_err().to_string();
+        assert!(error.contains("no primary key"), "{error}");
+        let rows = SemanticQuery::new().with_metrics(vec!["events.rows".into()]);
+        generator.generate(&rows).unwrap();
+    }
+
+    #[test]
     fn test_fan_out_warning_with_composite_primary_key() {
         let mut graph = SemanticGraph::new();
 
@@ -9098,9 +9232,8 @@ models:
             .with_dimensions(vec!["shipments.status".into()]);
 
         let sql = generator.generate(&query).unwrap();
-        assert!(sql.contains("CONCAT(COALESCE(CAST(order_items_cte.order_id AS VARCHAR), '')"));
+        assert!(sql.contains("ROW(order_items_cte.order_id, order_items_cte.item_id)"));
         assert!(sql.contains("ROW_NUMBER() OVER"));
-        assert!(sql.contains("CAST(order_items_cte.item_id AS VARCHAR)"));
     }
 
     #[test]

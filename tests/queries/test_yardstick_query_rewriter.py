@@ -980,6 +980,62 @@ def test_yardstick_scalar_aggregate_without_group_by(yardstick_layer):
     assert rows == [{"total": 375.0}]
 
 
+@pytest.mark.parametrize(
+    "restriction, expected",
+    [
+        ("having count(*) > 1", (2, 40)),
+        ("having count(*) > 100", (None, None)),
+        ("order by region nulls last limit 1", (1, 80)),
+        ("limit 0", (None, None)),
+        ("order by region nulls last limit 1 offset 1", (2, 40)),
+    ],
+)
+def test_yardstick_measure_recomputation_uses_surviving_groups(tmp_path, restriction, expected):
+    (tmp_path / "regional.sql").write_text(
+        f"""CREATE VIEW regional AS
+            SELECT region, COUNT(*) AS MEASURE n, SUM(amount) AS MEASURE revenue,
+                   COUNT(DISTINCT id) AS MEASURE customers
+            FROM orders GROUP BY region {restriction};"""
+    )
+    with SemanticLayer() as layer:
+        layer.adapter.execute("CREATE TABLE orders(id INTEGER, region VARCHAR, amount INTEGER)")
+        layer.adapter.execute("INSERT INTO orders VALUES (1, NULL, 10), (2, NULL, 30), (3, 'east', 80)")
+        load_from_directory(layer, tmp_path)
+        sql = "SELECT AGGREGATE(n), AGGREGATE(revenue) FROM regional"
+        assert layer.sql(sql).fetchall() == [expected]
+
+
+def test_yardstick_surviving_groups_preserve_hidden_keys_and_implicit_measure_order(tmp_path):
+    (tmp_path / "regional.sql").write_text(
+        """CREATE VIEW hidden AS SELECT region, COUNT(*) AS MEASURE n, SUM(amount) AS MEASURE total
+           FROM orders GROUP BY region, id HAVING MIN(id) = 1;
+           CREATE VIEW largest AS SELECT region, COUNT(*) AS MEASURE n, SUM(amount) AS MEASURE total,
+               COUNT(DISTINCT id) AS MEASURE ids FROM orders ORDER BY total DESC LIMIT 1;"""
+    )
+    with SemanticLayer() as layer:
+        layer.adapter.execute("CREATE TABLE orders(id INTEGER, region VARCHAR, amount INTEGER)")
+        layer.adapter.execute("INSERT INTO orders VALUES (1, 'west', 10), (2, 'west', 30), (3, 'east', 80)")
+        load_from_directory(layer, tmp_path)
+        assert layer.sql("SELECT AGGREGATE(n), AGGREGATE(total) FROM hidden").fetchall() == [(1, 10)]
+        assert layer.sql("SELECT AGGREGATE(n), AGGREGATE(total) FROM largest").fetchall() == [(1, 80)]
+
+
+def test_yardstick_grouped_empty_view_differs_from_global_and_filtered_counts(tmp_path):
+    (tmp_path / "counts.sql").write_text(
+        """CREATE VIEW regional AS
+           SELECT region, COUNT(*) AS MEASURE n, COUNT(DISTINCT id) AS MEASURE customers FROM orders;
+           CREATE VIEW totals AS
+           SELECT COUNT(*) AS MEASURE n, COUNT(DISTINCT id) AS MEASURE customers FROM orders;"""
+    )
+    with SemanticLayer() as layer:
+        layer.adapter.execute("CREATE TABLE orders(id INTEGER, region VARCHAR)")
+        load_from_directory(layer, tmp_path)
+        assert layer.sql("SELECT AGGREGATE(n) FROM regional").fetchall() == [(None,)]
+        assert layer.sql("SELECT AGGREGATE(n) FROM totals").fetchall() == [(0,)]
+        layer.adapter.execute("INSERT INTO orders VALUES (1, 'east')")
+        assert layer.sql("SELECT AGGREGATE(n) FROM regional WHERE false").fetchall() == [(0,)]
+
+
 @pytest.mark.parametrize("source_empty", [False, True])
 @pytest.mark.parametrize("modifier", ["", " AT (ALL)"])
 def test_yardstick_scalar_aggregates_preserve_empty_input_row(tmp_path, source_empty, modifier):

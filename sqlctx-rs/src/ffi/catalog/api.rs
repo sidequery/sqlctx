@@ -52,7 +52,25 @@ impl CatalogEntry {
     }
 }
 
+pub(super) fn is_ossie_internal_dimension(dimension: &crate::core::Dimension) -> bool {
+    dimension
+        .metadata
+        .as_ref()
+        .and_then(|value| value.get("ossie_private_input"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 fn entries(snapshot: &Snapshot, kind: &str, model: &str) -> CatalogResult<Vec<CatalogEntry>> {
+    catalog_entries(snapshot, kind, model, true)
+}
+
+fn catalog_entries(
+    snapshot: &Snapshot,
+    kind: &str,
+    model: &str,
+    discovery: bool,
+) -> CatalogResult<Vec<CatalogEntry>> {
     if ![
         "",
         "model",
@@ -86,7 +104,46 @@ fn entries(snapshot: &Snapshot, kind: &str, model: &str) -> CatalogResult<Vec<Ca
         if selected.is_some_and(|selected| selected != model.name) {
             continue;
         }
+        // Keep denied models in the router so their SQL cannot fall back to a
+        // physical table. Only discovery omits them and their definitions.
         let view = views::definition(model)?;
+        let mut source = model;
+        // Canonical snapshots have already validated and resolved the view
+        // dependency graph. Apply the underlying model's access gate.
+        while let Some(binding) = views::definition(source)? {
+            source = snapshot
+                .models
+                .iter()
+                .find(|candidate| candidate.name.eq_ignore_ascii_case(&binding.source))
+                .ok_or_else(|| format!("semantic view '{}' has no source", model.name))?;
+        }
+        if discovery
+            && source.security.as_ref().is_some_and(|security| {
+                security
+                    .render_for_model(&source.name, snapshot.session.user_attributes.as_ref())
+                    .is_err()
+            })
+        {
+            continue;
+        }
+        let visible;
+        let model = if snapshot.session.enforce_visibility {
+            let mut filtered = model.clone();
+            filtered.dimensions.retain(|field| field.public);
+            filtered.metrics.retain(|field| field.public);
+            filtered.segments.retain(|field| field.public);
+            if view.is_some()
+                && (model.metrics.len() != filtered.metrics.len()
+                    || model.dimensions.len() != filtered.dimensions.len())
+            {
+                // The saved projection SQL includes the private aliases.
+                filtered.metadata = None;
+            }
+            visible = filtered;
+            &visible
+        } else {
+            model
+        };
         entries.push(CatalogEntry::new(
             if view.is_some() { "view" } else { "model" },
             None,
@@ -104,23 +161,42 @@ fn entries(snapshot: &Snapshot, kind: &str, model: &str) -> CatalogResult<Vec<Ca
                 })
                 .map_or(fallback, |index| index + 1)
         };
-        for (index, dimension) in model.dimensions.iter().enumerate() {
+        let mut dimension_count = 0;
+        for dimension in &model.dimensions {
+            if is_ossie_internal_dimension(dimension) {
+                continue;
+            }
+            dimension_count += 1;
             let mut entry =
                 CatalogEntry::new("dimension", Some(&model.name), &dimension.name, dimension)?;
-            entry.column_index = position(&dimension.name, index + 1);
+            entry.column_index = position(&dimension.name, dimension_count);
             entries.push(entry);
         }
         let local_metrics = model
             .metrics
             .iter()
             .map(|metric| (metric.name.as_str(), metric));
-        let dataset_metrics = snapshot.metrics.iter().filter_map(|metric| {
-            let (owner, field) = crate::adapters::ossie::dataset_metric_field(metric)?;
-            (owner == model.name).then_some((field, metric))
+        let mut dataset_metrics: Vec<_> = snapshot
+            .metrics
+            .iter()
+            .filter(|metric| !snapshot.session.enforce_visibility || metric.public)
+            .filter_map(|metric| {
+                let (owner, field) = crate::adapters::ossie::dataset_metric_field(metric)?;
+                (owner == model.name).then_some((field, metric))
+            })
+            .collect();
+        // Catalog storage sorts by name. Dataset projections retain declaration order.
+        dataset_metrics.sort_by_key(|(_, metric)| {
+            metric
+                .metadata
+                .as_ref()
+                .and_then(|value| value.get("ossie_dataset_metric_index"))
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX)
         });
         for (index, (name, metric)) in local_metrics.chain(dataset_metrics).enumerate() {
             let mut entry = CatalogEntry::new("metric", Some(&model.name), name, metric)?;
-            entry.column_index = position(name, model.dimensions.len() + index + 1);
+            entry.column_index = position(name, dimension_count + index + 1);
             entries.push(entry);
         }
         for segment in &model.segments {
@@ -144,6 +220,9 @@ fn entries(snapshot: &Snapshot, kind: &str, model: &str) -> CatalogResult<Vec<Ca
     }
     if selected.is_none() {
         for metric in &snapshot.metrics {
+            if snapshot.session.enforce_visibility && !metric.public {
+                continue;
+            }
             if crate::adapters::ossie::dataset_metric_field(metric).is_some() {
                 continue;
             }
@@ -192,6 +271,8 @@ pub struct SqlctxCatalogEntry {
     pub definition: *mut c_char,
     /// One-based SELECT * position for model dimensions/metrics, zero otherwise.
     pub column_index: usize,
+    pub ossie_scope_name: *mut c_char,
+    pub is_ossie_measure: bool,
 }
 
 fn without_nulls(value: &Value) -> Value {
@@ -236,6 +317,16 @@ impl SqlctxCatalogEntry {
             None
         };
         let granularity = property("granularity")?;
+        let metadata = entry.definition.get("metadata");
+        let ossie_scope_name = field(
+            metadata
+                .and_then(|value| value.get("ossie_scope_name"))
+                .and_then(Value::as_str),
+        )?;
+        let is_ossie_measure = metadata
+            .and_then(|value| value.get("ossie_dataset_metric"))
+            .and_then(Value::as_bool)
+            == Some(true);
         // Absent metadata is omitted from the displayed definition; the
         // dedicated columns above still report it as NULL.
         let definition = field(Some(&without_nulls(&entry.definition).to_string()))?;
@@ -261,6 +352,8 @@ impl SqlctxCatalogEntry {
                 .unwrap_or(true),
             definition: raw(definition),
             column_index: entry.column_index,
+            ossie_scope_name: raw(ossie_scope_name),
+            is_ossie_measure,
         })
     }
 }
@@ -282,6 +375,7 @@ impl Drop for SqlctxCatalogEntry {
             self.relationship_type,
             self.granularity,
             self.definition,
+            self.ossie_scope_name,
         ] {
             sqlctx_free(value);
         }
@@ -337,13 +431,30 @@ pub extern "C" fn sqlctx_snapshot_catalog(
     model: *const c_char,
     metric: *const c_char,
 ) -> SqlctxCatalogEntries {
+    catalog(snapshot, kind, model, metric, true)
+}
+
+/// Mutation summaries compare complete, durable definitions. No session is
+/// available here, and an access gate must not hide a newly created model.
+#[no_mangle]
+pub extern "C" fn sqlctx_snapshot_definitions(snapshot: *const c_char) -> SqlctxCatalogEntries {
+    catalog(snapshot, ptr::null(), ptr::null(), ptr::null(), false)
+}
+
+fn catalog(
+    snapshot: *const c_char,
+    kind: *const c_char,
+    model: *const c_char,
+    metric: *const c_char,
+    discovery: bool,
+) -> SqlctxCatalogEntries {
     let result = guard(|| {
         let source = optional_arg(snapshot, "snapshot")?;
         let snapshot = canonical_snapshot(&source)?;
         let kind = optional_arg(kind, "kind")?;
         let model = optional_arg(model, "model")?;
         let rows = if metric.is_null() {
-            entries(&snapshot, &kind, &model)?
+            catalog_entries(&snapshot, &kind, &model, discovery)?
         } else {
             compatible_dimensions(&source, &required_arg(metric, "metric")?)?
         };

@@ -14,9 +14,43 @@ VERSIONS = ["v1.5.6", "v2.0.1"]
 PLATFORMS = ["linux_amd64", "linux_arm64", "osx_amd64", "osx_arm64"]
 
 
+@pytest.mark.parametrize("ref,success", [("sqlctx-duckdb-v1.2.3", True), ("sqlctx-duckdb-v1.2.4", False)])
+def test_release_tag_matches_extension_version(tmp_path, ref, success):
+    (tmp_path / "sqlctx-duckdb").mkdir()
+    (tmp_path / "sqlctx-duckdb/VERSION").write_text("1.2.3\n")
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-e", "-c", workflow_step("github-release", "Resolve release tag")["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "GITHUB_OUTPUT": str(output), "REF_NAME": ref, "REF_TYPE": "tag"},
+    )
+    assert (result.returncode == 0) == success
+    if success:
+        assert output.read_text().strip() == f"tag={ref}"
+
+
 def workflow_step(job, name):
     workflow = yaml.safe_load(WORKFLOW.read_text())
     return next(step for step in workflow["jobs"][job]["steps"] if step.get("name") == name)
+
+
+def test_manual_publication_requires_duckdb_2_qualification(tmp_path):
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-e", "-c", workflow_step("versions", "Resolve DuckDB versions")["run"]],
+        env={
+            **os.environ,
+            "EVENT_NAME": "workflow_dispatch",
+            "REQUESTED_VERSION": "v1.5.6",
+            "PUBLISH": "true",
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "requires DuckDB 2.0.1 qualification" in result.stderr
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(

@@ -40,7 +40,10 @@ def test_explain_fanout_guard_and_physical_passthrough():
     reports = [json.loads(result[0]["report"]) for result in rows if "report" in result[0]]
     events = reports[0]["events"]
     guards = [event for event in events if event["kind"] == "fanout_guard"]
-    assert any(event["model"] == "customers" and event["strategy"] == "count_distinct_entity" for event in guards)
+    assert any(
+        event["model"] == "customers" and event["strategy"] == "distinct_entity_rows" and event["entity_keys"] == ["id"]
+        for event in guards
+    )
     assert reports[1]["events"] == []
 
 

@@ -92,6 +92,39 @@ def test_layer3_analysis_errors_and_precedence(route, case):
 
 
 @pytest.mark.parametrize("route", ROUTES)
+def test_wide_array_filter_preserves_repeated_output_labels(route):
+    rows, columns = execute_wide(
+        route,
+        {
+            "dimensions": ["customers.region"],
+            "metrics": [
+                {"metric": "orders.revenue", "alias": "region"},
+                {"metric": "orders.order_count", "alias": "region"},
+            ],
+            "filters": ["orders.status = 'open'"],
+        },
+    )
+    assert columns == ["region", "region", "region"]
+    assert_rows(rows, [["EAST", 10, 1], [None, 60, 1]])
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("filters", [None, "TRUE", [None], ["  "]])
+def test_wide_filters_require_an_array_of_expressions(route, filters):
+    assert_error(route, {"metrics": ["orders.revenue"], "filters": filters}, "E_INVALID_QUERY")
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_wide_filter_count_is_checked_before_resolution(route):
+    assert_error(
+        route,
+        {"metrics": ["orders.revenue"], "filters": ["unknown.field = 1", "TRUE"]},
+        "E_DEFERRED_MULTIPLE_FILTERS",
+    )
+    assert_error(route, {"metrics": ["orders.revenue"], "filter": "TRUE", "filters": []}, "E_INVALID_QUERY")
+
+
+@pytest.mark.parametrize("route", ROUTES)
 def test_existing_null_branch_differs_from_missing_branch(route):
     document = model()
     tickets = next(dataset for dataset in document["datasets"] if dataset["name"] == "tickets")

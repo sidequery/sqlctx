@@ -8,6 +8,11 @@ pub(crate) fn materialization_sql(
     preagg: &PreAggregation,
     partition_filter: Option<&str>,
 ) -> Result<String> {
+    if model.has_policies() {
+        return Err(SqlctxError::Security(
+            "Pre-aggregation materialization cannot enforce model policies".into(),
+        ));
+    }
     let unsupported = |feature: &str| SqlctxError::UnsupportedSemanticFeatures {
         capabilities: vec![format!("preaggregation.materialization.{feature}")],
     };

@@ -1001,6 +1001,16 @@ pub struct Model {
     /// Segments (reusable filters)
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// Authored predicates and caller obligations. Rendered predicates and
+    /// caller attributes belong to the request, never to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<crate::core::SecurityPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariant_filters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_filters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_filters_or_groups: Vec<String>,
     /// Pre-aggregations for query routing
     #[serde(default)]
     pub pre_aggregations: Vec<PreAggregation>,
@@ -1038,6 +1048,10 @@ impl Model {
             metrics: Vec::new(),
             relationships: Vec::new(),
             segments: Vec::new(),
+            security: None,
+            invariant_filters: Vec::new(),
+            required_filters: Vec::new(),
+            required_filters_or_groups: Vec::new(),
             pre_aggregations: Vec::new(),
             default_time_dimension: None,
             default_grain: None,
@@ -1046,6 +1060,28 @@ impl Model {
             metadata: None,
             meta: None,
         }
+    }
+
+    pub fn has_policies(&self) -> bool {
+        self.security.is_some()
+            || !self.invariant_filters.is_empty()
+            || !self.required_filters.is_empty()
+            || !self.required_filters_or_groups.is_empty()
+    }
+
+    /// Normalize before inheritance so a qualified parent obligation applies
+    /// to the child's own field of the same name.
+    pub(crate) fn required_field<'a>(model: &str, name: &'a str) -> crate::error::Result<&'a str> {
+        let field = name.strip_prefix(&format!("{model}.")).unwrap_or(name);
+        if field.is_empty()
+            || field.starts_with(|c: char| c.is_ascii_digit())
+            || !field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(crate::error::SqlctxError::Validation(format!(
+                "Required filter must name a local field on {model}: {name}"
+            )));
+        }
+        Ok(field)
     }
 
     pub fn with_primary_key_columns(mut self, primary_key_columns: Vec<String>) -> Self {

@@ -37,6 +37,24 @@ fn reference(name: &str, columns: &[String]) -> Result<String> {
     Ok(quote(name))
 }
 
+// Calculation controls name finalized result columns, just like `field`.
+// Accept only the same direction and NULL placement suffixes as query ordering.
+fn calculation_order(items: &[String], columns: &[String]) -> Result<Vec<String>> {
+    let names: Vec<_> = columns.iter().map(String::as_str).collect();
+    items
+        .iter()
+        .map(|item| {
+            let (field, suffix) = crate::sql::split_order_field(item, &names);
+            let suffix = match suffix.as_str() {
+                "" | "ASC" => "ASC NULLS FIRST",
+                "DESC" => "DESC NULLS LAST",
+                other => other,
+            };
+            Ok(format!("{} {suffix}", reference(field, columns)?))
+        })
+        .collect()
+}
+
 /// A deliberately bounded arithmetic grammar; every identifier comes from a
 /// selected ${column}. Division by zero follows the row processor's NULL result.
 struct Formula<'a> {
@@ -303,65 +321,123 @@ pub(super) fn wrap(
             })?;
         let calc: Calculation = serde_json::from_value(declaration.clone())
             .map_err(|e| invalid("query.table_calculations", e))?;
-        if calc.order_by.as_ref().is_some_and(|v| !v.is_empty())
-            || (calc.kind != "percent_of_column_total"
-                && calc.partition_by.as_ref().is_some_and(|v| !v.is_empty()))
+        let sequential = matches!(
+            calc.kind.as_str(),
+            "running_total" | "percent_of_previous" | "row_number" | "moving_average" | "rank"
+        );
+        let partitions = calc
+            .partition_by
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|p| reference(p, &columns))
+            .collect::<Result<Vec<_>>>()?;
+        let mut local_order =
+            calculation_order(calc.order_by.as_deref().unwrap_or_default(), &columns)?;
+        if (!sequential && !local_order.is_empty())
+            || (calc.kind == "formula" && !partitions.is_empty())
         {
             return Err(unsupported("table_calculation.order_partition_controls"));
         }
-        if matches!(
-            calc.kind.as_str(),
-            "running_total" | "percent_of_previous" | "row_number" | "moving_average" | "rank"
-        ) && ordering.is_empty()
-        {
+        if sequential && ordering.is_empty() && local_order.is_empty() {
             return Err(invalid(
                 "query.table_calculations",
                 format!("{} requires explicit selected-column order_by", calc.name),
             ));
         }
-        let field = if matches!(calc.kind.as_str(), "formula" | "row_number") {
+        let explicit_rank = calc.kind == "rank" && !local_order.is_empty();
+        let field = if matches!(calc.kind.as_str(), "formula" | "row_number")
+            || (explicit_rank && calc.field.is_none())
+        {
             String::new()
         } else {
             reference(calc.field.as_deref().unwrap_or(""), &columns)?
         };
+        let partition = if partitions.is_empty() {
+            String::new()
+        } else {
+            format!("PARTITION BY {} ", partitions.join(", "))
+        };
+        // Use result order to break ties without changing the final projection
+        // or its pagination. Explicit RANK peers must keep the same rank.
+        if !explicit_rank {
+            local_order.push(ordinal.clone());
+        }
+        let window = format!("{partition}ORDER BY {}", local_order.join(", "));
         let value = format!("COALESCE({field}, 0)");
         let result = match calc.kind.as_str() {
             "formula" => {
                 let source = calc.expression.as_deref().unwrap_or("");
-                if source.len() > 8192 { return Err(unsupported("table_calculation.formula_length")); }
-                let mut formula = Formula { source, position: 0, columns: &columns, depth: 0 };
+                if source.len() > 8192 {
+                    return Err(unsupported("table_calculation.formula_length"));
+                }
+                let mut formula = Formula {
+                    source,
+                    position: 0,
+                    columns: &columns,
+                    depth: 0,
+                };
                 let result = formula.expression(0)?;
                 formula.whitespace();
-                if formula.position != source.len() { return Err(unsupported("table_calculation.formula_expression")); }
+                if formula.position != source.len() {
+                    return Err(unsupported("table_calculation.formula_expression"));
+                }
                 result
             }
             "percent_of_total" | "percent_of_column_total" => {
-                let partition: Vec<_> = calc.partition_by.as_deref().unwrap_or_default().iter().map(|p| reference(p, &columns)).collect::<Result<_>>()?;
-                let partition = if partition.is_empty() { String::new() } else { format!("PARTITION BY {}", partition.join(", ")) };
                 format!("COALESCE(CAST({value} AS DOUBLE PRECISION) / NULLIF(SUM({value}) OVER ({partition}), 0) * 100, 0)")
             }
-            "running_total" => format!("SUM({value}) OVER (ORDER BY {ordinal} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"),
+            "running_total" => format!(
+                "SUM({value}) OVER ({window} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+            ),
             "percent_of_previous" => {
-                let prior = format!("LAG({field}) OVER (ORDER BY {ordinal})");
+                let prior = format!("LAG({field}) OVER ({window})");
                 format!("CAST(({field} - {prior}) AS DOUBLE PRECISION) / NULLIF({prior}, 0) * 100")
             }
-            "row_number" => ordinal.clone(),
+            "row_number" => format!("ROW_NUMBER() OVER ({window})"),
             "moving_average" => {
-                let window = calc.window_size.filter(|w| *w > 0).ok_or_else(|| invalid("query.table_calculations", "moving_average requires positive window_size"))? - 1;
-                format!("AVG(CAST({value} AS DOUBLE PRECISION)) OVER (ORDER BY {ordinal} ROWS BETWEEN {window} PRECEDING AND CURRENT ROW)")
+                let preceding = calc.window_size.filter(|w| *w > 0).ok_or_else(|| {
+                    invalid(
+                        "query.table_calculations",
+                        "moving_average requires positive window_size",
+                    )
+                })? - 1;
+                format!("AVG(CAST({value} AS DOUBLE PRECISION)) OVER ({window} ROWS BETWEEN {preceding} PRECEDING AND CURRENT ROW)")
             }
             "percentile" => {
-                let p = calc.percentile.filter(|p| (0.0..=1.0).contains(p)).ok_or_else(|| invalid("query.table_calculations", "percentile requires value between 0 and 1"))?;
-                format!("(SELECT PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {field}) FROM {previous})")
+                let p = calc
+                    .percentile
+                    .filter(|p| (0.0..=1.0).contains(p))
+                    .ok_or_else(|| {
+                        invalid(
+                            "query.table_calculations",
+                            "percentile requires value between 0 and 1",
+                        )
+                    })?;
+                // PostgreSQL doesn't allow an ordered-set aggregate as a window.
+                let filter = if partitions.is_empty() {
+                    String::new()
+                } else {
+                    let conditions = partitions
+                        .iter()
+                        .map(|key| {
+                            format!("{prefix}peer.{key} IS NOT DISTINCT FROM {previous}.{key}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    format!(" AS {prefix}peer WHERE {conditions}")
+                };
+                format!("(SELECT PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {field}) FROM {previous}{filter})")
             }
+            "rank" if explicit_rank => format!("RANK() OVER ({window})"),
             "rank" => {
                 let position = quote(&format!("{prefix}position"));
                 let boundary = quote(&format!("{prefix}boundary"));
-                let rank_order = format!("ORDER BY {value} DESC, {ordinal}");
+                let rank_order = format!("{partition}ORDER BY {value} DESC, {ordinal}");
                 let rank_cte = format!("{prefix}rank{index}");
                 ctes.push(format!("{rank_cte} AS (SELECT *, ROW_NUMBER() OVER ({rank_order}) AS {position}, CASE WHEN {field} IS DISTINCT FROM LAG({field}) OVER ({rank_order}) THEN 1 ELSE 0 END AS {boundary} FROM {previous})"));
                 previous = rank_cte;
-                format!("COALESCE(MAX(CASE WHEN {boundary} = 1 THEN {position} END) OVER (ORDER BY {position} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 1)")
+                format!("COALESCE(MAX(CASE WHEN {boundary} = 1 THEN {position} END) OVER ({partition}ORDER BY {position} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 1)")
             }
             _ => return Err(unsupported(format!("table_calculation.{}", calc.kind))),
         };

@@ -225,22 +225,7 @@ static optional_ptr<CatalogEntry> FindCatalogMacro(ClientContext &context, Catal
 #endif
 }
 
-SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &catalog_name) {
-    if (catalog_name.empty() && !SqlctxDefinitionStoreBypassed() && !SqlctxDefinitionTable(context).empty()) {
-        SqlctxCatalogSnapshot snapshot;
-        snapshot.catalog = SqlctxName(DatabaseManager::GetDefaultDatabase(context));
-        snapshot.definitions = make_shared_ptr<SqlctxDefinitionStore>(ReadSqlctxDefinitionStore(context));
-        for (auto &view : snapshot.definitions->views) {
-            auto declaration = ParseSqlctxStoredDefinition(view.definition_sql, view.key);
-            if (!declaration) continue;
-            SnapshotResultOwner applied(sqlctx_snapshot_apply(snapshot.payload.c_str(), "", declaration->operation.c_str(),
-                                                               declaration->content.c_str(), false));
-            snapshot.payload = applied.Get().payload;
-            snapshot.measure_names[view.key] = view.name;
-        }
-        AppendSqlctxNativeMeasureViews(context, snapshot, true);
-        return snapshot;
-    }
+SqlctxCatalogSnapshot ReadSqlctxDurableCatalog(ClientContext &context, const string &catalog_name) {
     auto &catalog = SemanticCatalog(context, catalog_name);
     auto state = Session(context);
     auto entry = FindCatalogMacro(context, catalog, CATALOG_MACRO);
@@ -285,7 +270,56 @@ SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &ca
         snapshot.active_model = active->second;
     }
     snapshot.catalog = SqlctxName(catalog.GetName());
-    if (catalog_name.empty() && !SqlctxDefinitionStoreBypassed()) AppendSqlctxNativeMeasureViews(context, snapshot);
+    return snapshot;
+}
+
+static SqlctxCatalogSnapshot ReadSqlctxDefinitions(ClientContext &context, const string &catalog_name) {
+    auto snapshot = ReadSqlctxDurableCatalog(context, catalog_name);
+    if (!catalog_name.empty() || SqlctxDefinitionStoreBypassed()) return snapshot;
+    // The definition table switches the source of persistent measure views.
+    // Models and the active model still belong to the selected database.
+    if (!SqlctxDefinitionTable(context).empty()) {
+        snapshot.definitions = make_shared_ptr<SqlctxDefinitionStore>(ReadSqlctxDefinitionStore(context));
+        for (auto &view : snapshot.definitions->views) {
+            auto declaration = ParseSqlctxStoredDefinition(view.definition_sql, view.key);
+            if (!declaration) continue;
+            SnapshotResultOwner applied(sqlctx_snapshot_apply(snapshot.payload.c_str(), "", declaration->operation.c_str(),
+                                                               declaration->content.c_str(), false));
+            snapshot.payload = applied.Get().payload;
+            snapshot.measure_names[view.key] = view.name;
+        }
+    }
+    AppendSqlctxNativeMeasureViews(context, snapshot, snapshot.definitions != nullptr);
+    return snapshot;
+}
+
+SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &catalog_name, bool durable_only) {
+    auto snapshot = durable_only ? ReadSqlctxDurableCatalog(context, catalog_name)
+                                 : ReadSqlctxDefinitions(context, catalog_name);
+    Value setting;
+    bool enforce = context.TryGetCurrentSetting("sqlctx_enforce_visibility", setting) &&
+                   !setting.IsNull() && setting.GetValue<bool>();
+    string attributes;
+    if (context.TryGetCurrentSetting("sqlctx_user_attributes", setting) && !setting.IsNull()) {
+        attributes = setting.GetValue<string>();
+    }
+    // Add caller state after reconstructing durable and native definitions.
+    // Compilers key on this entire payload. Durable writes never see it.
+    auto scoped = [&](const string &caller) {
+        auto result = sqlctx_snapshot_with_session(snapshot.payload.c_str(), caller.c_str(), enforce);
+        string error = result.error ? result.error : "";
+        string payload = result.sql ? result.sql : "";
+        sqlctx_free_result(result);
+        if (!error.empty()) throw InvalidInputException("%s", error);
+        return payload;
+    };
+    if (!attributes.empty()) {
+        auto specialized = scoped(attributes);
+        snapshot.view_payload = enforce ? scoped("") : std::move(snapshot.payload);
+        snapshot.payload = std::move(specialized);
+    } else if (enforce) {
+        snapshot.payload = scoped("");
+    }
     return snapshot;
 }
 
@@ -450,7 +484,7 @@ void RegisterSqlctxCatalogWrite(ClientContext &context, StatementProperties &pro
 std::map<string, string> CatalogDefinitions(const string &payload) {
     std::map<string, string> result;
     if (payload.empty()) return result;
-    auto entries = sqlctx_snapshot_catalog(payload.c_str(), "", "", nullptr);
+    auto entries = sqlctx_snapshot_definitions(payload.c_str());
     for (idx_t i = 0; !entries.error && i < entries.count; ++i) {
         auto &entry = entries.entries[i];
         result[string(entry.kind) + " " + entry.qualified_name] = entry.definition ? entry.definition : "";
@@ -563,9 +597,7 @@ string ExecuteSqlctxMutation(ClientContext &context, const string &operation,
         throw InvalidInputException("sqlctx definition contains a NUL byte");
     }
     auto &catalog = SemanticCatalog(context);
-    // Compiler snapshots also contain query-local native/store view models.
-    // Only the owning macro's durable definitions belong in a MODEL mutation.
-    auto snapshot = ReadSqlctxCatalog(context, SqlctxName(catalog.GetName()));
+    auto snapshot = ReadSqlctxDurableCatalog(context);
     SnapshotResultOwner applied(operation == "file"
         ? ImportDefinitionFiles(context, snapshot.payload, content)
         : sqlctx_snapshot_apply(snapshot.payload.c_str(), snapshot.active_model.c_str(),

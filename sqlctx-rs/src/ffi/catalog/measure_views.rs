@@ -19,6 +19,8 @@ struct Definition {
     public_name: Option<String>,
     #[serde(default)]
     wildcard_projection: bool,
+    #[serde(default)]
+    grouped: bool,
     source_sql: String,
     dimensions: Vec<Field>,
     measures: Vec<Field>,

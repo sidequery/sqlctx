@@ -161,7 +161,9 @@ fn period_interval(value: &str) -> Result<(u32, String)> {
     let unit = parts[1].to_lowercase();
     let unit = unit.trim_end_matches('s');
     match unit {
-        "day" | "week" | "month" | "year" => Ok((amount, unit.to_string())),
+        "second" | "minute" | "hour" | "day" | "week" | "month" | "year" => {
+            Ok((amount, unit.to_string()))
+        }
         "quarter" => Ok((amount.checked_mul(3).ok_or_else(invalid)?, "month".into())),
         _ => Err(invalid()),
     }
@@ -228,19 +230,22 @@ impl SqlGenerator<'_> {
             return Ok(1);
         };
         let (amount, unit) = period_interval(offset)?;
-        let days = |unit: &str| match unit {
-            "day" => 1_u64,
-            "week" => 7,
-            "quarter" => 90,
-            "year" => 365,
-            _ => 30,
+        let seconds = |unit: &str| match unit {
+            "second" => 1_u64,
+            "minute" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            "week" => 7 * 86400,
+            "quarter" => 90 * 86400,
+            "year" => 365 * 86400,
+            _ => 30 * 86400,
         };
-        let total_days = u64::from(amount) * days(&unit);
-        let grain_days = days(granularity.unwrap_or("month"));
-        let rows = total_days / grain_days;
-        let remainder = total_days % grain_days;
+        let total = u64::from(amount) * seconds(&unit);
+        let grain = seconds(granularity.unwrap_or("month"));
+        let rows = total / grain;
+        let remainder = total % grain;
         // Python round() breaks halfway ties toward the nearest even integer.
-        let round_up = remainder * 2 > grain_days || (remainder * 2 == grain_days && rows % 2 == 1);
+        let round_up = remainder * 2 > grain || (remainder * 2 == grain && rows % 2 == 1);
         Ok((rows + u64::from(round_up)).max(1))
     }
 
@@ -369,7 +374,8 @@ impl SqlGenerator<'_> {
                 TimeGrain::Quarter => "quarter",
                 TimeGrain::Year => "year",
             };
-            partitions.push(self.date_trunc_sql(grain, time_column)?);
+            // The grouped bucket is already local wall time.
+            partitions.push(self.truncate_local_time(grain, time_column)?);
         }
         let partition = if partitions.is_empty() {
             String::new()

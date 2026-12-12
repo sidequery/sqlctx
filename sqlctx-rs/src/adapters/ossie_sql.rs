@@ -16,7 +16,8 @@ pub fn parse_portable_expression(sql: &str) -> Result<Expression, String> {
     // Enter expression grammar before tokens such as TRUNCATE can be mistaken
     // for statement keywords. The wrapper also prevents trailing SQL clauses.
     let prepared = prepare_source_literals(sql)?;
-    let mut expressions = polyglot_sql::parse(&format!("({prepared})"), DialectType::Snowflake)
+    // A final line comment must not swallow our closing parenthesis.
+    let mut expressions = polyglot_sql::parse(&format!("({prepared}\n)"), DialectType::Snowflake)
         .map_err(|error| error.to_string())?;
     if expressions.len() != 1 {
         return Err("OSSIE_SQL_2026 requires exactly one expression".into());
@@ -81,6 +82,32 @@ fn prepare_source_literals(sql: &str) -> Result<String, String> {
     let tokens = Dialect::get(DialectType::Snowflake)
         .tokenize(sql)
         .map_err(|error| error.to_string())?;
+    // The host grammar accepts several constructs with no portable spelling.
+    // Check original tokens before casts and parameters become ordinary AST nodes.
+    for token in &tokens {
+        if matches!(
+            token.token_type,
+            TokenType::Parameter
+                | TokenType::SessionParameter
+                | TokenType::Placeholder
+                | TokenType::DAt
+                | TokenType::Colon
+                | TokenType::DColon
+                | TokenType::Interval
+                | TokenType::Escape
+        ) || (token.token_type == TokenType::Var && token.text.starts_with('@'))
+        {
+            // Polyglot lexes @name as one Var, even in Snowflake mode.
+            return Err(format!("Unsupported OSSIE_SQL_2026 token {:?}", token.text));
+        }
+    }
+    if tokens.windows(3).any(|t| {
+        t[0].token_type == TokenType::In
+            && t[1].token_type == TokenType::LParen
+            && t[2].token_type == TokenType::RParen
+    }) {
+        return Err("OSSIE_SQL_2026 IN requires a nonempty list".into());
+    }
     let offsets = sql
         .char_indices()
         .map(|(offset, _)| offset)
@@ -429,9 +456,40 @@ fn bigquery_filter(node: Expression) -> polyglot_sql::Result<Expression> {
     serde_json::from_value(value).map_err(|error| invalid(error.to_string()))
 }
 
+/// Ossie weekdays are ISO (Monday=1, Sunday=7). DuckDB's DAYOFWEEK
+/// numbers Sunday as zero. Apply this only inside portable expressions.
+pub(crate) fn duckdb_iso_weekday(node: Expression) -> Expression {
+    let argument = match node {
+        Expression::Extract(extract) if extract.field == DateTimeField::DayOfWeek => extract.this,
+        Expression::Function(mut f)
+            if !f.quoted
+                && f.name.eq_ignore_ascii_case("date_part")
+                && f.args.len() == 2
+                && match &f.args[0] {
+                    Expression::Literal(Literal::String(part)) => {
+                        part.eq_ignore_ascii_case("dayofweek")
+                    }
+                    Expression::Var(part) => part.this.eq_ignore_ascii_case("dayofweek"),
+                    Expression::Column(part) => {
+                        part.table.is_none()
+                            && !part.name.quoted
+                            && part.name.name.eq_ignore_ascii_case("dayofweek")
+                    }
+                    _ => false,
+                } =>
+        {
+            f.args.remove(1)
+        }
+        other => return other,
+    };
+    Expression::Function(Box::new(Function::new("ISODOW", vec![argument])))
+}
+
 fn normalize(node: Expression, target: DialectType) -> polyglot_sql::Result<Expression> {
     let node = if target == DialectType::BigQuery {
         bigquery_filter(node)?
+    } else if target == DialectType::DuckDB {
+        duckdb_iso_weekday(node)
     } else {
         node
     };
@@ -699,6 +757,36 @@ fn lower_ossie_sql_inner(sql: &str, target: DialectType) -> Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_weekday_uses_iso_numbering_inside_aggregates() {
+        for sql in [
+            "EXTRACT(DAYOFWEEK FROM d)",
+            "SUM(DATE_PART('dayofweek', d))",
+        ] {
+            let lowered = lower_ossie_sql(sql, DialectType::DuckDB).unwrap();
+            assert!(lowered.to_uppercase().contains("ISODOW"), "{lowered}");
+        }
+    }
+
+    #[test]
+    fn rejects_host_only_syntax_without_scanning_quoted_text() {
+        for sql in [
+            "x IN ()",
+            "d + INTERVAL '7 days'",
+            "DATE_ADD(d, INTERVAL 7 DAY)",
+            "x::int",
+            "?",
+            ":start_date",
+            "@start_date",
+            "COALESCE(@start_date, d)",
+            "x LIKE 'a!%' ESCAPE '!'",
+        ] {
+            assert!(parse_portable_expression(sql).is_err(), "{sql}");
+        }
+        parse_portable_expression("'@start_date INTERVAL ? :: ESCAPE' -- fine").unwrap();
+        parse_portable_expression(r#""@start_date""#).unwrap();
+    }
 
     #[test]
     fn bigquery_filters_preserve_distinct_and_window_structure() {

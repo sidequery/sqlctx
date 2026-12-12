@@ -9,6 +9,65 @@ insert into orders values (1, 'west', 10), (2, 'west', 30), (3, 'east', 80);
 """
 
 
+@pytest.mark.parametrize(
+    "restriction, expected",
+    [
+        ("having count(*) > 1", (2, 40)),
+        ("having count(*) > 100", (None, None)),
+        ("order by region limit 1", (1, 80)),
+        ("limit 0", (None, None)),
+        ("order by region limit 1 offset 1", (2, 40)),
+    ],
+)
+def test_measure_recomputation_only_reads_surviving_groups(restriction, expected):
+    rows = execute(
+        "select aggregate(n) as n, aggregate(revenue)::bigint as total from regional;",
+        setup=ORDERS
+        + f"""create view regional as
+              select region, count(*) as measure n, sum(amount) as measure revenue,
+                     count(distinct id) as measure customers
+              from orders group by region {restriction};""",
+    )
+    assert rows == [[{"n": expected[0], "total": expected[1]}]]
+
+
+def test_surviving_groups_preserve_hidden_keys_and_implicit_measure_order():
+    rows = execute(
+        """
+        select aggregate(n) as n, aggregate(total)::bigint as total from hidden;
+        select aggregate(n) as n, aggregate(total)::bigint as total from largest;
+        """,
+        setup=ORDERS
+        + """
+        create view hidden as select region, count(*) as measure n, sum(amount) as measure total
+            from orders group by region, id having min(id) = 1;
+        create view largest as select region, count(*) as measure n, sum(amount) as measure total,
+            count(distinct id) as measure ids from orders order by total desc limit 1;
+        """,
+    )
+    assert rows == [[{"n": 1, "total": 10}], [{"n": 1, "total": 80}]]
+
+
+def test_grouped_measure_empty_input_differs_from_global_and_filtered_counts():
+    rows = execute(
+        """
+        select aggregate(n) as n from regional where false;
+        update orders set region = null where region = 'west';
+        select aggregate(n) as n from surviving;
+        delete from orders;
+        select aggregate(n) as n from regional;
+        select aggregate(n) as n from totals;
+        """,
+        setup=ORDERS
+        + """
+        create view regional as select region, count(*) as measure n, count(distinct id) as measure ids from orders;
+        create view surviving as select region, count(*) as measure n from orders group by region having n = 2;
+        create view totals as select count(*) as measure n, count(distinct id) as measure ids from orders;
+        """,
+    )
+    assert rows == [[{"n": 0}], [{"n": 2}], [{"n": None}], [{"n": 0}]]
+
+
 @pytest.mark.parametrize("native_grammar", [False, True])
 def test_measure_declaration_recomputes_average(native_grammar):
     if native_grammar and not execute("select version() as v", setup="")[0][0]["v"].startswith("v2"):

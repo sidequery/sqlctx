@@ -1,0 +1,4 @@
+# Preserve the snapshot's SHA-256 digests on CRLF checkouts.
+LICENSE -text
+NOTICE -text
+compliance/** -text

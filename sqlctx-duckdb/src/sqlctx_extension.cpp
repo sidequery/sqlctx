@@ -12,6 +12,7 @@
 #include "sqlctx_function_metadata.hpp"
 #include "sqlctx.h"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 
 namespace duckdb {
@@ -68,18 +69,19 @@ static unique_ptr<FunctionData> ModelsBind(ClientContext &context, TableFunction
 static unique_ptr<GlobalTableFunctionState> ModelsInit(ClientContext &context, TableFunctionInitInput &) {
     auto state = make_uniq<ModelsState>();
     auto snapshot = ReadSqlctxCatalog(context);
-    auto models = sqlctx_snapshot_list_models(snapshot.payload.c_str());
+    auto models = sqlctx_snapshot_catalog(snapshot.payload.c_str(), "model", "", nullptr);
     if (models.error) {
         string error(models.error);
-        sqlctx_free_model_list(models);
+        sqlctx_free_catalog_entries(models);
         throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
     }
     auto public_names = SqlctxMeasureModelNames(context, snapshot);
     for (idx_t i = 0; i < models.count; ++i) {
-        auto named = public_names.find(models.models[i].name);
-        state->names.emplace_back(named == public_names.end() ? models.models[i].name : named->second);
+        auto named = public_names.find(models.entries[i].name);
+        state->names.emplace_back(named == public_names.end() ? models.entries[i].name : named->second);
     }
-    sqlctx_free_model_list(models);
+    sqlctx_free_catalog_entries(models);
+    std::sort(state->names.begin(), state->names.end());
     return std::move(state);
 }
 
@@ -108,10 +110,25 @@ static void RewriteFunction(DataChunk &args, ExpressionState &state, Vector &res
     });
 }
 
+static void SetSqlctxPolicyOption(ClientContext &, SetScope scope, Value &value) {
+    if (scope == SetScope::GLOBAL) throw InvalidInputException("sqlctx policy settings are session-only");
+    if (value.IsNull() || value.type() != LogicalType::VARCHAR) return;
+    auto attributes = value.GetValue<string>();
+    if (attributes.find('\0') != string::npos) throw InvalidInputException("Invalid sqlctx_user_attributes");
+    auto result = sqlctx_snapshot_with_session("", attributes.c_str(), false);
+    string error = result.error ? result.error : "";
+    sqlctx_free_result(result);
+    if (!error.empty()) throw InvalidInputException("%s", error);
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     auto &config = DBConfig::GetConfig(db);
     RegisterSqlctxDefinitionStore(config);
+    config.AddExtensionOption("sqlctx_user_attributes", "JSON object used by semantic model security policies",
+                              LogicalType::VARCHAR, Value(""), SetSqlctxPolicyOption);
+    config.AddExtensionOption("sqlctx_enforce_visibility", "Restrict semantic requests and discovery to public fields",
+                              LogicalType::BOOLEAN, Value(false), SetSqlctxPolicyOption);
     config.SetOptionByName("allow_parser_override_extension", Value("fallback"));
     SqlctxParserExtension parser;
     parser.parser_info = RegisterSqlctxGrammar(db);
@@ -149,11 +166,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 void SqlctxExtension::Load(ExtensionLoader &loader) { LoadInternal(loader); }
 
 std::string SqlctxExtension::Version() const {
-#ifdef EXT_VERSION_SQLCTX
     return EXT_VERSION_SQLCTX;
-#else
-    return "0.1.0";
-#endif
 }
 
 } // namespace duckdb

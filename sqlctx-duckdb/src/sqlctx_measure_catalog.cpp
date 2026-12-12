@@ -31,6 +31,27 @@ namespace {
 static constexpr const char *MEASURE_VIEW_TAG = "sqlctx_measure_view";
 static constexpr const char *MEASURE_CATALOG_TAG = "sqlctx_measure_catalog";
 
+struct NativeDefinition {
+    SqlctxStoredView view;
+    string origin_catalog;
+
+    bool operator==(const NativeDefinition &other) const {
+        return view.catalog == other.view.catalog && view.schema == other.view.schema &&
+               view.name == other.view.name && view.definition_sql == other.view.definition_sql &&
+               origin_catalog == other.origin_catalog;
+    }
+};
+
+// Keep one immutable result per connection. Compare the actual transaction-visible
+// declarations rather than a global catalog version: another reader can have a
+// different snapshot and local DDL may still roll back. No bindings are cached.
+struct NativeMeasureCache : public ClientContextState {
+    mutex lock;
+    string base;
+    vector<NativeDefinition> declarations;
+    string payload;
+};
+
 string QuotedName(const string &name) {
     return "\"" + StringUtil::Replace(name, "\"", "\"\"") + "\"";
 }
@@ -354,10 +375,6 @@ void RefreshSqlctxNativeMeasureView(ClientContext &context, const SqlctxMeasureT
 }
 
 void AppendSqlctxNativeMeasureViews(ClientContext &context, SqlctxCatalogSnapshot &snapshot, bool temporary_only) {
-    struct NativeDefinition {
-        SqlctxStoredView view;
-        string origin_catalog;
-    };
     vector<NativeDefinition> views;
     auto collect = [&](Catalog &catalog) {
         // These declarations are stored on DuckDB's native view entries.
@@ -382,16 +399,35 @@ void AppendSqlctxNativeMeasureViews(ClientContext &context, SqlctxCatalogSnapsho
         }
     }
     collect(ClientData::Get(context).temporary_objects->GetCatalog());
+    if (views.empty()) return;
     // CatalogSet scans hold their locks while invoking the callback. Name
     // resolution and metadata parsing must happen after every scan unwinds.
+    // Always recompute display names: search_path or ordinary shadowing tables
+    // can change without any change to the measure declarations.
     for (auto &stored : views) {
         auto &view = stored.view;
         view.key = SqlctxViewModelKey(view.catalog, view.schema, view.name);
+        snapshot.measure_names[view.key] = DisplayName(context, view.catalog, view.schema, view.name, view.key);
+    }
+    auto cache = context.registered_state->GetOrCreate<NativeMeasureCache>("sqlctx_native_measure_cache");
+    {
+        lock_guard<mutex> guard(cache->lock);
+        if (cache->base == snapshot.payload && cache->declarations == views) {
+            snapshot.payload = cache->payload;
+            return;
+        }
+    }
+    string base = snapshot.payload;
+    for (auto &stored : views) {
+        auto &view = stored.view;
         auto parsed = ParseSqlctxStoredDefinition(view.definition_sql, view.key, stored.origin_catalog, view.catalog);
         if (!parsed) throw InvalidInputException("Invalid SQLCtx measure metadata on view '%s'", view.name);
         snapshot.payload = ApplyMeasureDefinition(snapshot.payload, parsed->content);
-        snapshot.measure_names[view.key] = DisplayName(context, view.catalog, view.schema, view.name, view.key);
     }
+    lock_guard<mutex> guard(cache->lock);
+    cache->base = std::move(base);
+    cache->declarations = std::move(views);
+    cache->payload = snapshot.payload;
 }
 
 void RelocateSqlctxSources(QueryNode &query, const string &old_catalog, const string &new_catalog) {

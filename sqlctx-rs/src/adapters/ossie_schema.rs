@@ -11,10 +11,11 @@ const LEGACY: &str = include_str!("../../schemas/ossie/0.2.0.dev0.json");
 const CURRENT: &str = include_str!("../../schemas/ossie/0.2.0.dev0-b6c702e.json");
 const LATEST: &str = include_str!("../../schemas/ossie/0.2.0.dev0-172a3e5.json");
 const DRAFT: &str = include_str!("../../schemas/ossie/0.3.0.dev0-d27a6be.json");
+const PORTABLE: &str = include_str!("../../schemas/ossie/0.3.0.dev0-ba526df.json");
 const STABLE: &str = include_str!("../../schemas/ossie/0.1.1.json");
 
 static SCHEMAS: Lazy<Vec<Result<Value, String>>> = Lazy::new(|| {
-    [STABLE, LEGACY, CURRENT, LATEST, DRAFT]
+    [STABLE, LEGACY, CURRENT, LATEST, DRAFT, PORTABLE]
         .iter()
         .map(|text| {
             let schema: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
@@ -26,6 +27,7 @@ static SCHEMAS: Lazy<Vec<Result<Value, String>>> = Lazy::new(|| {
 
 fn schema(profile: &OssieProfile) -> &Result<Value, String> {
     &SCHEMAS[match profile.schema_revision.as_deref() {
+        Some(super::ossie::PORTABLE_SCHEMA_REVISION) => 5,
         Some(super::ossie::DRAFT_SCHEMA_REVISION) => 4,
         Some(super::ossie::LATEST_SCHEMA_REVISION) => 3,
         Some(super::ossie::CURRENT_SCHEMA_REVISION) => 2,
@@ -265,7 +267,7 @@ mod tests {
     use super::*;
     #[test]
     fn every_pinned_logical_assertion_and_reference_is_supported() {
-        for text in [STABLE, LEGACY, CURRENT, LATEST, DRAFT] {
+        for text in [STABLE, LEGACY, CURRENT, LATEST, DRAFT, PORTABLE] {
             let schema: Value = serde_json::from_str(text).unwrap();
             check_schema(&schema, &schema).unwrap();
         }

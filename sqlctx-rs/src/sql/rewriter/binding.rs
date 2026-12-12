@@ -144,6 +144,10 @@ impl Bindings {
                 .map_or(table.name.as_str(), |(model, _)| model);
             return Ok(format!("{model}.{name}"));
         }
+        if name.contains('.') && self.graph.get_metric(name).is_some() {
+            // A quoted dotted identifier can name a single global metric.
+            return Ok(name.clone());
+        }
         if let Some(base) = &self.base {
             return Ok(format!("{base}.{name}"));
         }
@@ -162,20 +166,20 @@ impl Bindings {
                 alias.clone(),
             ));
         }
-        let metric = if let Some((owner, field)) = reference.split_once('.') {
+        let metric = if self.graph.get_metric(&reference).is_some() {
+            true
+        } else if let Some((owner, field)) = reference.split_once('.') {
             let model = self
                 .graph
                 .get_model(owner)
                 .ok_or_else(|| SqlctxError::Validation(format!("Model '{owner}' not found")))?;
-            if model.get_metric(field).is_some() || self.graph.get_metric(&reference).is_some() {
+            if model.get_metric(field).is_some() {
                 true
             } else if model.get_dimension(split_granularity(field).0).is_some() {
                 false
             } else {
                 return Err(self.unknown_field(&reference));
             }
-        } else if self.graph.get_metric(&reference).is_some() {
-            true
         } else {
             return Err(SqlctxError::Validation(format!(
                 "Graph metric '{reference}' not found"
@@ -271,7 +275,7 @@ impl Bindings {
         })
     }
 
-    fn filter(&self, expression: Expression) -> Result<String> {
+    fn filter(&mut self, expression: Expression) -> Result<String> {
         let expression = transform_nodes(expression, &mut |node| {
             if matches!(node, Expression::Select(_) | Expression::Subquery(_)) {
                 self.validate_subquery_correlations(node.clone(), &HashSet::new())?;
@@ -291,16 +295,23 @@ impl Bindings {
             }
             let reference = self.resolve(column)?;
             let (owner, field) = reference.split_once('.').expect("qualified filter");
-            if self.graph.get_model(owner).is_none() {
-                return Err(SqlctxError::Validation(format!(
-                    "Model '{owner}' not found"
-                )));
-            }
-            if self.strict_fields {
-                let model = self.graph.get_model(owner).expect("validated filter model");
-                if model.get_metric(field).is_none()
-                    && model.get_dimension(split_granularity(field).0).is_none()
-                {
+            let model = self
+                .graph
+                .get_model(owner)
+                .ok_or_else(|| SqlctxError::Validation(format!("Model '{owner}' not found")))?;
+            if model.get_metric(field).is_none()
+                && model.get_dimension(split_granularity(field).0).is_none()
+            {
+                if let Some(segment) = model.get_segment(field) {
+                    // Keep OR, NOT and parentheses intact. Also retain the
+                    // public segment name for policy and visibility checks.
+                    let alias = expression_sql(&Expression::Identifier(Identifier::quoted(owner)))?;
+                    let predicate = segment.get_sql(&alias);
+                    self.query.segments.push(reference);
+                    return crate::core::parse_semantic_expression(&format!("({predicate})"))
+                        .map(Some);
+                }
+                if self.strict_fields {
                     return Err(self.unknown_field(&reference));
                 }
             }
@@ -575,6 +586,9 @@ impl QueryRewriter<'_> {
             prepare(&bindings.graph, &mut bindings.query)?;
             bindings.query.order_by.clear();
         }
+        // Named predicates are already present in their original SQL scope.
+        // Applying them again as independent AND clauses changes OR and NOT.
+        bindings.query.segments.clear();
         let mut generator = SqlGenerator::new(&bindings.graph);
         if let Some(dialect) = self.emitted_dialect.get() {
             generator = generator.with_emitted_dialect(dialect);
@@ -629,23 +643,25 @@ impl QueryRewriter<'_> {
                 )
             })?;
             let alias = alias.unwrap_or_else(|| target.clone());
-            let mut all_sources = sources.clone();
-            all_sources.push((target.clone(), alias.clone()));
             if let Some(on) = &join.on {
+                let mut all_sources = sources.clone();
+                all_sources.push((target.clone(), alias.clone()));
+                let resolve = |column: &Column| {
+                    let qualifier = self.join_identifier(&column.table.as_ref()?.name);
+                    all_sources
+                        .iter()
+                        .find(|(model, alias)| {
+                            self.join_identifier(alias) == qualifier
+                                || self.join_identifier(model) == qualifier
+                        })
+                        .map(|(model, _)| model.as_str())
+                };
                 let pairs = equality_pairs(on).ok_or_else(|| relationship_error(&target))?;
                 let mut actual = HashSet::new();
                 let mut other_model = None;
                 for (left, right) in pairs {
-                    let (left_model, _) = left
-                        .table
-                        .as_ref()
-                        .and_then(|table| resolve_model_ref(&table.name, &all_sources))
-                        .ok_or_else(|| relationship_error(&target))?;
-                    let (right_model, _) = right
-                        .table
-                        .as_ref()
-                        .and_then(|table| resolve_model_ref(&table.name, &all_sources))
-                        .ok_or_else(|| relationship_error(&target))?;
+                    let left_model = resolve(left).ok_or_else(|| relationship_error(&target))?;
+                    let right_model = resolve(right).ok_or_else(|| relationship_error(&target))?;
                     let (other, from, to) = if right_model == target && left_model != target {
                         (left_model, &left.name.name, &right.name.name)
                     } else if left_model == target && right_model != target {
@@ -659,26 +675,28 @@ impl QueryRewriter<'_> {
                         return Err(relationship_error(&target));
                     }
                     other_model = Some(other);
-                    actual.insert((from.clone(), to.clone()));
+                    actual.insert((self.join_identifier(from), self.join_identifier(to)));
                 }
-                let path = self
-                    .graph
-                    .find_join_path(
-                        other_model.ok_or_else(|| relationship_error(&target))?,
-                        &target,
-                    )
-                    .map_err(|_| relationship_error(&target))?;
-                if path.steps.len() != 1 {
+                let other = other_model.ok_or_else(|| relationship_error(&target))?;
+                if !self.matches_direct_keys(other, &target, &actual) {
                     return Err(relationship_error(&target));
                 }
-                let step = &path.steps[0];
-                let expected: HashSet<_> = step
-                    .from_keys
+            } else if !join.using.is_empty() {
+                // Each USING column names both sides of an equality. Require
+                // the complete key set from exactly one prior source.
+                let actual: HashSet<_> = join
+                    .using
                     .iter()
-                    .cloned()
-                    .zip(step.to_keys.iter().cloned())
+                    .map(|key| {
+                        let name = self.join_identifier(&key.name);
+                        (name.clone(), name)
+                    })
                     .collect();
-                if actual != expected {
+                let matches = sources
+                    .iter()
+                    .filter(|(other, _)| self.matches_direct_keys(other, &target, &actual))
+                    .count();
+                if actual.len() != join.using.len() || matches != 1 {
                     return Err(relationship_error(&target));
                 }
             } else {
@@ -696,6 +714,40 @@ impl QueryRewriter<'_> {
             sources.push((target, alias));
         }
         Ok(filters)
+    }
+
+    // The DuckDB catalog canonicalizes table and projected field names
+    // before rewriting, but relationship keys may be physical-only columns.
+    fn join_identifier(&self, name: &str) -> String {
+        if self.qualified_tables_physical {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }
+    }
+
+    fn matches_direct_keys(
+        &self,
+        source: &str,
+        target: &str,
+        actual: &HashSet<(String, String)>,
+    ) -> bool {
+        let Ok(path) = self.graph.find_join_path(source, target) else {
+            return false;
+        };
+        let [step] = path.steps.as_slice() else {
+            return false;
+        };
+        if step.custom_condition.is_some() || step.from_keys.len() != step.to_keys.len() {
+            return false;
+        }
+        let expected: HashSet<_> = step
+            .from_keys
+            .iter()
+            .zip(&step.to_keys)
+            .map(|(from, to)| (self.join_identifier(from), self.join_identifier(to)))
+            .collect();
+        actual == &expected
     }
 }
 

@@ -393,7 +393,7 @@ fn has_operators(s: &str) -> bool {
         .any(|&op| s.contains(op))
 }
 
-fn has_inline_aggregation(sql: &str) -> bool {
+pub(super) fn has_inline_aggregation(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let aggregate_names = [
@@ -403,6 +403,10 @@ fn has_inline_aggregation(sql: &str) -> bool {
         "min",
         "max",
         "median",
+        "percentile_cont",
+        "percentile_disc",
+        "quantile_cont",
+        "quantile_disc",
         "stddev",
         "stddev_pop",
         "variance",
@@ -857,6 +861,27 @@ mod tests {
         let deps = extract_dependencies(&metric, Some(&graph));
 
         assert!(deps.is_empty());
+    }
+
+    #[test]
+    fn ordered_set_aggregates_do_not_bind_order_keywords_as_measures() {
+        let mut graph = SemanticGraph::new();
+        graph
+            .add_model(Model::new("orders", "id").with_table("orders"))
+            .unwrap();
+        for sql in [
+            "PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY orders.x)",
+            "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY orders.x DESC NULLS LAST)",
+            "QUANTILE_CONT(orders.x, 0.75 ORDER BY orders.x ASC NULLS LAST)",
+            "QUANTILE_DISC(orders.x, 0.5 ORDER BY orders.x DESC NULLS LAST)",
+        ] {
+            let metric = Metric::derived("amount_percentile", sql);
+            graph.validate_metric_dependencies(&metric).unwrap();
+            assert!(
+                extract_dependencies(&metric, Some(&graph)).is_empty(),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

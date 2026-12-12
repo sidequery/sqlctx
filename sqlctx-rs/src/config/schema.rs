@@ -71,6 +71,14 @@ pub struct ModelConfig {
     #[serde(default)]
     pub segments: Vec<SegmentConfig>,
     #[serde(default)]
+    pub security: Option<crate::core::SecurityPolicy>,
+    #[serde(default)]
+    pub invariant_filters: Vec<String>,
+    #[serde(default)]
+    pub required_filters: Vec<String>,
+    #[serde(default)]
+    pub required_filters_or_groups: Vec<String>,
+    #[serde(default)]
     pub pre_aggregations: Vec<PreAggregationConfig>,
     pub default_time_dimension: Option<String>,
     pub default_grain: Option<String>,
@@ -377,6 +385,13 @@ impl SqlctxConfig {
         self.validate_version()?;
 
         for model in &self.models {
+            for field in model
+                .required_filters
+                .iter()
+                .chain(&model.required_filters_or_groups)
+            {
+                Model::required_field(&model.name, field)?;
+            }
             if model.auto_dimensions {
                 return Err(crate::error::SqlctxError::validation_issue(
                     "unsupported_auto_dimensions",
@@ -535,6 +550,13 @@ impl SqlctxConfig {
 impl ModelConfig {
     /// Convert to core Model type
     pub fn into_model(self) -> Model {
+        let prefix = format!("{}.", self.name);
+        let local_fields = |fields: Vec<String>| {
+            fields
+                .into_iter()
+                .map(|name| name.strip_prefix(&prefix).unwrap_or(&name).to_owned())
+                .collect()
+        };
         let primary_key_columns = self
             .primary_key_columns
             .unwrap_or_else(|| self.primary_key.into_columns());
@@ -552,6 +574,10 @@ impl ModelConfig {
             primary_key,
             primary_key_columns,
             unique_keys: self.unique_keys,
+            security: self.security,
+            invariant_filters: self.invariant_filters,
+            required_filters: local_fields(self.required_filters),
+            required_filters_or_groups: local_fields(self.required_filters_or_groups),
             dimensions: self
                 .dimensions
                 .into_iter()

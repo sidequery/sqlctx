@@ -55,11 +55,14 @@ class TestCountDistinctWithoutSql:
         assert result == [{"count": 5}]
 
     def test_composite_pk(self, con):
-        # Add a row where sk_location_id=1 appears with a second zipcode.
-        # Without both keys in the CONCAT, COUNT(DISTINCT sk_location_id)
-        # would return 5 instead of the correct 6.
+        # A repeated first key and two pairs with identical pipe-delimited
+        # text distinguish typed identity from both single-key and text keys.
         con.execute("""
-            INSERT INTO dim_location VALUES (1, '7090', 'Braine', 'BE')
+            alter table dim_location alter sk_location_id type varchar;
+            insert into dim_location values
+                ('1', '7090', 'Braine', 'BE'),
+                ('a|b', 'c', 'Braine', 'BE'),
+                ('a', 'b|c', 'Braine', 'BE')
         """)
         layer = _make_layer(
             Model(
@@ -74,9 +77,8 @@ class TestCountDistinctWithoutSql:
             )
         )
         sql = layer.compile(metrics=["location.count"])
-        assert "CONCAT(" in sql
         result = fetch_dicts(con.execute(sql))
-        assert result == [{"count": 6}]
+        assert result == [{"count": 8}]
 
     def test_explicit_sql_overrides_pk(self, con):
         layer = _make_layer(

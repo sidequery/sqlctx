@@ -12,7 +12,10 @@ def release_repo(tmp_path: Path) -> Path:
     git(tmp_path, "init", "--quiet")
     files = {
         TEMPLATE: (ROOT / TEMPLATE).read_text(),
-        "sqlctx-rs/Cargo.toml": '[package]\nversion = "1.2.3"\n',
+        "sqlctx-duckdb/VERSION": "1.2.3\n",
+        "Cargo.toml": "[workspace]\n",
+        "Cargo.lock": "version = 4\n",
+        "sqlctx-rs/Cargo.toml": '[package]\nversion = "0.1.0"\n',
         "sqlctx-rs/Cargo.lock": "version = 4\n",
         "sqlctx-rs/include/sqlctx.h": "/* public API */\n",
         "sqlctx-duckdb/Makefile": "all:\n",
@@ -33,7 +36,7 @@ def release_repo(tmp_path: Path) -> Path:
 def test_descriptor_pins_both_hosts_to_committed_monorepo(release_repo: Path) -> None:
     commit = git(release_repo, "rev-parse", "HEAD")
     # Uncommitted metadata must not describe bytes that the registry will not fetch.
-    (release_repo / "sqlctx-rs/Cargo.toml").write_text('[package]\nversion = "9.9.9"\n')
+    (release_repo / "sqlctx-duckdb/VERSION").write_text("9.9.9\n")
     descriptor = yaml.safe_load(render_descriptor(release_repo, commit))
     assert descriptor["repo"] == {
         "github": "sidequery/sqlctx",

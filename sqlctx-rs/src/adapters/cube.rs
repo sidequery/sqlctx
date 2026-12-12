@@ -149,6 +149,10 @@ impl CubeDefinition {
                 .into_iter()
                 .map(|s| s.into_segment())
                 .collect(),
+            security: None,
+            invariant_filters: Vec::new(),
+            required_filters: Vec::new(),
+            required_filters_or_groups: Vec::new(),
             pre_aggregations: Vec::new(),
             default_time_dimension: None,
             default_grain: None,

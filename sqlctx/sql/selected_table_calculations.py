@@ -72,47 +72,67 @@ def wrap_table_calculations(sql, catalog, names, order_by, dialect, *, aliases=N
         if name not in catalog:
             raise ValueError(f"Unknown table calculation: {name}")
         calc: TableCalculation = catalog[name]
-        if calc.order_by or (calc.partition_by and calc.type != "percent_of_column_total"):
+        sequential = calc.type in {"running_total", "percent_of_previous", "row_number", "moving_average", "rank"}
+        if (calc.order_by and not sequential) or (calc.partition_by and calc.type == "formula"):
             raise ValueError(f"Unsupported table calculation ordering/partition controls: {name}")
-        if (
-            calc.type in {"running_total", "percent_of_previous", "row_number", "moving_average", "rank"}
-            and not ordering
-        ):
+        if sequential and not (ordering or calc.order_by):
             raise ValueError(f"Table calculation {name} requires explicit selected-column order_by")
-        field = reference(calc.field) if calc.type not in {"formula", "row_number"} else None
+        partitions = [reference(p) for p in calc.partition_by or []]
+        partition = "PARTITION BY " + ", ".join(partitions) + " " if partitions else ""
+        local_order = []
+        for item in calc.order_by or []:
+            column, suffix = split_order_field(item, available)
+            if suffix in ("", "ASC"):
+                suffix = "ASC NULLS FIRST"
+            elif suffix == "DESC":
+                suffix = "DESC NULLS LAST"
+            local_order.append(f"{reference(column)} {suffix}")
+        # Preserve the display order for peers, except when ranking tied rows.
+        explicit_rank = calc.type == "rank" and bool(local_order)
+        if not explicit_rank:
+            local_order.append(ordinal)
+        window = partition + "ORDER BY " + ", ".join(local_order)
+        field = None
+        if calc.type not in {"formula", "row_number"} and not (explicit_rank and calc.field is None):
+            field = reference(calc.field)
         value = f"COALESCE({field}, 0)"
-        ordered = f"ORDER BY {ordinal} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
         if calc.type == "formula":
             result = _formula_sql(calc.expression or "", reference)
         elif calc.type in {"percent_of_total", "percent_of_column_total"}:
-            partition = (
-                "PARTITION BY " + ", ".join(reference(p) for p in calc.partition_by) if calc.partition_by else ""
-            )
             total = f"SUM({value}) OVER ({partition})"
             result = f"COALESCE(CAST({value} AS DOUBLE PRECISION) / NULLIF({total}, 0) * 100, 0)"
         elif calc.type == "running_total":
-            result = f"SUM({value}) OVER ({ordered})"
+            result = f"SUM({value}) OVER ({window} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
         elif calc.type == "percent_of_previous":
-            prior = f"LAG({field}) OVER (ORDER BY {ordinal})"
+            prior = f"LAG({field}) OVER ({window})"
             result = f"CAST(({field} - {prior}) AS DOUBLE PRECISION) / NULLIF({prior}, 0) * 100"
         elif calc.type == "row_number":
-            result = ordinal
+            result = f"ROW_NUMBER() OVER ({window})"
         elif calc.type == "moving_average":
             if not calc.window_size or calc.window_size < 1:
                 raise ValueError("Moving average requires positive window_size")
-            result = f"AVG(CAST({value} AS DOUBLE PRECISION)) OVER (ORDER BY {ordinal} ROWS BETWEEN {calc.window_size - 1} PRECEDING AND CURRENT ROW)"
+            result = f"AVG(CAST({value} AS DOUBLE PRECISION)) OVER ({window} ROWS BETWEEN {calc.window_size - 1} PRECEDING AND CURRENT ROW)"
         elif calc.type == "percentile":
             if calc.percentile is None or not 0 <= calc.percentile <= 1:
                 raise ValueError("Percentile requires percentile between 0 and 1")
-            result = f"(SELECT PERCENTILE_CONT({calc.percentile}) WITHIN GROUP (ORDER BY {field}) FROM {previous})"
+            # PostgreSQL doesn't allow an ordered-set aggregate as a window.
+            source = previous
+            if partitions:
+                conditions = " AND ".join(
+                    f"{reserved}peer.{key} IS NOT DISTINCT FROM {previous}.{key}" for key in partitions
+                )
+                source = f"{previous} AS {reserved}peer WHERE {conditions}"
+            result = f"(SELECT PERCENTILE_CONT({calc.percentile}) WITHIN GROUP (ORDER BY {field}) FROM {source})"
+        elif explicit_rank:
+            result = f"RANK() OVER ({window})"
         elif calc.type == "rank":
             position, boundary = quote(reserved + "position"), quote(reserved + "boundary")
-            rank_order = f"ORDER BY {value} DESC, {ordinal}"
+            rank_order = f"{partition}ORDER BY {value} DESC, {ordinal}"
             rank_cte = f"{reserved}rank{index}"
             ctes.append(
                 f"{rank_cte} AS (SELECT *, ROW_NUMBER() OVER ({rank_order}) AS {position}, CASE WHEN {field} IS DISTINCT FROM LAG({field}) OVER ({rank_order}) THEN 1 ELSE 0 END AS {boundary} FROM {previous})"
             )
-            result = f"COALESCE(MAX(CASE WHEN {boundary} = 1 THEN {position} END) OVER (ORDER BY {position} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 1)"
+            result = f"COALESCE(MAX(CASE WHEN {boundary} = 1 THEN {position} END) OVER ({partition}ORDER BY {position} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 1)"
             previous = rank_cte
         else:
             raise ValueError(f"Unsupported table calculation type: {calc.type}")

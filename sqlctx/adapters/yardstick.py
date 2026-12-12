@@ -207,11 +207,24 @@ class YardstickAdapter(BaseAdapter):
         if not metrics:
             return None
 
-        yardstick_metadata: dict[str, str] = {"view_sql": select.sql(dialect=self.dialect)}
+        yardstick_metadata: dict[str, str | bool] = {"view_sql": select.sql(dialect=self.dialect)}
         if source_table:
             yardstick_metadata["base_table"] = source_table
         if source_sql:
             yardstick_metadata["base_relation_sql"] = source_sql
+        if self.dialect == "duckdb":
+            grouped = bool(select.args.get("group") or select.args.get("having")) or any(
+                field.args.get("yardstick_measure")
+                and not field.find(exp.Window)
+                and field.find(exp.Distinct, exp.Median, exp.Mode, exp.Quantile, exp.PercentileCont, exp.PercentileDisc)
+                for field in select.expressions
+            )
+            if grouped:
+                yardstick_metadata["grouped"] = True
+            if any(select.args.get(key) for key in ("having", "qualify", "limit", "offset")):
+                yardstick_metadata["measure_source_sql"] = self._restricted_measure_source(
+                    select, source_table, source_sql, dimensions, grouped
+                )
 
         primary_key = dimensions[0].name if dimensions else "id"
         model_kwargs: dict[str, object] = {
@@ -229,6 +242,56 @@ class YardstickAdapter(BaseAdapter):
             model_kwargs["table"] = view_name
 
         return Model(**model_kwargs)
+
+    def _restricted_measure_source(
+        self,
+        select: exp.Select,
+        table: str | None,
+        sql: str | None,
+        dimensions: list[Dimension],
+        grouped: bool,
+    ) -> str:
+        """Retain original input rows only for groups selected by the view."""
+        base = sqlglot.parse_one(sql or f"SELECT * FROM {table}", read=self.dialect)
+        if not grouped:
+            for key in ("qualify", "order", "limit", "offset"):
+                if clause := select.args.get(key):
+                    base.set(key, clause.copy())
+            return base.sql(dialect=self.dialect)
+
+        visible = select.copy()
+        if dimensions and not visible.args.get("group"):
+            visible.set("group", exp.Group(all=True))
+        keys = [
+            (sqlglot.parse_one(dimension.sql or dimension.name, read=self.dialect), dimension.name)
+            for dimension in dimensions
+        ]
+        if grouping := visible.args.get("group"):
+            if any(grouping.args.get(key) for key in ("rollup", "cube", "grouping_sets")):
+                raise ValueError("A restricted measure view requires a single grouping set")
+            # A hidden grouping key must also participate in the semi-join.
+            names = {field.output_name.casefold() for field in visible.expressions}
+            for key in grouping.expressions:
+                if isinstance(key, exp.Literal) or any(
+                    key == expression
+                    or (isinstance(key, exp.Column) and not key.table and key.name.casefold() == name.casefold())
+                    for expression, name in keys
+                ):
+                    continue
+                name = f"__sqlctx_group_key_{len(keys)}"
+                while name in names:
+                    name += "_"
+                names.add(name)
+                visible.append("expressions", exp.alias_(key.copy(), name))
+                keys.append((key.copy(), name))
+        # Use a semi-join so a group with a NULL key is preserved and an
+        # input row is never duplicated when recomputing e.g. averages.
+        groups = exp.select("1").from_(visible.subquery("__groups"))
+        for key, name in keys:
+            for column in key.find_all(exp.Column):
+                column.set("table", exp.to_identifier("__rows"))
+            groups = groups.where(exp.NullSafeEQ(this=key, expression=exp.column(name, table="__groups", quoted=True)))
+        return exp.select("*").from_(base.subquery("__rows")).where(exp.Exists(this=groups)).sql(dialect=self.dialect)
 
     def _metric_from_expression(self, name: str, expression: exp.Expression, all_measure_names: set[str]) -> Metric:
         expression_sql = expression.sql(dialect=self.dialect)

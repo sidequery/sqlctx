@@ -11,7 +11,8 @@ use polyglot_sql::DialectType;
 use serde_json::{Map, Value};
 
 use crate::core::{
-    parse_semantic_expression, Metric, MetricType, Model, SecurityPolicy, SemanticGraph,
+    parse_semantic_expression, Metric, MetricType, Model, PreparedPolicies, SecurityPolicy,
+    SemanticGraph,
 };
 use crate::error::{Result, SqlctxError};
 use crate::sql::SemanticQuery;
@@ -24,7 +25,22 @@ pub(crate) struct ModelPolicies {
     source_dialect: Option<DialectType>,
 }
 
-use crate::core::PreparedPolicies;
+pub(crate) fn catalog_policies(graph: &SemanticGraph) -> HashMap<String, ModelPolicies> {
+    graph
+        .models()
+        .filter(|m| m.has_policies())
+        .map(|model| {
+            (
+                model.name.clone(),
+                ModelPolicies {
+                    security: model.security.clone(),
+                    invariant_filters: model.invariant_filters.clone(),
+                    source_dialect: Some(DialectType::DuckDB),
+                },
+            )
+        })
+        .collect()
+}
 
 /// Decode only policy declarations; the ordinary decoder still validates every
 /// other model field. Keep this map beside the graph, keyed by canonical model.
@@ -171,6 +187,7 @@ fn prepare_with_dialects(
     // any control is active, including policies on an intermediate or otherwise
     // unselected model.
     let independent_ossie_populations = !enforce_visibility
+        && !graph.models().any(Model::has_policies)
         && policies
             .values()
             .all(|policy| policy.security.is_none() && policy.invariant_filters.is_empty())
@@ -198,7 +215,11 @@ fn prepare_with_dialects(
     if enforce_visibility {
         check_visibility(graph, query, &population.models, &population.metric_models)?;
     }
-    let mut prepared = PreparedPolicies::default();
+    check_required_fields(graph, query, &population.models)?;
+    let mut prepared = PreparedPolicies {
+        checked: true,
+        ..PreparedPolicies::default()
+    };
     for instance in &population.models {
         let Some(model) = graph.get_model(instance) else {
             continue;
@@ -452,6 +473,99 @@ fn contextual_columns(sql: &str, context: Option<&str>) -> Result<Vec<Column>> {
 
 fn base_field(field: &str) -> &str {
     field.rsplit_once("__").map_or(field, |(field, _)| field)
+}
+
+// Count references in the caller's own predicates only. Nested selects,
+// model filters and invariant predicates cannot discharge an obligation.
+fn check_required_fields(
+    graph: &SemanticGraph,
+    query: &SemanticQuery,
+    models: &BTreeSet<String>,
+) -> Result<()> {
+    for instance in models {
+        let Some(model) = graph.get_model(instance) else {
+            continue;
+        };
+        if model.required_filters.is_empty() && model.required_filters_or_groups.is_empty() {
+            continue;
+        }
+        let mut filtered = HashSet::new();
+        let local = |name: &str| {
+            let base = base_field(name);
+            if model.get_dimension(name).is_none()
+                && model
+                    .get_dimension(base)
+                    .is_some_and(|field| field.r#type == crate::core::DimensionType::Time)
+            {
+                base.to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        for filter in &query.filters {
+            for column in contextual_columns(filter, None)? {
+                let name = local(&column.name.name);
+                let belongs = if let Some(owner) = &column.table {
+                    owner.name == *instance
+                } else {
+                    models
+                        .iter()
+                        .filter(|owner| {
+                            graph.get_model(owner).is_some_and(|m| {
+                                m.get_dimension(&name).is_some() || m.get_metric(&name).is_some()
+                            })
+                        })
+                        .count()
+                        == 1
+                        && (model.get_dimension(&name).is_some()
+                            || model.get_metric(&name).is_some())
+                };
+                if belongs {
+                    filtered.insert(name);
+                }
+            }
+        }
+        for reference in &query.segments {
+            if let Some((owner, name)) = reference.split_once('.') {
+                if owner == instance {
+                    if let Some(segment) = model.get_segment(name) {
+                        for column in
+                            contextual_columns(&segment.get_sql(instance), Some(instance))?
+                        {
+                            if column
+                                .table
+                                .as_ref()
+                                .is_none_or(|table| table.name == *instance)
+                            {
+                                filtered.insert(local(&column.name.name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for field in &model.required_filters {
+            if !filtered.contains(field) {
+                return Err(SqlctxError::Validation(format!(
+                    "a query on {instance} must filter {instance}.{field}"
+                )));
+            }
+        }
+        for field in &model.required_filters_or_groups {
+            let grouped = !query.ungrouped
+                && query.dimensions.iter().any(|reference| {
+                    reference
+                        .split_once('.')
+                        .is_some_and(|(owner, name)| owner == instance && local(name) == *field)
+                });
+            if !grouped && !filtered.contains(field) {
+                return Err(SqlctxError::Validation(format!(
+                    "a query on {instance} must filter or group by {instance}.{field}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_visibility(

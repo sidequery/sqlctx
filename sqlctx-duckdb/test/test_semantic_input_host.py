@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -31,12 +32,16 @@ def execute(sql, error=False):
         create table orders(id integer, tenant varchar, amount integer, deleted boolean);
         insert into orders values (1, 'a', 10, false), (2, 'a', 50, true), (3, 'b', 100, false);
     """
-    result = subprocess.run(
-        [str(binary), "-unsigned", "-json", "-bail", ":memory:"],
-        input=setup + sql,
-        text=True,
-        capture_output=True,
-    )
+    # Keep long scripts out of the shell's input pipe while it writes results.
+    with tempfile.TemporaryFile(mode="w+") as script:
+        script.write(setup + sql)
+        script.seek(0)
+        result = subprocess.run(
+            [str(binary), "-unsigned", "-json", "-bail", ":memory:"],
+            stdin=script,
+            text=True,
+            capture_output=True,
+        )
     if error:
         assert result.returncode != 0, result.stdout
         assert "INTERNAL Error" not in result.stderr, result.stderr
@@ -113,6 +118,59 @@ def test_graph_window_identity_shadows_same_named_local_aggregate(expression):
         {"day": "2024-01-01", "total": "10", "events.running": "10"},
         {"day": "2024-01-02", "total": "20", "events.running": "30"},
     ]
+
+
+def test_explicit_using_requires_an_exact_declared_key_set():
+    keys = ["customer_id", "store_id"]
+    source = {
+        "version": 1,
+        "models": [
+            {
+                "name": "sales",
+                "sql": "select * from (values (1, 2, 1, 10), (2, 1, 1, 90)) sales(id, customer_id, store_id, amount)",
+                "primary_key": "id",
+                "metrics": [{"name": "total", "agg": "sum", "sql": "amount"}],
+                "relationships": [
+                    {"name": "customers", "type": "many_to_one", "foreign_key": keys, "primary_key": keys}
+                ],
+            },
+            {
+                "name": "customers",
+                "sql": "select * from (values (1, 1, 1, 'A'), (2, 2, 1, 'B')) c(id, customer_id, store_id, region)",
+                "primary_key": keys,
+                "dimensions": [{"name": "region", "type": "categorical"}],
+            },
+        ],
+    }
+    query = "select c.region, s.total from sales s join customers c using"
+    compiled = call(source=source, sql=f"{query} (store_id, customer_id) order by c.region", context={})
+    assert execute(compiled) == [{"region": "A", "total": "90"}, {"region": "B", "total": "10"}]
+    for key_list in ["id", "customer_id", "customer_id, store_id, id", "customer_id, store_id, customer_id"]:
+        error = call(source=source, sql=f"{query} ({key_list})", context={}, error=True)
+        assert "does not match a declared relationship" in error
+
+
+def test_disjunctions_cannot_bypass_row_or_invariant_filters():
+    predicate = "orders.tenant = 'b' or orders.tenant = 'a'"
+    query = {**QUERY, "filters": [predicate]}
+    assert execute(f"select * from {relation(query)}") == [{"revenue": "10"}]
+    assert execute(call(sql=f"select orders.revenue from orders where {predicate}")) == [{"revenue": "10"}]
+
+    # A disjunction supplied by the policy itself must also be grouped
+    # before adding the invariant that excludes deleted orders.
+    source = copy.deepcopy(SOURCE)
+    source["models"][0]["security"]["row_filters"] = ["tenant = {{ user.tenant }} or tenant = 'c'"]
+    assert execute(f"select * from {relation(source=source)}") == [{"revenue": "10"}]
+
+
+def test_named_segment_visibility_and_row_filters_survive_sql_rewriting():
+    source = copy.deepcopy(SOURCE)
+    segment = {"name": "selected", "sql": "{model}.tenant = 'a'", "public": False}
+    source["models"][0]["segments"] = [segment]
+    sql = "select o.revenue from orders o where o.selected or o.tenant = 'b'"
+    assert "Segment 'orders.selected' is not public" in call(source=source, sql=sql, error=True)
+    segment["public"] = True
+    assert execute(call(source=source, sql=sql)) == [{"revenue": "10"}]
 
 
 def test_computed_time_identity_stays_unbucketed_for_join_and_fanout():

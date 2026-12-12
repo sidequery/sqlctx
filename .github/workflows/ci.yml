@@ -589,6 +589,7 @@ jobs:
             duckdb:
               - 'sqlctx-duckdb/**'
               - 'sqlctx-rs/**'
+              - 'tests/native-fixtures/**'
               - 'tests/ossie-fixtures/upstream/**'
               - 'Cargo.toml'
               - 'Cargo.lock'

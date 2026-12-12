@@ -250,6 +250,7 @@ fn current_metadata_and_dialects_validate_without_becoming_sql_targets() {
 const LATEST_REVISION: &str = "172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1";
 const OCTOBER_REVISION: &str = "b6c702ed1c07e91382a69e870c875cbd19570828";
 const DRAFT_REVISION: &str = "d27a6beab519c8d3bf08ad5fc901c293205134eb";
+const PORTABLE_REVISION: &str = "ba526df64bb16ef8e18f72e4f60b20366a0f7572";
 
 fn draft_document() -> serde_json::Value {
     let mut document = latest_document();
@@ -305,10 +306,11 @@ fn draft_profile_validates_structured_extensions_and_pinned_revision() {
     document["datasets"][0]["nonportable_extensions"] = extension.clone();
     document["datasets"][0]["fields"][0]["nonportable_extensions"] = extension.clone();
     document["datasets"][0]["metrics"][0]["nonportable_extensions"] = extension;
-    let status = OssieForwardAdapter.inspect(
+    let status = OssieForwardAdapter.inspect_with_revision(
         &document.to_string(),
         OssieSerialization::Json,
         OssieConsumerProfile::OssieCore,
+        Some(DRAFT_REVISION),
     );
     assert!(status.valid, "{:?}", status.diagnostics);
     assert_eq!(
@@ -355,6 +357,82 @@ fn draft_profile_validates_structured_extensions_and_pinned_revision() {
         .unwrap()
         .remove("nonportable_extensions");
     document["custom_extensions"] = serde_json::json!([]);
+    assert!(draft_scope(&document).is_err());
+}
+
+#[test]
+fn portable_draft_preserves_metadata_and_uses_only_the_portable_expression_when_present() {
+    let mut document = draft_document();
+    let field = &mut document["datasets"][0]["fields"][0];
+    field["display_name"] = "Payment".into();
+    field["extended_metadata"] = serde_json::json!({"hidden":true, "default_aggregation":"sum"});
+    field["expression"]["nonportable_dialects"] = serde_json::json!([
+        {"dialect":"DUCKDB", "expression":"amount * 1000"},
+        {"dialect":"OSSIE_SQL_2026", "expression":"opaque syntax"}
+    ]);
+    document["datasets"][0]["unique_keys"] = serde_json::json!([["amount"], ["AMOUNT"]]);
+    let catalog = OssieForwardAdapter
+        .parse_catalog_with_revision(
+            &document.to_string(),
+            OssieSerialization::Json,
+            OssieConsumerProfile::OssieCore,
+            OssieTarget::DuckDb,
+            Some("ba526df"),
+        )
+        .unwrap();
+    assert_eq!(
+        catalog.profile.schema_revision.as_deref(),
+        Some(PORTABLE_REVISION)
+    );
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert_eq!(catalog.diagnostics[0].severity, "warning");
+    let field = &catalog.scopes[0].models[0].dimensions[0];
+    assert_eq!(field.label.as_deref(), Some("Payment"));
+    assert!(!field.sql.as_ref().unwrap().contains("1000"));
+    let metadata = field.metadata.as_ref().unwrap();
+    assert_eq!(metadata["ossie_extended_metadata"]["hidden"], true);
+    assert_eq!(
+        metadata["ossie_nonportable_dialects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let expression = &mut document["datasets"][0]["fields"][0]["expression"];
+    expression.as_object_mut().unwrap().remove("sql");
+    expression["nonportable_dialects"] =
+        serde_json::json!([{"dialect":"OSSIE_SQL_2026","expression":"amount"}]);
+    assert!(draft_scope(&document).is_err());
+    document["datasets"][0]["fields"][0]["expression"]["nonportable_dialects"][0]["dialect"] =
+        "ANSI_SQL".into();
+    assert!(draft_scope(&document).is_ok());
+}
+
+#[test]
+fn portable_draft_uses_declared_cardinality_and_one_side_keys() {
+    let mut document = draft_document();
+    document["datasets"].as_array_mut().unwrap().push(serde_json::json!({
+        "name":"items","source":"raw_items","fields":[{"name":"price","expression":{"sql":"price"}}]
+    }));
+    document["relationships"] = serde_json::json!([{
+        "name":"order_items","from":"orders","to":"items",
+        "from_columns":["amount"],"to_columns":["price"],"cardinality":"OneToMany"
+    }]);
+    let scope = draft_scope(&document).unwrap();
+    let rel = &scope.models[0].relationships[0];
+    assert_eq!(rel.r#type, sqlctx::core::RelationshipType::OneToMany);
+    assert_eq!(rel.primary_key.as_deref(), Some("amount"));
+    assert_eq!(rel.foreign_key.as_deref(), Some("price"));
+    assert_eq!(
+        scope.metrics[0].metadata.as_ref().unwrap()["ossie_scope_name"],
+        "commerce"
+    );
+    document["relationships"][0]["cardinality"] = "OneToOne".into();
+    assert_eq!(
+        draft_scope(&document).unwrap().models[0].relationships[0].r#type,
+        sqlctx::core::RelationshipType::OneToOne
+    );
+    document["relationships"][0]["cardinality"] = "ManyToMany".into();
     assert!(draft_scope(&document).is_err());
 }
 
@@ -448,18 +526,53 @@ fn draft_keys_require_unique_items_in_the_pinned_schema() {
 }
 
 #[test]
+fn released_tpcds_preserves_physical_columns_in_composite_keys() {
+    let content = fs::read_to_string(
+        fixture_root().join("upstream/faf5810/examples/tpcds_semantic_model.yaml"),
+    )
+    .unwrap();
+    let catalog = OssieForwardAdapter
+        .parse_catalog(
+            &content,
+            OssieSerialization::Yaml,
+            OssieConsumerProfile::OssieCore,
+            OssieTarget::DuckDb,
+        )
+        .unwrap();
+    let sales = &catalog.scopes[0].models[0];
+    let key = vec!["ss_item_sk".to_owned(), "ss_ticket_number".to_owned()];
+    assert_eq!(sales.primary_keys(), key);
+    assert_eq!(sales.unique_keys.as_ref().unwrap(), &[key]);
+
+    let mut newer = reordered_key_document();
+    newer["semantic_model"][0]["datasets"][0]["primary_key"] =
+        serde_json::json!(["tenant_id", "physical_id"]);
+    let status = OssieForwardAdapter.inspect(
+        &newer.to_string(),
+        OssieSerialization::Json,
+        OssieConsumerProfile::OssieCore,
+    );
+    assert!(!status.valid);
+    assert!(status.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "ossie.semantic.dataset.key_field_unknown"
+            && diagnostic.instance_path == "/semantic_model/0/datasets/0/primary_key/1"
+    }));
+}
+
+#[test]
 fn current_upstream_tpcds_file_imports_without_source_edits() {
     let content = fs::read_to_string(
         fixture_root().join("upstream/d27a6be/examples/tpcds_semantic_model.yaml"),
     )
     .unwrap();
     let scope = OssieForwardAdapter
-        .select_scope(
+        .select_scope_with_revision(
             &content,
             OssieSerialization::Yaml,
             OssieConsumerProfile::OssieCore,
             OssieTarget::DuckDb,
             None,
+            Some(DRAFT_REVISION),
         )
         .unwrap();
     assert_eq!(scope.scope_id, "tpcds_retail_model");
@@ -499,6 +612,32 @@ fn latest_scope(document: &serde_json::Value) -> sqlctx::Result<sqlctx::OssieCom
         None,
         Some(LATEST_REVISION),
     )
+}
+
+#[test]
+fn latest_wide_table_rejects_private_metrics_and_native_policies() {
+    let document = latest_document();
+    let query = serde_json::json!({"metrics":["orders.total"]});
+    let mut scope = latest_scope(&document).unwrap();
+    let graph = scope.clone().into_graph().unwrap();
+    sqlctx::SqlGenerator::new(&graph)
+        .generate_ossie_wide(&query)
+        .unwrap();
+    for metric in &mut scope.metrics {
+        metric.public = false;
+    }
+    let graph = scope.into_graph().unwrap();
+    assert!(sqlctx::SqlGenerator::new(&graph)
+        .generate_ossie_wide(&query)
+        .is_err());
+    let mut scope = latest_scope(&document).unwrap();
+    scope.models[0].invariant_filters.push("active".into());
+    let graph = scope.into_graph().unwrap();
+    assert!(sqlctx::SqlGenerator::new(&graph)
+        .generate_ossie_wide(&query)
+        .unwrap_err()
+        .to_string()
+        .contains("cannot apply native policies"));
 }
 
 #[test]

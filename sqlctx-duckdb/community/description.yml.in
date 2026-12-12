@@ -16,8 +16,8 @@ repo:
   github: sidequery/sqlctx
   build_directory: sqlctx-duckdb
   # The same source supports both released DuckDB C++ APIs.
-  ref: @COMMIT@
-  variegata: @COMMIT@
+  ref: "@COMMIT@"
+  variegata: "@COMMIT@"
 
 docs:
   hello_world: |

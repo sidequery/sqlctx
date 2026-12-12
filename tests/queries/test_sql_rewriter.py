@@ -280,6 +280,42 @@ def test_explicit_join_with_aliases_supported(semantic_layer):
     assert {row["region"] for row in rows} == {"US", "EU"}
 
 
+def test_explicit_join_rejects_wrong_using_key(semantic_layer):
+    # Both relations have id, but orders.customer_id is the modeled FK.
+    with pytest.raises(ValueError, match="does not match a declared relationship"):
+        semantic_layer.sql("select o.revenue, c.region from orders o join customers c using (id)")
+
+
+def test_explicit_join_using_requires_complete_same_named_keys():
+    layer = SemanticLayer(auto_register=False)
+    keys = ["customer_id", "store_id"]
+    layer.add_model(
+        Model(
+            name="orders",
+            table="orders",
+            primary_key="id",
+            metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+            relationships=[Relationship(name="customers", type="many_to_one", foreign_key=keys, primary_key=keys)],
+        )
+    )
+    layer.add_model(
+        Model(
+            name="customers",
+            table="customers",
+            primary_key=keys,
+            dimensions=[Dimension(name="region", type="categorical")],
+        )
+    )
+    layer.conn.execute("create table orders as select 1 id, 10 customer_id, 2 store_id, 90 amount")
+    layer.conn.execute("create table customers(customer_id integer, store_id integer, region varchar)")
+    layer.conn.execute("insert into customers values (10, 1, 'EU'), (10, 2, 'US')")
+    query = "select o.revenue, c.region from orders o join customers c using"
+    assert _rows(layer.sql(f"{query} (store_id, customer_id)")) == [{"revenue": 90, "region": "US"}]
+    for keys_sql in ["customer_id", "customer_id, store_id, id", "customer_id, store_id, customer_id"]:
+        with pytest.raises(ValueError, match="does not match a declared relationship"):
+            layer.sql(f"{query} ({keys_sql})")
+
+
 def test_explicit_join_accepts_parenthesized_on_clause(semantic_layer):
     """Test explicit JOIN validation accepts parenthesized relationship predicates."""
     sql = """

@@ -4,7 +4,6 @@ import argparse
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,15 +17,17 @@ def git(repo: Path, *args: str) -> str:
 def render_descriptor(repo: Path, ref: str) -> str:
     commit = git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     # Read all metadata from the selected commit, never from a newer worktree.
-    manifest = tomllib.loads(git(repo, "show", f"{commit}:sqlctx-rs/Cargo.toml"))
-    version = manifest["package"]["version"]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", version):
+    version = git(repo, "show", f"{commit}:sqlctx-duckdb/VERSION")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError(f"Invalid extension version: {version!r}")
     for path in (
         "sqlctx-duckdb/Makefile",
         "sqlctx-duckdb/CMakeLists.txt",
         "sqlctx-duckdb/extension_config.cmake",
         "sqlctx-duckdb/LICENSE",
+        "Cargo.toml",
+        "Cargo.lock",
+        "sqlctx-rs/Cargo.toml",
         "sqlctx-rs/Cargo.lock",
         "sqlctx-rs/include/sqlctx.h",
         "LICENSE",

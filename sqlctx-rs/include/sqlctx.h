@@ -109,6 +109,7 @@ typedef struct {
     char **fields;
     size_t field_count;
     bool is_measure_view;
+    char *ossie_scope_name; /* NULL unless this is an Ossie dataset */
 } SqlctxModelInfo;
 
 typedef struct {
@@ -143,6 +144,9 @@ typedef struct {
     char *definition;
     /* One-based SELECT * position for model dimensions/metrics; zero otherwise. */
     size_t column_index;
+    /* OSSIE relational schema and dataset-scoped measure role, when present. */
+    char *ossie_scope_name;
+    bool is_ossie_measure;
 } SqlctxCatalogEntry;
 
 typedef struct {
@@ -156,6 +160,8 @@ typedef struct {
  */
 SqlctxCatalogEntries sqlctx_snapshot_catalog(const char *snapshot, const char *kind,
                                                      const char *model, const char *metric);
+/* For comparing durable declarations during a catalog mutation only. */
+SqlctxCatalogEntries sqlctx_snapshot_definitions(const char *snapshot);
 void sqlctx_free_catalog_entries(SqlctxCatalogEntries result);
 
 /* Export returns a lossless versioned snapshot for the 'import' operation. Free
@@ -163,6 +169,8 @@ void sqlctx_free_catalog_entries(SqlctxCatalogEntries result);
  * with sqlctx_free_result(); the text is in the result's sql member.
  */
 SqlctxRewriteResult sqlctx_snapshot_export(const char *snapshot);
+/* Wrap a query snapshot with per-session policy context. Never persist this result. */
+SqlctxRewriteResult sqlctx_snapshot_with_session(const char *snapshot, const char *attributes, bool enforce_visibility);
 
 /*
  * Load semantic models from YAML string.
@@ -280,6 +288,9 @@ SqlctxRewriteResult sqlctx_rewrite_for_context(const char *context, const char *
  */
 SqlctxRewriteResult sqlctx_compile_semantic_input(const char *input_json, const char *query_json);
 SqlctxRewriteResult sqlctx_rewrite_semantic_input(const char *input_json, const char *sql, const char *context_json);
+
+/* Compile a strict Ossie wide-table query against a catalog scope. Free with sqlctx_free_result(). */
+SqlctxRewriteResult sqlctx_snapshot_ossie_query(const char *snapshot, const char *model_name, const char *query_json);
 
 /*
  * Free a string returned by sqlctx functions.

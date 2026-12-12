@@ -11,11 +11,11 @@ runtimes:
   rust:
     label: Rust native runtime
     lifecycle: experimental
-    scope: Native format runtime; not an external-format compatibility layer.
+    scope: Native models and selected external imports, including Ossie logical models.
   duckdb_extension:
     label: DuckDB extension
     lifecycle: experimental
-    scope: DuckDB-native wrapper around selected sqlctx-rs contracts.
+    scope: Persistent models, measure views, discovery, Ossie queries and structured execution in DuckDB.
   wasm:
     label: WASM
     lifecycle: experimental
@@ -32,9 +32,10 @@ capabilities:
       evidence: [sqlctx-rs/tests/native_fixtures.rs]
       fixtures: all
     duckdb_extension:
-      status: partial
-      evidence: [sqlctx-duckdb/test/sql/sqlctx_native_contract.test]
-      detail: Dedicated extension cases, not the complete shared manifest.
+      status: supported
+      evidence: [sqlctx-duckdb/test/test_native_fixtures_host.py, sqlctx-duckdb/test/sql/sqlctx_native_contract.test]
+      fixtures: all
+      detail: Loads files into the catalog and runs structured results via SemanticInput.
     wasm:
       status: partial
       evidence: [sqlctx-rs/tests/wasm_parity_subset.rs]
@@ -129,7 +130,10 @@ capabilities:
       evidence: [sqlctx-rs/tests/native_fixtures.rs]
       fixtures: [advanced_metrics]
     duckdb_extension:
-      status: unsupported
+      status: partial
+      evidence: [sqlctx-duckdb/test/test_native_fixtures_host.py, sqlctx-duckdb/test/test_temporal_host.py]
+      fixtures: [advanced_metrics]
+      detail: Retention uses the structured table interface.
     wasm:
       status: partial
       evidence: [sqlctx-rs/tests/wasm_parity_subset.rs]
@@ -144,7 +148,10 @@ capabilities:
       evidence: [sqlctx-rs/tests/native_fixtures.rs]
       fixtures: [preaggregation_routing]
     duckdb_extension:
-      status: unsupported
+      status: partial
+      evidence: [sqlctx-duckdb/test/test_native_fixtures_host.py]
+      fixtures: [preaggregation_routing]
+      detail: SemanticInput can select a rollup. Catalog SQL reads the base tables.
     wasm:
       status: partial
       evidence: [sqlctx-rs/tests/wasm_parity_subset.rs]
@@ -167,9 +174,13 @@ capabilities:
       status: supported
       evidence: [tests/adapters/test_fixture_functionality_contracts.py]
     rust:
-      status: unsupported
+      status: partial
+      evidence: [sqlctx-rs/tests/ossie_forward.rs]
+      detail: Selected Ossie logical profiles.
     duckdb_extension:
-      status: unsupported
+      status: partial
+      evidence: [sqlctx-duckdb/test/test_catalog_host.py, sqlctx-duckdb/test/test_ossie_upstream_host.py]
+      detail: Ossie logical models and query execution. Use Python for interchange.
     wasm:
       status: unsupported
   python_definition_files:

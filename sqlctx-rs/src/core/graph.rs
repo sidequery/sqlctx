@@ -83,6 +83,9 @@ type AdjacencyEdge = (
 /// The semantic graph holds all models and their relationships
 #[derive(Debug, Default, Clone)]
 pub struct SemanticGraph {
+    // Set only by the catalog host. Never included in a serialized graph.
+    pub(crate) user_attributes: Option<serde_json::Map<String, serde_json::Value>>,
+    pub(crate) enforce_visibility: bool,
     models: HashMap<String, Model>,
     metrics: HashMap<String, Metric>,
     model_metrics: HashMap<String, Metric>,
@@ -99,6 +102,9 @@ pub struct SemanticGraph {
     /// Explicit scope supplied by a semantic handoff, independent of SQL references.
     metric_owners: HashMap<String, String>,
     strict_metric_scope: bool,
+    /// Persisted catalogs infer metric ownership from the declarations, but
+    /// need the same independent source populations as explicit handoffs.
+    catalog_aggregates: bool,
 }
 
 impl SemanticGraph {
@@ -168,6 +174,14 @@ impl SemanticGraph {
 
     pub fn has_strict_metric_scope(&self) -> bool {
         self.strict_metric_scope
+    }
+
+    pub(crate) fn enable_catalog_aggregates(&mut self) {
+        self.catalog_aggregates = true;
+    }
+
+    pub(crate) fn uses_catalog_aggregates(&self) -> bool {
+        self.catalog_aggregates
     }
 
     fn validate_model(model: &Model) -> Result<()> {
@@ -542,48 +556,7 @@ impl SemanticGraph {
             && metric
                 .sql
                 .as_deref()
-                .is_some_and(Self::sql_has_inline_aggregation)
-    }
-
-    fn sql_has_inline_aggregation(sql: &str) -> bool {
-        let lower = sql.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
-        let aggregate_names = [
-            "sum",
-            "avg",
-            "count",
-            "min",
-            "max",
-            "median",
-            "stddev",
-            "stddev_pop",
-            "variance",
-            "variance_pop",
-        ];
-
-        for name in aggregate_names {
-            let mut start = 0;
-            while let Some(offset) = lower[start..].find(name) {
-                let name_start = start + offset;
-                let name_end = name_start + name.len();
-                let before_is_ident = name_start > 0
-                    && (bytes[name_start - 1].is_ascii_alphanumeric()
-                        || bytes[name_start - 1] == b'_');
-                let after_is_ident = name_end < bytes.len()
-                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_');
-                if before_is_ident || after_is_ident {
-                    start = name_end;
-                    continue;
-                }
-
-                if lower[name_end..].trim_start().starts_with('(') {
-                    return true;
-                }
-                start = name_end;
-            }
-        }
-
-        false
+                .is_some_and(super::dependency::has_inline_aggregation)
     }
 
     fn inline_aggregate_column_dependency_exists(&self, dependency: &str) -> bool {

@@ -1,4 +1,5 @@
 #include "sqlctx_parser.hpp"
+#include "sqlctx_semantic_input.hpp"
 #include "sqlctx_catalog.hpp"
 #include "sqlctx_measure_view.hpp"
 #include "sqlctx_measure_catalog.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/config.hpp"
 #if SQLCTX_NEW_IDENTIFIER_API
 #include "duckdb/main/settings.hpp"
@@ -31,6 +33,7 @@
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
@@ -383,12 +386,15 @@ string StarRelation(ParsedExpression &expression);
 
 class SemanticReferences {
 public:
+    bool ossie_dataset = false;
+
     SemanticReferences(ClientContext &context, const SqlctxModelList &list, const SqlctxCatalogSnapshot &snapshot,
                        bool explicit_semantic,
                        const unordered_set<const TableRef *> &compiled)
         : context(context), snapshot(snapshot), explicit_semantic(explicit_semantic), compiled(compiled) {
         for (idx_t i = 0; i < list.count; ++i) {
             models[list.models[i].name] = {&list.models[i], false};
+            if (list.models[i].ossie_scope_name) ossie_scopes.insert(list.models[i].ossie_scope_name);
         }
     }
 
@@ -424,6 +430,16 @@ public:
         vector<shared_ptr<RelationUse>> uses;
         vector<string> sources;
         if (select.from_table) CollectTables(*select.from_table, scope, ctes, found, uses, sources);
+        if (ossie_dataset && select.from_table && select.from_table->type == TableReferenceType::JOIN) {
+            // DuckDB 2 wraps a join in parentheses. With a derived left input,
+            // the SQL parser reads ((SELECT ...) t NATURAL JOIN ...) as a
+            // subquery instead. Only omit the outermost pair; the right
+            // operand and the join's own NATURAL matching must stay intact.
+            auto &join = select.from_table->Cast<JoinRef>();
+            if (join.ref_type == JoinRefType::NATURAL && join.left->type == TableReferenceType::SUBQUERY) {
+                join.is_implicit = true;
+            }
+        }
         // A lone model source owns unqualified names that are not output aliases.
         lone_model = nullptr;
         output_aliases.clear();
@@ -452,7 +468,15 @@ public:
         if (select.where_clause) inspect(select.where_clause);
         if (select.having) inspect(select.having);
         if (select.qualify) inspect(select.qualify);
-        if (select.from_table) found |= TableExpressions(*select.from_table, scope, ctes);
+        if (select.from_table && select.from_table->type == TableReferenceType::JOIN) {
+            // A relationship key need not be a projected model field. The
+            // semantic binder validates the complete ON or USING predicate.
+            if (PrepareModelJoin(*select.from_table, scope)) {
+                found = true;
+            } else {
+                found |= TableExpressions(*select.from_table, scope, ctes);
+            }
+        }
         ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, inspect);
         lone_model = nullptr;
         for (auto &use : uses) ResolveShadowing(*use);
@@ -479,6 +503,7 @@ private:
     bool explicit_semantic;
     const unordered_set<const TableRef *> &compiled;
     ModelScope models;
+    case_insensitive_set_t ossie_scopes;
     const SqlctxModelInfo *lone_model = nullptr;
     case_insensitive_set_t output_aliases;
     struct UnknownField {
@@ -551,6 +576,30 @@ private:
                 !SqlctxPhysicalRelationExists(context, name);
             auto entry = models.find(name);
             if (((!qualified && !ctes.count(name)) || semantic_schema) && entry != models.end()) model = entry->second.model;
+            // An Ossie model names a schema, not a relation. Match only its
+            // own datasets, preserving DuckDB's physical schema and CTE shadowing.
+            bool ossie_schema = false;
+            if (catalog.empty() && !schema.empty() && entry != models.end() &&
+                entry->second.model->ossie_scope_name &&
+                StringUtil::CIEquals(schema, entry->second.model->ossie_scope_name)) {
+#if SQLCTX_QUALIFIED_TABLE_API
+                EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table.GetQualifiedName());
+                auto physical = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+#else
+                EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, name);
+                auto physical = Catalog::GetEntry(context, catalog, schema, lookup, OnEntryNotFound::RETURN_NULL);
+#endif
+                if (!physical) {
+                    model = entry->second.model;
+                    ossie_schema = true;
+                }
+            }
+            if (!model && !qualified && !ctes.count(name) && ossie_scopes.count(name)) {
+                SqlctxPhysicalRelation physical;
+                if (!SqlctxFindPhysicalRelation(context, name, physical)) {
+                    throw BinderException("sqlctx: Ossie model '%s' is not a relation; select a dataset in that model", name);
+                }
+            }
             if (explicit_semantic && !model && !ctes.count(name) && !StringUtil::CIEquals(name, "metrics")) {
                 // Preserve the host's missing-relation diagnostic before the
                 // semantic compiler tries to resolve fields in that source.
@@ -574,22 +623,23 @@ private:
                 }
             }
             if (model) {
-                virtual_relation = semantic_schema;
+                virtual_relation = semantic_schema || ossie_schema;
                 name = model->name;
                 SqlctxPhysicalRelation physical;
-                if (!semantic_schema && SqlctxFindPhysicalRelation(context, name, physical)) {
+                if (!virtual_relation && SqlctxFindPhysicalRelation(context, name, physical)) {
                     use = make_shared_ptr<RelationUse>();
                     use->table = &table;
                     use->model = name;
                     use->physical = std::move(physical);
                     uses.push_back(use);
                 }
+                if (model->ossie_scope_name && !semantic_schema && !use) ossie_dataset = true;
 #if SQLCTX_QUALIFIED_TABLE_API
                 table.SetTable(Identifier(name));
 #else
                 table.table_name = name;
 #endif
-                found |= semantic_schema;
+                found |= virtual_relation;
             }
         }
         auto alias = ref.alias.empty() ? name : SqlctxName(ref.alias);
@@ -597,6 +647,31 @@ private:
             scope[alias] = {model, virtual_relation, use};
             sources.push_back(alias);
         }
+    }
+
+    bool PrepareModelJoin(TableRef &ref, const ModelScope &scope) {
+        if (ref.type == TableReferenceType::BASE_TABLE) {
+            auto &table = ref.Cast<BaseTableRef>();
+#if SQLCTX_QUALIFIED_TABLE_API
+            auto name = SqlctxName(table.Table());
+#else
+            auto name = table.table_name;
+#endif
+            auto entry = scope.find(ref.alias.empty() ? name : SqlctxName(ref.alias));
+            if (entry == scope.end()) return false;
+            auto &binding = entry->second;
+            return binding.model && !binding.model->is_measure_view && !binding.model->ossie_scope_name &&
+                   (explicit_semantic || !binding.use || !binding.use->semantic_field.empty());
+        }
+        if (ref.type != TableReferenceType::JOIN || !ref.alias.empty()) return false;
+        auto &join = ref.Cast<JoinRef>();
+        // Only unwrap a left-deep chain of model tables. DuckDB prints an
+        // explicit join as FROM (a JOIN b ...), a grouped table expression
+        // that the semantic rewriter deliberately treats as relational SQL.
+        if (join.ref_type != JoinRefType::REGULAR || join.right->type != TableReferenceType::BASE_TABLE ||
+            !PrepareModelJoin(*join.right, scope) || !PrepareModelJoin(*join.left, scope)) return false;
+        join.is_implicit = true;
+        return true;
     }
 
     bool TableExpressions(TableRef &ref, const ModelScope &scope, const CteNames &ctes) {
@@ -617,6 +692,16 @@ private:
     }
 
     bool Expression(ParsedExpression &expression, const ModelScope &scope, const CteNames &ctes) {
+#if !SQLCTX_NEW_EXPRESSION_API
+        // 1.5 prints EXTRACT as main.date_part. Ossie binds the portable
+        // function name and would interpret "main" as a column reference.
+        if (ossie_dataset && expression.GetExpressionClass() == ExpressionClass::FUNCTION) {
+            auto &call = expression.Cast<FunctionExpression>();
+            if (call.catalog.empty() && call.schema == "main" && call.function_name == "date_part") {
+                call.schema.clear();
+            }
+        }
+#endif
         if (expression.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &column = expression.Cast<ColumnRefExpression>();
 #if SQLCTX_NEW_EXPRESSION_API
@@ -627,9 +712,13 @@ private:
             if (names.size() >= 3) {
                 auto qualifier = SqlctxName(names[names.size() - 2]);
                 auto local = scope.find(qualifier);
+                auto schema = SqlctxName(names[names.size() - 3]);
+                bool ossie_schema = names.size() == 3 && local != scope.end() && local->second.semantic_schema &&
+                                    local->second.model && local->second.model->ossie_scope_name &&
+                                    StringUtil::CIEquals(schema, local->second.model->ossie_scope_name);
                 // Explicit physical qualifiers retain native resolution even
                 // when the unqualified FROM name also names a semantic model.
-                if (!StringUtil::CIEquals(SqlctxName(names[names.size() - 3]), "semantic")) {
+                if (!ossie_schema && !StringUtil::CIEquals(schema, "semantic")) {
                     if (local != scope.end() && local->second.semantic_schema) {
                         throw BinderException("Column qualifier does not match the semantic relation");
                     }
@@ -949,7 +1038,24 @@ SqlctxMeasureDefinition BuildMeasureDefinition(ClientContext *context, const str
     bool renamed = false;
     auto visible_node = rows.Copy();
     auto &visible = visible_node->Cast<SelectNode>();
+    unordered_set<idx_t> materialized;
     bool materialized_aggregate = false;
+    for (auto index : measures) {
+        if (MaterializedMeasure(*fields[index])) {
+            materialized.insert(index);
+            materialized_aggregate |= !fields[index]->IsWindow();
+        }
+    }
+    if (materialized_aggregate && visible.groups.grouping_sets.empty()) {
+        visible.aggregate_handling = AggregateHandling::FORCE_AGGREGATES;
+    }
+    const bool grouped = visible.having || !visible.groups.grouping_sets.empty() ||
+                         visible.aggregate_handling == AggregateHandling::FORCE_AGGREGATES;
+    bool limited = false;
+    for (auto &modifier : rows.modifiers) {
+        if (modifier->type == ResultModifierType::LIMIT_MODIFIER) limited = true;
+    }
+    const bool restrict_groups = rows.having || rows.qualify || limited;
     for (idx_t i = 0; i < fields.size(); ++i) {
         auto &expr = fields[i];
         auto declared = SqlctxName(expr->GetName());
@@ -962,14 +1068,14 @@ SqlctxMeasureDefinition BuildMeasureDefinition(ClientContext *context, const str
         auto expression_sql = expr->ToString();
         bool measure = measures.count(i) != 0;
         declared_projection.push_back(expression_sql + (measure ? " AS MEASURE " : " AS ") + QuoteName(declared));
-        bool materialize = measure && MaterializedMeasure(*expr);
-        materialized_aggregate |= materialize && !expr->IsWindow();
-        if (measure && (materialize || expr->IsWindow())) materialized_measures.push_back(JsonString(name));
+        bool materialize = measure && (materialized.count(i) || expr->IsWindow());
+        if (materialize) materialized_measures.push_back(JsonString(name));
+        if (measure && !materialize) virtual_measures.push_back(name);
         unique_ptr<ParsedExpression> projected;
-        if (!measure || materialize || expr->IsWindow()) {
+        // HAVING and ORDER BY may themselves reference a virtual measure alias.
+        if (!measure || materialize || (grouped && restrict_groups)) {
             projected = expr->Copy();
         } else {
-            virtual_measures.push_back(name);
 #if SQLCTX_LITERAL_API
             projected = ConstantExpression::Null();
 #else
@@ -1006,17 +1112,14 @@ SqlctxMeasureDefinition BuildMeasureDefinition(ClientContext *context, const str
         result.replace(projection_start, placeholder.size(), StringUtil::Join(projection, ", "));
         return result;
     };
-    if (materialized_aggregate && visible.groups.grouping_sets.empty()) {
-        visible.aggregate_handling = AggregateHandling::FORCE_AGGREGATES;
-    }
     // Outer rows retain the declaration's own grain and modifiers. The model
     // reads the underlying rows so distinct counts and averages can be
     // recomputed across grains, including groups with overlapping values.
     rows.groups = GroupByNode();
     rows.aggregate_handling = AggregateHandling::STANDARD_HANDLING;
-    rows.modifiers.clear();
+    if (grouped || !limited) rows.modifiers.clear();
     rows.having.reset();
-    rows.qualify.reset();
+    if (grouped) rows.qualify.reset();
     vector<string> dimensions, metrics, projection_order;
     unordered_map<string, string> inputs;
     for (idx_t i = 0; i < fields.size(); ++i) {
@@ -1073,8 +1176,52 @@ SqlctxMeasureDefinition BuildMeasureDefinition(ClientContext *context, const str
         result.visible_sql = "SELECT " + StringUtil::Join(named_slots, ", ") + " FROM (" + visible_sql +
                              ") AS __sqlctx_visible(" + StringUtil::Join(slots, ", ") + ")";
     }
+    if (grouped && restrict_groups) {
+        // Keep every contributing row of each surviving group. A regular join
+        // could multiply rows, and equality would discard the NULL group.
+        if (visible.groups.grouping_sets.size() > 1) {
+            throw BinderException("A restricted measure view requires a single grouping set");
+        }
+        auto groups = visible.Copy();
+        auto &outputs = groups->Cast<SelectNode>().select_list;
+        vector<string> keys;
+        for (idx_t i = 0; i < aliases.size(); ++i) {
+            if (!measures.count(i)) {
+                keys.push_back("__rows." + QuoteName(aliases[i]) + " IS NOT DISTINCT FROM __groups." +
+                               QuoteName(SqlctxName(outputs[i]->GetName())));
+            }
+        }
+        // GROUP BY keys need not be in the public projection. Retain them
+        // privately on both sides so a sibling group cannot reintroduce rows.
+        for (auto &key : visible.groups.group_expressions) {
+            if (key->GetExpressionClass() == ExpressionClass::CONSTANT) continue; // GROUP BY ordinal
+            bool projected = false;
+            for (idx_t i = 0; i < aliases.size(); ++i) {
+                if (measures.count(i)) continue;
+                projected |= key->ToString() == outputs[i]->ToString() ||
+                             (key->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+                              !key->Cast<ColumnRefExpression>().IsQualified() &&
+                              StringUtil::CIEquals(SqlctxName(key->GetName()), SqlctxName(outputs[i]->GetName())));
+            }
+            if (projected) continue;
+            auto name = "__sqlctx_group_key_" + to_string(outputs.size());
+            while (!names.insert(name).second) name += "_";
+            auto extra = key->Copy();
+            extra->SetAlias(SqlctxIdentifier(name));
+            rows.select_list.push_back(extra->Copy());
+            outputs.push_back(std::move(extra));
+            keys.push_back("__rows." + name + " IS NOT DISTINCT FROM __groups." + name);
+        }
+        source_sql = "SELECT __rows.* FROM (" + rows.ToString() + ") AS __rows WHERE EXISTS (SELECT 1 FROM (" +
+                     groups->ToString() + ") AS __groups" +
+                     (keys.empty() ? "" : " WHERE " + StringUtil::Join(keys, " AND ")) + ")";
+    } else if (!grouped && restrict_groups) {
+        // These modifiers apply to individual input rows before evaluation.
+        source_sql = "SELECT * FROM (" + source_sql + ") AS __rows";
+    }
     result.content = "{\"name\":" + JsonString(model_key) +
                       ",\"public_name\":" + JsonString(public_name) +
+                      ",\"grouped\":" + (grouped ? "true" : "false") +
                       ",\"wildcard_projection\":" + (wildcard_projection ? "true" : "false") +
                       ",\"source_sql\":" + JsonString(source_sql) +
                       ",\"dimensions\":[" + StringUtil::Join(dimensions, ",") +
@@ -1108,10 +1255,30 @@ public:
     struct CompiledRelation {
         reference<SubqueryRef> relation;
         const SqlctxCatalogSnapshot &snapshot;
+        bool filter_source;
     };
     vector<CompiledRelation> relations;
     bool changed = false;
     bool measure_bindings = false;
+
+    void RestoreFilterQueries(QueryNode &node) {
+        if (filter_queries.empty()) return;
+        std::function<void(unique_ptr<ParsedExpression> &)> visit = [&](unique_ptr<ParsedExpression> &expr) {
+            if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+                auto &body = SubqueryBody(*expr);
+                if (body->type == QueryNodeType::SELECT_NODE) {
+                    auto &source = body->Cast<SelectNode>().from_table;
+                    if (source && source->type == TableReferenceType::SUBQUERY) {
+                        auto stored = filter_queries.find(SqlctxName(source->alias));
+                        if (stored != filter_queries.end()) body = stored->second->Copy();
+                    }
+                }
+                RestoreFilterQueries(*body);
+            }
+            ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+        };
+        ParsedExpressionIterator::EnumerateQueryNodeChildren(node, visit);
+    }
 
     void Query(QueryNode &node, CteNames ctes = {}) {
         for (auto &cte : node.cte_map.map) {
@@ -1173,6 +1340,38 @@ private:
 
     ClientContext &context;
     case_insensitive_map_t<unique_ptr<RelationCatalog>> catalogs;
+    case_insensitive_map_t<unique_ptr<QueryNode>> filter_queries;
+
+    static unique_ptr<QueryNode> &SubqueryBody(ParsedExpression &expr) {
+#if SQLCTX_NEW_EXPRESSION_API
+        return expr.Cast<SubqueryExpression>().Subquery()->node;
+#else
+        return expr.Cast<SubqueryExpression>().subquery->node;
+#endif
+    }
+
+    // The predicate belongs below aggregation, but its subquery is caller SQL.
+    // Keep its AST across model compilation and source qualification so that
+    // caller CTEs, temp tables and nested semantic queries retain their scope.
+    void PreserveFilterQueries(ParsedExpression &expr, const CteNames &ctes) {
+        if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+            auto &body = SubqueryBody(expr);
+            auto key = "__sqlctx_filter_" + StringUtil::Replace(UUID::ToString(UUID::GenerateRandomUUID()), "-", "");
+            auto inner = make_uniq<SelectStatement>();
+            inner->node = body->Copy();
+            auto wrapper = make_uniq<SelectNode>();
+            wrapper->select_list.push_back(make_uniq<StarExpression>());
+            wrapper->from_table = make_uniq<SubqueryRef>(std::move(inner), SqlctxIdentifier(key));
+            auto start = relations.size();
+            Query(*body, ctes);
+            for (idx_t i = start; i < relations.size(); ++i) relations[i].filter_source = true;
+            filter_queries[key] = std::move(body);
+            body = std::move(wrapper);
+        }
+        ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+            PreserveFilterQueries(child, ctes);
+        });
+    }
 
     RelationCatalog &GetCatalog(string name) {
         if (name.empty()) name = SqlctxName(DatabaseManager::GetDefaultDatabase(context));
@@ -1233,35 +1432,47 @@ private:
         CheckOrdinaryViewMeasures(select, bindings, ctes);
         auto normalize = [&](unique_ptr<ParsedExpression> &expression) { StoredQualifiers(*expression, bindings); };
         Expressions(select, normalize);
+        // Decide which predicates move into a model before lowering subqueries
+        // inside them. Lowering records references to nodes in the caller AST.
+        auto where = found.empty() ? nullptr : std::move(select.where_clause);
         auto nested = [&](unique_ptr<ParsedExpression> &expression) { Subqueries(*expression, ctes); };
         Expressions(select, nested);
         if (found.empty()) return;
 
-        // Predicates on one relation's dimensions filter that relation before
-        // grouping. They do not add to its grain.
-        if (select.where_clause) {
-            vector<unique_ptr<ParsedExpression>> conjuncts;
-            Conjuncts(std::move(select.where_clause), conjuncts);
-            vector<unique_ptr<ParsedExpression>> remaining;
-            for (auto &conjunct : conjuncts) {
-                auto target = FilterTarget(*conjunct, found);
-                if (target) target->filters.push_back(std::move(conjunct));
-                else remaining.push_back(std::move(conjunct));
-            }
-            for (auto &conjunct : remaining) {
-                select.where_clause = select.where_clause
-                    ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(select.where_clause),
-                                                       std::move(conjunct))
-                    : std::move(conjunct);
-            }
-        }
-        auto grain = [&](unique_ptr<ParsedExpression> &expression) { References(*expression, found, true); };
+        auto grain = [&](unique_ptr<ParsedExpression> &expression) { References(*expression, found, false); };
         Expressions(select, grain);
         if (select.from_table) UsingColumns(*select.from_table, found);
         for (auto &relation : found) {
             if (relation.star) {
                 for (auto &field : Columns(relation)) AddField(relation, field);
             }
+        }
+
+        // Predicates on one relation's dimensions filter that relation before
+        // grouping. They do not add to its grain.
+        if (where) {
+            vector<unique_ptr<ParsedExpression>> conjuncts;
+            Conjuncts(std::move(where), conjuncts);
+            vector<unique_ptr<ParsedExpression>> remaining;
+            for (auto &conjunct : conjuncts) {
+                auto target = FilterTarget(*conjunct, found, *select.from_table, ctes);
+                if (target) {
+                    if (conjunct->HasSubquery()) PreserveFilterQueries(*conjunct, ctes);
+                    target->filters.push_back(std::move(conjunct));
+                } else {
+                    remaining.push_back(std::move(conjunct));
+                }
+            }
+            for (auto &conjunct : remaining) {
+                nested(conjunct);
+                select.where_clause = select.where_clause
+                    ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(select.where_clause),
+                                                       std::move(conjunct))
+                    : std::move(conjunct);
+            }
+            if (select.where_clause) References(*select.where_clause, found, true);
+        }
+        for (auto &relation : found) {
             if (relation.fields.empty()) {
                 throw BinderException("sqlctx: semantic.%s has no row grain. Select at least one of its "
                                       "dimensions or metrics, for example SELECT %s FROM semantic.%s",
@@ -1646,55 +1857,80 @@ private:
         return Contains(*join.left, relation) || Contains(*join.right, relation);
     }
 
-    void AddField(Relation &relation, const string &field) {
+    bool HasField(Relation &relation, const string &field) {
         for (auto &existing : relation.fields) {
-            if (StringUtil::CIEquals(existing, field)) return;
+            if (StringUtil::CIEquals(existing, field)) return true;
         }
-        relation.fields.push_back(field);
+        return false;
     }
 
-    void References(ParsedExpression &expression, vector<Relation> &found, bool record) {
+    void AddField(Relation &relation, const string &field) {
+        if (!HasField(relation, field)) relation.fields.push_back(field);
+    }
+
+    void LocalSources(TableRef &ref, case_insensitive_set_t &names) {
+        if (!ref.alias.empty()) names.insert(SqlctxName(ref.alias));
+        if (ref.type == TableReferenceType::JOIN) {
+            auto &join = ref.Cast<JoinRef>();
+            LocalSources(*join.left, names);
+            LocalSources(*join.right, names);
+        } else if (ref.type == TableReferenceType::BASE_TABLE && ref.alias.empty()) {
+            auto &table = ref.Cast<BaseTableRef>();
+#if SQLCTX_QUALIFIED_TABLE_API
+            names.insert(SqlctxName(table.Table()));
+#else
+            names.insert(table.table_name);
+#endif
+        }
+    }
+
+    // Only qualified references not shadowed by a nearer FROM scope can
+    // contribute to the outer grain. DuckDB resolves unqualified inner names.
+    void Correlations(QueryNode &node, vector<Relation> &found, bool filter, case_insensitive_set_t local) {
+        if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+            for (auto &child : node.Cast<SetOperationNode>().children) Correlations(*child, found, filter, local);
+        } else if (node.type == QueryNodeType::SELECT_NODE) {
+            auto &select = node.Cast<SelectNode>();
+            if (select.from_table) LocalSources(*select.from_table, local);
+            auto visit = [&](unique_ptr<ParsedExpression> &child) { References(*child, found, filter, &local); };
+            Expressions(select, visit);
+        }
+    }
+
+    void References(ParsedExpression &expression, vector<Relation> &found, bool filter,
+                    const case_insensitive_set_t *local = nullptr) {
         if (expression.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+            auto &column = expression.Cast<ColumnRefExpression>();
+            if (local) {
+#if SQLCTX_NEW_EXPRESSION_API
+                auto &names = column.ColumnNames();
+#else
+                auto &names = column.column_names;
+#endif
+                if (names.size() < 2 || local->count(SqlctxName(names[names.size() - 2]))) return;
+            }
             string field;
-            auto relation = Resolve(expression.Cast<ColumnRefExpression>(), found, field);
-            if (relation && record) AddField(*relation, field);
+            auto relation = Resolve(column, found, field);
+            if (!relation) return;
+            if (filter && !HasField(*relation, field) && !Info(*relation, field).metric) {
+                throw BinderException("sqlctx: WHERE cannot filter %s.%s without changing the query grain. "
+                                      "Filter that model separately or group by the dimension", relation->alias, field);
+            }
+            AddField(*relation, field);
             return;
         }
-        if (expression.GetExpressionClass() == ExpressionClass::STAR) {
+        if (!local && expression.GetExpressionClass() == ExpressionClass::STAR) {
             auto name = StarRelation(expression);
             for (auto &relation : found) {
                 if (name.empty() || StringUtil::CIEquals(name, relation.alias)) relation.star = true;
             }
         }
         if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
-            // Correlated references to an outer semantic relation add to its grain.
-#if SQLCTX_NEW_EXPRESSION_API
-            auto &node = *expression.Cast<SubqueryExpression>().Subquery()->node;
-#else
-            auto &node = *expression.Cast<SubqueryExpression>().subquery->node;
-#endif
-            if (node.type == QueryNodeType::SELECT_NODE) {
-                auto correlated = [&](unique_ptr<ParsedExpression> &child) { Qualified(*child, found); };
-                Expressions(node.Cast<SelectNode>(), correlated);
-            }
+            Correlations(*SubqueryBody(expression), found, filter, local ? *local : case_insensitive_set_t {});
         }
         ParsedExpressionIterator::EnumerateChildren(expression, [&](ParsedExpression &child) {
-            References(child, found, record);
+            References(child, found, filter, local);
         });
-    }
-
-    void Qualified(ParsedExpression &expression, vector<Relation> &found) {
-        if (expression.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-            auto &column = expression.Cast<ColumnRefExpression>();
-#if SQLCTX_NEW_EXPRESSION_API
-            auto size = column.ColumnNames().size();
-#else
-            auto size = column.column_names.size();
-#endif
-            if (size >= 2) References(expression, found, true);
-            return;
-        }
-        ParsedExpressionIterator::EnumerateChildren(expression, [&](ParsedExpression &child) { Qualified(child, found); });
     }
 
     void Conjuncts(unique_ptr<ParsedExpression> expression, vector<unique_ptr<ParsedExpression>> &result) {
@@ -1707,32 +1943,78 @@ private:
         });
     }
 
-    // The relation a predicate can filter directly: it reads only dimensions of
-    // one relation that is never NULL-extended, without aggregates or subqueries.
-    Relation *FilterTarget(ParsedExpression &predicate, vector<Relation> &found) {
+    // Moving an unqualified predicate below a join would remove DuckDB's
+    // ambiguity check. Only do that if the other sources cannot own the name.
+    bool OtherSourceMayBind(TableRef &ref, vector<Relation> &found, const CteNames &ctes, const string &field) {
+        if (ref.type == TableReferenceType::JOIN) {
+            auto &join = ref.Cast<JoinRef>();
+            return OtherSourceMayBind(*join.left, found, ctes, field) ||
+                   OtherSourceMayBind(*join.right, found, ctes, field);
+        }
+        for (auto &relation : found) {
+            if (relation.slot->get() == &ref) return false; // Resolve already checked semantic sources.
+        }
+        if (ref.type != TableReferenceType::BASE_TABLE || !ref.column_name_alias.empty()) return true;
+        auto &table = ref.Cast<BaseTableRef>();
+#if SQLCTX_QUALIFIED_TABLE_API
+        auto name = SqlctxName(table.Table());
+        if (!table.GetQualifiedName().Catalog().empty() || !table.GetQualifiedName().Schema().empty()) return true;
+#else
+        auto name = table.table_name;
+        if (!table.catalog_name.empty() || !table.schema_name.empty()) return true;
+#endif
+        SqlctxPhysicalRelation physical;
+        return ctes.count(name) || !SqlctxFindPhysicalRelation(context, name, physical) || physical.HasColumn(field);
+    }
+
+    bool IsAggregateCall(ParsedExpression &expression) {
+        if (IsAggregateFunction(FunctionName(expression))) return true;
+        auto &call = expression.Cast<FunctionExpression>();
+#if SQLCTX_NEW_IDENTIFIER_API
+        EntryLookupInfo lookup(CatalogType::AGGREGATE_FUNCTION_ENTRY, call.GetQualifiedName());
+        auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+#else
+        EntryLookupInfo lookup(CatalogType::AGGREGATE_FUNCTION_ENTRY, call.function_name);
+        auto entry = Catalog::GetEntry(context, call.catalog, call.schema, lookup, OnEntryNotFound::RETURN_NULL);
+#endif
+        return entry && entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY;
+    }
+
+    // Visit the outer argument of IN/ANY, leaving the nested query in its
+    // own scope. The compiler validates correlations before moving the filter.
+    Relation *FilterTarget(ParsedExpression &predicate, vector<Relation> &found, TableRef &from, const CteNames &ctes) {
         Relation *target = nullptr;
         bool pushable = true;
+        bool needs_grain = false;
         std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expression) {
             if (!pushable) return;
             switch (expression.GetExpressionClass()) {
-            case ExpressionClass::SUBQUERY:
             case ExpressionClass::WINDOW:
             case ExpressionClass::STAR:
                 pushable = false;
                 return;
             case ExpressionClass::FUNCTION:
-                if (IsAggregateFunction(FunctionName(expression))) {
+                if (IsAggregateCall(expression)) {
                     pushable = false;
                     return;
                 }
                 break;
             case ExpressionClass::COLUMN_REF: {
                 string field;
-                auto relation = Resolve(expression.Cast<ColumnRefExpression>(), found, field);
+                auto &column = expression.Cast<ColumnRefExpression>();
+                auto relation = Resolve(column, found, field);
                 if (!relation || relation->nullable || Info(*relation, field).metric ||
                     (target && target != relation)) {
                     pushable = false;
+                } else if (!column.IsQualified() && from.type == TableReferenceType::JOIN &&
+                           OtherSourceMayBind(from, found, ctes, field)) {
+                    if (!HasField(*relation, field)) {
+                        throw BinderException("sqlctx: WHERE field '%s' may be ambiguous in a join. Qualify it as %s.%s",
+                                              field, relation->alias, field);
+                    }
+                    pushable = false;
                 }
+                if (relation && !HasField(*relation, field)) needs_grain = true;
                 target = relation;
                 return;
             }
@@ -1742,6 +2024,7 @@ private:
             ParsedExpressionIterator::EnumerateChildren(expression, visit);
         };
         visit(predicate);
+        if (target && !needs_grain && predicate.HasSubquery()) return nullptr;
         return pushable ? target : nullptr;
     }
 
@@ -1801,12 +2084,34 @@ private:
         std::function<void(ParsedExpression &, const string &)> visit = [&](ParsedExpression &expression,
                                                                                const string &aggregate) {
             switch (expression.GetExpressionClass()) {
-            case ExpressionClass::WINDOW:
+            case ExpressionClass::WINDOW: {
+                if (expression.GetExpressionType() != ExpressionType::WINDOW_AGGREGATE) break;
+                // Only PARTITION BY fixes the grain for a window. ORDER BY
+                // orders its rows, and integer partition keys are constants.
+                auto &window = expression.Cast<WindowExpression>();
+                auto outer_groups = std::move(grouped);
+                grouped.clear();
+#if SQLCTX_NEW_EXPRESSION_API
+                for (auto &part : window.Partitions()) {
+                    if (part->GetExpressionClass() == ExpressionClass::COLUMN_REF) group(*part);
+                }
+                auto name = StringUtil::Lower(SqlctxName(window.FunctionName()));
+                for (auto &arg : window.GetArgumentsMutable()) visit(*arg.GetExpressionMutable(), name);
+#else
+                for (auto &part : window.partitions) {
+                    if (part->GetExpressionClass() == ExpressionClass::COLUMN_REF) group(*part);
+                }
+                auto name = StringUtil::Lower(window.function_name);
+                for (auto &arg : window.children) visit(*arg, name);
+#endif
+                grouped = std::move(outer_groups);
+                return;
+            }
             case ExpressionClass::SUBQUERY:
                 return;
             case ExpressionClass::FUNCTION: {
                 auto name = FunctionName(expression);
-                if (aggregate.empty() && IsAggregateFunction(name)) {
+                if (aggregate.empty() && IsAggregateCall(expression)) {
                     ParsedExpressionIterator::EnumerateChildren(expression, [&](ParsedExpression &child) {
                         visit(child, name);
                     });
@@ -1864,7 +2169,7 @@ private:
         parser.ParseQuery("SELECT * FROM (" + sql + ") AS " + QuoteName(relation.alias));
         auto &wrapper = parser.statements.at(0)->Cast<SelectStatement>().node->Cast<SelectNode>();
         *relation.slot = std::move(wrapper.from_table);
-        relations.push_back({(*relation.slot)->Cast<SubqueryRef>(), relation.catalog->snapshot});
+        relations.push_back({(*relation.slot)->Cast<SubqueryRef>(), relation.catalog->snapshot, false});
     }
 };
 
@@ -1921,8 +2226,20 @@ unique_ptr<QueryNode> CompileSemanticSelect(ClientContext &context, const Sqlctx
                                            bool validate_view_warnings = false,
                                            const SqlctxCompileCallback *compile = nullptr) {
     string warnings;
-    auto compiled = compile ? (*compile)(snapshot, sql)
-                            : CompileSqlctxWithWarnings(snapshot, sql, &warnings, !validate_view_warnings);
+    auto compile_query = [&](const SqlctxCatalogSnapshot &source) {
+        return compile ? (*compile)(source, sql)
+                       : CompileSqlctxWithWarnings(source, sql, &warnings, !validate_view_warnings);
+    };
+    string compiled;
+    if (validate_view_warnings && !snapshot.view_payload.empty()) {
+        // A DuckDB view would persist a caller's row-filter literals. Bind
+        // without an identity so protected models fail closed at CREATE.
+        auto definition = snapshot;
+        definition.payload = snapshot.view_payload;
+        compiled = compile_query(definition);
+    } else {
+        compiled = compile_query(snapshot);
+    }
     if (validate_view_warnings && !warnings.empty()) {
         // Definition diagnostics belong to CREATE VIEW. Persist only the
         // compiled query so later reads cannot replay them under new settings.
@@ -1975,6 +2292,25 @@ unique_ptr<SQLStatement> CompileSemanticStatement(ClientContext &context, SQLSta
     unique_ptr<ModelListOwner> owned_models;
     if (!cached_models) owned_models = make_uniq<ModelListOwner>(snapshot.payload);
     auto &models = cached_models ? *cached_models : owned_models->list;
+    // DuckDB represents DESCRIBE tbl as a SHOW_REF wrapping SELECT * FROM tbl.
+    // Send its inner query to Ossie's discovery path, before the general SQL
+    // rewrite would interpret a projected measure as a request to evaluate it.
+    if (query->node->type == QueryNodeType::SELECT_NODE) {
+        auto &table = query->node->Cast<SelectNode>().from_table;
+        if (table && table->type == TableReferenceType::SHOW_REF) {
+            auto &show = table->Cast<ShowRef>();
+            if (show.query && show.show_type == ShowType::DESCRIBE) {
+                unordered_set<const TableRef *> compiled;
+                SemanticReferences refs(context, models, snapshot, false, compiled);
+                refs.Query(*show.query);
+                if (refs.ossie_dataset) {
+                    query->node = CompileSemanticSelect(context, snapshot, "DESCRIBE " + show.query->ToString(),
+                                                        validate_view_warnings, compile);
+                    return rewritten;
+                }
+            }
+        }
+    }
     SemanticRelations relations(context, models, snapshot);
     relations.Query(*query->node);
     unordered_set<const TableRef *> derived;
@@ -1988,20 +2324,24 @@ unique_ptr<SQLStatement> CompileSemanticStatement(ClientContext &context, SQLSta
         // A whole-query rewrite already compiles current-catalog relations.
         // Compile attached relations separately before giving that compiler
         // their fully qualified physical SQL.
-        if (found && !attached) continue;
+        if (found && !attached && !relation.filter_source) continue;
         auto &subquery = *relation.relation.get().subquery;
         subquery.node = CompileSemanticSelect(context, relation.snapshot, subquery.node->ToString(), validate_view_warnings,
                                              compile);
-        if (attached) QualifySqlctxSources(context, *subquery.node, relation.snapshot.catalog);
+        // A caller CTE or temporary table must not become the model's row
+        // source merely because USE made its catalog the current one.
+        QualifySqlctxSources(context, *subquery.node, relation.snapshot.catalog);
     }
     if (!found) {
         if (relations.relations.empty() && !relations.changed && !pivot) return nullptr;
         // Only semantic relations: compile each derived table and leave the
         // rest of the statement, including DESCRIBE/SUMMARIZE, to DuckDB.
+        relations.RestoreFilterQueries(*query->node);
         UpdateCompiledViewSQL(*rewritten);
         return rewritten;
     }
     query->node = CompileSemanticSelect(context, snapshot, query->ToString(), validate_view_warnings, compile);
+    relations.RestoreFilterQueries(*query->node);
     UpdateCompiledViewSQL(*rewritten);
     return rewritten;
 }
@@ -2127,7 +2467,10 @@ struct RoutingReferences {
     }
     bool Matches(const SqlctxModelList &models) const {
         if (semantic || names.count("metrics")) return true;
-        for (idx_t i = 0; i < models.count; ++i) if (names.count(models.models[i].name)) return true;
+        for (idx_t i = 0; i < models.count; ++i) {
+            auto &model = models.models[i];
+            if (names.count(model.name) || (model.ossie_scope_name && names.count(model.ossie_scope_name))) return true;
+        }
         return false;
     }
 };
@@ -2207,10 +2550,46 @@ unique_ptr<SQLStatement> ParseCarrier(ClientContext &context, const string &sql,
     return unique_ptr_cast<SQLStatement, SelectStatement>(query->Copy());
 }
 
+// A table binding must have unique names. Restore the actual result labels
+// by stripping the per-position prefix at the outermost projection.
+unique_ptr<StarExpression> PositionalColumns() {
+    auto columns = make_uniq<StarExpression>();
+    const string pattern = "^__sqlctx_column_[0-9]+_([\\s\\S]*)$";
+#if SQLCTX_NEW_EXPRESSION_API
+    columns->IsColumnsMutable() = true;
+    columns->ExpressionMutable() = ConstantExpression::String(pattern);
+#else
+    columns->columns = true;
+    columns->expr = make_uniq<ConstantExpression>(Value(pattern));
+#endif
+    columns->SetAlias(SqlctxIdentifier("\\1"));
+    return columns;
+}
+
+// Layer 3 permits repeated result labels. A plain SELECT * exposes the
+// positional result directly. Relational consumers keep DuckDB's usual
+// disambiguation so that named columns, aliases and predicates still work.
+bool ProjectOssieResult(QueryNode &node) {
+    if (node.type != QueryNodeType::SELECT_NODE) return false;
+    auto &select = node.Cast<SelectNode>();
+    if (!select.from_table || select.from_table->type != TableReferenceType::TABLE_FUNCTION) return false;
+    auto &table = select.from_table->Cast<TableFunctionRef>();
+    if (!table.function || table.function->GetExpressionClass() != ExpressionClass::FUNCTION ||
+        FunctionName(*table.function) != "sqlctx_ossie_query" || !table.column_name_alias.empty() ||
+        select.select_list.size() != 1 || select.select_list[0]->HasAlias() ||
+        select.select_list[0]->ToString() != "*" || select.where_clause || select.having || select.qualify ||
+        !select.groups.group_expressions.empty() || !select.modifiers.empty() || select.sample) return false;
+    select.select_list[0] = PositionalColumns();
+    if (!table.external_dependency) table.external_dependency = make_shared_ptr<ExternalDependency>();
+    table.external_dependency->AddDependency(OSSIE_POSITIONAL_OUTPUT, make_shared_ptr<DependencyItem>());
+    return true;
+}
+
 // con.sql and relational callers bind QueryNodes directly, bypassing Planner.
 // Retain SELECT and defer catalog reads to their active binding transaction.
 void WrapQueryCarrier(SelectStatement &query, const string &source, const ParserOptions &options) {
     if (source.empty()) return;
+    if (ProjectOssieResult(*query.node)) return;
     RoutingReferences refs;
     refs.Query(*query.node);
     if (!refs.Possible() && !RequiresSqlctxAggregateLowering(*query.node)) return;
@@ -2230,20 +2609,7 @@ void WrapQueryCarrier(SelectStatement &query, const string &source, const Parser
     relation->external_dependency = make_shared_ptr<ExternalDependency>();
     relation->external_dependency->AddDependency(QUERY_CARRIER, make_shared_ptr<QueryCarrierData>(query.Copy()));
     auto wrapper = make_uniq<SelectNode>();
-    // A normal subquery deduplicates result names (x, x -> x, x_1). Give the
-    // binder unique internal names, then restore the exact native labels with
-    // COLUMNS capture aliases, including SELECT * and expanding expressions.
-    auto columns = make_uniq<StarExpression>();
-    const string pattern = "^__sqlctx_column_[0-9]+_([\\s\\S]*)$";
-#if SQLCTX_NEW_EXPRESSION_API
-    columns->IsColumnsMutable() = true;
-    columns->ExpressionMutable() = ConstantExpression::String(pattern);
-#else
-    columns->columns = true;
-    columns->expr = make_uniq<ConstantExpression>(Value(pattern));
-#endif
-    columns->SetAlias(SqlctxIdentifier("\\1"));
-    wrapper->select_list.push_back(std::move(columns));
+    wrapper->select_list.push_back(PositionalColumns());
     wrapper->from_table = std::move(relation);
     query.node = std::move(wrapper);
 }
@@ -2465,10 +2831,12 @@ public:
         RoutingReferences refs;
         refs.Query(*query->node);
         if (!refs.Possible()) return nullptr;
-        if (!SqlctxDefinitionTable(context).empty() && refs.OnlyNativeTables(context)) return nullptr;
         SqlctxCatalogSnapshot snapshot;
         try {
-            snapshot = ReadSqlctxCatalog(context);
+            // A physical table shadows a stored view, but may also expose
+            // metrics from a same-name MODEL. Skip only the store scan.
+            bool durable_only = !SqlctxDefinitionTable(context).empty() && refs.OnlyNativeTables(context);
+            snapshot = ReadSqlctxCatalog(context, "", durable_only);
         } catch (const std::exception &exception) {
             ErrorData error(exception);
             if (refs.semantic || (error.Type() != ExceptionType::INVALID_INPUT &&

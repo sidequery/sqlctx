@@ -178,18 +178,31 @@ class _Planner:
         _fail("E_NAME_NOT_FOUND", f"Reference {reference!r} does not resolve", reference=reference)
 
     def validate_shape(self):
-        if not isinstance(self.query, Mapping) or set(self.query) - {"dimensions", "metrics", "filter"}:
-            _fail("E_INVALID_QUERY", "A wide-table query accepts only dimensions, metrics and filter")
+        if not isinstance(self.query, Mapping) or set(self.query) - {"dimensions", "metrics", "filter", "filters"}:
+            _fail("E_INVALID_QUERY", "Unknown wide-table query property")
         for kind in ("dimensions", "metrics"):
             if kind in self.query and not isinstance(self.query[kind], list):
                 _fail("E_INVALID_QUERY", f"{kind} must be an array")
         self.dimensions = self.selections("dimensions")
         self.selected_metrics = self.selections("metrics")
         self.filter_tree = None
-        if "filter" in self.query:
-            text = self.query["filter"]
+        if "filters" in self.query:
+            filters = self.query["filters"]
+            if (
+                "filter" in self.query
+                or not isinstance(filters, list)
+                or any(not isinstance(value, str) or not value.strip() for value in filters)
+            ):
+                _fail("E_INVALID_QUERY", "filters must be an array of expression strings")
+            if len(filters) > 1:
+                _fail("E_DEFERRED_MULTIPLE_FILTERS", "At most one filter is supported")
+        else:
+            filters = [self.query["filter"]] if "filter" in self.query else []
+        if filters:
+            text = filters[0]
             if not isinstance(text, str) or not text.strip():
                 _fail("E_INVALID_QUERY", "filter must be one nonempty expression string")
+            self.filter_sql = text
             try:
                 self.filter_tree = parse_portable_expression(text)
             except ValueError as exc:
@@ -235,7 +248,7 @@ class _Planner:
             _fail("E_CROSS_DATASET_FILTER", "The filter reads more than one dataset")
         self.filter_home = next(iter(filter_models), None)
         names = [selection.output_key for selection in [*self.dimensions, *self.selected_metrics]]
-        if len(names) != len(set(names)):
+        if "filters" not in self.query and len(names) != len(set(names)):
             _fail("E_NAME_COLLISION", "Output names must be unique; supply aliases")
 
     def runtime_home(self, column):
@@ -256,7 +269,9 @@ class _Planner:
                 )
             except sqlglot.errors.SqlglotError as exc:
                 _fail("E_INVALID_QUERY", f"Invalid metric expression: {exc}")
-            if any(aggregate.find_ancestor(exp.AggFunc) for aggregate in tree.find_all(exp.AggFunc)):
+            if not tree.find(exp.Window) and any(
+                aggregate.find_ancestor(exp.AggFunc) for aggregate in tree.find_all(exp.AggFunc)
+            ):
                 _fail("E_INVALID_QUERY", f"Metric {selection.reference!r} contains nested aggregate calls")
             if dataset_home:
                 aggregate_nodes = set()
@@ -478,7 +493,7 @@ class _Planner:
     def rewritten_filter(self):
         if self.filter_tree is None:
             return ""
-        text = lower_ossie_sql(self.query["filter"], self.dialect)
+        text = lower_ossie_sql(self.filter_sql, self.dialect)
         tree = sqlglot.parse_one(text, read=self.dialect)
         for column in tree.find_all(exp.Column):
             model, field = self.filter_fields[_column_key(column)]

@@ -34,22 +34,40 @@ database's arithmetic operators; selection checks names, not runtime value types
 or overflow. Database numeric precision and range still apply.
 
 Running total, percent of previous, moving average, row number, and rank require
-an explicit `order_by` using selected columns, optionally with ASC/DESC and NULLS
-FIRST/LAST. Include a unique tie breaker when row order matters. The initial
-result order is captured once and preserved through every calculation. Rank
-uses descending values with NULL treated as zero for sorting, while distinguishing
-NULL from zero for ties, matching the existing Python row processor.
+an `order_by` on the calculation or the query. A calculation's own order takes
+precedence and leaves the displayed rows in query order. Each entry names a
+result column, optionally followed by ASC/DESC and NULLS FIRST/LAST. Ascending
+order defaults to NULLs first and descending order defaults to NULLs last.
+Include a unique tie breaker when row order matters. Every calculation except
+formula accepts `partition_by` to restart the calculation for each group.
+
+For example, this calculation accumulates revenue by month within each region
+even when the report displays the newest month first.
+
+```yaml
+table_calculations:
+  - name: running
+    type: running_total
+    field: revenue
+    partition_by: [region]
+    order_by: [created_at__month ASC]
+```
+
+With its own `order_by`, rank assigns the same SQL rank to rows tied on all
+ordering columns. Otherwise it ranks its `field` in descending order, treating
+NULL as zero for sorting while distinguishing NULL from zero for ties.
 
 NULL becomes zero for formula references, sums, and moving averages; moving
 average includes NULL rows in its denominator. Percentage totals return zero
 when their denominator is zero. Percent of previous returns NULL when the prior
 value is NULL or zero. Percentile ignores NULL and interpolates linearly.
-Percent of column total alone supports `partition_by`. Other nonempty partition
-controls and calculation-level `order_by` are rejected because the Python row
-processor ignores them.
+Totals and percentiles use the full partition. Totals, percentiles and formulas
+reject calculation-level `order_by`.
 
 DuckDB and PostgreSQL SQL are supported. Empty results retain the selected
 calculation column names, unlike the standalone Python row processor, which
-returns only the original column names when no rows exist. Nonempty results are
-qualified against that independent processor in the semantic conformance suite;
-the WASM host executes the same fixture's expected values.
+returns only the original column names when no rows exist. The standalone
+processor ignores calculation-level ordering and only partitions percent of
+column total. The semantic conformance suite checks shared behavior against
+that processor and checks additional windows against explicit expected rows.
+The WASM host executes the shared fixture's expected values.

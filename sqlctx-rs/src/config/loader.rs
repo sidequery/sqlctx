@@ -702,10 +702,13 @@ fn detect_format(content: &str) -> Result<ConfigFormat> {
     Ok(
         if root.get("version").and_then(serde_yaml::Value::as_str) == Some("0.3.0.dev0") {
             ConfigFormat::Ossie
+        } else if root.get("version").and_then(serde_yaml::Value::as_str) == Some("0.1.1")
+            || root.contains_key("semantic_model")
+            || root.contains_key("ontology_mappings")
+        {
+            ConfigFormat::Osi
         } else if root.contains_key("cubes") {
             ConfigFormat::Cube
-        } else if root.contains_key("semantic_model") || root.contains_key("ontology_mappings") {
-            ConfigFormat::Osi
         } else if root.contains_key("datasets") {
             ConfigFormat::Ossie
         } else {
@@ -891,10 +894,15 @@ fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Re
 /// references; registering before validating keeps loading order-independent
 /// while still rejecting genuinely missing references.
 fn register_graph_metrics(graph: &mut SemanticGraph, metrics: &[Metric]) -> Result<()> {
-    for metric in metrics.iter().cloned() {
-        if graph.get_metric(&metric.name).is_none() {
-            graph.add_metric_unvalidated(metric)?;
+    let mut names = HashSet::new();
+    for metric in metrics {
+        if !names.insert(metric.name.to_ascii_lowercase()) {
+            return Err(SqlctxError::Validation(format!(
+                "Duplicate graph metric '{}' in config",
+                metric.name
+            )));
         }
+        graph.add_metric_unvalidated(metric.clone())?;
     }
     for metric in metrics {
         graph.validate_metric_dependencies(metric)?;
@@ -1369,6 +1377,35 @@ mod tests {
             .to_string();
         assert!(error.contains("Expected a YAML mapping"), "{error}");
         assert!(!error.contains("private file contents"), "{error}");
+    }
+
+    #[test]
+    fn released_ossie_rejects_colliding_scopes_in_either_order() {
+        let scope = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "datasets": [{"name": name, "source": format!("raw_{name}")}],
+                "metrics": [{"name": "gross", "expression": {"dialects": [
+                    {"dialect": "ANSI_SQL", "expression": format!("SUM({name}.amount)")}
+                ]}}]
+            })
+        };
+        let wrapped = |scopes: Vec<serde_json::Value>| {
+            serde_json::json!({"version": "0.1.1", "semantic_model": scopes}).to_string()
+        };
+        for (a, b) in [("sales", "returns"), ("returns", "sales")] {
+            let input = wrapped(vec![scope(a), scope(b)]);
+            let error = load_from_string(&input).unwrap_err().to_string();
+            assert!(error.contains("scope selection is ambiguous"), "{error}");
+            let files = [
+                (format!("{a}.yaml"), wrapped(vec![scope(a)])),
+                (format!("{b}.yaml"), wrapped(vec![scope(b)])),
+            ];
+            let error = load_literal_sources_with_metadata(files)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Duplicate graph metric 'gross'"), "{error}");
+        }
     }
 
     #[test]
