@@ -41,6 +41,17 @@ def test_date_cast_with_duration_reexports_native_operand_and_respects_edits(tmp
     adapter.export(graph, path)
     assert adapter.parse(path).models["events"].get_dimension("d").sql == "CAST(edited_ts AS DATE)"
 
+    day = graph.models["events"].get_dimension("d")
+    day.sql = """CAST("entry time" - INTERVAL '2' DAY AS DATE)"""
+    adapter.export(graph, path)
+    assert adapter.parse(path).models["events"].get_dimension("d").sql == day.sql
+    assert not adapter.errors
+
+    day.sql = "CAST(edited_ts + INTERVAL '1' MONTH AS DATE)"
+    with pytest.raises(ValueError, match="Cannot export date cast"):
+        adapter.export(graph, tmp_path / "unsupported.malloy")
+    assert not (tmp_path / "unsupported.malloy").exists()
+
 
 def test_malloy_adapter_flights():
     """Test Malloy adapter with flights example."""

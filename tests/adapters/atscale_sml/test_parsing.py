@@ -40,10 +40,25 @@ level_attributes:
     key_columns: [sale_id]
 """
         )
-        sales = adapter.parse(tmp_path).models["sales_model"]
+        graph = adapter.parse(tmp_path)
+        sales = graph.models["sales_model"]
         assert sales.get_dimension("customer_id").sql == "sale_id"
         rollup = sales.pre_aggregations[0]
         assert sales.get_dimension(rollup.dimensions[0]).sql == "buyer_fk"
+
+        # The remote display level cannot be materialized directly from the
+        # join key. A same-named local field is not a substitute.
+        for source in tmp_path.glob("*.yml"):
+            content = source.read_text()
+            if "name_column: customer_id" in content:
+                source.write_text(content.replace("name_column: customer_id", "name_column: customer_name"))
+        with pytest.raises(ValueError, match="Cannot bind remote SML rollup level"):
+            adapter.parse(tmp_path)
+
+        output = tmp_path / "output"
+        adapter.export(graph, output)
+        restored = adapter.parse(output).models["sales_model"]
+        assert restored.get_dimension(rollup.dimensions[0]).type == "numeric"
         layer = SemanticLayer(connection="duckdb:///:memory:")
         layer.adapter.execute(
             "create table sales as select *, date '2024-01-01' sale_date "
@@ -53,6 +68,28 @@ level_attributes:
         rows = layer.adapter.execute(materialized).fetchall()
         assert len(rows) == 1
         assert (rows[0][0], *rows[0][2:]) == (100, 30, 2)
+
+    def test_reserved_measure_name_executes_and_roundtrips_mdx(self, adapter, fixtures_dir, tmp_path):
+        for source in fixtures_dir.glob("*.yml"):
+            (tmp_path / source.name).write_text(source.read_text().replace("total_sales", "order"))
+        graph = adapter.parse(tmp_path)
+        output = tmp_path / "output"
+        adapter.export(graph, output)
+        calculation = yaml.safe_load((output / "metrics" / "avg_order_value.yml").read_text())
+        assert calculation["expression"] == "[Measures].[order] / [Measures].[order_count]"
+        layer = SemanticLayer(connection="duckdb:///:memory:")
+        layer.adapter.execute("create table sales as select * from (values (1, 10), (2, 20)) t(sale_id, amount)")
+        layer.add_model(graph.models["sales_model"].model_copy(update={"table": "sales"}))
+        assert layer.query(metrics=["sales_model.avg_order_value"]).fetchall() == [(15,)]
+
+    def test_temporal_foreign_rollup_key_has_grain(self, adapter, fixtures_dir, tmp_path):
+        for source in fixtures_dir.glob("*.yml"):
+            content = source.read_text().replace(
+                "name: customer_id\n    data_type: int", "name: customer_id\n    data_type: date"
+            )
+            (tmp_path / source.name).write_text(content)
+        sales = adapter.parse(tmp_path).models["sales_model"]
+        assert sales.get_dimension("customer_id").granularity == "day"
 
     def test_rollup_and_measure_arithmetic_survive_ossie(self, adapter, fixtures_dir, tmp_path):
         graph = adapter.parse(fixtures_dir)

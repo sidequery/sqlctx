@@ -106,6 +106,66 @@ def test_key_uses_attribute_column_not_display_label_column(tmp_path):
     assert restored.models["orders"].relationships[0].primary_key_columns == ["pk_code", "new_key"]
 
 
+def test_labelled_native_key_edit_survives_export_and_conflicts_are_rejected(tmp_path):
+    payload = model_payload()
+    payload["ldm"]["datasets"][0]["attributes"][0]["labels"] = [
+        {"id": "region_label", "sourceColumn": "region_description"}
+    ]
+    path = tmp_path / "ldm.json"
+    path.write_text(json.dumps(payload))
+    adapter = GoodDataAdapter()
+    graph = adapter.parse(path)
+    customers = graph.models["customers"]
+    customers.get_dimension("region").metadata["gooddata"]["key_source_column"] = "new_pk_region"
+    graph.models["orders"].relationships[0].primary_key = ["pk_code", "new_pk_region"]
+    adapter.export(graph, path)
+    restored = adapter.parse(path)
+    assert restored.models["customers"].get_dimension("region").sql == "region_description"
+    assert restored.models["customers"].primary_key == ["new_pk_region", "pk_code"]
+    assert restored.models["orders"].relationships[0].primary_key == ["pk_code", "new_pk_region"]
+
+    customers.primary_key = ["different_region", "pk_code"]
+    with pytest.raises(ValueError, match="conflicting key edits"):
+        adapter.export(graph, tmp_path / "conflict.json")
+
+
+def test_legacy_flat_reference_to_grainless_target_does_not_invent_a_key(tmp_path):
+    payload = model_payload()
+    customers, orders = payload["ldm"]["datasets"]
+    customers.pop("grain")
+    ref = orders["references"][0]
+    ref.pop("sources")
+    ref.update(sourceColumns=["fk_code"], sourceColumnDataTypes=["INT"])
+    path = tmp_path / "ldm.json"
+    path.write_text(json.dumps(payload))
+    adapter = GoodDataAdapter()
+    adapter.export(adapter.parse(path), path)
+    exported = json.loads(path.read_text())["ldm"]["datasets"][1]["references"][0]
+    assert exported["sourceColumns"] == ["fk_code"]
+    assert exported["sourceColumnDataTypes"] == ["INT"]
+    assert adapter.parse(path).models["orders"].relationships[0].primary_key is None
+
+
+def test_raw_fact_survives_ossie_and_returns_unaggregated_rows(tmp_path):
+    events = {"id": "events", "dataSourceTableId": "events", "facts": [{"id": "raw_value", "sourceColumn": "v"}]}
+    path = tmp_path / "events.json"
+    path.write_text(json.dumps({"ldm": {"datasets": [events]}}))
+    adapter = GoodDataAdapter()
+    ossie = OssieAdapter()
+    output = tmp_path / "events.yaml"
+    with pytest.warns(UserWarning, match="runtime extension"):
+        ossie.export(
+            adapter.parse(path), output, scope_name="events", expression_dialect="ANSI_SQL", schema_version="0.3.0.dev0"
+        )
+    adapter.export(ossie.parse(output), path)
+    restored = adapter.parse(path)
+    assert restored.models["events"].get_metric("raw_value").agg is None
+    with duckdb.connect() as conn:
+        conn.execute("create table events as select * from (values (1), (2), (2)) t(v)")
+        sql = compile_graph(restored, metrics=["events.raw_value"])
+        assert sorted(conn.execute(sql).fetchall()) == [(1,), (2,), (2,)]
+
+
 def test_graph_level_metrics_are_not_silently_dropped(tmp_path):
     graph = SemanticGraph()
     graph.add_metric(Metric(name="Total", agg="count"))

@@ -286,9 +286,8 @@ class GoodDataAdapter(BaseAdapter):
         default_view_id = self._extract_identifier(default_view, keys=("id", "identifier", "name"))
         label_def = self._select_label(labels, default_view_id)
 
-        source_column = self._get_first(label_def or {}, "sourceColumn", "source_column") or self._get_first(
-            attr_def, "sourceColumn", "source_column"
-        )
+        key_column = self._get_first(attr_def, "sourceColumn", "source_column")
+        source_column = self._get_first(label_def or {}, "sourceColumn", "source_column") or key_column
         # sourceColumnDataType is the newer name for dataType; read both.
         key_type = self._get_first(attr_def, "sourceColumnDataType", "source_column_data_type", "dataType", "data_type")
         data_type = (
@@ -305,7 +304,8 @@ class GoodDataAdapter(BaseAdapter):
                 "description": attr_def.get("description"),
                 "tags": attr_def.get("tags"),
                 "source_column": source_column,
-                "key_source_column": self._get_first(attr_def, "sourceColumn", "source_column"),
+                "key_source_column": key_column,
+                "original_key_source_column": key_column,
                 "key_data_type": key_type,
                 "legacy_data_type": "dataType" in attr_def or "data_type" in attr_def,
                 "data_type": data_type,
@@ -357,6 +357,8 @@ class GoodDataAdapter(BaseAdapter):
             name=fact_id,
             agg=agg,
             sql=source_column or fact_id,
+            # Preserve a raw fact as a column expression without inventing SUM.
+            sql_is_complete=agg is None,
             label=fact_def.get("title"),
             description=fact_def.get("description"),
             metadata=metadata,
@@ -802,7 +804,7 @@ class GoodDataAdapter(BaseAdapter):
         matches = []
         for dim in model.dimensions:
             meta = (dim.metadata or {}).get(GOODDATA_METADATA_KEY, {})
-            bindings = {meta.get("key_source_column") or dim.sql_expr}
+            bindings = {meta.get("key_source_column") or dim.sql_expr, meta.get("original_key_source_column")}
             if not meta.get("labels"):
                 bindings.update((dim.sql_expr, meta.get("source_column")))
             if column in bindings:
@@ -962,7 +964,13 @@ class GoodDataAdapter(BaseAdapter):
                     labels[0], keys=("id", "identifier", "name")
                 )
                 if attr_meta.get("id") in grain_ids:
-                    source_column = model.primary_key_columns[grain_ids.index(attr_meta["id"])]
+                    model_key = model.primary_key_columns[grain_ids.index(attr_meta["id"])]
+                    original_key = attr_meta.get("original_key_source_column")
+                    if original_key and source_column != original_key:
+                        if model_key not in (original_key, source_column):
+                            raise ValueError(f"GoodData attribute '{model.name}.{dim.name}' has conflicting key edits")
+                    else:
+                        source_column = model_key
                 if dim.sql and dim.sql != attr_meta.get("source_column") and attr_meta.get("id"):
                     labels = [
                         {**label, "sourceColumn": dim.sql}
@@ -1072,7 +1080,21 @@ class GoodDataAdapter(BaseAdapter):
             }
 
             target = models.get(rel.related_model)
-            if target is not None and rel.foreign_key_columns:
+            if (
+                target is not None
+                and rel.foreign_key_columns
+                and not rel.primary_key_columns
+                and not target.primary_key_columns
+                and rel_meta.get("source_columns")
+                and not rel_meta.get("sources")
+            ):
+                # A legacy flat reference to a dataset without grain has no
+                # target IDs to resolve. Keep the original positional form.
+                ref["sourceColumns"] = rel.foreign_key_columns
+                column_types = rel_meta.get("column_types") or {}
+                if all(column in column_types for column in rel.foreign_key_columns):
+                    ref["sourceColumnDataTypes"] = [column_types[column] for column in rel.foreign_key_columns]
+            elif target is not None and rel.foreign_key_columns:
                 ref["sources"] = self._export_reference_sources(rel, target)
             elif rel.foreign_key_columns:
                 # Legacy partial models can refer to an external dataset.

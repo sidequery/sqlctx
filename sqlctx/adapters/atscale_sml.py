@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from sqlglot import exp
 
 from sqlctx.adapters.base import (
     BaseAdapter,
@@ -57,6 +58,14 @@ _CALC_METHOD_SQL_MAP = {
 
 _MEASURE_REF = r"\[Measures\]\.\[([a-zA-Z_][a-zA-Z0-9_]*)\]"
 _MEASURE_ARITHMETIC = re.compile(rf"\s*{_MEASURE_REF}\s*([-+*/])\s*{_MEASURE_REF}\s*", re.IGNORECASE)
+
+
+def _measure_sql(left: str, operator: str, right: str) -> str:
+    def identifier(name: str) -> str:
+        literal = name.lower() in {"true", "false", "null"}
+        return exp.to_identifier(name, quoted=literal).sql(dialect="duckdb")
+
+    return f"{identifier(left)} {operator} {identifier(right)}"
 
 
 @dataclass(frozen=True)
@@ -309,7 +318,7 @@ class AtScaleSMLAdapter(BaseAdapter):
                 if metric.name in (left, right) or not model.get_metric(left) or not model.get_metric(right):
                     continue
                 metric.metadata = {**(metric.metadata or {}), "atscale_mdx": metric.sql}
-                metric.sql = f"{left} {operator} {right}"
+                metric.sql = _measure_sql(left, operator, right)
         return graph
 
     def export(self, graph: SemanticGraph, output_path: str | Path) -> None:
@@ -707,6 +716,10 @@ class AtScaleSMLAdapter(BaseAdapter):
             return None
         for column in dataset.columns:
             if column.get("name") == column_name:
+                return column.get("data_type")
+        # Exported aliases retain their physical binding in the SQL field.
+        for column in dataset.columns:
+            if column.get("sql") == column_name:
                 return column.get("data_type")
         return None
 
@@ -1245,7 +1258,8 @@ class AtScaleSMLAdapter(BaseAdapter):
     ) -> None:
         # A rollup may use a dimension key carried on the fact table. Match
         # the declared SML level and its physical join, not just the name.
-        local_keys: dict[tuple[str, str], dict[str, str]] = {}
+        local_keys: dict[tuple[str, str], dict[str, str | None]] = {}
+        remote_levels = set()
         for rel in model_def.get("relationships") or []:
             origin = rel.get("from") or {}
             target = rel.get("to") or {}
@@ -1253,6 +1267,9 @@ class AtScaleSMLAdapter(BaseAdapter):
             dimension, name = target.get("dimension"), target.get("level")
             if not dataset or not dimension or not name:
                 continue
+            for level in dimensions.get(dimension, {}).get("level_attributes") or []:
+                if level.get("dataset") not in (None, dataset.name):
+                    remote_levels.add((dimension, level.get("unique_name")))
             joins = origin.get("join_columns") or []
             if len(joins) != 1 or rel.get("m2m") or rel.get("type") in {"many_to_many", "one_to_many"}:
                 continue
@@ -1267,9 +1284,7 @@ class AtScaleSMLAdapter(BaseAdapter):
                     and level.get("name_column", keys[0]) == keys[0]
                     and level.get("dataset") not in (None, dataset.name)
                 ):
-                    local_keys.setdefault((dimension, name), {})[joins[0]] = _data_type_to_dimension_type(
-                        column.get("data_type")
-                    )
+                    local_keys.setdefault((dimension, name), {})[joins[0]] = column.get("data_type")
 
         for aggregate in model_def.get("aggregates") or []:
             agg_name = aggregate.get("unique_name")
@@ -1291,13 +1306,19 @@ class AtScaleSMLAdapter(BaseAdapter):
                     continue
                 attr_name = attr.get("name") or attr.get("dimension")
                 if attr_name:
-                    candidates = local_keys.get((attr.get("dimension"), attr_name))
+                    level_key = (attr.get("dimension"), attr_name)
+                    candidates = local_keys.get(level_key)
+                    if not candidates and level_key in remote_levels and model.get_dimension(attr_name):
+                        raise ValueError(
+                            f"Cannot bind remote SML rollup level '{attr['dimension']}.{attr_name}' "
+                            f"to the local field '{model.name}.{attr_name}'"
+                        )
                     if candidates:
                         if len(candidates) != 1:
                             raise ValueError(f"Ambiguous SML rollup key '{model.name}.{attr_name}'")
                         # A declared field may share the level's name but read
                         # a different column. Keep the rollup on the join key.
-                        column, dim_type = next(iter(candidates.items()))
+                        column, data_type = next(iter(candidates.items()))
                         existing = model.get_dimension(attr_name)
                         if existing and existing.sql_expr != column:
                             attr_name = f"{attr['dimension']}__{column}"
@@ -1305,7 +1326,14 @@ class AtScaleSMLAdapter(BaseAdapter):
                             if existing and existing.sql_expr != column:
                                 raise ValueError(f"Ambiguous SML rollup key '{model.name}.{attr_name}'")
                         if not existing:
-                            model.dimensions.append(Dimension(name=attr_name, type=dim_type, sql=column))
+                            model.dimensions.append(
+                                Dimension(
+                                    name=attr_name,
+                                    type=_data_type_to_dimension_type(data_type),
+                                    granularity=_data_type_to_granularity(data_type),
+                                    sql=column,
+                                )
+                            )
                     attributes.append(attr_name)
 
             model.pre_aggregations.append(
@@ -1553,7 +1581,7 @@ class AtScaleSMLAdapter(BaseAdapter):
         expression = metric.sql
         mdx = (metric.metadata or {}).get("atscale_mdx")
         if isinstance(mdx, str) and (match := _MEASURE_ARITHMETIC.fullmatch(mdx)):
-            if expression == " ".join(match.groups()):
+            if expression == _measure_sql(*match.groups()):
                 expression = mdx
         if not expression and metric.type == "ratio" and metric.numerator and metric.denominator:
             # Metric names are repository-wide, so operands are referenced bare.

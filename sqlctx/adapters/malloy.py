@@ -10,6 +10,8 @@ import warnings
 from decimal import Decimal
 from pathlib import Path
 
+from sqlglot import exp
+
 from sqlctx.adapters.base import BaseAdapter, graph_only_metric_names, reject_unsupported_export
 from sqlctx.adapters.malloy_expressions import MalloyExpressionBuilder, MalloyExpressionLoweringError
 from sqlctx.adapters.malloy_modules import (
@@ -3968,10 +3970,11 @@ class MalloyAdapter(BaseAdapter):
                     ):
                         lines.append(f"    {dim.name} is {original['expression']}")
                         continue
-                    date_cast = re.fullmatch(r"CAST\(([\w.]+) AS DATE\)", sql, re.IGNORECASE)
-                    if date_cast and dim.granularity == "day":
-                        lines.append(f"    {dim.name} is {date_cast[1]}::date")
-                        continue
+                    if dim.granularity == "day" and re.match(r"CAST\s*\(", sql, re.IGNORECASE):
+                        cast = parse_sql_fragment(sql)
+                        if isinstance(cast, exp.Cast) and cast.to.is_type("date"):
+                            lines.append(f"    {dim.name} is {self._export_date_cast(cast, dim.name)}")
+                            continue
                     sql_lower = sql.lower()
                     already_has_truncation = (
                         "date_trunc" in sql_lower or "::date" in sql_lower or sql_lower.endswith(f".{dim.granularity}")
@@ -4034,6 +4037,26 @@ class MalloyAdapter(BaseAdapter):
         lines.append("}")
 
         return lines
+
+    @staticmethod
+    def _export_date_cast(cast: exp.Cast, name: str) -> str:
+        """Render edits to the field or fixed duration of a day expression."""
+        operand = cast.this.unnest()
+        duration = ""
+        if isinstance(operand, (exp.Add, exp.Sub)) and isinstance(operand.expression, exp.Interval):
+            interval = operand.expression
+            unit = interval.text("unit").lower()
+            amount = interval.text("this")
+            if unit in {"day", "hour", "minute", "second"} and amount.isdecimal():
+                operator = "+" if isinstance(operand, exp.Add) else "-"
+                duration = f" {operator} {amount} {unit}"
+                operand = operand.this.unnest()
+        if not isinstance(operand, exp.Column) or any(
+            not isinstance(part, exp.Identifier) or re.search(r"[`\\\r\n]", part.name) for part in operand.parts
+        ):
+            raise ValueError(f"Cannot export date cast for '{name}' as a Malloy field or fixed duration")
+        field = ".".join(f"`{part.name}`" if part.quoted else part.name for part in operand.parts)
+        return f"({field}{duration})::date" if duration else f"{field}::date"
 
     @staticmethod
     def _native_join_sql_to_malloy(relationship: Relationship, source_model_name: str) -> str:
