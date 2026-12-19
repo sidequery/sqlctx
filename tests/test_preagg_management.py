@@ -1,6 +1,11 @@
+import multiprocessing
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
+import yaml
 
 from sqlctx.core.pre_aggregation import PreAggregation, RefreshKey
 from sqlctx.core.preagg_management import (
@@ -123,6 +128,266 @@ def test_recommendation_application_rejects_conflicting_name(tmp_path):
             [_recommendation()],
             PreAggregationRecommender(),
         )
+
+
+def test_apply_rejects_edits_after_planning(tmp_path):
+    path = tmp_path / "orders.yml"
+    _write_model(path)
+    edited = path.read_bytes().replace(b"sql: amount", b"sql: edited_amount")
+
+    def recommendations():
+        path.write_bytes(edited)
+        yield _recommendation()
+
+    with pytest.raises(PreAggregationTargetError, match="changed"):
+        apply_recommendations_to_yaml(tmp_path, recommendations(), PreAggregationRecommender())
+    assert path.read_bytes() == edited
+
+
+def test_apply_rechecks_ambiguous_targets_after_planning(tmp_path):
+    path = tmp_path / "orders.yml"
+    _write_model(path)
+    original = path.read_bytes()
+
+    def recommendations():
+        _write_model(tmp_path / "duplicate.yml")
+        yield _recommendation()
+
+    with pytest.raises(PreAggregationTargetError, match="changed"):
+        apply_recommendations_to_yaml(tmp_path, recommendations(), PreAggregationRecommender())
+    assert path.read_bytes() == original
+
+
+def test_apply_ignores_conversion_stages_and_backups(tmp_path):
+    from sqlctx.formats import _promotion_prefix
+
+    directory = tmp_path / "models"
+    directory.mkdir()
+    _write_model(directory / "orders.yml")
+    transaction = tmp_path / (_promotion_prefix(directory) + "interrupted")
+    for folder in ("previous", "next"):
+        (transaction / folder).mkdir(parents=True)
+        _write_model(transaction / folder / "orders.yml")
+    result = apply_recommendations_to_yaml(tmp_path, [_recommendation()], PreAggregationRecommender())
+    assert result.changed_files == (directory / "orders.yml",)
+    assert all("by_status" not in path.read_text() for path in transaction.rglob("*.yml"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory locks")
+def test_apply_serializes_with_promotion_of_a_nested_parent(tmp_path, monkeypatch):
+    import fcntl
+
+    from sqlctx.core.preagg_management import _YamlWrite
+
+    project = tmp_path / "group" / "project"
+    folder = project / "nested" / "models"
+    folder.mkdir(parents=True)
+    _write_model(folder / "orders.yml")
+    publish = _YamlWrite.publish
+
+    def publish_while_protected(write):
+        fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        publish(write)
+
+    monkeypatch.setattr(_YamlWrite, "publish", publish_while_protected)
+    assert apply_recommendations_to_yaml(tmp_path, [_recommendation()], PreAggregationRecommender()).added == 1
+
+
+def test_apply_keeps_aliased_lists_on_other_models_unchanged(tmp_path):
+    path = tmp_path / "models.yml"
+    path.write_text(
+        "models:\n  - name: orders\n    pre_aggregations: &shared []\n"
+        "  - name: customers\n    pre_aggregations: *shared\n"
+    )
+    apply_recommendations_to_yaml(tmp_path, [_recommendation()], PreAggregationRecommender())
+    orders, customers = yaml.safe_load(path.read_text())["models"]
+    assert orders["pre_aggregations"][0]["name"] == "by_status"
+    assert customers["pre_aggregations"] == []
+
+
+def test_two_publishers_keep_both_recommendations_on_retry(tmp_path):
+    path = tmp_path / "orders.yml"
+    _write_model(path)
+    planned = Barrier(2)
+
+    def publish(name):
+        def recommendations():
+            planned.wait(timeout=5)
+            yield _recommendation(name=name)
+
+        try:
+            apply_recommendations_to_yaml(tmp_path, recommendations(), PreAggregationRecommender())
+        except PreAggregationTargetError as error:
+            assert "changed" in str(error)
+            apply_recommendations_to_yaml(tmp_path, [_recommendation(name=name)], PreAggregationRecommender())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(publish, ["daily", "monthly"]))
+    assert path.read_text().count("name: daily") == path.read_text().count("name: monthly") == 1
+
+
+@pytest.mark.parametrize("fault", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("native", [False, True])
+def test_apply_rolls_back_after_interrupted_second_publication(tmp_path, monkeypatch, fault, native):
+    from sqlctx import _file_exchange
+
+    paths = [tmp_path / "customers.yaml", tmp_path / "orders.yml"]
+    for path in paths:
+        _write_model(path, model=path.stem)
+    before = [path.read_bytes() for path in paths]
+    original_exchange = _file_exchange.exchange_paths
+    original_replace = os.replace
+    interrupted = False
+
+    def interrupt_after_publish(source, target):
+        nonlocal interrupted
+        if native and not original_exchange(source, target):
+            pytest.skip("native file exchange unavailable")
+        if not native:
+            original_replace(source, target)
+        if target == paths[1] and not interrupted:
+            interrupted = True
+            raise fault("injected interruption")
+        return True
+
+    monkeypatch.setattr(_file_exchange, "exchange_paths", interrupt_after_publish if native else lambda *_: False)
+    if not native:
+        monkeypatch.setattr(os, "replace", interrupt_after_publish)
+    with pytest.raises(fault, match="injected interruption"):
+        apply_recommendations_to_yaml(tmp_path, [_recommendation(p.stem) for p in paths], PreAggregationRecommender())
+    assert [path.read_bytes() for path in paths] == before
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_late_editor_save_survives_native_publication_race(tmp_path, monkeypatch):
+    from sqlctx import _file_exchange
+
+    path = tmp_path / "orders.yml"
+    _write_model(path)
+    edited = path.read_bytes().replace(b"sql: amount", b"sql: edited_amount")
+    exchange = _file_exchange.exchange_paths
+
+    def save_before_swap(source, target):
+        monkeypatch.setattr(_file_exchange, "exchange_paths", exchange)
+        path.write_bytes(edited)
+        if not exchange(source, target):
+            pytest.skip("native file exchange unavailable")
+        return True
+
+    monkeypatch.setattr(_file_exchange, "exchange_paths", save_before_swap)
+    with pytest.raises(PreAggregationTargetError, match="changed"):
+        apply_recommendations_to_yaml(tmp_path, [_recommendation()], PreAggregationRecommender())
+    assert path.read_bytes() == edited
+
+
+def test_editor_save_survives_native_rollback_race(tmp_path, monkeypatch):
+    from sqlctx import _file_exchange
+
+    path = tmp_path / "orders.yml"
+    _write_model(path)
+    edited = path.read_bytes().replace(b"sql: amount", b"sql: edited_amount")
+    exchange = _file_exchange.exchange_paths
+    calls = 0
+
+    def interrupt_and_edit_during_rollback(source, target):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            path.write_bytes(edited)
+        if not exchange(source, target):
+            pytest.skip("native file exchange unavailable")
+        if calls == 1:
+            raise OSError("publication interrupted")
+        return True
+
+    monkeypatch.setattr(_file_exchange, "exchange_paths", interrupt_and_edit_during_rollback)
+    with pytest.raises(OSError, match="interrupted"):
+        apply_recommendations_to_yaml(tmp_path, [_recommendation()], PreAggregationRecommender())
+    assert path.read_bytes() == edited
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_apply_does_not_acknowledge_a_concurrent_overwrite(tmp_path, monkeypatch):
+    from sqlctx.core.preagg_management import _YamlWrite
+
+    path = tmp_path / "orders.yml"
+    _write_model(path)
+    edited = path.read_bytes().replace(b"sql: amount", b"sql: edited_amount")
+    publish = _YamlWrite.publish
+
+    def edit_after_publish(write):
+        publish(write)
+        path.write_bytes(edited)
+
+    monkeypatch.setattr(_YamlWrite, "publish", edit_after_publish)
+    with pytest.raises(PreAggregationTargetError, match="changed"):
+        apply_recommendations_to_yaml(tmp_path, [_recommendation()], PreAggregationRecommender())
+    assert path.read_bytes() == edited
+
+
+def _exit_after_first_publication(directory, mode):
+    from sqlctx import _file_exchange
+    from sqlctx.core.preagg_management import _YamlWrite
+
+    if mode == "fallback":
+        _file_exchange.exchange_paths = lambda *_: False
+    if mode == "late-edit":
+        exchange = _file_exchange.exchange_paths
+
+        def exit_after_exchange(source, target):
+            target.write_bytes(target.read_bytes() + b"# late edit\n")
+            os._exit(73 if exchange(source, target) else 74)
+
+        _file_exchange.exchange_paths = exit_after_exchange
+
+    publish = _YamlWrite.publish
+
+    def publish_and_exit(write):
+        publish(write)
+        os._exit(73)  # No context manager cleanup or exception handling.
+
+    _YamlWrite.publish = publish_and_exit
+    apply_recommendations_to_yaml(
+        directory, [_recommendation("customers"), _recommendation()], PreAggregationRecommender()
+    )
+
+
+@pytest.mark.parametrize("mode", ["normal", "fallback", "late-edit"])
+def test_retry_after_first_file_published_preserves_intervening_edit(tmp_path, mode):
+    for name in ("customers", "orders"):
+        _write_model(tmp_path / f"{name}.yml", model=name)
+    child = multiprocessing.get_context("spawn").Process(target=_exit_after_first_publication, args=(tmp_path, mode))
+    child.start()
+    child.join(timeout=20)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    if child.exitcode == 74:
+        pytest.skip("native file exchange unavailable")
+    assert child.exitcode == 73
+    first = tmp_path / "customers.yml"
+    assert "by_status" in first.read_text()
+    assert "by_status" not in (tmp_path / "orders.yml").read_text()
+    if mode == "late-edit":
+        with pytest.raises(PreAggregationTargetError, match="preserved file") as exc:
+            apply_recommendations_to_yaml(tmp_path, [_recommendation("customers")], PreAggregationRecommender())
+        saved = next(stage for stage in tmp_path.glob("*.tmp") if b"# late edit" in stage.read_bytes())
+        assert str(saved) in str(exc.value)
+        return
+    edited = first.read_bytes().replace(b"sql: amount", b"sql: edited_amount")
+    first.write_bytes(edited)
+    result = apply_recommendations_to_yaml(
+        tmp_path, [_recommendation("customers"), _recommendation()], PreAggregationRecommender()
+    )
+    assert first.read_bytes() == edited
+    assert result.added == result.skipped == 1
+    assert result.changed_files == (tmp_path / "orders.yml",)
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_recommendation_application_rejects_duplicate_model_definitions(tmp_path):
