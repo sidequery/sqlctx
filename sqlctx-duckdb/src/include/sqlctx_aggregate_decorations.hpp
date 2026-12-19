@@ -53,9 +53,6 @@ inline vector<unique_ptr<ParsedExpression>> ParseSqlctxMeasureExpressions(
 }
 
 bool IsSqlctxMeasureAggregate(const string &name);
-void RemoveSqlctxContextDimensions(unique_ptr<ParsedExpression> &expression,
-                                  const vector<unique_ptr<ParsedExpression>> &dimensions,
-                                  const string &source_alias);
 unique_ptr<ParsedExpression> LowerSqlctxVisibleJoin(const string &source_alias, const string &query_sql,
                                                   const vector<string> &excluded_dimensions,
                                                   const ParserOptions &options);

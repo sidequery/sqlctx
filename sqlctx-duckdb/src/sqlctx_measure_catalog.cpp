@@ -3,6 +3,11 @@
 #include "sqlctx_compiler.hpp"
 #include "sqlctx_compat.hpp"
 #include "sqlctx.h"
+#if SQLCTX_GRAMMAR_EXTENSION
+#include "measures/frontend_peg.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#endif
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -15,21 +20,25 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 
 namespace {
 
 static constexpr const char *MEASURE_VIEW_TAG = "sqlctx_measure_view";
-static constexpr const char *MEASURE_CATALOG_TAG = "sqlctx_measure_catalog";
 
 string QuotedName(const string &name) {
     return "\"" + StringUtil::Replace(name, "\"", "\"\"") + "\"";
@@ -114,6 +123,68 @@ unique_ptr<SelectStatement> NativeMeasureQuery(ClientContext &context, const Sql
                           ") AS __sqlctx_native(" + StringUtil::Join(slots, ", ") + ")");
     }
     return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+}
+
+// Native replay binds the original row source, including its qualified
+// functions and typed NULL measure slots. The unloaded-reader error() guard
+// is volatile and must only appear in the persisted version of this SELECT.
+class MeasureCatalogProjection final : public SelectNode {
+public:
+    explicit MeasureCatalogProjection(shared_ptr<QueryNode> guarded) : guarded(std::move(guarded)) {}
+
+    unique_ptr<QueryNode> Copy() const override {
+        auto result = make_uniq<MeasureCatalogProjection>(guarded);
+        result->TakeSelect(SelectNode::Copy());
+        return std::move(result);
+    }
+
+    void TakeSelect(unique_ptr<QueryNode> node) {
+        auto &select = node->Cast<SelectNode>();
+        from_table = std::move(select.from_table);
+        select_list = std::move(select.select_list);
+        where_clause = std::move(select.where_clause);
+        groups = std::move(select.groups);
+        having = std::move(select.having);
+        qualify = std::move(select.qualify);
+        sample = std::move(select.sample);
+        aggregate_handling = select.aggregate_handling;
+        modifiers = std::move(select.modifiers);
+        cte_map = std::move(select.cte_map);
+    }
+
+    void Serialize(Serializer &serializer) const override {
+        guarded->Serialize(serializer);
+    }
+
+    string ToString() const override {
+        return guarded->ToString();
+    }
+
+    bool Equals(const QueryNode *other) const override {
+        auto projection = dynamic_cast<const MeasureCatalogProjection *>(other);
+        return guarded->Equals(projection ? projection->guarded.get() : other);
+    }
+
+    shared_ptr<QueryNode> guarded;
+};
+
+unique_ptr<SelectNode> TypedMeasureRows(const CreateViewInfo &view, unique_ptr<SelectStatement> query,
+                                        const vector<idx_t> &placeholders) {
+    auto rows = make_uniq<SubqueryRef>(std::move(query), SqlctxIdentifier("__sqlctx_native"));
+    auto source = make_uniq<SelectNode>();
+    for (idx_t i = 0; i < view.names.size(); ++i) {
+        SqlctxIdentifier slot("__sqlctx_column_" + to_string(i));
+        rows->column_name_alias.push_back(slot);
+        unique_ptr<ParsedExpression> field = make_uniq<ColumnRefExpression>(slot);
+        if (view.types[i].id() != LogicalTypeId::SQLNULL &&
+            std::binary_search(placeholders.begin(), placeholders.end(), i)) {
+            field = make_uniq<CastExpression>(view.types[i], std::move(field));
+        }
+        field->SetAlias(view.names[i]);
+        source->select_list.push_back(std::move(field));
+    }
+    source->from_table = std::move(rows);
+    return source;
 }
 
 struct MeasureCreateInfo : public TableFunctionInfo {
@@ -320,6 +391,131 @@ SqlctxMeasureTarget TargetFromInfo(const CreateViewInfo &info) {
 
 } // namespace
 
+#if SQLCTX_GRAMMAR_EXTENSION
+void PersistSqlctxMeasureProjection(BoundStatement &bound, const string &name, const string &declaration) {
+    if (!bound.plan || bound.plan->type != LogicalOperatorType::LOGICAL_CREATE_VIEW) return;
+    auto &create = bound.plan->Cast<LogicalCreate>();
+    auto &view = create.info->Cast<CreateViewInfo>();
+    if (view.temporary || !view.query || !create.schema || create.schema->catalog.GetCatalogType() != "duckdb") return;
+    // DuckDB serializes the SELECT but not the MeasureQuery snapshot. Keep
+    // the qualified source declaration alongside the view version. A plain
+    // forwarding projection uses its SELECT directly, including predicates.
+    auto catalog = SqlctxName(create.schema->catalog.GetName());
+    view.tags.insert(SQLCTX_NATIVE_MEASURE, declaration);
+    if (!view.tags.contains(SQLCTX_MEASURE_CATALOG_TAG)) view.tags.insert(SQLCTX_MEASURE_CATALOG_TAG, catalog);
+    if (declaration.empty()) {
+        // A catalog-less main.v can resolve a TEMP shadow. Retain the
+        // qualified SELECT in memory and remap its catalog only on reopen.
+        auto sql = StringUtil::Replace(view.query->node->ToString(), "'", "''");
+        Parser parser(SqlctxBuiltinParserOptions());
+        parser.ParseQuery("SELECT * FROM system.main.__sqlctx_saved_measure('" + sql + "', '" +
+                          StringUtil::Replace(catalog, "'", "''") + "', true)");
+        auto projection = make_uniq<MeasureCatalogProjection>(
+            std::move(parser.statements[0]->Cast<SelectStatement>().node));
+        projection->TakeSelect(std::move(view.query->node));
+        view.query->node = std::move(projection);
+        return;
+    }
+    if (view.tags.contains(MEASURE_VIEW_TAG)) return;
+    // Inherited and inline declarations may have no model equivalent. Type
+    // their virtual columns with the native binder and guard unloaded reads.
+    vector<idx_t> placeholders;
+    for (idx_t i = 0; i < view.names.size(); ++i) {
+        auto &field = i < view.aliases.size() ? view.aliases[i] : view.names[i];
+        if (view.types[i].id() == LogicalTypeId::SQLNULL &&
+            yardstick_is_measure_column(name.c_str(), field.GetIdentifierName().c_str())) placeholders.push_back(i);
+    }
+    if (placeholders.empty()) return;
+    try {
+        auto types = ValidateStoredMeasureFormulas(view, name, true);
+        if (types.size() == view.types.size()) {
+            for (auto i : placeholders) view.types[i] = types[i];
+        }
+    } catch (const std::exception &exception) {
+        // Keep the native declaration valid when its formulas require a
+        // particular evaluation context. The guard still prevents NULL reads.
+        auto type = ErrorData(exception).Type();
+        if (type != ExceptionType::PARSER && type != ExceptionType::BINDER && type != ExceptionType::CATALOG &&
+            type != ExceptionType::INVALID_INPUT && type != ExceptionType::NOT_IMPLEMENTED) throw;
+    }
+    auto source = TypedMeasureRows(view, std::move(view.query), placeholders);
+    auto guarded = source->Copy();
+    for (auto i : placeholders) {
+        auto &field = i < view.aliases.size() ? view.aliases[i] : view.names[i];
+        vector<unique_ptr<ParsedExpression>> args;
+        args.push_back(ConstantExpression::String("SQLCtx measure '" + SqlctxName(field) +
+                                                   "' requires LOAD sqlctx before querying this view"));
+        unique_ptr<ParsedExpression> guard = make_uniq<FunctionExpression>(
+            QualifiedName(Identifier("system"), Identifier("main"), Identifier("error")), std::move(args));
+        if (view.types[i].id() != LogicalTypeId::SQLNULL) {
+            guard = make_uniq<CastExpression>(view.types[i], std::move(guard));
+        }
+        guard->SetAlias(view.names[i]);
+        guarded->Cast<SelectNode>().select_list[i] = std::move(guard);
+    }
+    auto projection = make_uniq<MeasureCatalogProjection>(std::move(guarded));
+    projection->TakeSelect(std::move(source));
+    view.query = make_uniq<SelectStatement>();
+    view.query->node = std::move(projection);
+}
+#endif
+
+void PersistSqlctxMeasureMetadata(ClientContext &context, BoundStatement &bound, const string &declaration) {
+    if (declaration.empty() || !bound.plan || bound.plan->type != LogicalOperatorType::LOGICAL_CREATE_VIEW) return;
+    auto &create = bound.plan->Cast<LogicalCreate>();
+    auto &view = create.info->Cast<CreateViewInfo>();
+    if (!view.query || view.names.empty() || !create.schema || create.schema->catalog.GetCatalogType() != "duckdb") return;
+
+    // The in-memory measure snapshot survives plan copies but not catalog
+    // serialization. Only publish a SQLCtx definition when its native view
+    // can represent the same projection as the already-bound declaration.
+    auto target = TargetFromInfo(view);
+    auto key = SqlctxViewModelKey(target.catalog, target.schema, target.name);
+    try {
+        auto definition = LowerSqlctxMeasureView(context, declaration, key);
+        if (definition.content.empty()) return;
+        auto candidate = view.Copy();
+        auto &stored = candidate->Cast<CreateViewInfo>();
+        stored.query = NativeMeasureQuery(context, definition, key);
+        RelocateSqlctxSources(*stored.query->node, target.catalog, "");
+        Binder::CreateBinder(context)->BindCreateViewInfo(stored);
+        if (stored.names.size() != view.names.size()) return;
+        case_insensitive_set_t virtual_measures;
+        for (auto &name : definition.virtual_measures) virtual_measures.insert(name);
+        vector<idx_t> placeholders;
+        for (idx_t i = 0; i < view.names.size(); ++i) {
+            auto name = SqlctxName(i < view.aliases.size() ? view.aliases[i] : view.names[i]);
+            if (!StringUtil::CIEquals(name, SqlctxName(stored.names[i]))) return;
+            if (virtual_measures.count(name)) {
+                if (view.types[i].id() != LogicalTypeId::SQLNULL) return;
+                placeholders.push_back(i);
+            } else if (view.types[i] != stored.types[i]) {
+                // In particular, an ungrouped DISTINCT may be virtual in
+                // Yardstick but materialized at a different grain in SQLCtx.
+                return;
+            }
+        }
+        stored.tags.insert(MEASURE_VIEW_TAG, definition.definition_sql);
+        stored.tags.insert(SQLCTX_MEASURE_CATALOG_TAG, target.catalog);
+        stored.sql = declaration;
+        if (placeholders.empty()) {
+            stored.query = std::move(view.query);
+        } else {
+            auto projection = make_uniq<MeasureCatalogProjection>(std::move(stored.query->node));
+            auto rows = unique_ptr_cast<SQLStatement, SelectStatement>(view.query->Copy());
+            projection->TakeSelect(TypedMeasureRows(stored, std::move(rows), placeholders));
+            stored.query->node = std::move(projection);
+        }
+        create.info = std::move(candidate);
+    } catch (const std::exception &exception) {
+        // Some native formulas and inherited projections have no SQLCtx
+        // model equivalent. Preserve their successful native binding.
+        auto type = ErrorData(exception).Type();
+        if (type != ExceptionType::PARSER && type != ExceptionType::BINDER && type != ExceptionType::CATALOG &&
+            type != ExceptionType::INVALID_INPUT && type != ExceptionType::NOT_IMPLEMENTED) throw;
+    }
+}
+
 bool SqlctxIsNativeMeasureView(const CatalogEntry &entry) {
     return entry.type == CatalogType::VIEW_ENTRY && entry.tags.contains(MEASURE_VIEW_TAG);
 }
@@ -349,7 +545,19 @@ void RefreshSqlctxNativeMeasureView(ClientContext &context, const SqlctxMeasureT
         // Semantic routing replaces the native table reference before DuckDB
         // binds it. Preserve the normal native-view metadata refresh, including
         // source type changes that only become visible when a view is bound.
-        entry->Cast<ViewCatalogEntry>().BindView(context, BindViewAction::FORCE_REBIND);
+        auto &view = entry->Cast<ViewCatalogEntry>();
+        auto projection = dynamic_cast<const MeasureCatalogProjection *>(view.query->node.get());
+        if (projection) {
+            // The guarded SELECT contains the actual aggregate expressions,
+            // whose result types may have changed since the original bind.
+            auto info = view.GetInfo();
+            auto &stored = info->Cast<CreateViewInfo>();
+            stored.query->node = projection->guarded->Copy();
+            Binder::CreateBinder(context)->BindCreateViewInfo(stored);
+            view.UpdateBinding(stored.types, stored.names);
+        } else {
+            view.BindView(context, BindViewAction::FORCE_REBIND);
+        }
     }
 }
 
@@ -367,7 +575,7 @@ void AppendSqlctxNativeMeasureViews(ClientContext &context, SqlctxCatalogSnapsho
         catalog.ScanSchemas(context, [&](SchemaCatalogEntry &schema) {
             schema.Scan(context, CatalogType::VIEW_ENTRY, [&](CatalogEntry &entry) {
                 if (!SqlctxIsNativeMeasureView(entry)) return;
-                auto origin = entry.tags.find(MEASURE_CATALOG_TAG);
+                auto origin = entry.tags.find(SQLCTX_MEASURE_CATALOG_TAG);
                 views.push_back({{SqlctxName(catalog.GetName()), SqlctxName(schema.name), SqlctxName(entry.name),
                                   entry.tags.at(MEASURE_VIEW_TAG), ""},
                                  origin == entry.tags.end() ? SqlctxName(catalog.GetName()) : origin->second});
@@ -543,7 +751,7 @@ ParserExtensionPlanResult PlanSqlctxMeasureView(ClientContext &context, const st
     RelocateSqlctxSources(*info->query->node, target.catalog, "");
     binder->BindCreateViewInfo(*info);
     info->tags.insert(MEASURE_VIEW_TAG, definition.definition_sql);
-    info->tags.insert(MEASURE_CATALOG_TAG, target.catalog);
+    info->tags.insert(SQLCTX_MEASURE_CATALOG_TAG, target.catalog);
     info->sql = sql;
     return NativeMeasurePlan(context, std::move(info), batch_temporary, batch_remaining_queries);
 }

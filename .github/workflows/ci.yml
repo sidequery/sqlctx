@@ -1080,6 +1080,8 @@ jobs:
       GEN: ninja
       DUCKDB_VERSION: ${{ matrix.duckdb }}
       SQLCTX_NATIVE_PEG: ${{ matrix.duckdb == 'v2.0.1' && '1' || '' }}
+      SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
+      SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
 
     steps:
       - uses: actions/checkout@v4
@@ -1107,12 +1109,19 @@ jobs:
           enable-cache: true
           suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}
 
+      - name: Read the Yardstick test revision from its inventory
+        id: yardstick-tests
+        if: matrix.duckdb == 'v2.0.1'
+        run: |
+          revision=$(jq -er .revision sqlctx-duckdb/test/yardstick_upstream.json)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
       - name: Fetch unchanged upstream Yardstick tests
         if: matrix.duckdb == 'v2.0.1'
         uses: actions/checkout@v4
         with:
           repository: sidequery/yardstick
-          ref: 2b1318402b6be22b6417de5c83523f4b558c621f
+          ref: ${{ steps.yardstick-tests.outputs.revision }}
           path: sqlctx-duckdb/build/upstream-yardstick
           sparse-checkout: test
           persist-credentials: false
@@ -1134,25 +1143,7 @@ jobs:
         working-directory: sqlctx-duckdb
         run: make test
 
-      - name: Fetch pinned community Yardstick for parser coexistence
-        if: matrix.duckdb == 'v1.5.6'
-        run: |
-          uv run --no-project --python 3.12 --with duckdb==1.5.6 python -c \
-            "import duckdb; assert duckdb.sql('pragma platform').fetchone()[0] == 'linux_amd64'"
-          # Signed community package: Yardstick c7f34d1, DuckDB v1.5.6, linux_amd64.
-          YARDSTICK_ARCHIVE="$RUNNER_TEMP/yardstick.duckdb_extension.gz"
-          YARDSTICK_EXTENSION="$RUNNER_TEMP/yardstick.duckdb_extension"
-          curl --fail --location --retry 3 \
-            https://community-extensions.duckdb.org/v1.5.6/linux_amd64/yardstick.duckdb_extension.gz \
-            --output "$YARDSTICK_ARCHIVE"
-          echo "8da0bd48c15bb4c1a4718b1b92aee02a1c1086f86ecb421a9549805ae4b8f755  $YARDSTICK_ARCHIVE" | sha256sum --check
-          gzip --decompress --stdout "$YARDSTICK_ARCHIVE" > "$YARDSTICK_EXTENSION"
-          echo "YARDSTICK_EXTENSION=$YARDSTICK_EXTENSION" >> "$GITHUB_ENV"
-
-      - name: Exercise SQL and Python clients with the matching DuckDB extension
-        env:
-          SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
-          SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
+      - name: Exercise models and measures with the same SQLCtx build
         run: |
           uv run --no-project --python 3.12 --with pytest --with pyyaml --with "duckdb==${DUCKDB_VERSION#v}" \
             pytest -q -o addopts= sqlctx-duckdb/test \
@@ -1162,9 +1153,6 @@ jobs:
 
       - name: Exercise Iceberg definition transactions and bootstrap recovery
         if: matrix.duckdb == 'v2.0.1'
-        env:
-          SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
-          SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
         run: |
           "$SQLCTX_DUCKDB_BINARY" -no-init -bail :memory: -c 'install httpfs; install avro; install iceberg;'
           sqlctx-duckdb/test/iceberg/run-with-catalog.sh \
@@ -1173,9 +1161,6 @@ jobs:
 
       - name: Exercise PostgreSQL BI discovery through released DuckFlight
         if: matrix.duckdb == 'v2.0.1'
-        env:
-          SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
-          SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
         run: |
           DUCKFLIGHT_EXTENSION="$RUNNER_TEMP/duckflight.duckdb_extension"
           export DUCKFLIGHT_EXTENSION
@@ -1185,7 +1170,7 @@ jobs:
           echo "7e0c3a624f795b6dc756483ebc8b7e7af85c13cf33c301f86bcecc626444dbf7  $DUCKFLIGHT_EXTENSION" | sha256sum --check
           uv run sqlctx-duckdb/test/test_duckflight_host.py
 
-      - name: Gate SQLCtx on every unchanged upstream Yardstick test
+      - name: Run every unchanged upstream Yardstick test
         if: ${{ !cancelled() && matrix.duckdb == 'v2.0.1' }}
         run: |
           DUCKLAKE_ARCHIVE="$RUNNER_TEMP/ducklake.duckdb_extension.gz"
@@ -1199,8 +1184,8 @@ jobs:
             --upstream sqlctx-duckdb/build/upstream-yardstick \
             --runner sqlctx-duckdb/build/release/test/unittest \
             --runner-repository sqlctx-duckdb/build/release/repository \
-            --binary sqlctx-duckdb/build/release/duckdb \
-            --extension sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension \
+            --binary "$SQLCTX_DUCKDB_BINARY" \
+            --extension "$SQLCTX_DUCKDB_EXTENSION" \
             --grammar-extension sqlctx-duckdb/build/release/extension/yardstick_test_grammar/yardstick_test_grammar.duckdb_extension \
             --ducklake-extension "$DUCKLAKE_EXTENSION" \
             --output-dir "$RUNNER_TEMP/yardstick-upstream-results"
@@ -1208,8 +1193,6 @@ jobs:
       - name: Exercise DuckLake definition transactions with inline and Parquet data
         if: matrix.duckdb == 'v2.0.1'
         env:
-          SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
-          SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
           YARDSTICK_DUCKLAKE_EXTENSION: ${{ runner.temp }}/ducklake.duckdb_extension
           SQLCTX_DUCKLAKE_POSTGRES_TEST: '1'
         run: |

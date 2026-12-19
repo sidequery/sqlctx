@@ -93,32 +93,35 @@ sqlctx-duckdb/test/iceberg/run-with-catalog.sh \
 
 ## Unchanged upstream Yardstick gate
 
-DuckDB 2.0.1 CI also runs every test artifact from Yardstick commit
-`2b1318402b6be22b6417de5c83523f4b558c621f`: 36 SQLLogicTest files with
-1,681 statement/query records and one Python file with 12 unittest methods.
-`yardstick_upstream.json` pins the complete file set and SHA-256 hashes, including
-the upstream grammar helper source. Missing, modified, additional, or skipped
-tests fail the gate.
+DuckDB 2.0.1 CI runs the entire [Yardstick measure suite](https://github.com/sidequery/yardstick/tree/afa1d9d2257e9d1132fcf3a68e9442b4897bc933/test)
+against the same extension build used for semantic models. The 125 SQLLogicTest
+files contain 2,200 statements and 2,245 queries. Two Python modules add 19
+unittest cases. CI reads the checkout revision from [the inventory](yardstick_upstream.json),
+which pins each artifact's SHA-256 hash, including the grammar helper,
+differential runner and replay guide.
+Missing, modified, additional, or skipped tests fail the gate.
 
-`scripts/yardstick_upstream.py prepare` verifies that inventory and changes only
-DuckDB's native SQLLogicTest runner's `REQUIRE yardstick` subject to `sqlctx`.
-SQL, expected results, test settings, and fixture files remain byte-identical.
-The runner still evaluates record types, sorting, errors, hashes and connection
-lifetimes itself. Each file runs in a separate native invocation; a failed file
-does not prevent later files from running. Native events supply actual pass,
-failure and skip counts. Records after a failure are reported as not reached.
+`scripts/yardstick_upstream.py prepare` verifies both checkouts, then changes only
+DuckDB's native SQLLogicTest runner to resolve `require yardstick` to `sqlctx`.
+All SQL and expected results remain byte-identical. Each file runs in a separate
+process. DuckDB handles sorting, errors, hashes and connection lifetimes.
+A failure in one file does not prevent later files from running. Native
+events supply pass, failure and skip counts.
 
-The Python file runs unchanged through unittest against the matching CLI with
-`YARDSTICK_EXTENSION` bound to SQLCtx. Its twelve cases exercise cross-process
-definition-store persistence, read-only attachments, transactions, prepared
-parameters, EXPLAIN, temporary/schema shadowing, CTE source binding and writer
-guards. Its final storage case loads real DuckLake. The combined-grammar SLT
-loads the real upstream test-only grammar helper; neither case loads Yardstick's
-measure implementation.
+The Python cases use the matching DuckDB CLI with `YARDSTICK_EXTENSION`
+pointing to the SQLCtx binary. Fifteen cases exercise cross-process persistence,
+read-only attachments, transactions, prepared parameters, EXPLAIN, temporary
+and schema shadowing, CTE source binding, schema changes and writer guards.
+Four more exercise seeded comparisons with ordinary DuckDB SQL, replay,
+failure reduction and batch isolation. The SQL and Python definition-store
+tests use a real DuckLake extension.
+The combined-grammar test also loads the upstream test-only grammar helper.
 
-To reproduce, obtain the pinned upstream checkout, then prepare and build:
+To reproduce, check out the pinned revision of `sidequery/yardstick` at
+`/path/to/pinned-yardstick`. Run these commands from the project root.
 
 ```sh
+DUCKDB_VERSION=v2.0.1 make -C sqlctx-duckdb deps
 uv run --no-project sqlctx-duckdb/scripts/yardstick_upstream.py prepare \
   --upstream /path/to/pinned-yardstick --duckdb-source sqlctx-duckdb/duckdb
 SQLCTX_YARDSTICK_FIXTURES=/path/to/pinned-yardstick \

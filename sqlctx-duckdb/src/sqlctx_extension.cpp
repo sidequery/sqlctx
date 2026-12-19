@@ -111,10 +111,14 @@ static void RewriteFunction(DataChunk &args, ExpressionState &state, Vector &res
 static void LoadInternal(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     auto &config = DBConfig::GetConfig(db);
-    RegisterSqlctxDefinitionStore(config);
     config.SetOptionByName("allow_parser_override_extension", Value("fallback"));
     SqlctxParserExtension parser;
     parser.parser_info = RegisterSqlctxGrammar(db);
+#if SQLCTX_GRAMMAR_EXTENSION
+    static_cast<SqlctxParserInfo &>(*parser.parser_info).measures = RegisterMeasureSQL(loader);
+#else
+    RegisterSqlctxDefinitionStore(config);
+#endif
     ParserExtension::Register(config, parser);
     OperatorExtension::Register(config, make_shared_ptr<SqlctxOperatorExtension>());
     RegisterSqlctxRouting(db);

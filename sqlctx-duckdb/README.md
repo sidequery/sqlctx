@@ -1,6 +1,8 @@
 # sqlctx DuckDB Extension
 
-A DuckDB extension that adds a SQL-first semantic layer. Define metrics and dimensions once, query them anywhere with automatic SQL rewriting.
+Define measures on DuckDB views and query them alongside SQLCtx models.
+On DuckDB 2.0.1, a single `LOAD sqlctx` enables Yardstick's `AS MEASURE`,
+`AGGREGATE` and `AT` syntax.
 
 ## Features
 
@@ -70,9 +72,6 @@ SELECT orders_model.status, orders_model.revenue FROM orders_model ORDER BY 1;
 -- │ pending   │         75.00 │
 -- └───────────┴───────────────┘
 
--- The same query through the model's relation in the semantic schema
-SELECT status, revenue FROM semantic.orders_model;
-
 -- Inspect the generated SQL
 SELECT sqlctx_rewrite_sql('SELECT orders_model.status, orders_model.revenue FROM orders_model');
 ```
@@ -86,7 +85,7 @@ Released Ossie `0.1.1` and flat `0.3.0.dev0` logical models load through
 
 | What you want to publish | SQL | What a later query sees |
 | --- | --- | --- |
-| A model with keys, relationships and business metrics | `MODEL` | Dimensions and metrics through `semantic.model_name`. The selected dimensions determine grouping. |
+| A model with keys, relationships and business metrics | `MODEL` | Select dimensions and metrics from the model by name. The selected dimensions determine grouping. |
 | Measures directly over the rows of a table, join or subquery | `CREATE VIEW … AS SELECT … AS MEASURE …` | A DuckDB view with measures that SQLCtx can recompute. Use `AGGREGATE(metric)` for the caller's filtered population. |
 | A named selection of model fields | `CREATE SEMANTIC VIEW … AS SELECT …` | A live projection that follows changes to the underlying metric. Manage it with `DROP SEMANTIC VIEW`. |
 | The result of a fixed semantic query | Ordinary `CREATE VIEW … AS SELECT …` | DuckDB stores the compiled query. Recreate the view to pick up a changed metric definition. |
@@ -118,14 +117,18 @@ Use `AGGREGATE(aov)` when a caller's `WHERE` should filter the rows used to
 compute the measure. A bare `aov` uses the dimensions in the query for grouping
 and evaluates the measure over its declared source. In a dashboard, removing
 `region` from a West-only table to make a single KPI changes bare `aov` from 20
-to 40. `AGGREGATE(aov)` stays at 20 in both layouts. For BI clients that only
-emit ordinary field references, publish the metric on a `MODEL` and connect to
-`semantic.model_name` so dimension filters apply before aggregation.
+to 40. `AGGREGATE(aov)` stays at 20 in both layouts.
 
-If a BI tool emits `SUM(revenue)` for a measure declared as `SUM(amount)`,
-SQLCtx sums the underlying amounts once at the requested grain. For an average
-or ratio, use `AGGREGATE(aov)`. To average a set of regional results, first
-compute one row per region in a subquery and then apply `AVG` to its output.
+Query a measure view by its ordinary name. For a measure declared as
+`SUM(amount) AS MEASURE revenue`, use `SELECT AGGREGATE(revenue) FROM sales`.
+Yardstick rejects `SUM(revenue)` because a measure has no per-row value to sum.
+To average regional results, first compute one value per region in a subquery.
+
+```sql
+SELECT avg(regional_aov)
+FROM (SELECT region, aggregate(aov) AS regional_aov FROM yard_sales GROUP BY region);
+-- 50, giving each region equal weight
+```
 
 The declaration creates a DuckDB view with a SQLCtx measure definition. Run
 `SHOW METRICS FROM yard_sales` to inspect it. Use `CREATE OR REPLACE VIEW` to
@@ -140,16 +143,12 @@ A declaration can use a qualified view name, an explicit column-name list or
 `SELECT *`. `WHERE` filters the source rows. A view can expose grouped rows
 while retaining the original inputs used to recompute a measure at another
 grain, for example a distinct customer count across regions.
-When Yardstick is also loaded, its parser handles its measure declarations.
-For an existing SQLCtx measure view in that configuration, select the metric
-directly (`SELECT region, aov FROM yard_sales`) so SQLCtx evaluates it.
 
-The [conformance gate](test/README.md#unchanged-upstream-yardstick-gate)
-exercises measure declarations, context modifiers, windows, PIVOT and
-persistent definitions against pinned upstream tests. SQLCtx implements these
-operations in its compiler and DuckDB extension. The window, predicate,
-decoration and aggregate-state helpers include code adapted from
-[Yardstick under its MIT license](https://github.com/sidequery/yardstick/blob/2b1318402b6be22b6417de5c83523f4b558c621f/README.md#license).
+On DuckDB 2.0.1, `LOAD sqlctx` includes [Yardstick's measure implementation](src/measures/README.md)
+alongside SQLCtx models. The [conformance gate](test/README.md#unchanged-upstream-yardstick-gate)
+exercises declarations, context modifiers, windows, PIVOT and persistent
+definitions against pinned upstream tests. DuckDB 1.5.6 uses the compatibility
+frontend and supports a narrower set of queries.
 
 ## Discover and manage definitions
 
