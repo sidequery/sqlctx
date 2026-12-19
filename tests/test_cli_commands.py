@@ -220,119 +220,33 @@ def test_explain_sql_outputs_planner_json(tmp_path):
     assert "rewritten_sql" in payload
 
 
-def test_query_engine_rust_routes_rewriter_without_environment_mutation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("command", [["query", "--dry-run"], ["rewrite"]])
+@pytest.mark.parametrize("configured", [False, True])
+def test_rust_rewriter_fallback_without_environment_mutation(monkeypatch, tmp_path, command, configured):
+    from sqlctx.semantic_handoff import RustBackendUnavailableError
+
     _write_min_model(tmp_path)
-    captured = {}
-    monkeypatch.setenv("SQLCTX_RS_SQL_GENERATOR", "0")
-    monkeypatch.setenv("SQLCTX_RS_QUERY_VALIDATION", "0")
+    monkeypatch.setenv("SQLCTX_ENGINE", "python")
     monkeypatch.setenv("SQLCTX_RS_REWRITER", "0")
-    monkeypatch.setenv("SQLCTX_RS_NO_FALLBACK", "0")
+    before = dict(os.environ)
 
-    class FakeRewriter:
-        last_engine_selection = {"engine": "rust", "reason": None}
+    def unavailable():
+        raise RustBackendUnavailableError("missing native rewriter")
 
-        def __init__(self, *_args, **kwargs):
-            captured["rewriter"] = kwargs["use_rust_rewriter"]
-            captured["no_fallback"] = kwargs["rust_no_fallback"]
+    monkeypatch.setattr("sqlctx.core.semantic_layer.get_rust_module", unavailable)
+    arguments = [*command, "SELECT order_count FROM orders", "--models", str(tmp_path)]
+    if configured:
+        config = tmp_path / "sqlctx.yaml"
+        config.write_text("runtime:\n  engine: rust\n  fallback: true\n")
+        arguments = ["--config", str(config), *arguments]
+    else:
+        arguments.extend(["--engine", "rust", "--fallback"])
+    result = runner.invoke(app, arguments)
 
-        def rewrite(self, _sql, **kwargs):
-            return "select 1"
-
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.QueryRewriter", FakeRewriter)
-
-    result = runner.invoke(
-        app,
-        [
-            "query",
-            "SELECT order_count FROM orders",
-            "--models",
-            str(tmp_path),
-            "--dry-run",
-            "--engine",
-            "rust",
-            "--fallback",
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert captured == {"rewriter": True, "no_fallback": False}
-    assert os.environ["SQLCTX_RS_REWRITER"] == "0"
-
-
-def test_query_uses_config_runtime_engine(monkeypatch, tmp_path):
-    _write_min_model(tmp_path)
-    captured = {}
-    config_path = tmp_path / "sqlctx.yaml"
-    config_path.write_text(
-        f"""
-models_dir: {tmp_path}
-runtime:
-  engine: rust
-  fallback: true
-"""
-    )
-
-    class FakeRewriter:
-        last_engine_selection = {"engine": "rust", "reason": None}
-
-        def __init__(self, *_args, **kwargs):
-            captured["rewriter"] = kwargs["use_rust_rewriter"]
-            captured["no_fallback"] = kwargs["rust_no_fallback"]
-
-        def rewrite(self, _sql, **kwargs):
-            return "select 1"
-
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.QueryRewriter", FakeRewriter)
-
-    result = runner.invoke(
-        app,
-        [
-            "--config",
-            str(config_path),
-            "query",
-            "SELECT order_count FROM orders",
-            "--models",
-            str(tmp_path),
-            "--dry-run",
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert captured == {"rewriter": True, "no_fallback": False}
-
-
-def test_rewrite_engine_rust_routes_rewriter(monkeypatch, tmp_path):
-    _write_min_model(tmp_path)
-    captured = {}
-
-    class FakeRewriter:
-        last_engine_selection = {"engine": "rust", "reason": None}
-
-        def __init__(self, *_args, **kwargs):
-            captured["rewriter"] = kwargs["use_rust_rewriter"]
-            captured["no_fallback"] = kwargs["rust_no_fallback"]
-
-        def rewrite(self, _sql, **kwargs):
-            return "select 1"
-
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.QueryRewriter", FakeRewriter)
-
-    result = runner.invoke(
-        app,
-        [
-            "rewrite",
-            "SELECT order_count FROM orders",
-            "--models",
-            str(tmp_path),
-            "--engine",
-            "rust",
-            "--fallback",
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert "select 1" in result.stdout
-    assert captured == {"rewriter": True, "no_fallback": False}
+    assert result.exit_code == 0, result.output
+    assert "count(" in result.stdout.lower()
+    assert "missing native rewriter" in result.stderr
+    assert dict(os.environ) == before
 
 
 def test_export_native_writes_versioned_yaml(tmp_path):
@@ -497,7 +411,7 @@ def test_validate_runs_without_workbench_extra(monkeypatch, tmp_path):
     monkeypatch.setattr(builtins, "__import__", blocked_workbench_import)
 
     _write_min_model(tmp_path)
-    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", os.environ["SQLCTX_ENGINE"], "--verbose"])
+    result = runner.invoke(app, ["validate", str(tmp_path), "--verbose"])
 
     assert result.exit_code == 0
     assert "Validation Results:" in result.output
@@ -526,7 +440,7 @@ models:
 """
     )
 
-    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", os.environ["SQLCTX_ENGINE"]])
+    result = runner.invoke(app, ["validate", str(tmp_path)])
 
     assert result.exit_code == 1
     assert "relationship to 'customers' which doesn't exist" in result.output
@@ -534,22 +448,22 @@ models:
 
 
 def test_validate_engine_rust_uses_semantic_input(monkeypatch, tmp_path):
+    from sqlctx.validation_runner import validate_directory
+
     _write_min_model(tmp_path)
     called = {}
 
     def fake_validate_semantic_input(graph, metrics, dimensions, *, input_dialect):
+        assert graph is called["graph"]
         called["models"] = sorted(graph.models)
         called["query"] = (metrics, dimensions, input_dialect)
         return []
 
-    class FakeReport:
-        errors = []
-        warnings = []
-        info = ["canonical Python validation ran"]
-
     def fake_validate_directory(directory):
         called["python_directory"] = directory
-        return FakeReport()
+        report = validate_directory(directory)
+        called["graph"] = report.graph
+        return report
 
     monkeypatch.setattr("sqlctx.rust_bridge.validate_semantic_input", fake_validate_semantic_input)
     monkeypatch.setattr("sqlctx.validation_runner.validate_directory", fake_validate_directory)
@@ -561,7 +475,7 @@ def test_validate_engine_rust_uses_semantic_input(monkeypatch, tmp_path):
     assert called["query"] == ([], [], "duckdb")
     assert called["python_directory"] == tmp_path
     assert "Rust semantic input compatibility: 1 model(s) validated" in result.stdout
-    assert "canonical Python validation ran" in result.stdout
+    assert "Loaded 1 models" in result.stdout
     assert "Validation Passed" in result.stdout
 
 
@@ -572,6 +486,7 @@ def test_validate_routes_fidelity_features_and_unknown_legacy_notes_fail_closed(
 
     class FakeReport:
         def __init__(self):
+            self.graph = None
             self.errors = []
             self.warnings = []
             self.info = []
@@ -585,7 +500,7 @@ def test_validate_routes_fidelity_features_and_unknown_legacy_notes_fail_closed(
 
     monkeypatch.setattr("sqlctx.validation_runner.validate_directory", fake_validate_directory)
 
-    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", os.environ["SQLCTX_ENGINE"], "--json"])
+    result = runner.invoke(app, ["validate", str(tmp_path), "--json"])
 
     assert result.exit_code == 1, result.output
     payload = json.loads(result.stdout)

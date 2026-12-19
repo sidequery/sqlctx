@@ -21,8 +21,16 @@ on:
     paths:
       - ".github/actions/**"
       - ".github/workflows/sqlctx-rs-wheels.yml"
-      - "sqlctx-rs/pyproject.toml"
-      - "sqlctx-rs/tests/python_wheel_smoke.py"
+      - ".github/workflows/publish.yml"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "sqlctx-rs/**"
+      - "sqlctx/**"
+      - "scripts/smoke_runtime_wheels.py"
 
 permissions:
   contents: read
@@ -32,7 +40,7 @@ env:
 
 jobs:
   build-wheels:
-    name: Build wheel (${{ matrix.target }})
+    name: Build wheel (${{ matrix.os }}, ${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -42,6 +50,12 @@ jobs:
             target: x86_64
           - os: ubuntu-24.04-arm
             target: aarch64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            manylinux: musllinux_1_2
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
           - os: macos-15-intel
             target: x86_64
           - os: macos-26
@@ -71,8 +85,8 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --manifest-path sqlctx-rs/Cargo.toml --out sqlctx-rs/dist
-          manylinux: auto
+          args: --release --locked --manifest-path sqlctx-rs/Cargo.toml --out sqlctx-rs/dist
+          manylinux: ${{ matrix.manylinux || 'auto' }}
           docker-options: ${{ github.event_name == 'pull_request' && '--env MBX_CACHE_DIR --env MBX_CACHE_EXPORT_GROUP --env MBX_TARGET_VIEWS=0 --env MBX_CACHE_LINKS --env MBX_GC_AUTO' || '' }}
           before-script-linux: |
             if [ -x "$GITHUB_WORKSPACE/.ci-cache-bin/cargo" ]; then
@@ -96,10 +110,30 @@ jobs:
           suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}
 
       - name: Smoke built wheel on its target host
+        if: matrix.manylinux != 'musllinux_1_2'
         shell: bash
         run: |
-          uv run --no-project --with sqlctx-rs/dist/*.whl sqlctx-rs/tests/python_wheel_smoke.py
-          uv run --no-project --with sqlctx-rs/dist/*.whl sqlctx-rs/tests/python_wheel_python_smoke.py
+          uv run --no-project --python 3.12 --with sqlctx-rs/dist/*.whl sqlctx-rs/tests/python_wheel_smoke.py
+          uv run --no-project --python 3.12 --with sqlctx-rs/dist/*.whl sqlctx-rs/tests/python_wheel_python_smoke.py
+
+      - name: Smoke default sqlctx install with the built runtime
+        if: matrix.manylinux != 'musllinux_1_2'
+        shell: bash
+        run: |
+          uv build --wheel --out-dir dist
+          uv run --no-project --python 3.12 python scripts/smoke_runtime_wheels.py dist/sqlctx-[0-9]*.whl sqlctx-rs/dist/sqlctx_rs-*.whl
+
+      # DuckDB does not publish musllinux wheels. Test the standalone binding
+      # inside Alpine on the matching CPU instead of the runner's glibc host.
+      - name: Smoke standalone musllinux wheel
+        if: matrix.manylinux == 'musllinux_1_2'
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /tmp ghcr.io/astral-sh/uv:python3.12-alpine sh -ec '
+            apk add --no-cache libgcc
+            uv pip install --python "$(command -v python)" --no-index /src/sqlctx-rs/dist/*.whl
+            python -I /src/sqlctx-rs/tests/python_wheel_smoke.py
+            python -I /src/sqlctx-rs/tests/python_wheel_python_smoke.py
+          '
 
       - name: Upload wheel
         uses: actions/upload-artifact@v4

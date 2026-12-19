@@ -124,7 +124,8 @@ def _assert_query_matches_baseline(
 ):
     explanation = _python_plan(layer, sql)
     optimized_result = layer.sql(sql)
-    assert layer.last_engine_selection == {"engine": layer.engine, "reason": None}
+    expected = "rust" if layer.engine == "auto" else layer.engine
+    assert layer.last_engine_selection == {"engine": expected, "reason": None}
     optimized_columns = fetch_columns(optimized_result)
     optimized_rows = fetch_rows(optimized_result)
     baseline_result = layer.conn.execute(baseline_sql)
@@ -3280,9 +3281,10 @@ def test_explain_passthrough_plain_sql_non_strict(semantic_layer):
 def test_semantic_layer_explain_sql(semantic_layer):
     explanation = semantic_layer.explain_sql("SELECT orders.revenue FROM orders")
 
-    assert semantic_layer.last_engine_selection == {"engine": semantic_layer.engine, "reason": None}
+    expected = "rust" if semantic_layer.engine == "auto" else semantic_layer.engine
+    assert semantic_layer.last_engine_selection == {"engine": expected, "reason": None}
     assert semantic_layer.conn.execute(explanation.rewritten_sql).fetchall() == [(450,)]
-    if semantic_layer.engine == "rust":
+    if expected == "rust":
         assert explanation.chosen_plan == "rust_semantic_rewriter"
     else:
         assert explanation.chosen_plan == "direct_semantic"

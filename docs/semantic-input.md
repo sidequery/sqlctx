@@ -351,13 +351,16 @@ result acceptance.
 
 ## Engine selection
 
+The [CLI and Python API](rust-engine-mode.md) default to `auto` on supported
+CPython platforms and `python` elsewhere, including Pyodide.
+
 - `python` uses the Python path.
 - Strict `rust` either executes the supported path or reports unavailable or
   unsupported requirements.
 - `auto`, or explicitly permitted fallback, may select Python for a known
   unsupported requirement or unavailable versioned backend.
 
-Malformed definitions, invalid references, and unexpected compiler failures
+Malformed definitions, invalid references, policy denials, and unexpected compiler failures
 remain errors. They do not trigger speculative execution through another
 engine. `last_engine_selection` records the selected engine and fallback reason
 on the Python layer and rewriter. CLI fallback diagnostics go to stderr so SQL
@@ -380,11 +383,8 @@ synthetic fixtures, not production workload or performance qualification.
 Rust's `semantic_input` tests check decoding, keys, scope, dialects and rejection
 without relying on Python preprocessing.
 
-Native Python installations now default to Rust with a matching runtime package;
-Pyodide retains Python. This does not retire the Python compiler or claim that
-WASM, the DuckDB extension, and the Python binding already expose
-identical capabilities. Each host needs corresponding acceptance evidence
-before its default or implementation ownership changes.
+The Python binding, WASM, and DuckDB extension have separate
+[capability and acceptance evidence](runtime-feature-matrix.md).
 
 ### WASM host
 

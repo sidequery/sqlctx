@@ -1,5 +1,8 @@
 # Pyodide Runtime
 
+Pyodide defaults to the Python engine. The native `sqlctx-rs` dependency is
+excluded on Emscripten. Keep SQLGlot in the browser installation.
+
 sqlctx's browser/WASM path is a no-dependency wheel install. Install the Pyodide-compatible runtime packages first, then install the sqlctx wheel with dependency resolution disabled:
 
 ```python

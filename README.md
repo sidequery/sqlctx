@@ -103,10 +103,18 @@ Install sqlctx in a project with `uv add sqlctx`. Optional features are packaged
 - **Interfaces:** `api` (HTTP API and `sqlctx serve`), `mcp` (MCP server), `apps` (MCP apps with charts), `serve` (PostgreSQL wire protocol server), `workbench` (terminal UI), `widget` (Jupyter widget), `charts` (Altair charts for MCP chart tools), and `lsp` (language server)
 - **Model formats:** `lookml`, `metricflow`, `malloy`, `dax` (Power BI TMDL/DAX), and `ossie` (Apache Ossie schema validation)
 - **Databases:** `postgres`, `bigquery`, `snowflake`, `clickhouse`, `databricks`, `spark`, and `adbc`, or `all-databases` for all of them
-- **Engine:** `rust` (Rust engine) and `fast` (compiled SQLGlot)
-- **Bundle:** `full` (every interface, format, and engine extra except `serve`, `fast`, and the databases)
+- **Performance:** `fast` (compiled SQLGlot)
+- **Engine:** `rust` requests the matching Rust binding even on platforms that require a source build, except Emscripten.
+- **Bundle:** `full` includes `rust`, all model formats and all interfaces except `serve`. Add `fast` and database extras separately.
 
-Python is the default engine. Install the optional Rust engine with `uv add "sqlctx[rust]"` and select it with `--engine rust`. See [Rust engine mode](docs/rust-engine-mode.md).
+On CPython 3.11+ for Linux and macOS (x86-64 or ARM64) and Windows (x86-64),
+sqlctx installs the matching Rust engine and defaults to `auto`. It tries Rust
+first for validation, compilation, and semantic SQL rewriting. Other platforms,
+including Pyodide, default to Python. External format adapters stay in Python.
+
+Use `--engine python` to keep the previous behavior or `--engine rust --no-fallback` to
+require Rust. See [engine selection and migration](docs/rust-engine-mode.md)
+for fallback rules and diagnostics.
 
 ## DAX And TMDL
 

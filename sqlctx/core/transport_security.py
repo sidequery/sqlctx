@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlctx.runtime import authoring_engine
+
 
 def has_declared_security(layer: Any) -> bool:
     """Return whether any model declares an access or row-level policy."""
@@ -151,23 +153,93 @@ def rewrite_transport_sql(
     ``SemanticLayer.freeze_current_time``); callers that cache the rewrite pass
     False and freeze each use of the cached SQL themselves.
     """
-    if getattr(layer, "_native_only", False):
+    rewritten = _plan_transport_sql(
+        layer,
+        query,
+        user_attributes=user_attributes,
+        transport=transport,
+        strict=strict,
+        use_preaggregations=use_preaggregations,
+        explain=False,
+    )
+    freeze = getattr(layer, "_freeze_current_time_sql", None)
+    return freeze(rewritten) if freeze_current_time and freeze is not None else rewritten
+
+
+def explain_transport_sql(layer: Any, query: str, *, strict: bool = True):
+    """Explain using the same compiler selection and gates as layer.sql()."""
+    return _plan_transport_sql(
+        layer,
+        query,
+        user_attributes=None,
+        transport="SemanticLayer.explain_sql()",
+        strict=strict,
+        use_preaggregations=None,
+        explain=True,
+    )
+
+
+def _plan_transport_sql(
+    layer: Any,
+    query: str,
+    *,
+    user_attributes: dict | None,
+    transport: str,
+    strict: bool,
+    use_preaggregations: bool | None,
+    explain: bool,
+):
+    explicit_engine = getattr(layer, "_explicit_engine", False)
+    fallback_reason = getattr(layer, "_rust_unavailable_reason", None) if explicit_engine else None
+    if getattr(layer, "_native_active", False):
+        from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
         from sqlctx.sql.native_rewrite import explain_native_sql
 
-        rewritten = explain_native_sql(
-            layer,
-            query,
-            strict=strict,
-            user_attributes=user_attributes,
-            transport=transport,
-            use_preaggregations=use_preaggregations,
-        ).rewritten_sql
-        return layer._freeze_current_time_sql(rewritten) if freeze_current_time else rewritten
+        try:
+            plan = explain_native_sql(
+                layer,
+                query,
+                strict=strict,
+                user_attributes=user_attributes,
+                transport=transport,
+                use_preaggregations=use_preaggregations,
+            )
+        except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as exc:
+            if layer._rust_no_fallback:
+                raise
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+        else:
+            return plan if explain else plan.rewritten_sql
 
+    return _plan_python_transport_sql(
+        layer,
+        query,
+        user_attributes=user_attributes,
+        transport=transport,
+        strict=strict,
+        use_preaggregations=use_preaggregations,
+        explain=explain,
+        fallback_reason=fallback_reason,
+    )
+
+
+@authoring_engine("python")
+def _plan_python_transport_sql(
+    layer: Any,
+    query: str,
+    *,
+    user_attributes: dict | None,
+    transport: str,
+    strict: bool,
+    use_preaggregations: bool | None,
+    explain: bool,
+    fallback_reason: str | None,
+):
     from sqlctx.core.semantic_layer import SecurityError
     from sqlctx.sql.query_rewriter import QueryRewriter
 
-    if controls_are_active(layer):
+    secured = controls_are_active(layer)
+    if secured:
         _validate_query_statement(query, layer.dialect, transport)
         unrecognized = _unrecognized_sources(query, layer)
         if unrecognized:
@@ -195,14 +267,15 @@ def rewrite_transport_sql(
     if has_declared_security(layer):
         requested_preaggregations = False
 
+    # Re-run the complete Python transport checks on fallback, without asking
+    # the legacy rewriter to invoke the same unsupported native compiler again.
+    use_rust = getattr(layer, "_use_rust_sql_generator", None) if getattr(layer, "_explicit_engine", False) else None
     rewriter = QueryRewriter(
         layer.graph,
         dialect=layer.dialect,
         use_preaggregations=requested_preaggregations,
         enforce_visibility=getattr(layer, "enforce_visibility", False),
-        use_rust_rewriter=(
-            getattr(layer, "_use_rust_sql_generator", None) if getattr(layer, "_explicit_engine", False) else None
-        ),
+        use_rust_rewriter=False if fallback_reason is not None else use_rust,
         rust_no_fallback=getattr(layer, "_rust_no_fallback", None),
         allow_non_additive_unsafe=getattr(layer, "allow_non_additive_unsafe", False),
         model_columns=getattr(layer, "_get_model_columns", None),
@@ -212,13 +285,13 @@ def rewrite_transport_sql(
     # SQLGenerator, so they cannot apply per-user access checks, row filters,
     # or field visibility. Deny every query the rewriter would send through
     # either path until those controls can be enforced there.
-    if controls_are_active(layer) and rewriter.would_use_yardstick_rewrite(query):
+    if secured and rewriter.would_use_yardstick_rewrite(query):
         raise SecurityError(
             f"{transport} refused Yardstick semantic SQL while security controls are active "
             "because that rewrite path cannot prove access gates, row filters, and column "
             "restrictions were enforced. Use a structured query or standard semantic SQL."
         )
-    if controls_are_active(layer):
+    if secured:
         explanation = rewriter.explain(query, strict=strict, user_attributes=user_attributes)
         if explanation.chosen_plan == "passthrough_plain_sql" and _reads_from_source(query, layer.dialect):
             raise SecurityError(
@@ -233,14 +306,16 @@ def rewrite_transport_sql(
                 "Rewrite the nested query using declared semantic fields, or use a structured query "
                 "transport so access gates, row filters, and column restrictions are enforced."
             )
-        rewritten = explanation.rewritten_sql
+        result = explanation if explain else explanation.rewritten_sql
     else:
-        rewritten = rewriter.rewrite(query, strict=strict, user_attributes=user_attributes)
-    layer.last_engine_selection = rewriter.last_engine_selection
-    freeze = getattr(layer, "_freeze_current_time_sql", None)
-    if freeze_current_time and freeze is not None:
-        rewritten = freeze(rewritten)
-    return rewritten
+        compile_sql = rewriter.explain if explain else rewriter.rewrite
+        result = compile_sql(query, strict=strict, user_attributes=user_attributes)
+    layer.last_engine_selection = (
+        {"engine": "python", "reason": fallback_reason}
+        if fallback_reason is not None
+        else rewriter.last_engine_selection
+    )
+    return result
 
 
 def deny_raw_sql(layer: Any, *, transport: str) -> None:

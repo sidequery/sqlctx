@@ -21,7 +21,7 @@ runner = CliRunner()
 
 
 @pytest.fixture(autouse=True)
-def _reset_cli_state(monkeypatch: pytest.MonkeyPatch, request):
+def _reset_cli_state(monkeypatch: pytest.MonkeyPatch):
     cli_module._loaded_config = None
     cli_module._project_context = None
     for name in (
@@ -33,7 +33,6 @@ def _reset_cli_state(monkeypatch: pytest.MonkeyPatch, request):
         "SQLCTX_VERBOSE",
         "SQLCTX_DEBUG",
         "SQLCTX_NO_COLOR",
-        "SQLCTX_ENGINE",
         "SQLCTX_ENGINE_FALLBACK",
         "SQLCTX_RS_SQL_GENERATOR",
         "SQLCTX_RS_QUERY_VALIDATION",
@@ -48,8 +47,6 @@ def _reset_cli_state(monkeypatch: pytest.MonkeyPatch, request):
         "CI",
     ):
         monkeypatch.delenv(name, raising=False)
-    # Preserve the selected engine after clearing host CLI settings.
-    monkeypatch.setenv("SQLCTX_ENGINE", request.config.getoption("--test-engine"))
     yield
     cli_module._loaded_config = None
     cli_module._project_context = None

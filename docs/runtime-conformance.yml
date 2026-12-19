@@ -11,7 +11,7 @@ runtimes:
   rust:
     label: Rust native runtime
     lifecycle: experimental
-    scope: Native format runtime; not an external-format compatibility layer.
+    scope: Native format runtime. The [Python CLI](rust-engine-mode.md) tries Rust first on supported CPython platforms and loads external formats through Python.
   duckdb_extension:
     label: DuckDB extension
     lifecycle: experimental

@@ -1,5 +1,7 @@
 """Tests for SemanticLayer.explain() and PreAggregationMatcher.explain_matching()."""
 
+import pytest
+
 from sqlctx import Dimension, Metric, Model, PreAggregation, SemanticLayer
 from sqlctx.core.preagg_matcher import PreAggregationMatcher
 
@@ -124,6 +126,29 @@ class TestExplainMatching:
 
 class TestSemanticLayerExplain:
     """Test SemanticLayer.explain()."""
+
+    def test_explain_describes_python_rollup_after_native_fallback(self):
+        pytest.importorskip("sqlctx_rs")
+        with SemanticLayer(engine="auto", use_preaggregations=True) as layer:
+            Model(
+                name="orders",
+                table="orders",
+                primary_key="id",
+                metrics=[
+                    Metric(name="total", agg="sum", sql="amount"),
+                    Metric(name="other", type="derived", dax="SUM(x)", expression_language="dax"),
+                ],
+                pre_aggregations=[PreAggregation(name="everything", measures=["total"])],
+            )
+            layer.conn.execute("create table orders_preagg_everything as select 42 as total_raw")
+            plan = layer.explain(metrics=["orders.total"])
+            assert layer.last_engine_selection["engine"] == "python"
+            assert "metric.dax" in layer.last_engine_selection["reason"]
+            assert plan.model == "orders"
+            assert plan.used_preaggregation
+            assert plan.selected_preagg == "everything"
+            assert [candidate.name for candidate in plan.candidates if candidate.selected] == ["everything"]
+            assert layer.conn.execute(plan.sql).fetchall() == [(42,)]
 
     def test_explain_with_matching_preagg(self):
         layer = make_layer_with_preaggs()

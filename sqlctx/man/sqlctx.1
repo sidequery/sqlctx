@@ -162,10 +162,10 @@ Database connection string (sets SQL dialect)
 Path to DuckDB database file
 .TP
 \fB\-\-engine TEXT\fR
-Runtime engine: python, rust, or auto
+Runtime engine (auto, rust, python). Auto tries Rust first and is the default on supported CPython.
 .TP
 \fB\-\-fallback, \-\-no\-fallback\fR
-Allow Rust engine fallback to Python
+Allow Python fallback if Rust is unavailable or unsupported (on for auto, off for rust).
 .TP
 \fB\-\-user\-attrs\-file PATH\fR
 JSON object with caller attributes for model access and row policies
@@ -264,10 +264,10 @@ Interpret the argument as a strict Ossie Layer 3 JSON query
 Show generated SQL without executing
 .TP
 \fB\-\-engine TEXT\fR
-Runtime engine: python, rust, or auto
+Runtime engine (auto, rust, python). Auto tries Rust first and is the default on supported CPython.
 .TP
 \fB\-\-fallback, \-\-no\-fallback\fR
-Allow Rust engine fallback to Python
+Allow Python fallback if Rust is unavailable or unsupported (on for auto, off for rust).
 .TP
 \fB\-\-user\-attrs\-file PATH\fR
 JSON object with caller attributes for model access and row policies
@@ -331,10 +331,10 @@ Path to DuckDB database file (shorthand for duckdb:/// connection)
 Enable automatic pre\-aggregation routing
 .TP
 \fB\-\-engine TEXT\fR
-Runtime engine: python, rust, or auto
+Runtime engine (auto, rust, python). Auto tries Rust first and is the default on supported CPython.
 .TP
 \fB\-\-fallback, \-\-no\-fallback\fR
-Allow Rust engine fallback to Python
+Allow Python fallback if Rust is unavailable or unsupported (on for auto, off for rust).
 .TP
 \fB\-\-strict, \-\-no\-strict\fR
 Fail on unsupported semantic SQL
@@ -412,10 +412,10 @@ Examples: sqlctx validate sqlctx validate ./models \-\-verbose sqlctx validate \
 Show detailed validation results
 .TP
 \fB\-\-engine TEXT\fR
-Runtime engine: python, rust, or auto
+Runtime engine (auto, rust, python). Auto tries Rust first and is the default on supported CPython.
 .TP
 \fB\-\-fallback, \-\-no\-fallback\fR
-Allow Rust engine fallback to Python
+Allow Python fallback if Rust is unavailable or unsupported (on for auto, off for rust).
 .TP
 \fB\-\-live\fR
 Also verify models against the live database schema (tables and columns exist)

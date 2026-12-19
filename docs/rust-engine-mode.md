@@ -1,100 +1,126 @@
-# Rust Engine Mode
+# Engine selection and migration
 
-Rust engine mode is the explicit product surface for opting into the native Rust runtime from Python-facing workflows.
+Install the CLI with `uv tool install sqlctx`, or use `uv add sqlctx` and
+prefix commands with `uv run` in a project. Normal installs select the
+engine by platform.
 
-## Modes
+| Environment | Default | Native dependency |
+|---|---|---|
+| CPython 3.11+ on Linux or macOS, x86-64 or ARM64 | `auto` | Matching `sqlctx-rs` |
+| CPython 3.11+ on Windows, x86-64 | `auto` | Matching `sqlctx-rs` |
+| Other platforms and interpreters, including [Pyodide](pyodide.md) | `python` | None required |
 
-| Mode | Behavior |
+The published `cp311-abi3` wheels require a GIL-enabled CPython build.
+Free-threaded CPython 3.13 and 3.14 on the listed platforms still request
+`sqlctx-rs` and require a source build with a Rust toolchain.
+
+`auto` tries Rust first for semantic validation, query compilation, and SQL
+rewriting. The CLI still uses Python for external format adapters, configuration,
+database connections, and results. Imported models reach the compiler through
+the same [semantic input](semantic-input.md) as native projects.
+
+## Check which engine ran
+
+With the [quickstart model](../README.md#60-second-quickstart), run
+
+```bash
+sqlctx validate ./models
+sqlctx --verbose query --models ./models --metric orders.revenue --dry-run
+sqlctx rewrite "select orders.revenue from orders" --models ./models --engine rust
+```
+
+The dry run writes SQL to stdout and engine diagnostics to stderr. Use
+`--verbose` to see a successful selection. A fallback includes the reason.
+`--quiet` suppresses these diagnostics.
+
+| Option | Behavior |
 |---|---|
-| `python` | Use Python validation, compilation, and rewrite paths. |
-| `rust` | Use the versioned Rust semantic-input path; reject unavailable or unsupported requirements unless fallback is enabled. |
-| `auto` | Select Rust when supported; permit Python fallback for typed unavailable or unsupported requirements. |
+| `--engine auto` | Try Rust and allow Python fallback. Use `--no-fallback` to require Rust. |
+| `--engine rust` | Require Rust. Use `--fallback` to explicitly allow Python fallback. |
+| `--engine python` | Use Python throughout the semantic compiler. |
 
-The current supported boundary and conformance evidence are documented in
-[Semantic input contract](semantic-input.md). Invalid definitions and unexpected
-compiler failures remain errors in every mode. Automatic fallback does not hide
-those failures. Fallback diagnostics are written to stderr; SQL and data remain
-on stdout.
+Fallback is limited to a backend reported as unavailable
+(`RustBackendUnavailableError`) or an explicitly unsupported capability
+(`UnsupportedSemanticFeaturesError`). Invalid definitions, bad references,
+access denials, and unexpected compiler failures remain errors. A database
+error never causes a retry with the other compiler.
 
-## CLI
+## Upgrading and overriding the default
 
-Install the CLI with the Rust extra from PyPI:
+Existing `sqlctx[rust]` and `sqlctx[full]` requirements still request the
+matching binding outside Emscripten, including on platforms where it must
+build from source. Where Python is the default, select `--engine rust` to use it.
 
-```bash
-uv tool install "sqlctx[rust]"
-```
+Refresh your project's lockfile when upgrading so the resolver includes the
+matching native version. The CLI resolves overrides in the following order
+before using the platform default.
 
-For a project environment, use `uv add "sqlctx[rust]"` and run the commands below
-with `uv run`. Python is the default engine. Select Rust explicitly for each command.
+1. Command-line `--engine`.
+2. The CLI project's `runtime.engine` in `sqlctx.yaml`.
+3. The process environment variable `SQLCTX_ENGINE`.
 
-Validation:
-
-```bash
-sqlctx validate ./models --engine rust
-```
-
-Semantic SQL dry run:
-
-```bash
-sqlctx query "select orders.total_revenue from metrics" --models ./models --engine rust --dry-run
-```
-
-Semantic SQL rewrite without execution:
-
-```bash
-sqlctx rewrite "select orders.total_revenue from metrics" --models ./models --engine rust
-```
-
-Fallback:
-
-```bash
-sqlctx query "select orders.total_revenue from metrics" --models ./models --engine rust --fallback
-```
-
-## Config
+To retain Python for a project, set
 
 ```yaml
 runtime:
-  engine: rust
-  fallback: false
+  engine: python
 ```
 
-CLI `--engine` and `--fallback/--no-fallback` override config values for the command invocation.
+For a single process, set `SQLCTX_ENGINE=python` before starting sqlctx.
+To require Rust in CI even when a project normally permits fallback, run
+`sqlctx validate ./models --engine rust --no-fallback`. For a project-wide
+fallback policy, set `runtime.fallback` to `true` or `false` alongside
+`engine: rust` or `engine: auto`. That policy applies when the selected
+engine matches the configured engine. `--fallback` and `--no-fallback`
+override it for the command.
+
+When comparing engines, check the returned columns and rows. Generated
+SQL can differ in formatting, quoting, and query structure.
+
+## Troubleshooting
+
+- **Installation fails while resolving or building `sqlctx-rs`.** Engine flags
+  apply only after installation. Check that the package index or private mirror
+  has the exact matching release and a compatible wheel. A source build
+  requires Rust. On Alpine, also check DuckDB availability. See
+  [packaging](rust-native-runtime-packaging.md).
+- **A query uses Python unexpectedly.** Check the project and environment
+  overrides. Repeat the dry run with `--engine rust --no-fallback` to expose
+  the native error. In a checkout, `uv sync --locked` builds the matching
+  extension for supported platforms. Run the CLI with `uv run sqlctx` there.
+- **An external format fails to load.** Install its Python adapter dependencies.
+  Changing the compiler does not change the importer.
 
 ## Python API
 
+`SemanticLayer()` follows the same platform and environment defaults.
+`SemanticLayer(engine="python")` forces Python. To require Rust and inspect
+the outcome after compilation, use
+
 ```python
+from sqlctx import SemanticLayer, load_from_directory
+
 layer = SemanticLayer(engine="rust")
+load_from_directory(layer, "./models")
+sql = layer.compile(metrics=["orders.revenue"])
+print(layer.last_engine_selection)
 ```
 
-This enables:
-
-- Rust-backed query reference validation.
-- Rust-backed structured query compilation.
-- No Python SQL string verification, because Rust and Python SQL do not need byte-for-byte parity.
-
-```python
-layer = SemanticLayer(engine="rust", fallback=True)
-```
-
-This permits Python fallback when the Rust extension's versioned entrypoints are
-unavailable or a required capability is unsupported. Other compiler errors
-propagate. `layer.last_engine_selection` reports the selected engine and reason.
+Set `fallback=True` to allow the same two fallback conditions as the CLI.
+`last_engine_selection` reports the engine and any fallback reason.
 
 ## Running without SQLGlot
 
 With a matching native extension, `--engine rust --no-fallback` can load native
 YAML and SQL models, validate, compile, explain, rewrite and execute queries
 with both `sqlglot` and `sqlglotc` absent. Polyglot parses the SQL in Rust.
-Python still handles configuration, database connections and result delivery.
-The Python engine remains the default, so a normal package install still
-includes SQLGlot. Keep it installed for Python fallback, older extension
-compatibility and external format adapters that use it.
+Normal installations retain SQLGlot for Python fallback, compatibility with
+older extensions, and external format adapters that use it.
 
 To reproduce the isolated CI environment in a fresh checkout, run
 
 ```bash
-uv sync --python 3.13 --frozen --no-default-groups --extra rust --extra dev --extra postgres \
+uv sync --python 3.13 --frozen --no-default-groups --extra dev --extra postgres \
   --no-install-package sqlglot --no-install-package sqlglotc
 .venv/bin/sqlctx query --engine rust --no-fallback --models examples/ecommerce/models \
   --connection duckdb:///:memory: --metric orders.revenue --dry-run
@@ -107,9 +133,10 @@ standalone definitions in Python, or construct them inside a Rust layer's
 context manager. This selects the native parser even when both parsers are
 installed.
 
-## Legacy Env Vars
+## Legacy environment variables
 
-The older environment variables still work for CI and migration tests:
+CI and migration tests can still exercise legacy Python API routing with
+the following controls when no engine or `SQLCTX_ENGINE` is set.
 
 - `SQLCTX_RS_SQL_GENERATOR`
 - `SQLCTX_RS_QUERY_VALIDATION`
@@ -117,4 +144,4 @@ The older environment variables still work for CI and migration tests:
 - `SQLCTX_RS_SQL_GENERATOR_VERIFY`
 - `SQLCTX_RS_NO_FALLBACK`
 
-They should not be the primary documented user interface.
+Use `SQLCTX_ENGINE` for new deployments.

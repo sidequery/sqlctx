@@ -115,7 +115,8 @@ class SemanticLayer:
                 loading extensions, attaching catalogs, creating secrets)
             engine: Runtime engine for native query validation/compilation.
                 Supported values are "python", "rust", and "auto". If omitted,
-                defaults to Python. SQLCTX_ENGINE overrides that default and
+                defaults to Rust-first auto on supported platforms and Python
+                elsewhere. SQLCTX_ENGINE overrides that default and
                 legacy SQLCTX_RS_* flags; explicit engine selection takes precedence.
             fallback: Whether an unavailable Rust backend or a known unsupported capability
                 may fall back to Python. Invalid input and unexpected compiler failures propagate.
@@ -217,7 +218,11 @@ class SemanticLayer:
                 and not self._strict_rust_sql_generator_entrypoint
             )
             self._rust_no_fallback = os.getenv("SQLCTX_RS_NO_FALLBACK", "0") == "1"
-        self.last_engine_selection: dict[str, str | None] | None = None
+        # Validation, compilation and post-processing consult this selection.
+        # A concurrent SQL rewrite on the same layer must never change it.
+        self._engine_selection: ContextVar[dict[str, str | None] | None] = ContextVar(
+            "sqlctx_engine_selection", default=None
+        )
         self._rust_unavailable_reason: str | None = None
         self._rust_module = None
         self._prepared_rust_input: PreparedGraph | None = None
@@ -228,6 +233,11 @@ class SemanticLayer:
                 if self._rust_no_fallback or self._strict_rust_sql_generator_entrypoint:
                     raise
                 self._rust_unavailable_reason = str(exc)
+        # Fallback permission must not force a second Python planning pass.
+        # Older extensions lack native expression and transport checks.
+        self._native_active = self._native_only or (
+            self._explicit_engine and callable(getattr(self._rust_module, "inspect_transport_sql", None))
+        )
 
         # Initialize adapter from connection string or use provided adapter
         if isinstance(connection, BaseDatabaseAdapter):
@@ -318,13 +328,21 @@ class SemanticLayer:
             self._registration_token = set_current_layer(self)
 
     @property
+    def last_engine_selection(self) -> dict[str, str | None] | None:
+        """Engine and fallback reason for this caller's most recent request."""
+        return self._engine_selection.get()
+
+    @last_engine_selection.setter
+    def last_engine_selection(self, selection: dict[str, str | None] | None) -> None:
+        self._engine_selection.set(selection)
+
+    @property
     def _native_only(self) -> bool:
         return self._use_rust_sql_generator and self._rust_no_fallback
 
     @property
     def _authoring_engine(self) -> str:
-        # Fallback must work even if the native extension is unavailable at definition time.
-        return "rust" if self._native_only else "python"
+        return "rust" if self._native_active else "python"
 
     def __enter__(self):
         """Context manager entry - set as current layer."""
@@ -514,7 +532,7 @@ class SemanticLayer:
         if table.count(".") < 2:
             return table
 
-        if self._native_only:
+        if self._native_active:
             from sqlctx_rs import duckdb_drop_catalog, duckdb_table_parts
 
             try:
@@ -750,12 +768,24 @@ class SemanticLayer:
         self._sql_rewrite_cache.clear()
         self._generation += 1
 
+    def _validate_consumption_definition(self, validate: Callable, definition: Explore | SavedQuery) -> list[str]:
+        # Native catalog validation decodes the entire graph. An unrelated
+        # unsupported declaration can require Python even for a simple Explore.
+        try:
+            with authoring_engine(self._authoring_engine):
+                errors, _warnings = validate(definition, self.graph)
+        except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError):
+            if self._rust_no_fallback or not self._native_active:
+                raise
+            with authoring_engine("python"):
+                errors, _warnings = validate(definition, self.graph)
+        return errors
+
     def add_explore(self, explore: Explore) -> None:
         """Validate and add a curated Explore/View contract."""
         from sqlctx.validation import validate_explore
 
-        with authoring_engine(self._authoring_engine):
-            errors, _warnings = validate_explore(explore, self.graph)
+        errors = self._validate_consumption_definition(validate_explore, explore)
         if errors:
             raise ValueError(f"Explore '{explore.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
         self.graph.add_explore(explore)
@@ -765,8 +795,7 @@ class SemanticLayer:
         """Validate and add an immutable SavedQuery contract."""
         from sqlctx.validation import validate_saved_query
 
-        with authoring_engine(self._authoring_engine):
-            errors, _warnings = validate_saved_query(saved_query, self.graph)
+        errors = self._validate_consumption_definition(validate_saved_query, saved_query)
         if errors:
             raise ValueError(
                 f"Saved query '{saved_query.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
@@ -938,7 +967,7 @@ class SemanticLayer:
         # comments (e.g. UNION). Check which rollup reads the rewrite introduced.
         if "_preagg_" not in sql.lower():
             return False
-        if self._native_only:
+        if self._native_active and (self.last_engine_selection or {}).get("engine") != "python":
             from sqlctx.sql.native_rewrite import uses_native_preagg
 
             return uses_native_preagg(self, sql, source_sql)
@@ -1370,7 +1399,7 @@ class SemanticLayer:
             if not model.get_segment(segment_name):
                 raise QueryValidationError(f"Segment '{segment_name}' not found on model '{model_name}'")
 
-        if not self._native_only:
+        if not self._native_active:
             validate_required_filters(
                 self.graph,
                 metrics=metrics,
@@ -1426,7 +1455,7 @@ class SemanticLayer:
 
         # Visibility: when enforce_visibility is set, requesting a non-public field is rejected
         # before any SQL is generated.
-        if self.enforce_visibility and not self._native_only:
+        if self.enforce_visibility and not self._native_active:
             self._enforce_visibility_for_query(metrics, dimensions, filters, order_by, segments)
 
         # Determine if pre-aggregations should be used
@@ -1438,7 +1467,7 @@ class SemanticLayer:
         # This is the simplest correct v1; filtered rollups would need identical filtering.
         if (
             use_preaggs
-            and not self._native_only
+            and not self._native_active
             and self._query_has_active_row_filters(metrics, dimensions, filters, user_attributes)
         ):
             use_preaggs = False
@@ -1596,7 +1625,7 @@ class SemanticLayer:
         enabled = self.freeze_current_time if self.freeze_current_time is not None else dialect == "duckdb"
         if not enabled or not uses_current_time(sql):
             return sql
-        if self._native_only:
+        if self._native_active and (self.last_engine_selection or {}).get("engine") != "python":
             from sqlctx.sql.native_time import freeze_current_time, uses_current_date
         else:
             from sqlctx.sql.frozen_time import freeze_current_time, uses_current_date
@@ -1663,6 +1692,7 @@ class SemanticLayer:
 
         return python_validate_query(metrics, dimensions, self.graph), None
 
+    @authoring_engine("python")
     def _compile_with_python(
         self,
         metrics: list[str] | None,
@@ -1683,6 +1713,29 @@ class SemanticLayer:
         base_model: str | None = None,
     ) -> str:
         from sqlctx.sql.generator import SQLGenerator
+
+        if self._native_active:
+            # A typed unsupported capability can be reported before Rust
+            # checks the query. Apply the full Python contract on retry.
+            from sqlctx.core.required_filters import validate_required_filters
+
+            validate_required_filters(
+                self.graph,
+                metrics=metrics,
+                dimensions=dimensions,
+                filters=filters,
+                segments=segments,
+                ungrouped=ungrouped,
+                base_model=base_model,
+                parameters=parameters,
+                dialect=dialect or self.dialect,
+            )
+            if self.enforce_visibility:
+                self._enforce_visibility_for_query(metrics, dimensions, filters, order_by, segments)
+            if use_preaggregations and self._query_has_active_row_filters(
+                metrics, dimensions, filters, user_attributes
+            ):
+                use_preaggregations = False
 
         generator = SQLGenerator(
             self.graph,
@@ -1978,53 +2031,43 @@ class SemanticLayer:
             )
             print(plan)
         """
-        if self._native_only:
+        query: dict[str, Any] = {
+            "metrics": metrics,
+            "dimensions": dimensions,
+            "filters": filters,
+            "segments": segments,
+            "order_by": order_by,
+            "limit": limit,
+            "offset": offset,
+            "dialect": dialect,
+            "ungrouped": ungrouped,
+            "parameters": parameters,
+            "use_preaggregations": use_preaggregations,
+        }
+        if self._native_active:
             from sqlctx.core.native_explain import explain_native
 
-            return explain_native(
-                self,
-                metrics=metrics,
-                dimensions=dimensions,
-                filters=filters,
-                segments=segments,
-                order_by=order_by,
-                limit=limit,
-                offset=offset,
-                dialect=dialect,
-                ungrouped=ungrouped,
-                parameters=parameters,
-                use_preaggregations=use_preaggregations,
-            )
+            return explain_native(self, query)
+        return self._explain_python(self.compile(**query), query)
 
+    @authoring_engine("python")
+    def _explain_python(self, sql: str, query: dict[str, Any]):
+        """Explain Python's routing for the SQL already compiled by this request."""
         from sqlctx.core.preagg_matcher import PreAggregationMatcher
         from sqlctx.core.query_plan import QueryPlan
         from sqlctx.sql.generator import SQLGenerator
 
-        metrics = metrics or []
-        dimensions = dimensions or []
-        filters = list(filters) if filters else []
-        segments = segments or []
-
-        # Compile the actual SQL (respects use_preaggregations setting)
-        sql = self.compile(
-            metrics=metrics,
-            dimensions=dimensions,
-            filters=filters,
-            segments=segments,
-            order_by=order_by,
-            limit=limit,
-            offset=offset,
-            dialect=dialect,
-            ungrouped=ungrouped,
-            parameters=parameters,
-            use_preaggregations=use_preaggregations,
-        )
-
+        metrics = query["metrics"] or []
+        dimensions = query["dimensions"] or []
+        filters = list(query["filters"] or [])
+        segments = query["segments"] or []
+        ungrouped = query["ungrouped"]
+        use_preaggregations = query["use_preaggregations"]
         use_preaggs = use_preaggregations if use_preaggregations is not None else self.use_preaggregations
 
         generator = SQLGenerator(
             self.graph,
-            dialect=dialect or self.dialect,
+            dialect=query["dialect"] or self.dialect,
             preagg_database=self.preagg_database,
             preagg_schema=self.preagg_schema,
         )
@@ -2628,26 +2671,9 @@ class SemanticLayer:
         Returns:
             RewriteExplanation with the chosen plan, candidate plans, and rewritten SQL.
         """
-        if self._native_only:
-            from sqlctx.sql.native_rewrite import explain_native_sql
+        from sqlctx.core.transport_security import explain_transport_sql
 
-            return explain_native_sql(self, query, strict=strict)
-
-        from sqlctx.sql.query_rewriter import QueryRewriter
-
-        rewriter = QueryRewriter(
-            self.graph,
-            dialect=self.dialect,
-            use_preaggregations=self.use_preaggregations,
-            enforce_visibility=self.enforce_visibility,
-            use_rust_rewriter=self._use_rust_sql_generator if self._explicit_engine else None,
-            rust_no_fallback=self._rust_no_fallback,
-            allow_non_additive_unsafe=self.allow_non_additive_unsafe,
-            model_columns=self._get_model_columns,
-        )
-        explanation = rewriter.explain(query, strict=strict)
-        self.last_engine_selection = rewriter.last_engine_selection
-        return explanation
+        return explain_transport_sql(self, query, strict=strict)
 
     def to_yaml(self, path: str | Path) -> None:
         """Export semantic layer to native YAML file.

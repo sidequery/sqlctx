@@ -41,7 +41,7 @@ def get_rust_module() -> object:
             raise
         raise RustBackendUnavailableError(
             "Rust backend requires the sqlctx_rs Python extension. "
-            "Install the sqlctx[rust] extra with `uv sync --extra rust` from the sqlctx checkout, "
+            "Reinstall sqlctx with its matching sqlctx-rs package on a supported platform, "
             "or select --engine python."
         ) from e
     return sqlctx_rs
@@ -600,7 +600,7 @@ def load_graph_from_sql_with_rust(sql_content: str) -> SemanticGraph:
 
 def parse_sql_file_with_rust(sql_content: str) -> SemanticGraph:
     """Parse a project fragment without binding references to its sibling files."""
-    payload = json.loads(get_rust_module().parse_sql_file_payload(sql_content))
+    payload = json.loads(_call_semantic_entrypoint(get_rust_module(), "parse_sql_file_payload", sql_content))
     return _graph_from_loaded_payload(payload, empty_filters_to_none=True)
 
 
@@ -750,7 +750,7 @@ def export_osi_with_rust(graph: SemanticGraph, dialects: list[str] | None = None
 def parse_sql_definitions_with_rust(sql: str) -> tuple[list, list]:
     """Parse SQL metric/segment definitions via sqlctx-rs."""
     rust_module = get_rust_module()
-    payload = json.loads(rust_module.parse_sql_definitions_payload(sql))
+    payload = json.loads(_call_semantic_entrypoint(rust_module, "parse_sql_definitions_payload", sql))
 
     from sqlctx.core.metric import Metric
     from sqlctx.core.segment import Segment
@@ -766,7 +766,7 @@ def parse_sql_definitions_with_rust(sql: str) -> tuple[list, list]:
 def parse_sql_graph_definitions_with_rust(sql: str) -> tuple[list, list, list]:
     """Parse SQL graph definitions (metrics, segments, parameters) via sqlctx-rs."""
     rust_module = get_rust_module()
-    payload = json.loads(rust_module.parse_sql_graph_definitions_payload(sql))
+    payload = json.loads(_call_semantic_entrypoint(rust_module, "parse_sql_graph_definitions_payload", sql))
 
     from sqlctx.core.metric import Metric
     from sqlctx.core.parameter import Parameter

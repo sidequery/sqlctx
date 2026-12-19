@@ -52,6 +52,23 @@ sqlctx info --project ./analytics --format json
 Use the long `--quiet` spelling after `preagg recommend` and `preagg apply`,
 because those commands retain the existing `-q` shorthand for `--queries`.
 
+## Engine selection
+
+`validate`, `query`, `explain`, and `rewrite` accept `--engine auto|rust|python`.
+The [supported CPython platforms](rust-engine-mode.md) default to `auto`,
+which tries Rust first. Other platforms default to Python.
+
+```bash
+sqlctx --verbose query --models ./models --metric orders.revenue --dry-run
+sqlctx validate ./models --engine rust
+sqlctx rewrite "select orders.revenue from orders" --models ./models --engine python
+```
+
+The first command prints the selected engine on stderr and SQL on stdout.
+`--no-fallback` makes `auto` strict. Explicit `rust` is strict unless the
+project or `--fallback` enables fallback. See [engine selection and
+migration](rust-engine-mode.md) for configuration and troubleshooting.
+
 ## JSON
 
 Structured inspection and reporting commands accept `--json`, including:

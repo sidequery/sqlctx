@@ -22,15 +22,17 @@ def pytest_addoption(parser):
     parser.addoption(
         "--test-engine",
         choices=("python", "rust"),
-        default="python",
-        help="Default engine for the shared suite; explicit engine contract tests retain their overrides",
+        help="Force an engine for shared tests. Omit to exercise the normal runtime and environment defaults.",
     )
 
 
-@pytest.fixture(autouse=True)
-def selected_test_engine(monkeypatch, request):
-    """Run shared contracts with the selected engine without enabling fallback."""
-    monkeypatch.setenv("SQLCTX_ENGINE", request.config.getoption("--test-engine"))
+def pytest_configure(config):
+    """Apply an explicit choice before collection, including module and session fixtures."""
+    engine = config.getoption("--test-engine")
+    if engine is not None:
+        patch = pytest.MonkeyPatch()
+        patch.setenv("SQLCTX_ENGINE", engine)
+        config.add_cleanup(patch.undo)
 
 
 @pytest.fixture(autouse=True)

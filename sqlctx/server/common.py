@@ -39,16 +39,26 @@ def to_json_compatible(value: Any) -> Any:
 
 def native_server_module(layer: Any) -> Any:
     """An explicit layer takes precedence over the default for standalone calls."""
-    if hasattr(layer, "_native_only"):
-        return layer._rust_module if layer._native_only else None
+    if hasattr(layer, "_native_active"):
+        return layer._rust_module if layer._native_active else None
 
-    from sqlctx.runtime import default_engine
+    from sqlctx.runtime import current_authoring_engine
 
-    if default_engine() == "rust":
-        from sqlctx.rust_bridge import get_rust_module
+    engine = current_authoring_engine()
+    if engine == "python":
+        return None
+    from sqlctx.rust_bridge import get_rust_module
+    from sqlctx.semantic_handoff import RustBackendUnavailableError
 
-        return get_rust_module()
-    return None
+    try:
+        module = get_rust_module()
+    except RustBackendUnavailableError:
+        if engine == "rust":
+            raise
+        return None
+    if engine == "auto" and not callable(getattr(module, "inspect_transport_sql", None)):
+        return None
+    return module
 
 
 def validate_filter_expression(filter_str: str, dialect: str | None = None, *, layer=None) -> None:

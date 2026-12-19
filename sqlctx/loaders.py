@@ -709,7 +709,10 @@ def _load_from_directory(
                 "sqlctx" if isinstance(adapter, SqlctxAdapter) else type(adapter).__name__.replace("Adapter", "")
             )
             try:
-                graph = _parse_adapter_without_auto_registration(adapter, file_path)
+                if isinstance(adapter, SqlctxAdapter) and layer._native_active and not layer._rust_no_fallback:
+                    graph = _parse_native_with_fallback(adapter, file_path, directory, import_warnings)
+                else:
+                    graph = _parse_adapter_without_auto_registration(adapter, file_path)
                 _collect_consumption_catalogs(consumption_catalogs, graph, layer.graph)
                 _merge_graph_passthrough_metadata(layer.graph, graph)
                 _extend_import_warnings(import_warnings, graph)
@@ -1445,6 +1448,32 @@ def _handle_parse_error(file_path: Path, error: Exception, *, strict: bool) -> N
     logging.warning("Could not parse %s: %s", file_path, formatted)
 
 
+def _parse_native_with_fallback(adapter, source: Path, directory: Path, import_warnings):
+    """Retry only this declarative source, never Python scripts or other adapters."""
+    from sqlctx.runtime import authoring_engine
+    from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
+
+    fallback_errors = (RustBackendUnavailableError, UnsupportedSemanticFeaturesError)
+    try:
+        return parse_with_adapter(adapter, source)
+    except ValueError as error:
+        # Embedded SQL and frontmatter attach the source location with "raise ... from".
+        cause = error if isinstance(error, fallback_errors) else error.__cause__
+        if not isinstance(cause, fallback_errors):
+            raise
+        with authoring_engine("python"):
+            graph = parse_with_adapter(adapter, source)
+        filename = str(source.relative_to(directory))
+        _append_import_warning(
+            import_warnings,
+            code="python_parser_fallback",
+            message=f"Using Python parser for {filename}: {type(cause).__name__}: {cause}",
+            source_format="sqlctx",
+            source_file=filename,
+        )
+        return graph
+
+
 def _parse_adapter_without_auto_registration(adapter, file_path: Path):
     return parse_with_adapter(adapter, file_path)
 
@@ -1606,6 +1635,7 @@ def _try_load_python_file(
         return False
 
     from sqlctx.core.semantic_layer import SemanticLayer
+    from sqlctx.runtime import current_authoring_engine
 
     class CapturingLayer(SemanticLayer):
         def add_metric(self, metric) -> None:
@@ -1615,7 +1645,7 @@ def _try_load_python_file(
             if metric.name not in self.graph.metrics:
                 self.graph.add_metric(metric)
 
-    captured_layer = CapturingLayer(auto_register=True)
+    captured_layer = CapturingLayer(auto_register=True, engine=current_authoring_engine())
     namespace: dict = {}
 
     script_dir = str(file_path.parent)
