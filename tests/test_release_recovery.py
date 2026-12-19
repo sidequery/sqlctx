@@ -107,23 +107,32 @@ def test_version_bump_keeps_runtime_targets_and_pins(repository):
     def metadata(directory="."):
         return tomllib.loads((Path(directory) / "pyproject.toml").read_text())["project"]
 
-    def runtime_dependency():
-        return next(req for req in map(Requirement, metadata()["dependencies"]) if req.name == "sqlctx-rs")
+    def runtime_dependencies():
+        project = metadata()
+        extras = project["optional-dependencies"]
+        assert any(req.name == "sqlctx" and "rust" in req.extras for req in map(Requirement, extras["full"]))
+        base = [req for req in map(Requirement, project["dependencies"]) if req.name == "sqlctx-rs"]
+        opt_in = [req for req in map(Requirement, extras["rust"]) if req.name == "sqlctx-rs"]
+        assert len(base) == len(opt_in) == 1
+        return base[0], opt_in[0]
 
-    assert "rust" in metadata()["optional-dependencies"]
     assert metadata()["version"] == metadata("sqlctx-rs")["version"]
-    before = runtime_dependency()
+    before, opt_in_before = runtime_dependencies()
     assert str(before.specifier) == f"=={metadata()['version']}"
+    assert opt_in_before.specifier == before.specifier
     run_step(
         "Update version in pyproject.toml, DAX package, and __init__.py",
         {**repository, "PYTHON": sys.executable, "NEW_VERSION": "42.0.1"},
     )
     assert metadata()["version"] == metadata("sqlctx-rs")["version"] == "42.0.1"
     assert metadata()["optional-dependencies"]["dax"] == ["sqlctx-dax>=42.0.1"]
-    after = runtime_dependency()
+    after, opt_in_after = runtime_dependencies()
     assert str(after.specifier) == "==42.0.1"
+    assert opt_in_after.specifier == after.specifier
     assert before.marker == after.marker
+    assert opt_in_before.marker == opt_in_after.marker
     assert after.marker is not None
+    assert opt_in_after.marker is not None
     for platform, machine, implementation, supported in [
         ("linux", "x86_64", "cpython", True),
         ("linux", "aarch64", "cpython", True),
@@ -132,12 +141,14 @@ def test_version_bump_keeps_runtime_targets_and_pins(repository):
         ("win32", "AMD64", "cpython", True),
         ("linux", "x86_64", "pypy", False),
         ("linux", "riscv64", "cpython", False),
+        ("freebsd14", "x86_64", "cpython", False),
         ("win32", "ARM64", "cpython", False),
         ("emscripten", "wasm32", "cpython", False),
         ("wasi", "wasm32", "cpython", False),
     ]:
         target = {"sys_platform": platform, "platform_machine": machine, "implementation_name": implementation}
         assert after.marker.evaluate(target) is supported
+        assert opt_in_after.marker.evaluate(target) is (platform != "emscripten")
 
 
 def test_tag_rejection_keeps_remote_main_unchanged(repository):

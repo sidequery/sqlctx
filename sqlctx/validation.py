@@ -79,6 +79,7 @@ def _validate_consumption_expressions(
     referenced_fields: set[str] | None = None,
 ) -> list[str]:
     from sqlctx.core.consumption import expression_field_references
+    from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 
     try:
         references = expression_field_references(
@@ -88,6 +89,8 @@ def _validate_consumption_expressions(
             graph_models=graph.models.keys(),
             order=field_kind == "ordering",
         )
+    except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError):
+        raise
     except Exception as error:
         return [f"{label} contains an invalid {field_kind} expression: {error}"]
     if not references:
@@ -144,9 +147,12 @@ def _validate_consumption_base_model(
 ) -> list[str]:
     if native_authoring():
         from sqlctx.core.native_consumption import selected_models as native_selected_models
+        from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 
         try:
             selected_models = native_selected_models(graph, metrics, dimensions, segments, parameters)
+        except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError):
+            raise
         except ValueError as error:
             return [f"{label} has invalid model references: {error}"]
     else:

@@ -30,7 +30,9 @@ jobs:
   windows-file-protocols:
     name: Windows file publication and locking
     runs-on: windows-latest
-    timeout-minutes: 25
+    # Cold runners build both the native CLI and the default Python extension
+    # before exporting the compiler cache.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

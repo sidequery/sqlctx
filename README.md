@@ -104,7 +104,8 @@ Install sqlctx in a project with `uv add sqlctx`. Optional features are packaged
 - **Model formats:** `lookml`, `metricflow`, `malloy`, `dax` (Power BI TMDL/DAX), and `ossie` (Apache Ossie schema validation)
 - **Databases:** `postgres`, `bigquery`, `snowflake`, `clickhouse`, `databricks`, `spark`, and `adbc`, or `all-databases` for all of them
 - **Performance:** `fast` (compiled SQLGlot)
-- **Bundle:** `full` includes all model formats and all interfaces except `serve`. Add `fast` and database extras separately.
+- **Engine:** `rust` requests the matching Rust binding even on platforms that require a source build, except Emscripten.
+- **Bundle:** `full` includes `rust`, all model formats and all interfaces except `serve`. Add `fast` and database extras separately.
 
 On CPython 3.11+ for Linux and macOS (x86-64 or ARM64) and Windows (x86-64),
 sqlctx installs the matching Rust engine and defaults to `auto`. It tries Rust

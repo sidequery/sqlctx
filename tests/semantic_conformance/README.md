@@ -129,9 +129,10 @@ A successful shared run is not evidence that every optional test executed:
 - Widget/workbench dependencies and online DAX/Yardstick services are separate
   host or external-service requirements, not semantic-compiler substitutions.
 - The default `not integration` selection excludes database/CLI and online
-  Power BI tests. The configured PostgreSQL, BigQuery, Snowflake, ClickHouse,
-  and ADBC integration jobs exercise the default and both explicit engines. Tests requiring other live
-  services still need their documented environment and credentials.
+  Power BI tests. The PostgreSQL, BigQuery emulator, fakesnow and ClickHouse
+  jobs exercise the default and both explicit engines. ADBC probes run in
+  all three modes but may skip if a driver or service is unavailable.
+  Other live services require their documented environment and credentials.
 
 Unsupported inputs must have explicit rejection assertions, not broad expected
 failures. For example, MetricFlow millisecond dimensions and hourly

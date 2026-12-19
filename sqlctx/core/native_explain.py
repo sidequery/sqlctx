@@ -8,9 +8,12 @@ from sqlctx.core.query_plan import PreaggCandidate, PreaggCheck, QueryPlan
 from sqlctx.runtime import authoring_engine
 
 
-def explain_native(layer: Any, **query: Any) -> QueryPlan:
+def explain_native(layer: Any, query: dict[str, Any]) -> QueryPlan:
     with authoring_engine("rust"):
         sql, observations = layer._rust_module.capture_rollup_plan(lambda: layer.compile(**query))
+        # A typed fallback can leave empty or partial native observations.
+        if layer.last_engine_selection["engine"] == "python":
+            return layer._explain_python(sql, query)
         return _query_plan(layer, query, sql, json.loads(observations))
 
 

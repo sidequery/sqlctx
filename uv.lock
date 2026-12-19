@@ -3759,6 +3759,7 @@ full = [
     { name = "pyarrow" },
     { name = "pygls" },
     { name = "sqlctx-dax" },
+    { name = "sqlctx-rs", marker = "sys_platform != 'emscripten'" },
     { name = "textual", extra = ["syntax"] },
     { name = "textual-plotext" },
     { name = "uvicorn" },
@@ -3787,6 +3788,9 @@ ossie = [
 postgres = [
     { name = "psycopg", extra = ["binary"] },
     { name = "pyarrow" },
+]
+rust = [
+    { name = "sqlctx-rs", marker = "sys_platform != 'emscripten'" },
 ]
 serve = [
     { name = "lkml" },
@@ -3902,6 +3906,7 @@ requires-dist = [
     { name = "sqlctx", extras = ["workbench", "mcp", "apps", "charts", "lsp", "dax", "lookml", "malloy", "metricflow", "widget", "api", "ossie", "rust"], marker = "extra == 'full'" },
     { name = "sqlctx-dax", marker = "extra == 'dax'", directory = "crates/dax-pyo3" },
     { name = "sqlctx-rs", marker = "(implementation_name == 'cpython' and platform_machine == 'arm64' and sys_platform == 'darwin') or (implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (implementation_name == 'cpython' and platform_machine == 'aarch64' and sys_platform == 'linux') or (implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux') or (implementation_name == 'cpython' and platform_machine == 'AMD64' and sys_platform == 'win32')", directory = "sqlctx-rs" },
+    { name = "sqlctx-rs", marker = "sys_platform != 'emscripten' and extra == 'rust'", directory = "sqlctx-rs" },
     { name = "sqlglot", specifier = ">=30.1.0" },
     { name = "sqlglot", extras = ["c"], marker = "extra == 'dev'", specifier = ">=30.1.0" },
     { name = "sqlglot", extras = ["c"], marker = "extra == 'fast'", specifier = ">=30.1.0" },

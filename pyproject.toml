@@ -25,8 +25,10 @@ dependencies = [
 sqlctx = "sqlctx.cli:app"
 
 [project.optional-dependencies]
-# Compatibility for existing sqlctx[rust] installs.
-rust = []
+# Preserve explicit source installs outside the default wheel targets.
+rust = [
+    "sqlctx-rs==0.14.0; sys_platform != 'emscripten'",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",

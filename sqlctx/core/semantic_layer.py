@@ -218,7 +218,11 @@ class SemanticLayer:
                 and not self._strict_rust_sql_generator_entrypoint
             )
             self._rust_no_fallback = os.getenv("SQLCTX_RS_NO_FALLBACK", "0") == "1"
-        self.last_engine_selection: dict[str, str | None] | None = None
+        # Validation, compilation and post-processing consult this selection.
+        # A concurrent SQL rewrite on the same layer must never change it.
+        self._engine_selection: ContextVar[dict[str, str | None] | None] = ContextVar(
+            "sqlctx_engine_selection", default=None
+        )
         self._rust_unavailable_reason: str | None = None
         self._rust_module = None
         self._prepared_rust_input: PreparedGraph | None = None
@@ -322,6 +326,15 @@ class SemanticLayer:
             from .registry import set_current_layer
 
             self._registration_token = set_current_layer(self)
+
+    @property
+    def last_engine_selection(self) -> dict[str, str | None] | None:
+        """Engine and fallback reason for this caller's most recent request."""
+        return self._engine_selection.get()
+
+    @last_engine_selection.setter
+    def last_engine_selection(self, selection: dict[str, str | None] | None) -> None:
+        self._engine_selection.set(selection)
 
     @property
     def _native_only(self) -> bool:
@@ -755,12 +768,24 @@ class SemanticLayer:
         self._sql_rewrite_cache.clear()
         self._generation += 1
 
+    def _validate_consumption_definition(self, validate: Callable, definition: Explore | SavedQuery) -> list[str]:
+        # Native catalog validation decodes the entire graph. An unrelated
+        # unsupported declaration can require Python even for a simple Explore.
+        try:
+            with authoring_engine(self._authoring_engine):
+                errors, _warnings = validate(definition, self.graph)
+        except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError):
+            if self._rust_no_fallback or not self._native_active:
+                raise
+            with authoring_engine("python"):
+                errors, _warnings = validate(definition, self.graph)
+        return errors
+
     def add_explore(self, explore: Explore) -> None:
         """Validate and add a curated Explore/View contract."""
         from sqlctx.validation import validate_explore
 
-        with authoring_engine(self._authoring_engine):
-            errors, _warnings = validate_explore(explore, self.graph)
+        errors = self._validate_consumption_definition(validate_explore, explore)
         if errors:
             raise ValueError(f"Explore '{explore.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
         self.graph.add_explore(explore)
@@ -770,8 +795,7 @@ class SemanticLayer:
         """Validate and add an immutable SavedQuery contract."""
         from sqlctx.validation import validate_saved_query
 
-        with authoring_engine(self._authoring_engine):
-            errors, _warnings = validate_saved_query(saved_query, self.graph)
+        errors = self._validate_consumption_definition(validate_saved_query, saved_query)
         if errors:
             raise ValueError(
                 f"Saved query '{saved_query.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
@@ -2007,53 +2031,43 @@ class SemanticLayer:
             )
             print(plan)
         """
+        query: dict[str, Any] = {
+            "metrics": metrics,
+            "dimensions": dimensions,
+            "filters": filters,
+            "segments": segments,
+            "order_by": order_by,
+            "limit": limit,
+            "offset": offset,
+            "dialect": dialect,
+            "ungrouped": ungrouped,
+            "parameters": parameters,
+            "use_preaggregations": use_preaggregations,
+        }
         if self._native_active:
             from sqlctx.core.native_explain import explain_native
 
-            return explain_native(
-                self,
-                metrics=metrics,
-                dimensions=dimensions,
-                filters=filters,
-                segments=segments,
-                order_by=order_by,
-                limit=limit,
-                offset=offset,
-                dialect=dialect,
-                ungrouped=ungrouped,
-                parameters=parameters,
-                use_preaggregations=use_preaggregations,
-            )
+            return explain_native(self, query)
+        return self._explain_python(self.compile(**query), query)
 
+    @authoring_engine("python")
+    def _explain_python(self, sql: str, query: dict[str, Any]):
+        """Explain Python's routing for the SQL already compiled by this request."""
         from sqlctx.core.preagg_matcher import PreAggregationMatcher
         from sqlctx.core.query_plan import QueryPlan
         from sqlctx.sql.generator import SQLGenerator
 
-        metrics = metrics or []
-        dimensions = dimensions or []
-        filters = list(filters) if filters else []
-        segments = segments or []
-
-        # Compile the actual SQL (respects use_preaggregations setting)
-        sql = self.compile(
-            metrics=metrics,
-            dimensions=dimensions,
-            filters=filters,
-            segments=segments,
-            order_by=order_by,
-            limit=limit,
-            offset=offset,
-            dialect=dialect,
-            ungrouped=ungrouped,
-            parameters=parameters,
-            use_preaggregations=use_preaggregations,
-        )
-
+        metrics = query["metrics"] or []
+        dimensions = query["dimensions"] or []
+        filters = list(query["filters"] or [])
+        segments = query["segments"] or []
+        ungrouped = query["ungrouped"]
+        use_preaggregations = query["use_preaggregations"]
         use_preaggs = use_preaggregations if use_preaggregations is not None else self.use_preaggregations
 
         generator = SQLGenerator(
             self.graph,
-            dialect=dialect or self.dialect,
+            dialect=query["dialect"] or self.dialect,
             preagg_database=self.preagg_database,
             preagg_schema=self.preagg_schema,
         )

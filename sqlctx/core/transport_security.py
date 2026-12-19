@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlctx.runtime import authoring_engine
+
 
 def has_declared_security(layer: Any) -> bool:
     """Return whether any model declares an access or row-level policy."""
@@ -209,6 +211,30 @@ def _plan_transport_sql(
         else:
             return plan if explain else plan.rewritten_sql
 
+    return _plan_python_transport_sql(
+        layer,
+        query,
+        user_attributes=user_attributes,
+        transport=transport,
+        strict=strict,
+        use_preaggregations=use_preaggregations,
+        explain=explain,
+        fallback_reason=fallback_reason,
+    )
+
+
+@authoring_engine("python")
+def _plan_python_transport_sql(
+    layer: Any,
+    query: str,
+    *,
+    user_attributes: dict | None,
+    transport: str,
+    strict: bool,
+    use_preaggregations: bool | None,
+    explain: bool,
+    fallback_reason: str | None,
+):
     from sqlctx.core.semantic_layer import SecurityError
     from sqlctx.sql.query_rewriter import QueryRewriter
 
@@ -243,7 +269,7 @@ def _plan_transport_sql(
 
     # Re-run the complete Python transport checks on fallback, without asking
     # the legacy rewriter to invoke the same unsupported native compiler again.
-    use_rust = getattr(layer, "_use_rust_sql_generator", None) if explicit_engine else None
+    use_rust = getattr(layer, "_use_rust_sql_generator", None) if getattr(layer, "_explicit_engine", False) else None
     rewriter = QueryRewriter(
         layer.graph,
         dialect=layer.dialect,

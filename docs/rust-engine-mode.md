@@ -10,6 +10,10 @@ engine by platform.
 | CPython 3.11+ on Windows, x86-64 | `auto` | Matching `sqlctx-rs` |
 | Other platforms and interpreters, including [Pyodide](pyodide.md) | `python` | None required |
 
+The published `cp311-abi3` wheels require a GIL-enabled CPython build.
+Free-threaded CPython 3.13 and 3.14 on the listed platforms still request
+`sqlctx-rs` and require a source build with a Rust toolchain.
+
 `auto` tries Rust first for semantic validation, query compilation, and SQL
 rewriting. The CLI still uses Python for external format adapters, configuration,
 database connections, and results. Imported models reach the compiler through
@@ -43,7 +47,10 @@ error never causes a retry with the other compiler.
 
 ## Upgrading and overriding the default
 
-Existing `sqlctx[rust]` requirements still work. The extra is now empty.
+Existing `sqlctx[rust]` and `sqlctx[full]` requirements still request the
+matching binding outside Emscripten, including on platforms where it must
+build from source. Where Python is the default, select `--engine rust` to use it.
+
 Refresh your project's lockfile when upgrading so the resolver includes the
 matching native version. The CLI resolves overrides in the following order
 before using the platform default.

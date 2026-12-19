@@ -14,8 +14,11 @@ def selected_models(graph, metrics, dimensions, segments, parameters):
         "segments": segments or [],
         "parameter_values": parameters or {},
     }
-    result = rust_bridge.get_rust_module().catalog_models(
-        graph_to_semantic_json(graph), json.dumps(request, allow_nan=False)
+    result = rust_bridge._call_semantic_entrypoint(
+        rust_bridge.get_rust_module(),
+        "catalog_models",
+        graph_to_semantic_json(graph),
+        json.dumps(request, allow_nan=False),
     )
     return sorted(result)
 
@@ -23,7 +26,9 @@ def selected_models(graph, metrics, dimensions, segments, parameters):
 def bind_fields(expressions, base_model, graph_metrics=(), graph_models=(), *, order=False):
     if not expressions:
         return [], set()
-    return rust_bridge.get_rust_module().bind_catalog_fields(
+    return rust_bridge._call_semantic_entrypoint(
+        rust_bridge.get_rust_module(),
+        "bind_catalog_fields",
         list(expressions),
         base_model,
         set(graph_metrics),

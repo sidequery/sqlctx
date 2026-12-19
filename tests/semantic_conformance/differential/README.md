@@ -27,9 +27,9 @@ invariants; null defaults; empty populations; nulls (including time keys),
 unmatched join keys, and ordered limits/offsets. Relational families also select
 filtered, derived, ratio, nested and cumulative metrics, so joins/fanout interact
 with metric semantics instead of being isolated feature buckets.
-The default-time family deliberately omits explicit time grouping to exercise
-implicit default groups in cross-source calculations; it has no ordering or
-pagination, so hidden group keys cannot invalidate deterministic tie breakers.
+The default-time family selects only a graph-level calculation across sources.
+It verifies that the model defaults do not introduce implicit time groups
+and that the result stays scalar.
 Definitions vary aggregation, arithmetic, SQL dimension expressions, source
 types, window sizes, grouping, predicates and selections as well as data.
 Each `(seed, index)` is independently reproducible.
@@ -79,7 +79,10 @@ rewrites. Each of the 23 reference families must also produce a nonempty result.
 reference streams. It defaults to the CI minimum, one cycle for the local smoke run,
 and zero for an explicit custom case count without a CI minimum.
 Small local campaigns may intentionally return only empty rows
-for some combinations. The step summary shows nonempty populations by pair.
+for some combinations. The step summary counts populations where a single
+result row contains facts, matching related values and a non-null metric.
+Separate deterministic tests require such a row for each of the 30 pairs
+and compare its values with an independent SQL query over the physical data.
 The `differential-*` artifacts contain the report and any reduced examples.
 Use the failed job's Python version, seed and start from its summary to
 reproduce a shard, or replay the downloaded fixtures directly as shown below.

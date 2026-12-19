@@ -1,6 +1,8 @@
 """Default runtime dispatch, with the native boundary supplied by a test double."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 
 import pytest
@@ -10,7 +12,7 @@ from typer.testing import CliRunner
 import sqlctx.core.semantic_layer as semantic_layer_module
 import sqlctx.runtime as runtime
 import sqlctx.rust_bridge as rust_bridge
-from sqlctx import Dimension, Metric, Model, PreAggregation, SecurityPolicy, SemanticLayer
+from sqlctx import Dimension, Explore, Metric, Model, PreAggregation, SavedQuery, SecurityPolicy, SemanticLayer
 from sqlctx.config import RuntimeConfig
 from sqlctx.core.semantic_layer import SecurityError
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
@@ -204,6 +206,29 @@ def test_unforced_default_uses_installed_runtime_for_public_queries(monkeypatch)
         assert layer.last_engine_selection == {"engine": "rust", "reason": None}
 
 
+def test_concurrent_rewrite_cannot_change_strict_compile_dispatch(monkeypatch):
+    pytest.importorskip("sqlctx_rs")
+    with _count_layer(engine="rust") as layer, ThreadPoolExecutor(max_workers=1) as pool:
+        expected = layer.compile(metrics=["orders.count"])
+        validate = rust_bridge.validate_semantic_input
+
+        def interleaved_validation(*args, **kwargs):
+            errors = validate(*args, **kwargs)
+            # A passthrough has a non-empty reason. It must not be mistaken
+            # for a validation fallback in the structured request.
+            plan = pool.submit(layer.explain_sql, "SELECT 1").result(timeout=10)
+            assert plan.chosen_plan == "passthrough_plain_sql"
+            return errors
+
+        monkeypatch.setattr(rust_bridge, "validate_semantic_input", interleaved_validation)
+        assert layer.compile(metrics=["orders.count"]) == expected
+        assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+        other = copy_context()
+        other.run(layer.explain_sql, "SELECT 1")
+        assert other.run(lambda: layer.last_engine_selection)["engine"] == "passthrough"
+        assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+
+
 @pytest.mark.parametrize("stage", ["validate_semantic_input", "compile_semantic_input"])
 def test_default_fallback_preserves_query_controls(monkeypatch, stage):
     pytest.importorskip("sqlctx_rs")
@@ -238,6 +263,39 @@ def test_default_fallback_preserves_query_controls(monkeypatch, stage):
         with pytest.raises(ValueError, match="must filter"):
             layer.compile(**options)
         assert layer.query(**options, filters=["sales.tenant = 2"]).fetchone() == (None,)
+
+
+@pytest.mark.parametrize("engine,fallback", [("auto", None), ("rust", True), ("auto", False), ("rust", None)])
+def test_consumption_validation_obeys_fallback_for_unrelated_dax(engine, fallback):
+    pytest.importorskip("sqlctx_rs")
+    with SemanticLayer(engine=engine, fallback=fallback) as layer:
+        Model(
+            name="orders",
+            table="orders",
+            metrics=[
+                Metric(name="total", agg="sum", sql="amount"),
+                Metric(name="other", type="derived", dax="SUM(x)", expression_language="dax"),
+            ],
+        )
+        explore = Explore(name="shop", model="orders", default_metrics=["total"])
+        saved = SavedQuery(name="summary", explore="shop", metrics=["total"])
+        if fallback is False or (engine == "rust" and fallback is None):
+            with pytest.raises(UnsupportedSemanticFeaturesError, match="metric.dax"):
+                layer.add_explore(explore)
+            layer.graph.add_explore(explore)
+            with pytest.raises(UnsupportedSemanticFeaturesError, match="metric.dax"):
+                layer.add_saved_query(saved)
+            return
+
+        layer.add_explore(explore)
+        layer.add_saved_query(saved)
+        layer.conn.execute("create table orders as select 42 as amount")
+        for selection in ({"explore": "shop"}, {"saved_query": "summary"}):
+            assert layer.query(**selection).fetchall() == [(42,)]
+            assert layer.last_engine_selection["engine"] == "python"
+            assert "metric.dax" in layer.last_engine_selection["reason"]
+        with pytest.raises(ValueError, match="missing"):
+            layer.add_saved_query(SavedQuery(name="invalid", explore="shop", metrics=["missing"]))
 
 
 @pytest.mark.parametrize("command", [["query", "--dry-run"], ["rewrite"]])

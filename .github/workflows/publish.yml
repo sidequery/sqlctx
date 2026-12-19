@@ -172,13 +172,14 @@ jobs:
 
           pyproject_path = Path("pyproject.toml")
           metadata = pyproject_path.read_text()
-          for pin in ("sqlctx-dax>=", "sqlctx-rs=="):
+          # The base install and the explicit Rust extra share the same pin.
+          for pin, expected in (("sqlctx-dax>=", 1), ("sqlctx-rs==", 2)):
               # Keep the platform markers intact when updating the pin.
               metadata, count = re.subn(
                   re.escape(pin) + r"\d+\.\d+\.\d+", pin + version, metadata
               )
-              if count != 1:
-                  raise SystemExit(f"Expected one {pin} dependency, found {count}")
+              if count != expected:
+                  raise SystemExit(f"Expected {expected} occurrences of {pin}, found {count}")
           pyproject_path.write_text(metadata)
           PY
           echo "Updated version to $NEW_VERSION"

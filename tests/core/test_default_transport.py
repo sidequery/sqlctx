@@ -121,6 +121,33 @@ def test_missing_backend_uses_python_without_retrying_import(monkeypatch):
         assert layer.last_engine_selection == {"engine": "python", "reason": "backend missing at startup"}
 
 
+@pytest.mark.parametrize("engine", ["python", "auto"])
+def test_python_rewrite_ignores_ambient_rust_layer(monkeypatch, engine):
+    native = pytest.importorskip("sqlctx_rs")
+    with SemanticLayer(engine=engine) as layer:
+        Model(
+            name="orders",
+            table="raw_orders",
+            metrics=[
+                Metric(name="revenue", sql="SUM(amount) * 2"),
+                Metric(name="other", type="derived", dax="SUM(x)", expression_language="dax"),
+            ],
+        )
+        layer.conn.execute("create table raw_orders as select 21 as amount")
+
+        def unexpected_native_parser(*args):
+            pytest.fail("Python rewrite called the active Rust layer's aggregate parser")
+
+        with SemanticLayer(engine="rust"):
+            monkeypatch.setattr(native, "sql_has_aggregate", unexpected_native_parser)
+            plan = layer.explain_sql(QUERY)
+            assert layer.conn.execute(plan.rewritten_sql).fetchone() == (42,)
+            assert layer.sql(QUERY).fetchone() == (42,)
+            assert layer.last_engine_selection["engine"] == "python"
+            if engine == "auto":
+                assert "metric.dax" in layer.last_engine_selection["reason"]
+
+
 def test_non_strict_sql_does_not_pass_through_invalid_inspector_response(native_stub):
     native_stub.statement = "invalid JSON"
     with SemanticLayer(engine="auto", auto_register=False) as layer:
