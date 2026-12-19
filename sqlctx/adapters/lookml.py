@@ -4563,7 +4563,7 @@ class LookMLAdapter(BaseAdapter):
         return explores
 
     @classmethod
-    def _fold_filter_conds(cls, filters: list[str], model: Model) -> str:
+    def _fold_filter_conds(cls, filters: list[str], model: Model, *, physical: bool = False) -> str:
         """Resolve ``metric.filters`` into an AND-joined, ``${TABLE}``-qualified SQL
         predicate for folding into an exported aggregate measure.
 
@@ -4574,7 +4574,9 @@ class LookMLAdapter(BaseAdapter):
         aren't rewritten). Each filter is parenthesized so a filter containing ``OR`` is
         not broken by ``AND``'s higher precedence.
         """
-        dim_sql = {d.name: d.sql for d in model.dimensions if d.sql}
+        # Simple native counts read physical columns in both their operand
+        # and predicate, even when a projected field shares the column name.
+        dim_sql = {} if physical else {d.name: d.sql for d in model.dimensions if d.sql}
         dim_names = {d.name for d in model.dimensions}
         time_dim_names = {d.name for d in model.dimensions if getattr(d, "type", None) == "time"}
 
@@ -5589,7 +5591,7 @@ class LookMLAdapter(BaseAdapter):
                 ):
                     measure_def["filters__all"] = filters_all
                 elif metric.agg:
-                    predicate = self._fold_filter_conds(metric.filters, model)
+                    predicate = self._fold_filter_conds(metric.filters, model, physical=metric.agg == "count")
                     operand = measure_def.get("sql") or ("1" if metric.agg == "count" else metric.name)
                     if metric.agg == "count" and operand.strip() == "*":
                         operand = "1"

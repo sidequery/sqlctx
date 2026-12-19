@@ -18,7 +18,12 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_note, record_import_note
-from sqlctx.sql.fragment import parse_sql_fragment, replace_outside_sql_protected, rewrite_sql_column_spans
+from sqlctx.sql.fragment import (
+    mask_sql_literals_comments_and_quoted_identifiers,
+    parse_sql_fragment,
+    replace_outside_sql_protected,
+    rewrite_sql_column_spans,
+)
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
 
@@ -340,6 +345,54 @@ def _qualified_expression(sql: str, alias: str, *, physical_column=None) -> str:
     return replace_outside_sql_protected(rewritten, "{model}", alias)
 
 
+def _bind_dimension_members(model: Model) -> None:
+    """Expand local member references after inheritance, before binding join keys."""
+    pending = {}
+    for dim in model.dimensions:
+        if dim.metadata and "cube_dimension_source" in dim.metadata:
+            pending[dim.name] = dim.metadata.pop("cube_dimension_source")
+
+    def expand(dim: Dimension, stack: tuple[str, ...]) -> str:
+        if dim.name in stack:
+            raise ValueError(f"Circular Cube dimension reference in '{model.name}.{dim.name}'")
+        if dim.name not in pending:
+            return dim.sql_expr
+        origin, sql = pending[dim.name]
+
+        def resolve(match):
+            inner, trailing = match.groups()
+            if inner is None or trailing or inner in ("CUBE", origin, "model"):
+                return match.group()
+            owner, _, name = inner.rpartition(".")
+            if owner not in ("", origin, "CUBE") or name == dim.name:
+                return match.group()
+            dependency = model.get_dimension(name)
+            if dependency is None:
+                return match.group()
+            return f"({expand(dependency, (*stack, dim.name))})"
+
+        expanded = _CUBE_MEMBER_OR_STRING_RE.sub(resolve, sql)
+        dim.sql = _normalize_cube_sql(expanded, origin)
+        del pending[dim.name]
+        return dim.sql_expr
+
+    for dim in model.dimensions:
+        if dim.name in pending:
+            expand(dim, ())
+
+
+def _projection_names(model: Model) -> set[str]:
+    """Reserve declared names and possible raw columns read by the projection."""
+    reserved = set()
+    for member in (*model.dimensions, *model.metrics):
+        reserved.add(member.name.lower())
+        reserved.update(re.findall(r"\w+", (member.sql or "").lower()))
+    for metric in model.metrics:
+        for predicate in metric.filters or ():
+            reserved.update(re.findall(r"\w+", predicate.lower()))
+    return reserved
+
+
 def _bind_join_members(model: Model, target: Model, relationship: Relationship) -> None:
     """Resolve in-brace dimensions only after both ends of the join have loaded."""
     source = (relationship.metadata or {}).get("cube_join")
@@ -367,8 +420,9 @@ def _bind_join_members(model: Model, target: Model, relationship: Relationship) 
         if not owner.metadata:
             owner.metadata = {}
         columns = owner.metadata.setdefault("cube_join_columns", {})
+        reserved = _projection_names(owner)
         key = f"__cube_raw_{name}"
-        while owner.get_metric(key) or owner.get_dimension(key) or columns.get(key, field) != field:
+        while key.lower() in reserved or columns.get(key, field) != field:
             key += "_"
         columns[key] = field
         return key
@@ -580,15 +634,21 @@ def _bind_view_source(
                 prefix, current = child, target
         if joins:
             # Keep the root's raw columns for projected measures, including hidden operands.
-            fields = ["v0.*"]
+            fields = []
+            reserved = _projection_names(root_model)
             for index, dim in enumerate(view.dimensions):
                 path = dimension_paths[dim.name]
                 if path == root:
                     continue
                 expr = _qualified_expression(dim.sql or dim.name, aliases[path])
                 alias = f"__cube_view_{index}"
+                while alias in reserved:
+                    alias += "_"
                 fields.append(f"{expr} AS {alias}")
                 view.dimensions[index] = dim.model_copy(update={"sql": alias})
+            # Put synthetic columns first so an undeclared same-named raw
+            # column in the wildcard cannot take precedence in a derived table.
+            fields.append("v0.*")
             view.sql = f"SELECT {', '.join(fields)} FROM {root_source} AS v0 {' '.join(joins)}"
         else:
             view.table, view.sql = root_model.table, root_model.sql
@@ -684,6 +744,9 @@ class CubeAdapter(BaseAdapter):
                 graph.models[name]._source_file = original[name]._source_file
 
         for model in graph.models.values():
+            _bind_dimension_members(model)
+
+        for model in graph.models.values():
             for relationship in model.relationships:
                 target = graph.models.get(relationship.related_model)
                 if target:
@@ -705,7 +768,7 @@ class CubeAdapter(BaseAdapter):
                 if not source:
                     raise ValueError(f"Cube '{model.name}' needs a source for its shadowed join columns")
                 extras = ", ".join(f"src.{field} AS {alias}" for alias, field in columns.items())
-                sql = f"SELECT src.*, {extras} FROM {source} AS src"
+                sql = f"SELECT {extras}, src.* FROM {source} AS src"
                 model.metadata["cube_join_source"] = {"sql": model.sql, "table": model.table, "projection": sql}
                 model.sql, model.table = sql, None
 
@@ -1246,6 +1309,10 @@ class CubeAdapter(BaseAdapter):
         )
         if "case" in dim_def:
             source_metadata["cube_source"]["imported_sql"] = dim_sql
+        if dim_def.get("sql") and "{" in dim_def["sql"]:
+            # Normalization otherwise makes {CUBE.key} indistinguishable from
+            # the physical column {CUBE}.key inside another dimension.
+            source_metadata["cube_dimension_source"] = (cube_name, dim_def["sql"])
         if not public and "public" in dim_def and "shown" not in dim_def:
             source_metadata.setdefault("cube_source", {})["visibility_key"] = "public"
         if dim_type == "switch":
@@ -1490,7 +1557,8 @@ class CubeAdapter(BaseAdapter):
             else:
                 # Check if SQL contains inline aggregations (COUNT, SUM, AVG, etc.)
                 # These are "SQL expression metrics" that already contain aggregation
-                has_inline_agg = any(agg in measure_sql.upper() for agg in ["COUNT(", "SUM(", "AVG(", "MIN(", "MAX("])
+                executable = mask_sql_literals_comments_and_quoted_identifiers(measure_sql)
+                has_inline_agg = re.search(r"\b(?:count|sum|avg|min|max)\s*\(", executable, re.IGNORECASE)
 
                 if has_inline_agg:
                     # This is a SQL expression metric with inline aggregations (e.g. COUNT(*)).
@@ -2071,7 +2139,10 @@ class CubeAdapter(BaseAdapter):
             placed = metric.model_copy(update={"type": metric.type or "derived", "meta": meta})
             resolved_models[owner.name] = owner.model_copy(update={"metrics": [*owner.metrics, placed]})
 
-        # Convert models to cubes (skip view-type models)
+        # Directory loading keeps non-executable views outside the query graph.
+        for name, view in getattr(graph, "_cube_metadata_views", {}).items():
+            resolved_models.setdefault(name, view)
+
         cubes = []
         views = []
         for model in resolved_models.values():

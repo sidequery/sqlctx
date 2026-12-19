@@ -201,6 +201,31 @@ def test_native_nullable_count_compound_and_filtered_aggregates(tmp_path):
         assert db.execute(layer.compile(metrics=["orders.cnt", "orders.paid_count"])).fetchall() == [(0, 0)]
 
 
+@pytest.mark.parametrize("predicate", ["flag > 10", "{model}.flag > 10", "orders.flag > 10", "flag IN (20)"])
+def test_filtered_nullable_count_reads_physical_filter_column(tmp_path, predicate):
+    graph = SemanticGraph()
+    graph.add_model(
+        Model(
+            name="orders",
+            table="orders",
+            dimensions=[Dimension(name="flag", type="numeric", sql="other_flag")],
+            metrics=[
+                Metric(name="matched", agg="count", sql="amount", filters=[predicate]),
+                Metric(name="rows_matched", agg="count", sql="*", filters=["flag IN (20)"]),
+            ],
+        )
+    )
+    path = tmp_path / "orders.lkml"
+    adapter = LookMLAdapter()
+    adapter.export(graph, path)
+    with duckdb.connect() as db:
+        db.execute("create table orders as from (values (12, 20, 4), (null, 20, 4)) t(amount, flag, other_flag)")
+        for candidate in (graph, adapter.parse(path)):
+            layer = SemanticLayer(auto_register=False)
+            layer.graph = candidate
+            assert db.execute(layer.compile(metrics=["orders.matched", "orders.rows_matched"])).fetchall() == [(1, 2)]
+
+
 @pytest.mark.parametrize("field", ["amount", "{model}.amount", "orders.amount"])
 def test_compound_aggregates_and_filter_bind_projected_dimensions(tmp_path, field):
     graph = SemanticGraph()

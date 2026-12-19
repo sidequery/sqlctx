@@ -86,7 +86,10 @@ views:
     layer.adapter.close()
 
 
-@pytest.mark.parametrize("operand", ["buyer_fk", "{CUBE}.buyer_fk", "COALESCE({orders}.buyer_fk, 0)", '"buyer_fk"'])
+@pytest.mark.parametrize(
+    "operand",
+    ["buyer_fk", "{CUBE}.buyer_fk", "COALESCE({orders}.buyer_fk, 0)", '"buyer_fk"', "{key_ref}", "{CUBE.key_ref}"],
+)
 def test_join_member_binds_shadowed_inputs_to_physical_columns(tmp_path, operand):
     path = tmp_path / "sales.yml"
     path.write_text(
@@ -98,6 +101,7 @@ cubes:
       - {name: id, type: number, sql: id, primary_key: true}
       - {name: buyer_fk, type: number, sql: fake_fk}
       - {name: buyer, type: number, sql: 'OPERAND'}
+      - {name: key_ref, type: number, sql: "{CUBE}.buyer_fk"}
     measures:
       - {name: revenue, type: sum, sql: amount}
     joins:
@@ -120,7 +124,10 @@ views:
     adapter.export(adapter.parse(path), path)
     layer = SemanticLayer(auto_register=False)
     layer.graph = adapter.parse(path)
-    layer.adapter.execute("create table orders as select 1 as id, 1 as buyer_fk, 2 as fake_fk, 42 as amount")
+    layer.adapter.execute(
+        "create table orders as select 1 as id, 1 as buyer_fk, 2 as fake_fk, 42 as amount, "
+        "2 as __cube_raw_buyer_fk, 'Rome' as __cube_view_0"
+    )
     layer.adapter.execute("create table customers as select * from (values (1, 'Paris'), (2, 'Rome')) t(id, city)")
     for metric, dimension in [("orders.revenue", "customers.city"), ("sales.revenue", "sales.city")]:
         assert layer.query(metrics=[metric], dimensions=[dimension]).fetchall() == [("Paris", 42)]
@@ -505,3 +512,35 @@ views:
     layer.adapter.execute("create table orders as select 42 as amount, 12 as cost")
     assert layer.query(metrics=["summary.margin", "summary.revenue"]).fetchall() == [(30, 12)]
     layer.adapter.close()
+
+
+def test_graph_calculation_ignores_aggregates_in_comments_and_strings(tmp_path):
+    graph = SemanticGraph()
+    graph.add_model(Model(name="orders", table="orders", metrics=[Metric(name="total", agg="sum", sql="amount")]))
+    graph.add_metric(Metric(name="adjusted", type="derived", sql="orders.total + LENGTH('COUNT(') /* SUM(amount) */"))
+    path = tmp_path / "orders.yml"
+    CubeAdapter().export(graph, path)
+    layer = SemanticLayer(auto_register=False)
+    layer.graph = CubeAdapter().parse(path)
+    layer.adapter.execute("create table orders as select 10 as amount")
+    assert layer.query(metrics=["adjusted"]).fetchall() == [(16,)]
+    layer.adapter.close()
+
+
+def test_export_retains_unregistered_cube_views(tmp_path):
+    path = tmp_path / "orders.yml"
+    path.write_text("""
+cubes:
+  - name: orders
+    sql_table: orders
+    measures: [{name: count, type: count}]
+views:
+  - name: summary
+    cubes: [{join_path: orders, includes: [count]}]
+    default_filters: [{member: unknown, operator: equals, values: [paid]}]
+""")
+    graph = CubeAdapter().parse(path)
+    graph._cube_metadata_views = {"summary": graph.models.pop("summary")}
+    CubeAdapter().export(graph, path)
+    assert yaml.safe_load(path.read_text())["views"][0]["name"] == "summary"
+    assert "summary" not in graph.models
