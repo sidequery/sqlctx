@@ -150,7 +150,7 @@ EXPECTED_LOSSES: dict[str, tuple[Loss, ...]] = {
     "lookml": no_graph_metrics("graph_metric", "a LookML measure belongs to one view"),
     "malloy": no_graph_metrics("graph_metrics", "a Malloy measure belongs to one source"),
     "metricflow": (),
-    "omni": no_graph_metrics("graph_metrics", "an Omni measure belongs to one view"),
+    "omni": (),
     "ossie": (
         Loss(
             "ossie.synthesis.runtime_extension_required",

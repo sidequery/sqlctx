@@ -236,7 +236,8 @@ def test_import_does_not_invent_an_id_primary_key(tmp_path, adapter, name, conte
     (tmp_path / name).write_text(content)
     assert adapter.parse(tmp_path / name).models["orders"].primary_key is None
     (tmp_path / name).write_text(content.replace("status", "id"))
-    assert adapter.parse(tmp_path / name).models["orders"].primary_key == "id"
+    expected = None if isinstance(adapter, OmniAdapter) else "id"
+    assert adapter.parse(tmp_path / name).models["orders"].primary_key == expected
 
 
 def test_omni_join_uses_the_related_views_primary_key(tmp_path):

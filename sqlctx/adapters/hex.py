@@ -1,6 +1,7 @@
 """Hex adapter for importing/exporting Hex semantic models."""
 
 import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import yaml
@@ -12,10 +13,232 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_feature, record_import_note
+from sqlctx.fidelity import record_export_feature, record_export_note, record_import_note
 from sqlctx.paths import output_child
-from sqlctx.sql.fragment import parse_sql_fragment
+from sqlctx.sql.fragment import parse_sql_fragment, protected_sql_spans
 from sqlctx.yaml_compat import safe_load_all as _yaml_safe_load_all
+
+_LOGICAL_TYPES = {
+    "String": "string",
+    "Integer": "number",
+    "Decimal": "number",
+    "Float": "number",
+    "Boolean": "boolean",
+    "Date": "date",
+    "DateTime": "timestamp_naive",
+    "DateTimeTz": "timestamp_tz",
+    "Time": "other",
+    "Opaque": "other",
+}
+
+
+def _display_properties(member: Dimension | Metric) -> dict:
+    """Map Ossie display hints without changing sqlctx access or governance settings."""
+    metadata = member.metadata or {}
+    properties = {}
+    label = metadata.get("ossie_display_name") or member.label
+    if label:
+        properties["name"] = label
+    visibility = (member.meta or {}).get("visibility")
+    if visibility and member.public == (visibility == "public"):
+        properties["visibility"] = visibility
+    elif isinstance(member, Metric) and not member.public and member.visibility in ("private", "internal"):
+        properties["visibility"] = member.visibility
+    elif not member.public or (metadata.get("ossie_extended_metadata") or {}).get("hidden"):
+        properties["visibility"] = "internal"
+    return properties
+
+
+def _resolve_references(sql: str, resolve: Callable[[str], str], *, join_aliases: tuple[str, ...] = ()) -> str:
+    """Resolve Hex references without interpreting placeholders inside SQL literals or comments."""
+    parts: list[str] = []
+    cursor = 0
+    for start, end, kind in protected_sql_spans(sql):
+        if kind == "placeholder" and sql.startswith("${", start):
+            ref = sql[start + 2 : end - 1]
+            # Legacy ${buyer}.pk names the relation even when a local
+            # dimension named buyer also appears as ${buyer} in this join.
+            legacy_target = ref in join_aliases and sql.startswith(".", end)
+            parts.extend((sql[cursor:start], "__hex_target" if legacy_target else resolve(ref)))
+            cursor = end
+    parts.append(sql[cursor:])
+    return "".join(parts)
+
+
+def _place_metric(metric: Metric, models: dict[str, Model], owner_name: str | None) -> tuple[Model, Metric] | None:
+    """Place qualified aggregate expressions only when the owning Hex model is unambiguous."""
+    if (
+        not metric.sql
+        or metric.type not in (None, "derived")
+        or metric.expression_language == "dax"
+        or metric.extends
+        or metric.filters
+        or metric.fill_nulls_with is not None
+        or metric.non_additive_dimension
+        or metric.non_additive_window_groupings
+        or metric.offset_window
+        or metric.time_offset
+        or metric.grain_to_date
+        or metric.window
+        or metric.window_expression
+        or metric.window_frame
+        or metric.window_order
+    ):
+        return None
+    # A native simple aggregate stores only its argument. Recreate the aggregate
+    # so references still resolve as semantic dimensions, including calculated ones.
+    expr = parse_sql_fragment(metric.to_sql() if metric.agg else metric.sql)
+    if expr is None or expr.find(exp.Select):
+        return None
+    # The planner collects models in SQL reference order, not breadth-first
+    # traversal order. A different root changes which rows survive a LEFT JOIN.
+    columns = list(expr.find_all(exp.Column, bfs=False))
+    if not columns or any(
+        column.db or column.table not in models or not models[column.table].get_dimension(column.name)
+        for column in columns
+    ):
+        return None
+    datasets = {column.table for column in columns}
+    role = None
+    if len(datasets) == 1:
+        owner = models[next(iter(datasets))]
+    elif len(datasets) == 2:
+        edges = [
+            (models[name], rel.name)
+            for name in datasets
+            for rel in models[name].relationships
+            if rel.active and rel.related_model in datasets - {name}
+        ]
+        if len(edges) != 1:
+            return None
+        owner, role = edges[0]
+        if owner.name != (owner_name or columns[0].table):
+            return None
+    else:
+        return None
+    if not expr.find(exp.AggFunc):
+        return None
+
+    def reference(node):
+        if isinstance(node, exp.Column):
+            field = node.name if node.table == owner.name else f"{role}.{node.name}"
+            return exp.Var(this=f"${{{field}}}")
+        return node
+
+    return owner, metric.model_copy(update={"type": "derived", "agg": None, "sql": expr.transform(reference).sql()})
+
+
+def _allocate_measure_id(owner: Model, metric: Metric, reserved: set[str]) -> Metric:
+    """Only newly placed graph measures can be renamed without breaking existing references."""
+    occupied = {item.name.casefold() for item in [*owner.dimensions, *owner.metrics, *owner.relationships]}
+    # Export also creates dimensions for single-column keys that are not exposed yet.
+    occupied.update(
+        key[0].casefold() for key in [owner.primary_key_columns, *(owner.unique_keys or [])] if len(key) == 1
+    )
+    if metric.name.casefold() not in occupied:
+        return metric
+    for index in range(2, len(occupied) + len(reserved) + 3):
+        suffix = f"_{index}"
+        candidate = metric.name[: 128 - len(suffix)] + suffix
+        if candidate.casefold() not in occupied | reserved:
+            record_export_note(
+                "identifier_collision",
+                f"Hex member {metric.name} already exists. Exported as {candidate}",
+                severity="approximated",
+                source="hex",
+                location=owner.name,
+            )
+            return metric.model_copy(update={"name": candidate})
+    raise ValueError(f"Unable to place Hex measure {metric.name} on {owner.name}")
+
+
+def _key_dimension(model: Model | None, key: str) -> str | None:
+    """Only emit a semantic reference when it binds to exactly this physical key."""
+    if not model:
+        return None
+    candidates = [d.name for d in model.dimensions if (d.sql or d.name) == key]
+    if key in candidates:
+        return key
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _bind_dimensions(model: Model) -> None:
+    """Inline references between dimensions, whose SQL runs against physical columns."""
+    resolved: set[str] = set()
+    visiting: set[str] = set()
+
+    def resolve(name: str) -> str:
+        dim = model.get_dimension(name)
+        if dim is None or name in visiting:
+            raise ValueError(f"Unknown or cyclic Hex dimension reference {model.name}.{name}")
+        if name not in resolved:
+            visiting.add(name)
+            original = dim.sql or name
+            dim.sql = _resolve_references(original, resolve)
+            if dim.sql != original:
+                dim.meta = {**(dim.meta or {}), "hex_expr_sql": original, "hex_bound_sql": dim.sql}
+            visiting.remove(name)
+            resolved.add(name)
+        return f"({dim.sql})"
+
+    for dimension in model.dimensions:
+        resolve(dimension.name)
+
+
+def _bind_measures(model: Model, graph: SemanticGraph) -> None:
+    def resolve(ref: str, *, qualify: bool = False) -> str:
+        role, dot, field = ref.partition(".")
+        if dot:
+            relation = next((rel for rel in model.relationships if rel.name == role), None)
+            target = graph.models.get(relation.related_model) if relation else None
+            valid = target and target.get_dimension(field)
+        else:
+            valid = model.get_dimension(ref) or model.get_metric(ref)
+            if qualify and model.get_dimension(ref):
+                return f"{model.name}.{ref}"
+        if not valid:
+            raise ValueError(f"Unknown Hex measure reference {ref!r} in {model.name}")
+        return ref
+
+    def filter_dimension(ref: str) -> str:
+        dim = model.get_dimension(ref)
+        if not dim:
+            raise ValueError(f"Unknown or non-local Hex filter dimension {ref!r} in {model.name}")
+        return f"({dim.sql or dim.name})"
+
+    for metric in model.metrics:
+        if metric.sql:
+            original = metric.sql
+            metric.sql = _resolve_references(original, lambda ref: resolve(ref, qualify=metric.type == "derived"))
+            # Simple aggregates read physical expressions, while derived
+            # measures use the planner's semantic member resolution.
+            if metric.agg and (dim := model.get_dimension(metric.sql)):
+                metric.sql = dim.sql or dim.name
+            elif metric.agg and re.fullmatch(r"\w+\.\w+", metric.sql):
+                role = metric.sql.split(".")[0]
+                relation = next((rel for rel in model.relationships if rel.name == role), None)
+                if relation and relation.related_model in graph.models:
+                    resolve(metric.sql)
+                    if metric.filters or metric.non_additive_dimension:
+                        raise ValueError(f"Cannot scope related Hex measure {model.name}.{metric.name} before its join")
+                    # A simple aggregate projects its argument before joins.
+                    # Related fields must be evaluated in the joined query.
+                    metric.meta = {**(metric.meta or {}), "hex_func": metric.agg}
+                    metric.sql = metric.to_sql()
+                    metric.type = "derived"
+                    metric.agg = None
+            if metric.sql != original:
+                source_key = "hex_of" if metric.agg or (metric.meta or {}).get("hex_func") else "hex_func_sql"
+                metric.meta = {**(metric.meta or {}), source_key: original, "hex_bound_sql": metric.sql}
+        if metric.filters:
+            if not metric.agg:
+                raise ValueError(f"Cannot apply Hex filters to custom measure {model.name}.{metric.name}")
+            source_filters = (metric.meta or {})["hex_filters"]
+            metric.filters = [
+                filter_dimension(item) if isinstance(source, str) else _resolve_references(item, filter_dimension)
+                for source, item in zip(source_filters, metric.filters, strict=True)
+            ]
+            metric.meta = {**(metric.meta or {}), "hex_bound_filters": list(metric.filters)}
 
 
 class HexAdapter(BaseAdapter):
@@ -37,22 +260,55 @@ class HexAdapter(BaseAdapter):
         Returns:
             Semantic graph with imported models
         """
-        graph = SemanticGraph()
         source_path = Path(source)
-
         if source_path.is_dir():
-            # Parse all YAML files in directory
-            for yaml_file in source_path.rglob("*.yml"):
-                self._parse_file(yaml_file, graph)
-            for yaml_file in source_path.rglob("*.yaml"):
-                self._parse_file(yaml_file, graph)
-        else:
-            # Parse single file
-            self._parse_file(source_path, graph)
+            return self.parse_files(sorted([*source_path.rglob("*.yml"), *source_path.rglob("*.yaml")]))
+        return self.parse_files([source_path])
 
+    def parse_files(self, files: Iterable[Path]) -> SemanticGraph:
+        """Resolve the loader's Hex resources together without reading unrelated project YAML."""
+        graph = SemanticGraph()
+        resources = []
+
+        # Targets may follow their referring model in another file.
+        for path in files:
+            for resource in self._parse_file(path):
+                model = self._parse_resource(resource)
+                if model:
+                    model._source_file = str(path)
+                    _bind_dimensions(model)
+                    graph.add_model(model)
+                    resources.append(resource)
+        for resource in resources:
+            if resource.get("type") == "view":
+                continue
+            model = graph.models[resource["id"]]
+            for definition in resource.get("relations") or []:
+                # A legacy chained join can refer to another relation's alias.
+                # A two-sided sqlctx predicate cannot execute the third operand.
+                join = definition.get("join_sql") or ""
+                if any(
+                    kind == "placeholder"
+                    and join[end:].startswith(".")
+                    and join[start + 2 : end - 1] not in (definition.get("id"), definition.get("target"))
+                    for start, end, kind in protected_sql_spans(join)
+                ):
+                    model.meta = model.meta or {}
+                    model.meta.setdefault("hex_chained_relations", []).append(definition)
+                    record_import_note(
+                        "relationship",
+                        "Chained Hex join retained for export only",
+                        source="hex",
+                        location=definition.get("id"),
+                    )
+                    continue
+                relation = self._parse_relation(definition, model, graph)
+                if relation:
+                    model.relationships.append(relation)
+            _bind_measures(model, graph)
         return graph
 
-    def _parse_file(self, file_path: Path, graph: SemanticGraph) -> None:
+    def _parse_file(self, file_path: Path) -> list[dict]:
         """Parse a single Hex YAML file.
 
         A file may contain multiple resources separated by ``---`` (multi-document
@@ -62,18 +318,9 @@ class HexAdapter(BaseAdapter):
 
         Args:
             file_path: Path to YAML file
-            graph: Semantic graph to add models to
         """
         with open(file_path) as f:
-            documents = _yaml_safe_load_all(f)
-
-            for data in documents:
-                if not data or not isinstance(data, dict):
-                    continue
-
-                model = self._parse_resource(data)
-                if model:
-                    graph.add_model(model)
+            return [data for data in _yaml_safe_load_all(f) if data and isinstance(data, dict)]
 
     def _parse_resource(self, resource_def: dict) -> Model | None:
         """Dispatch a Hex resource to the correct parser based on ``type``.
@@ -111,7 +358,7 @@ class HexAdapter(BaseAdapter):
 
         # Parse dimensions and find primary key
         dimensions = []
-        primary_key = None
+        unique_keys = []
 
         for dim_def in model_def.get("dimensions") or []:
             dim = self._parse_dimension(dim_def)
@@ -120,11 +367,14 @@ class HexAdapter(BaseAdapter):
 
                 # Check if this is unique (could be primary key)
                 if dim_def.get("unique"):
-                    primary_key = dim.name
+                    unique_keys.append([dim.name])
 
         # Without a unique dimension the key is unknown. Assume the conventional
         # ``id`` only when the model declares that column; never invent one.
-        if primary_key is None and any(dim.name == "id" for dim in dimensions):
+        primary_key = unique_keys[0][0] if unique_keys else None
+        if primary_key is None and any(
+            dim.get("id") == "id" and dim.get("unique") is not False for dim in model_def.get("dimensions") or []
+        ):
             primary_key = "id"
 
         # Parse measures
@@ -133,13 +383,6 @@ class HexAdapter(BaseAdapter):
             measure = self._parse_measure(measure_def)
             if measure:
                 measures.append(measure)
-
-        # Parse relations
-        relationships = []
-        for relation_def in model_def.get("relations") or []:
-            relation = self._parse_relation(relation_def)
-            if relation:
-                relationships.append(relation)
 
         # Visibility: public/internal/private. Only "public" stays visible.
         visibility = model_def.get("visibility")
@@ -157,7 +400,7 @@ class HexAdapter(BaseAdapter):
             sql=sql,
             description=model_def.get("description"),
             primary_key=primary_key,
-            relationships=relationships,
+            unique_keys=unique_keys[1:] or None,
             dimensions=dimensions,
             metrics=measures,
             metadata=metadata,
@@ -239,12 +482,6 @@ class HexAdapter(BaseAdapter):
         # Prefer expr_sql, but use expr_calc if that's all we have
         expr = expr_sql or expr_calc or dim_id
 
-        # Replace ${} interpolation with {model} placeholder
-        if expr:
-            # For now, keep ${} references as is - they reference other dimensions
-            # Only replace ${model_name} pattern with {model}
-            pass
-
         # Determine granularity for time dimensions
         granularity = None
         if sqlctx_type == "time":
@@ -256,6 +493,8 @@ class HexAdapter(BaseAdapter):
         # Visibility: public/internal/private. Only "public" stays visible.
         visibility = dim_def.get("visibility")
         meta = {"hex_type": dim_type}
+        if expr_calc and not expr_sql:
+            meta["hex_expr_calc"] = expr_calc
         if visibility is not None:
             meta["visibility"] = visibility
         public = visibility is None or visibility == "public"
@@ -346,6 +585,14 @@ class HexAdapter(BaseAdapter):
 
         # Build metadata payload.
         meta = {}
+        if func_calc and not func_sql and not func:
+            meta["hex_func_calc"] = func_calc
+        if measure_def.get("type"):
+            meta["hex_type"] = measure_def["type"]
+        if len(filters) != len(filter_defs):
+            raise ValueError(f"Unsupported Hex filter on measure {measure_id!r}")
+        if filter_defs:
+            meta["hex_filters"] = filter_defs
 
         # Visibility: public/internal/private. Only "public" stays visible.
         visibility = measure_def.get("visibility")
@@ -361,8 +608,6 @@ class HexAdapter(BaseAdapter):
         if isinstance(semi_additive, dict):
             meta["hex_semi_additive"] = semi_additive
 
-        meta = meta or None
-
         return Metric(
             name=measure_id,
             type=metric_type,
@@ -373,7 +618,7 @@ class HexAdapter(BaseAdapter):
             label=measure_def.get("name"),
             non_additive_dimension=non_additive_dimension,
             public=public,
-            meta=meta,
+            meta=meta or None,
         )
 
     @staticmethod
@@ -424,7 +669,7 @@ class HexAdapter(BaseAdapter):
                     return entry
         return None
 
-    def _parse_relation(self, relation_def: dict) -> Relationship | None:
+    def _parse_relation(self, relation_def: dict, model: Model, graph: SemanticGraph) -> Relationship | None:
         """Parse Hex relation into sqlctx relationship.
 
         Args:
@@ -457,11 +702,31 @@ class HexAdapter(BaseAdapter):
         join_sql = relation_def.get("join_sql", "")
         foreign_key = None
         primary_key = None
-        normalized = re.sub(
-            rf"('(?:''|[^'])*')|\$\{{(?:{re.escape(relation_id)}|{re.escape(target)})(\.[^}}]+)?\}}",
-            lambda match: match[0] if match[1] else "__hex_target" + (match[2] or ""),
-            join_sql,
-        )
+
+        def resolve(ref: str) -> str:
+            role, dot, field = ref.partition(".")
+            if dot and role not in (relation_id, target):
+                raise ValueError(f"Unsupported Hex join reference {ref!r} on {relation_id!r}")
+            owner = graph.models.get(target) if dot else model
+            name = field if dot else ref
+            dim = owner.get_dimension(name) if owner else None
+            if not dim and (owner or not dot):
+                raise ValueError(f"Unknown Hex join dimension {ref!r} on {relation_id!r}")
+            expression = dim.sql if dim and dim.sql else name
+            parsed = parse_sql_fragment(expression)
+            if parsed is None or any(c.table for c in parsed.find_all(exp.Column)):
+                raise ValueError(f"Unsupported Hex join dimension SQL {expression!r}")
+            for column in parsed.find_all(exp.Column):
+                # A join key is projected from the model CTE. A different
+                # dimension under the physical column's name would shadow it.
+                shadow = owner.get_dimension(column.name) if owner else None
+                if shadow and (shadow.sql or shadow.name) != column.name:
+                    raise ValueError(f"Hex join dimension {ref!r} uses shadowed column {column.name!r}")
+                if dot:
+                    column.set("table", exp.to_identifier("__hex_target"))
+            return parsed.sql() if isinstance(parsed, exp.Column) else f"({parsed.sql()})"
+
+        normalized = _resolve_references(join_sql, resolve, join_aliases=(relation_id, target))
         predicate = parse_sql_fragment(normalized) if normalized else None
         if isinstance(predicate, exp.EQ):
             left, right = predicate.left, predicate.right
@@ -514,7 +779,24 @@ class HexAdapter(BaseAdapter):
         resolved_models = resolve_model_inheritance(graph.models)
 
         local_metrics = [metric for model in resolved_models.values() for metric in model.metrics]
-        graph_only = [name for name, metric in graph.metrics.items() if metric not in local_metrics]
+        reserved = {name.casefold() for name in graph.metrics}
+        graph_only = []
+        for name, metric in graph.metrics.items():
+            if metric in local_metrics:
+                continue
+            source = metric
+            if owner_name := graph.metric_owners.get(name):
+                source = metric.model_copy(update={"name": name.removeprefix(f"{owner_name}.")})
+            placement = _place_metric(source, resolved_models, owner_name)
+            if placement is None:
+                graph_only.append(name)
+                continue
+            owner, placed = placement
+            if owner_name and owner.name != owner_name:
+                graph_only.append(name)
+                continue
+            placed = _allocate_measure_id(owner, placed, reserved)
+            resolved_models[owner.name] = owner.model_copy(update={"metrics": [*owner.metrics, placed]})
         if graph_only:
             detail = "Graph-level metrics have no hex model placement: " + ", ".join(graph_only)
             record_export_feature("graph_metrics", "rejected", source="hex", detail=detail)
@@ -541,11 +823,13 @@ class HexAdapter(BaseAdapter):
                 with open(output_path, "w") as f:
                     yaml.dump(model_data, f, sort_keys=False, default_flow_style=False)
         else:
-            # Directory - one file per model
+            # Reject unsupported joins and aggregations before writing a partial project.
+            documents = {
+                output_child(output_path, f"{model.name}.yml"): self._export_model(model, graph)
+                for model in resolved_models.values()
+            }
             output_path.mkdir(parents=True, exist_ok=True)
-            for model in resolved_models.values():
-                model_data = self._export_model(model, graph)
-                model_file = output_child(output_path, f"{model.name}.yml")
+            for model_file, model_data in documents.items():
                 with open(model_file, "w") as f:
                     yaml.dump(model_data, f, sort_keys=False, default_flow_style=False)
 
@@ -585,11 +869,19 @@ class HexAdapter(BaseAdapter):
 
         # Export dimensions
         dimensions = []
+        simple_keys = []
+        for key in [model.primary_key_columns, *(model.unique_keys or [])]:
+            if len(key) == 1 and key[0] not in simple_keys:
+                simple_keys.append(key[0])
+            elif len(key) > 1:
+                record_export_note(
+                    "composite_key",
+                    f"Hex cannot express a composite key on {', '.join(key)}",
+                    source="hex",
+                    location=model.name,
+                )
         for dim in model.dimensions:
-            dim_def = {"id": dim.name}
-
-            if dim.label:
-                dim_def["name"] = dim.label
+            dim_def = {"id": dim.name, **_display_properties(dim)}
 
             # Map sqlctx types to Hex types
             type_mapping = {
@@ -610,7 +902,7 @@ class HexAdapter(BaseAdapter):
             else:
                 dim_def["type"] = type_mapping.get(dim.type, "string")
 
-            original_type = (dim.meta or {}).get("hex_type")
+            original_type = (dim.meta or {}).get("hex_type") or _LOGICAL_TYPES.get(dim.logical_data_type)
             if (
                 original_type
                 and {
@@ -623,12 +915,20 @@ class HexAdapter(BaseAdapter):
                     "other": "categorical",
                 }.get(original_type)
                 == dim.type
-                and (dim.type != "time" or (original_type == "date") == (dim.granularity == "day"))
+                and (
+                    dim.type != "time" or not dim.granularity or (original_type == "date") == (dim.granularity == "day")
+                )
             ):
                 dim_def["type"] = original_type
 
             # Only add expr_sql if it's different from id
-            if dim.sql and dim.sql != dim.name:
+            source_meta = dim.meta or {}
+            if dim.sql and dim.sql == source_meta.get("hex_bound_sql") and "hex_expr_sql" in source_meta:
+                key = "expr_calc" if "hex_expr_calc" in source_meta else "expr_sql"
+                dim_def[key] = source_meta["hex_expr_sql"]
+            elif dim.sql and dim.sql == source_meta.get("hex_expr_calc"):
+                dim_def["expr_calc"] = dim.sql
+            elif dim.sql and dim.sql != dim.name:
                 # Replace {model} placeholder with column reference
                 expr_sql = dim.sql.replace("{model}.", "")
                 dim_def["expr_sql"] = expr_sql
@@ -636,25 +936,27 @@ class HexAdapter(BaseAdapter):
             if dim.description:
                 dim_def["description"] = dim.description
 
-            # Visibility: prefer recorded value, otherwise derive from public flag.
-            dim_visibility = (dim.meta or {}).get("visibility")
-            if dim_visibility and dim.public == (dim_visibility == "public"):
-                dim_def["visibility"] = dim_visibility
-            elif not dim.public:
-                dim_def["visibility"] = "internal"
-
             # Mark unique dimensions
-            if dim.name == model.primary_key:
+            if dim.name in simple_keys:
                 dim_def["unique"] = True
+            elif dim.name == "id" and not simple_keys:
+                # An unmarked id would be inferred as a single-column key on reimport.
+                dim_def["unique"] = False
 
             dimensions.append(dim_def)
 
         # Hex marks the key with ``unique`` on a dimension. Declare a key column
         # that is not already a dimension so import does not assume ``id``.
-        if len(model.primary_key_columns) == 1 and not model.get_dimension(model.primary_key_columns[0]):
-            dimensions.append(
-                {"id": model.primary_key_columns[0], "type": "string", "visibility": "internal", "unique": True}
-            )
+        for key in simple_keys:
+            if not model.get_dimension(key):
+                dimensions.append({"id": key, "type": "string", "visibility": "internal", "unique": True})
+
+        # The first unique dimension determines the imported primary key.
+        if len(simple_keys) > 1:
+            first = next(index for index, dim in enumerate(dimensions) if dim.get("unique"))
+            primary = next(index for index, dim in enumerate(dimensions) if dim["id"] == simple_keys[0])
+            if primary != first:
+                dimensions.insert(first, dimensions.pop(primary))
 
         if dimensions:
             model_def["dimensions"] = dimensions
@@ -662,15 +964,24 @@ class HexAdapter(BaseAdapter):
         # Export measures
         measures = []
         for metric in model.metrics:
-            measure_def = {"id": metric.name}
-
-            if metric.label:
-                measure_def["name"] = metric.label
+            measure_def = {"id": metric.name, **_display_properties(metric)}
+            metric_meta = metric.meta or {}
+            measure_type = metric_meta.get("hex_type") or _LOGICAL_TYPES.get(metric.logical_data_type)
+            if measure_type:
+                measure_def["type"] = measure_type
 
             # Handle different metric types
             if metric.type == "derived":
                 # Custom SQL aggregation
-                if metric.sql:
+                if metric.sql and metric.sql == metric_meta.get("hex_bound_sql") and "hex_func" in metric_meta:
+                    measure_def["func"] = metric_meta["hex_func"]
+                    measure_def["of"] = metric_meta["hex_of"]
+                elif metric.sql and metric.sql == metric_meta.get("hex_bound_sql") and "hex_func_sql" in metric_meta:
+                    key = "func_calc" if "hex_func_calc" in metric_meta else "func_sql"
+                    measure_def[key] = metric_meta["hex_func_sql"]
+                elif metric.sql and metric.sql == metric_meta.get("hex_func_calc"):
+                    measure_def["func_calc"] = metric.sql
+                elif metric.sql:
                     measure_def["func_sql"] = metric.sql
             elif metric.type == "ratio":
                 # Ratio metrics - export as func_sql
@@ -704,11 +1015,19 @@ class HexAdapter(BaseAdapter):
                     measure_def["func"] = type_mapping[metric.agg]
 
                     # Add 'of' dimension if specified
-                    if metric.sql:
+                    if metric.sql and metric.sql == metric_meta.get("hex_bound_sql") and "hex_of" in metric_meta:
+                        measure_def["of"] = metric_meta["hex_of"]
+                    elif metric.sql:
                         measure_def["of"] = metric.sql
 
             # Add filters
-            if metric.filters:
+            if (
+                metric.filters
+                and metric.filters == metric_meta.get("hex_bound_filters")
+                and "hex_filters" in metric_meta
+            ):
+                measure_def["filters"] = metric_meta["hex_filters"]
+            elif metric.filters:
                 filters = []
                 for filter_expr in metric.filters:
                     # Export as inline dimension with expr_sql
@@ -730,21 +1049,21 @@ class HexAdapter(BaseAdapter):
             elif metric.non_additive_dimension:
                 measure_def["semi_additive"] = {"over": [{"dimension": metric.non_additive_dimension}]}
 
-            # Visibility: prefer recorded value, otherwise derive from public flag.
-            measure_visibility = (metric.meta or {}).get("visibility")
-            if measure_visibility and metric.public == (measure_visibility == "public"):
-                measure_def["visibility"] = measure_visibility
-            elif not metric.public:
-                measure_def["visibility"] = "internal"
-
             measures.append(measure_def)
 
         if measures:
             model_def["measures"] = measures
 
         # Export relations
-        relations = []
+        relations = list(meta.get("hex_chained_relations", []))
         for rel in model.relationships:
+            if not rel.active:
+                record_export_note(
+                    "relationship", "Omitted inactive relationship", source="hex", location=f"{model.name}.{rel.name}"
+                )
+                continue
+            if rel.type not in {"many_to_one", "one_to_many", "one_to_one"}:
+                raise ValueError(f"Unsupported Hex relationship type {rel.type!r} on {rel.name!r}")
             relation_def = {
                 "id": rel.name,
                 "type": rel.type,
@@ -784,11 +1103,17 @@ class HexAdapter(BaseAdapter):
                     target_key = rel.primary_key or (target_model.primary_key if target_model else "id")
                 local_keys = local_key if isinstance(local_key, list) else [local_key]
                 target_keys = target_key if isinstance(target_key, list) else [target_key]
-                if len(local_keys) != len(target_keys):
+                if not local_key or not target_key or len(local_keys) != len(target_keys):
                     raise ValueError(f"Mismatched Hex join key counts on {rel.name!r}")
-                relation_def["join_sql"] = " AND ".join(
-                    f"{local} = ${{{rel.name}}}.{target}" for local, target in zip(local_keys, target_keys)
-                )
+                pairs = []
+                for local, target in zip(local_keys, target_keys, strict=True):
+                    local_id = _key_dimension(model, local)
+                    remote_id = _key_dimension(graph.models.get(rel.related_model), target)
+                    if local_id and remote_id:
+                        pairs.append(f"${{{local_id}}} = ${{{rel.name}.{remote_id}}}")
+                    else:
+                        pairs.append(f"{local} = ${{{rel.name}}}.{target}")
+                relation_def["join_sql"] = " AND ".join(pairs)
 
             relations.append(relation_def)
 
