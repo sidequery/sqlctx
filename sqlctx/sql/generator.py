@@ -152,14 +152,27 @@ class SQLGenerator:
         changed = False
         aggregate_types = {exp.Sum: "sum", exp.Avg: "avg", exp.Count: "count", exp.Min: "min", exp.Max: "max"}
         for name, metric in self.graph.metrics.items():
-            if (
-                not metric.sql_is_complete
-                or not metric.sql
-                or not (metric.metadata or {}).get("ossie_target_dialect")
-                or (metric.metadata or {}).get("ossie_joined_leaf")
-            ):
+            if not metric.sql or (metric.metadata or {}).get("ossie_joined_leaf"):
                 continue
-            parsed = _parse_fragment(metric.sql, self.dialect)
+            ossie = metric.sql_is_complete and (metric.metadata or {}).get("ossie_target_dialect")
+            if ossie:
+                parsed = _parse_fragment(metric.sql, self.dialect)
+            else:
+                # Native graph formulas such as COUNT(clicks.id) / COUNT(views.id)
+                # also need independent leaves when their inputs span grains.
+                if (
+                    metric.type not in (None, "derived")
+                    or metric.agg
+                    or metric.sql_is_complete
+                    or metric.filters
+                    or name in self.graph.metric_owners
+                    or "." not in metric.sql
+                    or "(" not in metric.sql
+                ):
+                    continue
+                parsed = parse_sql_fragment(metric.sql, self.dialect)
+                if parsed is None or parsed.find(exp.Query):
+                    continue
             # A window frame cannot be split into independent aggregate grains.
             if parsed.find(exp.Window):
                 continue
@@ -179,6 +192,8 @@ class SQLGenerator:
                     break
                 owners.append(next(iter(models)) if len(models) == 1 else None)
             else:
+                if not ossie and (None in owners or len(set(owners)) < 2):
+                    continue
                 # Every aggregate has a known row source. A formula with no
                 # aggregate leaves (e.g. revenue * 2) uses normal dependencies.
                 for aggregate, owner in zip(aggregates, owners, strict=True):
@@ -239,6 +254,7 @@ class SQLGenerator:
                             "name": leaf_name,
                             "type": "simple" if aggregation else None,
                             "agg": aggregation,
+                            "fill_nulls_with": None,
                             "sql": argument.sql(dialect=self.dialect)
                             if aggregation
                             else expression.sql(dialect=self.dialect),
@@ -347,6 +363,10 @@ class SQLGenerator:
                 return None
             for expression in (parsed, predicate):
                 for column in expression.find_all(exp.Column):
+                    if not metric.sql_is_complete and expression is parsed:
+                        # Inline model formulas can aggregate lookup fields.
+                        # Keep their qualifiers for binding after the join.
+                        continue
                     if len(column.parts) > 2 or column.table not in ("", owner, self._cte_name(owner)):
                         return None
                     column.set("table", None)
@@ -380,10 +400,25 @@ class SQLGenerator:
             )
 
         def lower(metric, owner: str, ordinary: bool = False):
-            if not metric.filters or metric.type not in (None, "simple", "derived"):
+            if metric.type not in (None, "simple", "derived"):
+                return None
+            # Inference extracts the top-level aggregate in e.g. COUNT(DISTINCT
+            # buyer.id). Its argument cannot run in the owner-only source CTE.
+            if not ordinary and metric.agg and metric.sql and "." in metric.sql:
+                sources = self._extract_models_from_sql(metric.sql)
+                if any(source != owner for source in sources):
+                    if metric.agg == "count_distinct":
+                        sql = f"{self._count_sql_name(metric)}(DISTINCT {metric.sql})"
+                    else:
+                        sql = f"{self._agg_sql_name(metric.agg)}({metric.sql})"
+                    return metric.model_copy(update={"sql": sql, "type": "derived", "agg": None})
+            if not metric.filters:
                 return None
             parsed = None
             try:
+                if not metric.sql_is_complete and not metric.agg and metric.sql and not ordinary:
+                    parsed = _parse_fragment(replace_outside_sql_protected(metric.sql, "{model}", owner), self.dialect)
+                    return lower_formula(metric, owner, parsed)
                 if metric.sql_is_complete and metric.sql:
                     parsed = _parse_fragment(replace_outside_sql_protected(metric.sql, "{model}", owner), self.dialect)
                     aggregation = aggregate_types.get(type(parsed))
@@ -459,12 +494,15 @@ class SQLGenerator:
             owner = self.graph.metric_owners.get(name)
             if owner not in self.graph.models:
                 continue
+            if metric.type not in (None, "simple", "derived") or (metric.metadata or {}).get("ossie_target_dialect"):
+                continue
             lowered = lower(metric, owner, ordinary=True)
             if lowered is None:
-                if not metric.sql_is_complete or not metric.filters:
+                if not (metric.sql_is_complete or metric.agg):
                     continue
-                # An owned aggregate formula must use the same filtered raw
-                # columns as a model declaration, even without a simple lowering.
+                # Explicit ownership gives simple and complete graph measures
+                # the physical input semantics of model measures, including
+                # when a logical dimension shadows the source column.
                 lowered = metric
             model = replacements.get(owner, self.graph.models[owner])
             occupied = {field.name.lower() for field in [*model.dimensions, *model.metrics]}
@@ -478,6 +516,8 @@ class SQLGenerator:
                     break
                 index += 1
             leaf = lowered.model_copy(update={"name": leaf_name})
+            if leaf.sql_is_complete:
+                leaf.metadata = {**(leaf.metadata or {}), "graph_physical_aggregate_inputs": True}
             replacements[owner] = model.model_copy(update={"metrics": [*model.metrics, leaf]})
             # Graph declarations keep their public names, but their population
             # must be planned at the explicit owner's row grain like a model aggregate.
@@ -1141,8 +1181,7 @@ class SQLGenerator:
 
         Symmetric (fan-out-safe) aggregation and primary-key count-distinct de-duplicate rows by the
         model's primary key. A model with no primary key (e.g. a keyless TMDL table reachable only
-        through a many-to-many relationship) cannot be de-duplicated, so fail loudly here instead of
-        emitting an empty ``CONCAT()`` that crashes the SQL parser downstream.
+        through a many-to-many relationship) cannot be de-duplicated, so fail before SQL generation.
         """
         if not pk_cols:
             raise QueryValidationError(
@@ -1150,6 +1189,16 @@ class SQLGenerator:
                 "no primary key. Declare a primary key (for a TMDL model, mark a unique column with "
                 "isKey) so rows can be de-duplicated across the join."
             )
+
+    def _entity_key_sql(self, columns: list[str]) -> str:
+        """Preserve types, NULLs and field boundaries when a key must be one SQL value."""
+        if len(columns) == 1:
+            return columns[0]
+        if self.dialect not in ("duckdb", "postgres"):
+            raise QueryValidationError(
+                f"Composite distinct keys are unsupported for {self.dialect} (aggregation.composite_distinct_key)"
+            )
+        return f"ROW({', '.join(columns)})"
 
     def _cte_name(self, model_name: str) -> str:
         """Get the CTE identifier name for a model."""
@@ -1900,7 +1949,11 @@ class SQLGenerator:
         if semi_additive_plan:
             use_preaggregations = False
 
-        if with_totals and (use_preaggregations or self._needs_preaggregation_for_fanout(metrics, dimensions)):
+        # A filter can be the only consumer of a measure from a second grain.
+        # It still needs an independent aggregate before its predicate runs.
+        filter_metrics = self._filter_metric_references(filters)
+        needs_split = self._needs_preaggregation_for_fanout([*metrics, *filter_metrics], dimensions)
+        if with_totals and (use_preaggregations or needs_split):
             raise NotImplementedError(
                 "with_totals is not yet supported for pre-aggregated or fanout (symmetric-aggregate) queries"
             )
@@ -1925,11 +1978,12 @@ class SQLGenerator:
         # This is needed when metrics come from different models at different join levels.
         # Skip the multi-fact split for semi-additive queries; the snapshot path below
         # owns the per-leaf row sets and rejects unsupported fan-out combinations.
-        if not semi_additive_plan and self._needs_preaggregation_for_fanout(metrics, dimensions):
+        if not semi_additive_plan and needs_split:
             return self._cache_generate_result(
                 cache_key,
                 self._generate_with_preaggregation(
                     metrics=metrics,
+                    filter_metrics=filter_metrics,
                     dimensions=dimensions,
                     filters=filters,
                     segments=None,  # Already resolved into filters above
@@ -2180,6 +2234,16 @@ class SQLGenerator:
 
         return filters
 
+    def _sql_model_instance(self, qualifier: str) -> str | None:
+        """Keep a relationship role's SQL name while resolving its canonical model."""
+        for name in dict.fromkeys((qualifier, qualifier.removesuffix("_cte"))):
+            try:
+                self.graph.get_model(name)
+            except KeyError:
+                continue
+            return name
+        return None
+
     def _extract_models_from_sql(self, sql_expr: str) -> list[str]:
         """Extract referenced model names in first-reference order."""
         models: list[str] = []
@@ -2189,8 +2253,8 @@ class SQLGenerator:
             for column in parsed.find_all(exp.Column, bfs=False):
                 if not column.table:
                     continue
-                model_name = column.table.replace("_cte", "")
-                if model_name in self.graph.models and model_name not in seen:
+                model_name = self._sql_model_instance(column.table)
+                if model_name and model_name not in seen:
                     models.append(model_name)
                     seen.add(model_name)
         except SqlglotError:
@@ -2237,8 +2301,9 @@ class SQLGenerator:
                     if metric.denominator:
                         collect_models_from_metric(metric.denominator)
                 elif metric.type == "derived" or (not metric.type and not metric.agg and metric.sql):
-                    for ref_metric in metric.get_dependencies(self.graph, model_name):
-                        collect_models_from_metric(ref_metric)
+                    if not self._is_aggregate_leaf(metric):
+                        for ref_metric in metric.get_dependencies(self.graph, model_name):
+                            collect_models_from_metric(ref_metric)
                     if metric.sql:
                         for ref_model_name in self._extract_models_from_sql(metric.sql):
                             add_model(ref_model_name)
@@ -2334,18 +2399,91 @@ class SQLGenerator:
     def _single_measure_model(self, metric_refs: list[str]) -> str | None:
         """The one model whose rows every selected measure aggregates, if there is one."""
         aggregate_models = self._find_aggregate_metric_models(metric_refs)
-        if aggregate_models:
-            return next(iter(aggregate_models)) if len(aggregate_models) == 1 else None
-        # An unowned graph aggregate such as SUM(orders.amount) names its source in SQL.
-        referenced: set[str] = set()
-        for metric_ref in metric_refs:
-            try:
-                model_name, metric = self.graph.resolve_metric_reference(metric_ref)
-            except KeyError:
+        return next(iter(aggregate_models)) if len(aggregate_models) == 1 else None
+
+    def _is_aggregate_leaf(self, metric) -> bool:
+        # Inline aggregates consume source columns even when an adapter marks
+        # the expression as derived. Only scalar formulas can move outside
+        # the joins between independently aggregated sources.
+        return bool(
+            metric.agg
+            or metric.sql_is_complete
+            or (metric.type in (None, "derived") and metric.sql and sql_has_aggregate(metric.sql, self.dialect))
+        )
+
+    def _aggregate_owner(self, metric, context: str | None) -> str | None:
+        """A graph aggregate's qualified input determines its source independently of its consumer."""
+        if context and self.graph.get_model(context).get_metric(metric.name) is metric:
+            return context
+        owner = self.graph.metric_owners.get(metric.name)
+        if not owner and metric.sql and not metric.sql_is_complete:
+            sources = self._extract_models_from_sql(metric.sql)
+            if len(sources) == 1:
+                owner = sources[0]
+            elif len(sources) > 1 and not metric.agg:
+                expression = parse_sql_fragment(metric.sql, self.dialect)
+                if isinstance(expression, exp.AggFunc):
+                    anchors = []
+                    for source in sources:
+                        try:
+                            paths = [
+                                self.graph.find_relationship_path(source, name) for name in sources if name != source
+                            ]
+                        except ValueError:
+                            continue
+                        if all(hop.relationship in ("many_to_one", "one_to_one") for path in paths for hop in path):
+                            anchors.append(source)
+                    if len(anchors) != 1:
+                        raise QueryValidationError(
+                            f"Ambiguous aggregate grain for {metric.sql}; declare the owning model"
+                        )
+                    owner = anchors[0]
+        return owner or context
+
+    def _empty_aggregate_sql(self, metric) -> str | None:
+        """Evaluate scalar arithmetic on empty aggregate inputs when a sibling supplies the group."""
+        if metric.agg:
+            return "0" if metric.agg in ("count", "count_distinct", "approx_count_distinct") else None
+        if not metric.sql:
+            return None
+        sql = replace_outside_sql_protected(metric.sql, "{model}", "__sqlctx_source")
+        expression = parse_sql_fragment(sql, self.dialect)
+        if expression is None or expression.find(exp.Window, exp.Query):
+            return None
+
+        def empty_input(node):
+            if isinstance(node, (exp.Filter, exp.WithinGroup)):
+                node = node.this
+            if isinstance(node, (exp.Count, exp.CountIf, exp.ApproxDistinct)):
+                return exp.Literal.number(0)
+            if isinstance(node, exp.AggFunc):
+                return exp.Null()
+            return node
+
+        if not expression.find(exp.AggFunc):
+            return None
+        empty = expression.transform(empty_input)
+        if isinstance(empty, exp.Null) or empty.find(exp.Column):
+            return None
+        return empty.sql(dialect=self.dialect)
+
+    def _filter_metric_references(self, filters: list[str]) -> list[str]:
+        references = []
+        for predicate in filters:
+            parsed = parse_sql_fragment(predicate, self.dialect)
+            if parsed is None:
                 continue
-            if model_name is None and metric.agg and metric.sql:
-                referenced.update(self._extract_models_from_sql(metric.sql))
-        return next(iter(referenced)) if len(referenced) == 1 else None
+            for column in parsed.find_all(exp.Column):
+                if _column_is_bound_in_select(column, self.dialect):
+                    continue
+                reference = f"{column.table}.{column.name}" if column.table else column.name
+                try:
+                    self.graph.resolve_metric_reference(reference)
+                except KeyError:
+                    continue
+                if reference not in references:
+                    references.append(reference)
+        return references
 
     def _find_aggregate_metric_models(self, metric_refs: list[str]) -> set[str]:
         """Find models whose entity keys can de-duplicate selected aggregate leaves."""
@@ -2367,9 +2505,9 @@ class SQLGenerator:
                 return
             visited.add(id(metric))
 
-            if metric.agg or getattr(metric, "sql_is_complete", False):
-                if model_context:
-                    models.add(model_context)
+            if self._is_aggregate_leaf(metric):
+                if owner := self._aggregate_owner(metric, model_context):
+                    models.add(owner)
                 return
 
             dependencies: list[str] = []
@@ -2556,8 +2694,8 @@ class SQLGenerator:
                 parsed = _parse_fragment(sql_expr, self.dialect)
                 for col in parsed.find_all(exp.Column):
                     if col.table:
-                        model_name = col.table.replace("_cte", "")
-                        if model_name in self.graph.models:
+                        model_name = self._sql_model_instance(col.table)
+                        if model_name:
                             if model_name not in columns_by_model:
                                 columns_by_model[model_name] = set()
                             columns_by_model[model_name].add(col.name)
@@ -2570,10 +2708,10 @@ class SQLGenerator:
 
         def extract_from_measure_ref(metric_ref: str):
             """Extract filter columns from a model.measure reference."""
-            if "." not in metric_ref:
-                return
             if metric_ref in self.graph.metrics:
                 extract_from_metric(self.graph.metrics[metric_ref])
+                return
+            if "." not in metric_ref:
                 return
             model_name, measure_name = metric_ref.split(".", 1)
             model = self.graph.get_model(model_name)
@@ -2595,6 +2733,8 @@ class SQLGenerator:
                         if measure.sql:
                             aliased_sql = measure.sql.replace("{model}", f"{model_name}_cte")
                             add_sql_columns(aliased_sql, model_name)
+                        if self._is_aggregate_leaf(measure):
+                            return
                         # Also check dependencies
                         deps = measure.get_dependencies(self.graph, model_name)
                         for dep in deps:
@@ -2666,7 +2806,11 @@ class SQLGenerator:
             # Also parse metric SQL directly so inline aggregate expressions
             # contribute required columns (critical for graph-level metrics).
             if metric.sql:
-                add_sql_columns(metric.sql)
+                owner = self.graph.metric_owners.get(metric.name)
+                if owner and self._is_aggregate_leaf(metric):
+                    add_sql_columns(replace_outside_sql_protected(metric.sql, "{model}", owner), owner)
+                else:
+                    add_sql_columns(metric.sql)
 
         for metric_ref in metrics:
             try:
@@ -3066,7 +3210,7 @@ class SQLGenerator:
                     complete_sql_measures[measure_name] = measure
                     return
                 if (
-                    not measure.type
+                    measure.type in (None, "derived")
                     and not measure.agg
                     and measure.sql
                     and sql_has_aggregate(measure.sql, self.dialect)
@@ -3144,7 +3288,7 @@ class SQLGenerator:
                 select_cols.append(f"{dim_sql} AS {self._quote_alias(col_name)}")
                 columns_added.add(col_name)
                 continue
-            if model.get_metric(col_name):
+            if (measure := model.get_metric(col_name)) and (measure.agg or col_name not in extra_metric_sql_columns):
                 continue
             # Mirror the source's quoting so a reserved-word column (`"group"`) is emitted quoted,
             # not the bare `group` the engine rejects, without force-quoting ordinary columns.
@@ -3170,13 +3314,7 @@ class SQLGenerator:
                 elif measure.agg in ("count_distinct", "approx_count_distinct") and not measure.sql:
                     pk_cols = model.primary_key_columns
                     self._require_primary_key(model.name, pk_cols, "for a primary-key count-distinct")
-                    if len(pk_cols) == 1:
-                        base_sql = key_source(pk_cols[0])
-                    else:
-                        # For composite keys, concatenate columns for uniqueness
-                        base_sql = (
-                            "CONCAT(" + ", '|', ".join(f"CAST({key_source(c)} AS VARCHAR)" for c in pk_cols) + ")"
-                        )
+                    base_sql = self._entity_key_sql([key_source(column) for column in pk_cols])
                 else:
                     base_sql = replace_model_placeholder(measure.sql_expr)
                     if "{%" in base_sql and "{%" in mask_sql_literals_comments_and_quoted_identifiers(base_sql):
@@ -3525,6 +3663,7 @@ class SQLGenerator:
         self,
         metrics: list[str],
         dimensions: list[str],
+        filter_metrics: list[str],
         filters: list[str] | None = None,
         segments: list[str] | None = None,
         order_by: list[str] | None = None,
@@ -3558,6 +3697,7 @@ class SQLGenerator:
 
         calculations: dict[str, str] = {}
         leaf_refs: list[str] = []
+        needs_presence: set[str] = set()
         complete_groups: dict[str, str] = {}
         complete_metrics = self._complete_graph_aggregates(metrics)
         # Children need stable, distinct output names even when public fields
@@ -3590,7 +3730,10 @@ class SQLGenerator:
                 group_name = model_name
             # Scalar formulas must run after the full join, including model-local
             # formulas: absent source counts/defaults still feed their arithmetic.
-            scalar_calculation = metric.type in ("derived", "ratio") and not metric.sql_is_complete
+            aggregate_leaf = self._is_aggregate_leaf(metric)
+            if aggregate_leaf and reference not in complete_metrics:
+                model_name = group_name = self._aggregate_owner(metric, model_name)
+            scalar_calculation = not aggregate_leaf and (metric.type in ("derived", "ratio") or not metric.type)
             if reference in complete_metrics or (
                 model_name is not None and aggregate_models == {model_name} and not scalar_calculation
             ):
@@ -3599,14 +3742,17 @@ class SQLGenerator:
                     child_aliases[reference] = f"__sqlctx_metric_{len(leaf_refs) - 1}"
                 source_name = child_aliases[reference]
                 expression = f"{group_name}_preagg.{self._quote_identifier(source_name)}"
-                if metric.agg in ("count", "count_distinct", "approx_count_distinct"):
-                    # A missing group has an empty count population. Restore
-                    # zero before evaluating formulas or their outer defaults.
-                    expression = f"COALESCE({expression}, 0)"
-                else:
-                    # A source can be absent from a sibling's group entirely,
-                    # so its child-level default has no row on which to run.
-                    expression = self._wrap_with_fill_nulls(expression, metric)
+                if empty := self._empty_aggregate_sql(metric):
+                    if empty == "0":
+                        expression = f"COALESCE({expression}, 0)"
+                    elif parsed_dims:
+                        # A real group can evaluate to NULL (e.g. NULLIF).
+                        # Only an absent group receives the empty formula.
+                        needs_presence.add(group_name)
+                        expression = (
+                            f"CASE WHEN {group_name}_preagg.__sqlctx_present IS NULL THEN {empty} ELSE {expression} END"
+                        )
+                expression = self._wrap_with_fill_nulls(expression, metric)
                 calculations[reference] = expression
                 return calculations[reference]
             stack = (*stack, reference)
@@ -3619,15 +3765,7 @@ class SQLGenerator:
                     dependency: expand_metric(dependency, model_name, stack)
                     for dependency in metric.get_dependencies(self.graph, model_name)
                 }
-                if model_name:
-                    replacements.update(
-                        {
-                            reference.split(".", 1)[1]: expression
-                            for reference, expression in replacements.items()
-                            if reference.startswith(f"{model_name}.")
-                        }
-                    )
-                formula = self._rewrite_having_filter(metric.sql, replacements)
+                formula = self._expand_metric_formula(metric.sql, replacements, model_name)
             else:
                 raise ValueError(f"Metric {reference} cannot be safely split across aggregate grains")
             calculations[reference] = self._wrap_with_fill_nulls(formula, metric)
@@ -3636,21 +3774,16 @@ class SQLGenerator:
         for metric_ref in metrics:
             calculations[metric_ref] = expand_metric(metric_ref)
         # Filters need projected aggregate leaves even when they are not selected.
-        for filter_expr in filters or []:
-            for column in _parse_fragment(filter_expr, self.dialect).find_all(exp.Column):
-                reference = f"{column.table}.{column.name}" if column.table else column.name
-                if reference not in calculations:
-                    try:
-                        self.graph.resolve_metric_reference(reference)
-                    except KeyError:
-                        continue
-                    calculations[reference] = expand_metric(reference)
+        for reference in filter_metrics:
+            if reference not in calculations:
+                calculations[reference] = expand_metric(reference)
 
         # Group metrics by their model
         metrics_by_model: dict[str, list[str]] = {}
         for metric_ref in leaf_refs:
             try:
-                model_name, _ = self.graph.resolve_metric_reference(metric_ref)
+                model_name, metric = self.graph.resolve_metric_reference(metric_ref)
+                model_name = self._aggregate_owner(metric, model_name)
             except KeyError:
                 model_name = None
             model_name = complete_groups.get(metric_ref, model_name)
@@ -3686,7 +3819,7 @@ class SQLGenerator:
         # Model-local leaves still use the established metric/window filter
         # routing. Only expressions combining aggregate grains require the
         # outer calculation filter path.
-        calculation_refs = set(calculations) - set(leaf_refs)
+        calculation_refs = set(calculations) - (set(leaf_refs) - self.graph.metrics.keys())
         for filter_expr in all_filters:
             parsed = _parse_fragment(filter_expr, self.dialect)
             conjuncts = list(parsed.flatten()) if isinstance(parsed, exp.And) else [parsed]
@@ -3785,6 +3918,10 @@ class SQLGenerator:
             # Remove the instrumentation comment from sub-query
             sub_query_lines = sub_query.split("\n")
             sub_query_clean = "\n".join(line for line in sub_query_lines if not line.strip().startswith("-- sqlctx:"))
+            if model_name in needs_presence:
+                sub_query_clean = (
+                    f"SELECT __sqlctx_child.*, 1 AS __sqlctx_present\nFROM (\n{sub_query_clean}\n) AS __sqlctx_child"
+                )
 
             preagg_ctes.append(f"{cte_name} AS (\n{sub_query_clean}\n)")
 
@@ -4086,6 +4223,30 @@ class SQLGenerator:
 
         return query
 
+    def _expand_metric_formula(self, formula: str, expressions: dict[str, str], context: str | None) -> str:
+        """Bind original references once, without matching literals or the inserted SQL."""
+        if not expressions:
+            return formula
+
+        def bind(column: exp.Column, _source: str) -> str | None:
+            if column.table:
+                reference = f"{column.table}.{column.name}"
+            elif context and f"{context}.{column.name}" in expressions:
+                reference = f"{context}.{column.name}"
+            else:
+                reference = column.name
+                if reference not in expressions:
+                    matches = [name for name in expressions if name.rsplit(".", 1)[-1] == reference]
+                    if len(matches) != 1:
+                        return None
+                    reference = matches[0]
+            return f"({expressions[reference]})" if reference in expressions else None
+
+        result = rewrite_sql_column_spans(formula, bind, dialect=self.dialect)
+        if result is None:
+            raise QueryValidationError(f"Invalid derived metric formula: {formula}")
+        return result
+
     def _rewrite_having_filter(self, filter_expr: str, metric_expressions: dict[str, str]) -> str:
         """Replace semantic metric references with their aggregate expressions."""
         try:
@@ -4153,6 +4314,22 @@ class SQLGenerator:
                 return False
             stack = {*stack, identity}
 
+            graph_leaf = (
+                not metric_context or self.graph.get_model(metric_context).get_metric(metric.name) is not metric
+            )
+            if not metric.sql_is_complete and self._is_aggregate_leaf(metric) and (not metric.agg or graph_leaf):
+                owner = self._aggregate_owner(metric, metric_context)
+                if not owner:
+                    return False
+                for target in self._extract_models_from_sql(metric.sql or ""):
+                    if target != owner and self._has_fanout_joins(owner, [target]).get(owner):
+                        # A joined-row aggregate over a multiplying relationship
+                        # does not have one value per owning entity.
+                        return False
+                reference = metric.name if graph_leaf else f"{owner}.{metric.name}"
+                leaf_metrics.setdefault(reference, (reference, metric))
+                metric_models.add(owner)
+                return True
             if getattr(metric, "sql_is_complete", False):
                 if metric_context is None or not metric.sql:
                     return False
@@ -4257,6 +4434,7 @@ class SQLGenerator:
             inner_select_exprs.append(
                 f"{self._key_cte_ref(metric_model_name, pk_col)} AS {self._quote_alias(internal_name)}"
             )
+        leaf_aggregate_by_id: dict[int, str] = {}
         for (_metric_ref, measure), internal_name in zip(leaf_metrics, metric_internal_names, strict=True):
             if getattr(measure, "sql_is_complete", False):
                 for column_name, complete_internal_name in complete_column_internal_names[id(measure)].items():
@@ -4264,6 +4442,16 @@ class SQLGenerator:
                     inner_select_exprs.append(
                         f"{self._cte_ref(metric_model_name, source_name)} AS {self._quote_alias(complete_internal_name)}"
                     )
+                continue
+            if not measure.agg or _metric_ref in self.graph.metrics:
+                # Project each input, including lookup fields and metric filter
+                # columns, before DISTINCT removes duplicate entity rows.
+                formula = _parse_fragment(self._build_metric_sql(measure, metric_model_name), self.dialect)
+                for index, column in enumerate(formula.find_all(exp.Column)):
+                    alias = f"{internal_name}_input_{index}"
+                    inner_select_exprs.append(f"{column.sql(dialect=self.dialect)} AS {self._quote_alias(alias)}")
+                    column.replace(exp.column(alias, table=dedup_alias))
+                leaf_aggregate_by_id[id(measure)] = self._render_metric_expression(formula)
                 continue
             inner_select_exprs.append(
                 f"{self._cte_ref(metric_model_name, f'{measure.name}_raw')} AS {self._quote_alias(internal_name)}"
@@ -4314,7 +4502,7 @@ class SQLGenerator:
                 aggregate = f"COUNT({raw_ref})" if not measure.sql else f"APPROX_COUNT_DISTINCT({raw_ref})"
             else:
                 aggregate = f"{self._agg_sql_name(agg)}({raw_ref})"
-            return self._wrap_with_fill_nulls(aggregate, measure)
+            return aggregate
 
         def complete_sql_over_entity_rows(measure) -> str:
             formula = (measure.sql or "").replace("{model}.", "").replace("{model}", "")
@@ -4336,9 +4524,8 @@ class SQLGenerator:
                 entity_formula = f"ANY_VALUE({entity_formula})"
             return entity_formula
 
-        leaf_aggregate_by_id: dict[int, str] = {}
         for idx, (_leaf_ref, measure) in enumerate(leaf_metrics):
-            if getattr(measure, "sql_is_complete", False):
+            if getattr(measure, "sql_is_complete", False) or id(measure) in leaf_aggregate_by_id:
                 continue
             raw_ref = f"{dedup_table}.{self._quote_identifier(metric_internal_names[idx])}"
             leaf_aggregate_by_id[id(measure)] = aggregate_entity_rows(measure, raw_ref)
@@ -4354,13 +4541,19 @@ class SQLGenerator:
                 raise ValueError(f"Metric {reference} not found") from exc
 
         def build_calculated_metric(metric, model_context: str | None, stack: set[int] | None = None) -> str:
+            expression = build_expression(metric, model_context, stack)
+            if stack and metric.sql_is_complete:
+                return expression
+            return self._wrap_with_fill_nulls(expression, metric)
+
+        def build_expression(metric, model_context: str | None, stack: set[int] | None) -> str:
             stack = set() if stack is None else stack
             if id(metric) in stack:
                 raise ValueError(f"Circular metric dependency involving {metric.name}")
             stack = {*stack, id(metric)}
             if getattr(metric, "sql_is_complete", False):
                 return complete_sql_over_entity_rows(metric)
-            if metric.agg:
+            if self._is_aggregate_leaf(metric):
                 if id(metric) not in leaf_aggregate_by_id:
                     raise ValueError(f"Metric {metric.name} was not planned at the entity grain")
                 return leaf_aggregate_by_id[id(metric)]
@@ -4375,27 +4568,13 @@ class SQLGenerator:
             if metric.type == "derived" or (not metric.type and metric.sql):
                 if not metric.sql:
                     raise ValueError(f"Derived metric {metric.name} missing sql")
-                formula = metric.sql
-                dependencies = sorted(metric.get_dependencies(self.graph, model_context), key=len, reverse=True)
-                import re
-
-                for dependency in dependencies:
+                replacements = {}
+                for dependency in metric.get_dependencies(self.graph, model_context):
                     dependency_context, dependency_metric = resolve_calculation_reference(dependency, model_context)
-                    dependency_sql = build_calculated_metric(
+                    replacements[dependency] = build_calculated_metric(
                         dependency_metric, dependency_context or model_context, stack
                     )
-                    if "." in dependency:
-                        qualified_pattern = r"\b" + re.escape(dependency) + r"\b"
-                        if re.search(qualified_pattern, formula):
-                            formula = re.sub(qualified_pattern, f"({dependency_sql})", formula)
-                        else:
-                            bare_name = dependency.split(".", 1)[1]
-                            formula = re.sub(
-                                r"(?<!\.)\b" + re.escape(bare_name) + r"\b", f"({dependency_sql})", formula
-                            )
-                    else:
-                        formula = re.sub(r"(?<!\.)\b" + re.escape(dependency) + r"\b", f"({dependency_sql})", formula)
-                return formula
+                return self._expand_metric_formula(metric.sql, replacements, model_context)
             raise ValueError(f"Metric {metric.name} cannot be planned at the entity grain")
 
         having_metric_expressions: dict[str, str] = {}
@@ -4407,7 +4586,6 @@ class SQLGenerator:
             else:
                 alias = metric.name
             aggregate = build_calculated_metric(metric, metric_context or metric_model_name)
-            aggregate = self._wrap_with_fill_nulls(aggregate, metric)
             outer_select_exprs.append(f"{aggregate} AS {self._quote_alias(alias)}")
             output_aliases[metric_ref] = alias
             output_aliases[metric.name] = alias
@@ -4611,11 +4789,12 @@ class SQLGenerator:
                 )
             else:
                 aggregate = f"{self._agg_sql_name(metric.agg)}({raw_ref})"
-            leaf_aggregates[id(metric)] = self._wrap_with_fill_nulls(aggregate, metric)
+            leaf_aggregates[id(metric)] = aggregate
 
         def build_metric(metric, context: str | None, stack: set[int] | None = None) -> str:
-            import re
+            return self._wrap_with_fill_nulls(build_expression(metric, context, stack), metric)
 
+        def build_expression(metric, context: str | None, stack: set[int] | None) -> str:
             stack = set() if stack is None else stack
             if id(metric) in stack:
                 raise ValueError(f"Circular metric dependency involving {metric.name}")
@@ -4630,17 +4809,11 @@ class SQLGenerator:
                 num_sql = build_metric(numerator, num_context or context, stack)
                 den_sql = build_metric(denominator, den_context or context, stack)
                 return f"({num_sql}) / NULLIF({den_sql}, 0)"
-            formula = metric.sql or ""
-            dependencies = sorted(metric.get_dependencies(self.graph, context), key=len, reverse=True)
-            for dependency in dependencies:
+            replacements = {}
+            for dependency in metric.get_dependencies(self.graph, context):
                 dep_context, dep_metric = resolve(dependency, context)
-                dep_sql = build_metric(dep_metric, dep_context or context, stack)
-                if "." in dependency and re.search(r"\b" + re.escape(dependency) + r"\b", formula):
-                    formula = re.sub(r"\b" + re.escape(dependency) + r"\b", f"({dep_sql})", formula)
-                else:
-                    bare_name = dependency.split(".", 1)[-1]
-                    formula = re.sub(r"(?<!\.)\b" + re.escape(bare_name) + r"\b", f"({dep_sql})", formula)
-            return formula
+                replacements[dependency] = build_metric(dep_metric, dep_context or context, stack)
+            return self._expand_metric_formula(metric.sql or "", replacements, context)
 
         outer_selects: list[str] = []
         output_aliases: dict[str, str] = {}
@@ -4657,7 +4830,7 @@ class SQLGenerator:
 
         metric_expressions: dict[str, str] = {}
         for metric_ref, metric, context in planned_outputs:
-            value = self._wrap_with_fill_nulls(build_metric(metric, context), metric)
+            value = build_metric(metric, context)
             alias = aliases.get(metric_ref, metric.name)
             outer_selects.append(f"{value} AS {self._quote_alias(alias)}")
             output_aliases[metric_ref] = alias
@@ -4680,11 +4853,9 @@ class SQLGenerator:
                 for idx, name in enumerate(dim_internal_names, start=1)
             )
             sql += f"\nGROUP BY GROUPING SETS (({keys}), ())" if with_totals else f"\nGROUP BY {keys}"
-        for having_filter in having_filters:
-            rewritten = having_filter
-            for reference, expression in metric_expressions.items():
-                rewritten = rewritten.replace(reference, f"({expression})")
-            sql += f"\nHAVING {rewritten}"
+        if having_filters:
+            predicates = [self._rewrite_having_filter(predicate, metric_expressions) for predicate in having_filters]
+            sql += "\nHAVING " + " AND ".join(f"({predicate})" for predicate in predicates)
         if order_by:
             order_exprs = []
             for field in order_by:
@@ -4936,17 +5107,7 @@ class SQLGenerator:
                             self._require_primary_key(
                                 model_name, pk_cols, "across a fan-out (many-to-many or one-to-many) join"
                             )
-                            # For composite keys, concatenate columns for hashing
-                            if len(pk_cols) == 1:
-                                pk = self._key_cte_ref(model_name, pk_cols[0])
-                            else:
-                                pk = (
-                                    "CONCAT("
-                                    + ", '|', ".join(
-                                        f"CAST({self._key_cte_ref(model_name, c)} AS VARCHAR)" for c in pk_cols
-                                    )
-                                    + ")"
-                                )
+                            pk = self._entity_key_sql([self._key_cte_ref(model_name, column) for column in pk_cols])
 
                             agg_expr = build_symmetric_aggregate_sql(
                                 measure_expr=self._cte_ref(model_name, f"{measure_name}_raw"),
@@ -5301,8 +5462,8 @@ class SQLGenerator:
             for col in parsed.find_all(exp.Column):
                 if not col.table:
                     continue
-                model_name = col.table.replace("_cte", "")
-                if model_name in self.graph.models:
+                model_name = self._sql_model_instance(col.table)
+                if model_name:
                     cte_name = self._cte_name(model_name)
                     col.set("table", exp.to_identifier(cte_name, quoted=not self._is_simple_identifier(cte_name)))
             return parsed.sql(dialect=self.dialect)
@@ -5402,6 +5563,10 @@ class SQLGenerator:
         return self._wrap_with_fill_nulls(aggregate, measure)
 
     def _ensure_sql_dimension(self, model_name: str, dimension) -> None:
+        if ((dimension.metadata or {}).get("holistics") or {}).get("requires_join"):
+            raise QueryValidationError(
+                f"Cannot group by cross-model Holistics dataset dimension '{model_name}.{dimension.name}'"
+            )
         if getattr(dimension, "has_untranslated_dax", False):
             raise QueryValidationError(
                 f"Dimension '{model_name}.{dimension.name}' contains DAX expression but has no SQL translation. "
@@ -5521,6 +5686,13 @@ class SQLGenerator:
             return f"SUM({self._build_metric_sql(measure, model_name)}) OVER ()"
         return self._build_measure_window_total_sql(model_name, measure)
 
+    def _dependency_sql(self, metric, owner: str | None, context: str | None) -> str:
+        """Opaque complete SQL applies its default only at a selected output."""
+        if owner and metric.agg:
+            return self._build_measure_aggregation_sql(owner, metric)
+        expression = self._build_metric_sql(metric, owner or context)
+        return expression if metric.sql_is_complete else self._wrap_with_fill_nulls(expression, metric)
+
     def _build_metric_sql(self, metric, model_context: str | None = None) -> str:
         """Build SQL expression for a metric.
 
@@ -5565,6 +5737,7 @@ class SQLGenerator:
             if metric_model_name and (
                 metric.filters
                 or (metric.metadata or {}).get("filtered_aggregate_inputs")
+                or (metric.metadata or {}).get("graph_physical_aggregate_inputs")
                 or (metric.metadata or {}).get("ossie_physical_aggregate_inputs")
             ):
                 # These leaves already contain physical source expressions. Their
@@ -5594,21 +5767,14 @@ class SQLGenerator:
                     if context_model:
                         ref_metric = context_model.get_metric(ref)
                         if ref_metric:
-                            if ref_metric.agg:
-                                return self._build_measure_aggregation_sql(model_context, ref_metric)
-                            return self._build_metric_sql(ref_metric, model_context)
+                            return self._dependency_sql(ref_metric, model_context, model_context)
 
                 try:
                     ref_model, ref_metric = self.graph.resolve_metric_reference(ref)
                 except KeyError as exc:
                     raise ValueError(f"Metric {ref} not found") from exc
 
-                if ref_model:
-                    if ref_metric.agg:
-                        return self._build_measure_aggregation_sql(ref_model, ref_metric)
-                    return self._build_metric_sql(ref_metric, ref_model)
-
-                return self._build_metric_sql(ref_metric, model_context)
+                return self._dependency_sql(ref_metric, ref_model, model_context)
 
             num_expr = resolve_ratio_ref(metric.numerator)
             denom_expr = resolve_ratio_ref(metric.denominator)
@@ -5673,102 +5839,52 @@ class SQLGenerator:
             has_inline_agg = sql_has_aggregate(formula, self.dialect)
 
             if has_inline_agg:
-                # This is a SQL expression metric with inline aggregations.
-                # Column references should already be qualified with {model} placeholder
-                # at parse time (e.g., by SnowflakeAdapter).
-                # We need to:
-                # 1. Replace {model} with the CTE alias
-                # 2. Replace measure column references with their _raw suffixed versions
-
-                # Find which model this metric belongs to
-                metric_model_name = model_context
+                if metric.filters:
+                    raise QueryValidationError(
+                        f"Cannot apply filters to inline aggregate '{metric.name}' (metric.complete_filters)"
+                    )
+                metric_model_name = (
+                    self.graph.metric_owners.get(metric.name) if self.graph.metrics.get(metric.name) is metric else None
+                )
+                metric_model_name = metric_model_name or model_context
                 if not metric_model_name:
                     for m_name, m in self.graph.models.items():
                         if any(metric is mm for mm in m.metrics):
                             metric_model_name = m_name
                             break
 
-                if metric_model_name:
-                    cte_alias = self._quote_identifier(self._cte_name(metric_model_name))
-                    # Replace {model} placeholder with the CTE alias
-                    formula = formula.replace("{model}", cte_alias)
+                if not metric_model_name:
+                    return self._rewrite_model_refs_to_ctes(formula)
+                # Bind only real input columns, preserving literals and longer
+                # names sharing a measure prefix. Bare inputs belong to the
+                # declaring model even if a joined table exposes the same name.
+                formula = replace_outside_sql_protected(formula, "{model}", self._quote_identifier(metric_model_name))
 
-                    # Replace measure columns with their _raw suffixed versions
-                    # For each measure in the model, check if it's referenced in the formula
-                    model_obj = self.graph.get_model(metric_model_name)
-                    if model_obj:
-                        for measure in model_obj.metrics:
-                            if measure.agg:  # Only process actual aggregation measures
-                                # Replace cte_alias.measure_name with cte_alias.measure_name_raw
-                                pattern = f"{cte_alias}.{measure.name}"
-                                replacement = f"{cte_alias}.{measure.name}_raw"
-                                formula = formula.replace(pattern, replacement)
+                def bind_input(column: exp.Column, _source: str) -> str | None:
+                    owner = self._sql_model_instance(column.table) if column.table else metric_model_name
+                    if not owner:
+                        return None
+                    model = self.graph.get_model(owner)
+                    measure = model.get_metric(column.name)
+                    if measure and measure.agg and not model.get_dimension(column.name):
+                        return self._cte_ref(owner, f"{column.name}_raw")
+                    return self._cte_ref(owner, column.name)
 
-                # Also rewrite any explicit model refs in the expression
-                # (e.g., orders.amount -> orders_cte.amount) for graph metrics.
-                formula = self._rewrite_model_refs_to_ctes(formula)
-                return formula
+                return rewrite_sql_column_spans(formula, bind_input, dialect=self.dialect) or formula
 
             # Auto-detect dependencies from expression using graph for resolution
             dependencies = metric.get_dependencies(self.graph, model_context)
 
-            # Sort dependencies by length descending to avoid partial matches
-            # (e.g., replace "gross_revenue" before "revenue")
-            sorted_deps = sorted(dependencies, key=len, reverse=True)
-
-            # Replace each metric reference with its SQL expression
-            for metric_name in sorted_deps:
+            replacements = {}
+            for reference in dependencies:
                 try:
-                    ref_model_name, ref_metric = self.graph.resolve_metric_reference(metric_name)
-                except KeyError:
-                    ref_model_name = None
-                    ref_metric = None
-
-                if ref_metric and ref_model_name:
-                    if ref_metric.agg:
-                        # Use helper that applies metric-level filters
-                        metric_sql = self._build_measure_aggregation_sql(ref_model_name, ref_metric)
-                    else:
-                        metric_sql = self._build_metric_sql(ref_metric, ref_model_name)
-                elif ref_metric:
-                    metric_sql = self._build_metric_sql(ref_metric, model_context)
-                else:
-                    # Try as graph-level metric
-                    try:
-                        ref_metric = self.graph.get_metric(metric_name)
-                        # Recursively build metric SQL
-                        metric_sql = self._build_metric_sql(ref_metric, model_context)
-                    except KeyError:
-                        raise ValueError(f"Metric {metric_name} not found")
-
-                # Replace metric name in formula using word boundaries to avoid partial matches
-                # Use regex to only replace whole word matches
-                import re
-
-                # For qualified names (model.measure), preserve explicit qualification.
-                if "." in metric_name:
-                    # Split into model and measure parts
-                    parts = metric_name.split(".")
-                    measure_only = parts[1]
-
-                    # First try to replace qualified form if present.
-                    pattern = r"\b" + re.escape(metric_name).replace(r"\.", r"\.") + r"\b"
-                    if re.search(pattern, formula):
-                        formula = re.sub(pattern, f"({metric_sql})", formula)
-                    else:
-                        # If the dependency resolved from an unqualified reference
-                        # (e.g. count -> orders.count), replace only bare refs.
-                        pattern = r"(?<!\.)\b" + re.escape(measure_only) + r"\b"
-                        formula = re.sub(pattern, f"({metric_sql})", formula)
-                else:
-                    # For simple names, use word boundaries
-                    pattern = r"(?<!\.)\b" + re.escape(metric_name) + r"\b"
-                    formula = re.sub(pattern, f"({metric_sql})", formula)
-
-            for placeholder, metric_ref in bsl_all_placeholders.items():
-                formula = formula.replace(placeholder, f"({self._build_bsl_all_sql(metric_ref, model_context)})")
-
-            return formula
+                    owner, dependency = self.graph.resolve_metric_reference(reference)
+                except KeyError as exc:
+                    raise ValueError(f"Metric {reference} not found") from exc
+                replacements[reference] = self._dependency_sql(dependency, owner, model_context)
+            for placeholder, reference in bsl_all_placeholders.items():
+                replacements[placeholder] = self._build_bsl_all_sql(reference, model_context)
+            return self._expand_metric_formula(formula, replacements, model_context)
 
         # Note: Cumulative metrics are handled via _generate_with_window_functions
         # and should never reach this point

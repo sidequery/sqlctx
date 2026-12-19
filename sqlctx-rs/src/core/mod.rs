@@ -46,6 +46,7 @@ pub(crate) use preaggregation::{
 };
 pub(crate) use relative_date::bigquery_trunc_part;
 pub use relative_date::RelativeDate;
+pub(crate) use segment::rewrite_cube_qualifier;
 pub use segment::Segment;
 pub use symmetric_agg::{
     build_symmetric_aggregate_sql, build_symmetric_aggregate_sql_with_key_expr, SqlDialect,

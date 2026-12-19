@@ -34,6 +34,7 @@ fn normalize_key_scalar(expression: &mut Expression) -> bool {
         }
         Expression::Paren(paren) => normalize_key_scalar(&mut paren.this),
         Expression::Neg(unary) => normalize_key_scalar(&mut unary.this),
+        Expression::Lower(lower) => normalize_key_scalar(&mut lower.this),
         Expression::Cast(cast) => {
             cast.format.is_none() && cast.default.is_none() && normalize_key_scalar(&mut cast.this)
         }
@@ -161,7 +162,8 @@ pub fn key_expression(
     let Some(sql) = dimension.sql.as_deref().filter(|sql| *sql != key) else {
         return source_column(alias, key, dialect);
     };
-    let sql = sql.replace("{model}", &model.name);
+    let owner = format!("\"{}\"", model.name.replace('"', "\"\""));
+    let sql = super::replace_model_placeholder(sql, Some(&owner))?;
     let mut expression = parse_semantic_expression(&sql)?;
     let identity = matches!(&expression, Expression::Column(column)
         if column.name.name == key && column.table.as_ref().is_none_or(|owner| owner.name == model.name));
@@ -243,6 +245,31 @@ mod tests {
             let bound = key_expression(&model, name, Some("e"), DialectType::DuckDB).unwrap();
             assert!(matches!(bound, Expression::Column(column)
                 if column.name.name == name && column.table.as_ref().is_some_and(|table| table.name == "e")));
+        }
+    }
+
+    #[test]
+    fn lower_key_binds_physical_column_and_rejects_unsupported_inputs() {
+        let key = |input: &str| {
+            let model = Model::new("users", "id")
+                .with_dimension(Dimension::new("id").with_sql(format!("LOWER({input})")));
+            key_expression(&model, "id", Some("u"), DialectType::DuckDB)
+        };
+        let bound = polyglot_sql::generate(&key("raw_id").unwrap(), DialectType::DuckDB).unwrap();
+        assert_eq!(bound, "LOWER(u.raw_id)");
+        let expression = key("'{model}:' || {model}.raw_id").unwrap();
+        let bound = polyglot_sql::generate(&expression, DialectType::DuckDB).unwrap();
+        assert_eq!(bound, "LOWER('{model}:' || u.raw_id)");
+        for input in [
+            "other.raw_id",
+            "MAX(raw_id)",
+            "random() || raw_id",
+            "custom(raw_id)",
+            "(SELECT raw_id)",
+            "ROW_NUMBER() OVER ()",
+            "'constant'",
+        ] {
+            assert!(key(input).is_err(), "{input}");
         }
     }
 

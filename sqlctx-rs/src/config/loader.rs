@@ -700,6 +700,9 @@ fn load_sources_with_metadata(
         })
         .collect();
 
+    crate::adapters::cube::bind_cube_joins(all_models.values_mut().filter(|model| {
+        model_sources[&model.name].source_format == ConfigFormat::Cube.source_label()
+    }))?;
     // Infer relationships from FK naming conventions (skip formats that
     // declare relationships explicitly, e.g. OSI).
     infer_relationships(&mut all_models, &explicit_rel_models);
@@ -796,7 +799,18 @@ fn detect_format(content: &str) -> Result<ConfigFormat> {
     Ok(
         if root.get("version").and_then(serde_yaml::Value::as_str) == Some("0.3.0.dev0") {
             ConfigFormat::Ossie
-        } else if root.contains_key("cubes") {
+        } else if root.contains_key("cubes")
+            || root
+                .get("views")
+                .and_then(serde_yaml::Value::as_sequence)
+                .is_some_and(|views| {
+                    views.iter().any(|view| {
+                        view.get("cubes").is_some()
+                            || view.get("includes").is_some()
+                            || view.get("extends").is_some()
+                    })
+                })
+        {
             ConfigFormat::Cube
         } else if root.contains_key("semantic_model") || root.contains_key("ontology_mappings") {
             ConfigFormat::Osi
@@ -952,6 +966,7 @@ fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Re
             // Cube.js doesn't support extends in the same way
             Ok(ParsedConfig {
                 models: CubeAdapter::new().parse_models(content)?,
+                explicit_relationships: true,
                 ..Default::default()
             })
         }
