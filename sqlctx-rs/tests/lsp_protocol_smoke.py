@@ -96,9 +96,115 @@ def hover_value(response):
     return contents["value"]
 
 
+def check_lifecycle(binary, *, versions, document_changes):
+    """Exercise negotiated LSP wire formats and version barriers on one URI."""
+    client = LspClient(binary)
+    uri = "file:///tmp/sqlctx-lifecycle.sql"
+    doc = {"uri": uri}
+    try:
+        client.request(
+            1,
+            "initialize",
+            {
+                "capabilities": {
+                    "workspace": {"workspaceEdit": {"documentChanges": document_changes}},
+                    "textDocument": {"publishDiagnostics": {"versionSupport": versions}},
+                }
+            },
+        )
+        client.notify("initialized", {})
+        client.wait_for_notification("window/logMessage")
+
+        def diagnostics(version):
+            packet = client.wait_for_notification("textDocument/publishDiagnostics")["params"]
+            assert packet["uri"] == uri, packet
+            assert packet.get("version") == (version if versions else None), packet
+            return packet["diagnostics"]
+
+        def change(version, *texts):
+            client.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {**doc, "version": version},
+                    "contentChanges": [{"text": text} for text in texts],
+                },
+            )
+
+        def edit_for_version(edit, version):
+            if document_changes:
+                assert "changes" not in edit, edit
+                (entry,) = edit["documentChanges"]
+                assert entry["textDocument"] == {**doc, "version": version}, edit
+                return entry["edits"]
+            assert "documentChanges" not in edit, edit
+            return edit["changes"][uri]
+
+        def open_document(version, text):
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {**doc, "languageId": "sqlctx", "version": version, "text": text}},
+            )
+
+        open_document(8, "MODEL (")
+        errors = diagnostics(8)
+        assert errors
+
+        def quick_fixes(request_id):
+            return client.request(
+                request_id,
+                "textDocument/codeAction",
+                {
+                    "textDocument": doc,
+                    "range": errors[0]["range"],
+                    "context": {"diagnostics": errors},
+                },
+            )["result"]
+
+        (fix,) = edit_for_version(quick_fixes(2)[0]["edit"], 8)
+        end = {"line": 0, "character": len("MODEL (")}
+        assert fix["range"] == {"start": end, "end": end}, fix
+        assert errors[0]["range"]["end"] == end
+        change(9, "MODEL (" + fix["newText"])
+        assert not diagnostics(9)
+        # A client can still hold the original diagnostic when it asks for
+        # actions. Tagging its obsolete edit with the new version is unsafe.
+        assert quick_fixes(20) == []
+        change(11, "MODEL (", "MODEL (name current_orders, table orders);")
+        assert not diagnostics(11)
+        assert quick_fixes(21) == []
+        change(10, "MODEL (")
+        change(11, "MODEL (")
+        client.notify("textDocument/didSave", {"textDocument": doc})
+        assert not diagnostics(11)
+        rename = client.request(
+            3,
+            "textDocument/rename",
+            {"textDocument": doc, "position": {"line": 0, "character": 14}, "newName": "sales"},
+        )
+        change(12, "MODEL (")
+        assert diagnostics(12)
+        assert edit_for_version(rename["result"], 11)[0]["newText"] == "sales"
+        client.notify("textDocument/didClose", {"textDocument": doc})
+        assert not diagnostics(None)
+        change(13, "MODEL (name zombie, table zombie);")
+        symbols = client.request(4, "textDocument/documentSymbol", {"textDocument": doc})
+        assert symbols["result"] == [], symbols
+        open_document(1, "MODEL (name reopened, table orders);")
+        assert not diagnostics(1)
+        symbols = client.request(5, "textDocument/documentSymbol", {"textDocument": doc})
+        assert [s["name"] for s in symbols["result"]] == ["reopened"], symbols
+        client.request(6, "shutdown", None)
+        client.notify("exit", None)
+    finally:
+        client.close()
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: lsp_protocol_smoke.py <sqlctx-lsp-binary>")
+    for versions in (True, False):
+        for document_changes in (True, False):
+            check_lifecycle(sys.argv[1], versions=versions, document_changes=document_changes)
     client = LspClient(sys.argv[1])
     uri = "file:///tmp/sqlctx-lsp-smoke.semantic.sql"
     try:
@@ -272,7 +378,7 @@ def main():
         client.notify(
             "textDocument/didChange",
             {
-                "textDocument": {"uri": uri, "version": 4},
+                "textDocument": {"uri": uri, "version": 33},
                 "contentChanges": [{"text": "MODEL (\n    \n);"}],
             },
         )
