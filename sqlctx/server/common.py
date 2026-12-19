@@ -219,11 +219,29 @@ async def run_query_in_worker(fn, *args, **kwargs):
         except TimeoutError:
             raise QueryConcurrencyError("Server query concurrency limit reached") from None
 
+    # A direct asyncio.Task.cancel() bypasses run_sync's AnyIO cancel shield.
+    # Dispatch in a child so the parent joins active work before returning the
+    # shared token. Forward the original failure for HTTP error mapping and
+    # worker-raised cancellation, which the task group would otherwise absorb.
+    async def dispatch():
+        nonlocal result, error
+        try:
+            result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=anyio.CapacityLimiter(1))
+        except BaseException as exc:
+            error = exc
+
+    result = error = None
     token = _query_queue_deadline.set(deadline if timeout else None)
     try:
-        # The shared pool token is already reserved. A private dispatch limiter
-        # avoids acquiring it twice, while run_sync still shields active work.
-        return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=anyio.CapacityLimiter(1))
+        # If the event loop was stalled, the limiter can notify us before
+        # the timeout callback runs, even though the deadline already passed.
+        if timeout and monotonic() >= deadline:
+            raise QueryConcurrencyError("Server query concurrency limit reached")
+        async with anyio.create_task_group() as group:
+            group.start_soon(dispatch)
+        if error is not None:
+            raise error
+        return result
     finally:
         _query_queue_deadline.reset(token)
         limiter.release()
@@ -238,15 +256,26 @@ def _acquire_query_slot(limits: ServerLimits) -> bool:
         # Only initial admission includes the worker wait. A later fallback
         # query gets its own queue budget, independent of prior execution time.
         _query_queue_deadline.set(None)
-        timeout = deadline - monotonic()
-        if timeout <= 0:
-            return False
+    elif timeout:
+        deadline = monotonic() + timeout
+    if deadline is None:
+        return limits.slots.acquire(blocking=False)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return limits.slots.acquire(timeout=timeout)
-    # Synchronous callers on an event loop must never wait there for a slot.
-    return limits.slots.acquire(blocking=False)
+        timeout = deadline - monotonic()
+        if timeout <= 0 or not limits.slots.acquire(timeout=timeout):
+            return False
+    else:
+        # Synchronous callers on an event loop must never wait there for a slot.
+        if not limits.slots.acquire(blocking=False):
+            return False
+    # A timed semaphore wait can return successfully after its timeout if
+    # the waiting thread resumes late. Return that grant without executing.
+    if monotonic() >= deadline:
+        limits.slots.release()
+        return False
+    return True
 
 
 def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
@@ -258,29 +287,37 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
     import threading
 
     limits = current_limits()
-    if not _acquire_query_slot(limits):
-        raise QueryConcurrencyError("Server query concurrency limit reached")
     cursor = None
     timer = None
+    interrupt_error = None
     expired = threading.Event()
     finished = threading.Event()
+    if not _acquire_query_slot(limits):
+        raise QueryConcurrencyError("Server query concurrency limit reached")
     try:
         query = bounded_sql(sql, layer.dialect)
         cursor = layer.adapter.cursor()
 
         def interrupt():
-            if finished.wait(limits.timeout_seconds):
+            nonlocal interrupt_error
+            if finished.wait(max(0, deadline - monotonic())):
                 return
             expired.set()
-            # A one-shot interrupt can race with execute starting (the driver
-            # ignores interrupts while idle). Keep cancelling until draining ends.
+            # An idle driver can ignore or reject an early interrupt. Retry
+            # through draining and preserve any persistent driver failure.
             while not finished.is_set():
-                cursor.interrupt()
+                try:
+                    cursor.interrupt()
+                    interrupt_error = None
+                except Exception as exc:
+                    interrupt_error = exc
                 finished.wait(0.01)
 
         if callable(getattr(cursor, "interrupt", None)):
-            timer = threading.Thread(target=interrupt, daemon=True)
-            timer.start()
+            deadline = monotonic() + limits.timeout_seconds
+            watchdog = threading.Thread(target=interrupt, daemon=True)
+            watchdog.start()
+            timer = watchdog
         execute = getattr(cursor, "execute_bounded", cursor.execute)
         result = execute(query)
         if arrow:
@@ -300,13 +337,18 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
                 output.append(item)
         return output
     finally:
-        if timer is not None:
-            finished.set()
-            timer.join()
         try:
-            if cursor is not None:
-                cursor.close()
+            if timer is not None:
+                finished.set()
+                # The driver may finish before the watchdog is scheduled.
+                if monotonic() >= deadline:
+                    expired.set()
+                timer.join()
         finally:
-            limits.slots.release()
-            if expired.is_set():
-                raise ValueError("Query exceeded server execution deadline")
+            try:
+                if cursor is not None:
+                    cursor.close()
+            finally:
+                limits.slots.release()
+                if expired.is_set():
+                    raise ValueError("Query exceeded server execution deadline") from interrupt_error

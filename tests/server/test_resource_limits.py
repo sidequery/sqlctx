@@ -66,7 +66,8 @@ def test_limit_and_sort_preserved():
     assert common.execute_bounded(SemanticLayer(), "select * from range(10) limit 0") == []
 
 
-def test_deadline_retries_interrupt_that_races_before_execute(monkeypatch):
+@pytest.mark.parametrize("raise_when_idle", [False, True])
+def test_deadline_retries_interrupt_that_races_before_execute(monkeypatch, raise_when_idle):
     import threading
     import time
     from types import SimpleNamespace
@@ -78,6 +79,8 @@ def test_deadline_retries_interrupt_that_races_before_execute(monkeypatch):
         def interrupt(self):
             if self.active:
                 self.cancelled.set()
+            elif raise_when_idle:
+                raise RuntimeError("driver not ready")
 
         def execute(self, sql):
             time.sleep(0.02)  # Driver has not entered execution at the deadline.
@@ -93,6 +96,152 @@ def test_deadline_retries_interrupt_that_races_before_execute(monkeypatch):
     with pytest.raises(ValueError, match="deadline"):
         common.execute_bounded(layer, "select 1")
     assert Cursor.cancelled.is_set()
+
+
+@pytest.mark.parametrize("phase", ["start", "join"])
+def test_timer_failure_releases_cursor_and_query_slot(monkeypatch, phase):
+    import threading
+
+    import duckdb
+
+    limits = common.ServerLimits(max_concurrency=1, queue_timeout_seconds=0)
+    monkeypatch.setattr(common, "_default_limits", limits)
+
+    join = threading.Thread.join
+
+    def fail(self):
+        if phase == "join":
+            join(self)
+        raise RuntimeError("watchdog failure")
+
+    with SemanticLayer() as layer:
+        cursor = layer.adapter.cursor()
+        with monkeypatch.context() as patch:
+            patch.setattr(layer.adapter, "cursor", lambda: cursor)
+            patch.setattr(threading.Thread, phase, fail)
+            with pytest.raises(RuntimeError, match="watchdog failure"):
+                common.execute_bounded(layer, "select 1")
+        with pytest.raises(duckdb.ConnectionException, match="closed"):
+            cursor.execute("select 1")
+        assert common.execute_bounded(layer, "select 1 as n") == [{"n": 1}]
+
+
+def test_expired_result_is_rejected_even_before_watchdog_wakes(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 0
+    monkeypatch.setattr(common, "monotonic", lambda: now)
+
+    class Cursor:
+        description = [("n",)]
+
+        def execute(self, sql):
+            return self
+
+        def fetchone(self):
+            nonlocal now
+            now += common.current_limits().timeout_seconds + 1
+            return None
+
+        def interrupt(self):
+            pass
+
+        def close(self):
+            pass
+
+    layer = SimpleNamespace(adapter=SimpleNamespace(cursor=Cursor), dialect="duckdb")
+    with pytest.raises(ValueError, match="deadline"):
+        common.execute_bounded(layer, "select 1")
+
+
+def test_slot_handoff_after_deadline_rejects_and_returns_slot(monkeypatch):
+    limits = common.ServerLimits(max_concurrency=1, queue_timeout_seconds=1)
+    monkeypatch.setattr(common, "_default_limits", limits)
+    now = 0
+    monkeypatch.setattr(common, "monotonic", lambda: now)
+    acquire = limits.slots.acquire
+
+    def delayed_handoff(*args, **kwargs):
+        nonlocal now
+        now += 2
+        return acquire(*args, **kwargs)
+
+    with SemanticLayer() as layer:
+        with monkeypatch.context() as patch:
+            patch.setattr(limits.slots, "acquire", delayed_handoff)
+            with pytest.raises(common.QueryConcurrencyError):
+                common.execute_bounded(layer, "select 1")
+        assert common.execute_bounded(layer, "select 1 as n") == [{"n": 1}]
+
+
+def test_worker_handoff_after_deadline_rejects_before_dispatch(monkeypatch):
+    import asyncio
+
+    import anyio
+
+    now = 0
+    monkeypatch.setattr(common, "monotonic", lambda: now)
+    monkeypatch.setattr(common, "_default_limits", common.ServerLimits(queue_timeout_seconds=1))
+
+    async def run():
+        nonlocal now
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens = 1
+        async with limiter:
+            task = asyncio.create_task(common.run_query_in_worker(pytest.fail, "late dispatch"))
+            async with asyncio.timeout(1):
+                while not limiter.statistics().tasks_waiting:
+                    await asyncio.sleep(0)
+            now += 2
+        with pytest.raises(common.QueryConcurrencyError):
+            await task
+        assert limiter.borrowed_tokens == 0
+
+    asyncio.run(run())
+
+
+def test_native_cancellation_keeps_token_until_worker_exits():
+    import asyncio
+    import threading
+
+    import anyio
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def occupy_worker():
+        entered.set()
+        assert release.wait(5)
+
+    async def run():
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens = 1
+        token = common.request_limits.set(common.ServerLimits(queue_timeout_seconds=0))
+        task = asyncio.create_task(common.run_query_in_worker(occupy_worker))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            with pytest.raises(common.QueryConcurrencyError):
+                await common.run_query_in_worker(lambda: None)
+        finally:
+            release.set()
+            common.request_limits.reset(token)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert limiter.borrowed_tokens == 0
+
+    asyncio.run(run())
+
+
+def test_cancellation_raised_by_worker_propagates():
+    import asyncio
+
+    def cancel():
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(common.run_query_in_worker(cancel))
 
 
 @pytest.mark.parametrize("timeout", [-1, float("inf"), float("nan")])
