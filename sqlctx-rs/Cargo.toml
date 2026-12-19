@@ -12,6 +12,7 @@ crate-type = ["rlib"]
 
 [features]
 default = []
+duckdb-measures = []
 python = ["dep:pyo3", "dep:stacker"]
 python-adbc = ["python", "adbc-exec"]
 adbc-exec = ["dep:adbc_driver_manager", "dep:adbc_core", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:url"]
