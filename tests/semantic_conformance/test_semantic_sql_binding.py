@@ -226,6 +226,18 @@ def test_having_uses_computed_alias_before_pagination(layer):
     assert result(layer, sql) == (["status", "total"], [("done", 500)])
 
 
+@pytest.mark.parametrize("restricted", [False, True])
+def test_having_identity_alias_in_semantic_cte(layer, restricted):
+    if restricted:
+        layer.graph.models["orders"].invariant_filters = ["status = 'done'"]
+    layer.add_metric(Metric(name="net", type="derived", sql="orders.revenue - orders.count"))
+    sql = """
+        with summary as (select net as "net" from metrics having net > 200)
+        select summary.net from summary
+    """
+    assert result(layer, sql) == (["net"], [(248 if restricted else 447,)])
+
+
 def test_distinct_applies_after_hidden_sort_key_projection(layer):
     assert result(layer, "select distinct status from orders order by id") == (
         ["status"],

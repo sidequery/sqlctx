@@ -6754,7 +6754,14 @@ class QueryRewriter:
 
     def _needs_expression_postprocess(self, select: exp.Select) -> bool:
         if having := select.args.get("having"):
-            aliases = {item.alias for item in select.expressions if isinstance(item, exp.Alias)}
+            # An identity alias leaves the metric directly addressable by HAVING.
+            # Keep that SELECT eligible for the semantic CTE planner.
+            aliases = {
+                item.alias
+                for item in select.expressions
+                if isinstance(item, exp.Alias)
+                and not (isinstance(item.this, exp.Column) and not item.this.table and item.this.name == item.alias)
+            }
             if having.find(exp.AggFunc) or any(
                 not column.table and column.name in aliases for column in self._columns_without_nested_scopes(having)
             ):
