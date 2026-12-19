@@ -6,6 +6,8 @@
 mod loader;
 pub(crate) mod schema;
 mod sql_parser;
+mod yaml_transaction;
+pub use yaml_transaction::YamlBatch;
 
 pub use crate::adapters::cube::CubeConfig;
 pub use loader::{

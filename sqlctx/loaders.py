@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import yaml
 
+from sqlctx._yaml_snapshot import read_yaml_snapshot
 from sqlctx.fidelity import record_import_note
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 from sqlctx.yaml_compat import safe_load_all as _yaml_safe_load_all
@@ -161,7 +162,9 @@ def _scan_project_files(directory: Path) -> list[Path]:
 
     files: list[Path] = []
     for root, dirnames, filenames in os.walk(directory):
-        dirnames[:] = sorted(name for name in dirnames if name not in _PRUNED_DIR_NAMES)
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in _PRUNED_DIR_NAMES and not name.startswith(".sqlctx-promote-")
+        )
         root_path = Path(root)
         files.extend(root_path / name for name in sorted(filenames))
     return files
@@ -447,6 +450,11 @@ def load_from_directory(
 
     # Find and parse all files (just the requested one in single-file mode).
     scan_files = [only_file] if only_file is not None else project_files
+    # Discovery and parsing must agree on a single batch, even when a writer
+    # commits while we are importing a large project.
+    yaml_snapshot = read_yaml_snapshot(
+        path for path in scan_files if path.suffix.lower() in (".yaml", ".yml") and path.is_file()
+    )
     for file_path in scan_files:
         if not file_path.is_file():
             continue
@@ -550,7 +558,7 @@ def load_from_directory(
             adapter = TableauAdapter()
         elif suffix in (".yml", ".yaml"):
             # Try to detect which format by reading the file
-            content = file_path.read_text()
+            content = yaml_snapshot[file_path].decode()
             try:
                 yaml_data = _load_yaml_mapping(content)
             except Exception as e:
@@ -582,9 +590,9 @@ def load_from_directory(
                 adapter = CubeAdapter()
             # Check for sqlctx native format (explicit models: key)
             elif _yaml_has_top_level_key(yaml_data, "models"):
-                adapter = SqlctxAdapter()
+                adapter = SqlctxAdapter(yaml_content=content)
             elif _looks_like_native_sqlctx_yaml(yaml_data):
-                adapter = SqlctxAdapter()
+                adapter = SqlctxAdapter(yaml_content=content)
             elif _yaml_has_top_level_key(yaml_data, "tables") and _contains_yaml_key(yaml_data, "base_table"):
                 # Snowflake Cortex Semantic Model format. Checked before the generic
                 # MetricFlow `metrics:` + `type:` heuristic because a Cortex file may

@@ -532,6 +532,145 @@ select * from orders -- sqlctx: models=orders metrics=orders.revenue dimensions=
 }
 
 #[test]
+fn cli_preagg_apply_resumes_one_generation_across_nested_files() {
+    let dir = unique_temp_dir("sqlctx_cli_preagg_resume");
+    let root = dir.join("models");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    let orders = root.join("nested/orders.yml");
+    let returns = root.join("returns.yaml");
+    let marker = root.join(".sqlctx-apply.pending");
+    let queries = dir.join("queries.sql");
+    let model = |name: &str| {
+        format!(
+            "models:
+- name: {name}
+  table: {name}
+  primary_key: id
+  dimensions:
+  - name: status
+    type: categorical
+  metrics:
+  - name: revenue
+    agg: sum
+    sql: amount
+"
+        )
+    };
+    let query = |name: &str| {
+        format!(
+            "select * from {name} -- sqlctx: models={name} metrics={name}.revenue dimensions={name}.status\n"
+        )
+    };
+    let all = query("orders") + ";\n" + &query("returns");
+    fs::write(&queries, &all).unwrap();
+    fs::write(&orders, model("orders")).unwrap();
+    fs::write(&returns, model("returns")).unwrap();
+    let apply = |path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_sqlctx"))
+            .args(["preagg", "apply", "--models"])
+            .arg(path)
+            .arg("--queries-file")
+            .arg(&queries)
+            .args(["--min-query-count", "1", "--min-benefit-score", "0"])
+            .output()
+            .unwrap()
+    };
+
+    // Planning failures must leave the whole batch untouched.
+    let duplicate = root.join("duplicate.yml");
+    fs::write(&duplicate, model("returns")).unwrap();
+    assert!(!apply(&root).status.success());
+    assert_eq!(fs::read_to_string(&orders).unwrap(), model("orders"));
+    fs::remove_file(duplicate).unwrap();
+    let output = apply(&root);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after_orders = fs::read_to_string(&orders).unwrap();
+    let after_returns = fs::read_to_string(&returns).unwrap();
+    assert!(after_orders.contains("pre_aggregations"));
+    assert!(after_returns.contains("pre_aggregations"));
+    assert!(!marker.exists());
+
+    // Force the actual publisher to fail after replacing the first file.
+    // The editor's save must survive and the journal must remain intact.
+    fs::write(&orders, model("orders")).unwrap();
+    fs::write(&returns, model("returns")).unwrap();
+    let batch = sqlctx::config::YamlBatch::open(&root, false).unwrap();
+    let updates = [
+        (orders.canonicalize().unwrap(), after_orders.clone()),
+        (returns.canonicalize().unwrap(), after_returns.clone()),
+    ]
+    .into_iter()
+    .collect();
+    fs::write(&returns, "# edited").unwrap();
+    assert!(batch.publish(updates).is_err());
+    assert_eq!(fs::read_to_string(&returns).unwrap(), "# edited");
+    assert_eq!(fs::read_to_string(&orders).unwrap(), after_orders);
+    assert!(marker.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(marker.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    // With the conflict resolved, readers see a single old generation.
+    fs::write(&returns, model("returns")).unwrap();
+    let before = sqlctx::load_from_directory(&root).unwrap();
+    for name in ["orders", "returns"] {
+        assert!(before.get_model(name).unwrap().pre_aggregations.is_empty());
+    }
+    assert!(sqlctx::load_from_file(&orders)
+        .unwrap()
+        .get_model("orders")
+        .unwrap()
+        .pre_aggregations
+        .is_empty());
+    assert!(!apply(&orders).status.success());
+    let dry_run = Command::new(env!("CARGO_BIN_EXE_sqlctx"))
+        .args(["preagg", "apply", "--models"])
+        .arg(&root)
+        .arg("--queries-file")
+        .arg(&queries)
+        .args([
+            "--min-query-count",
+            "1",
+            "--min-benefit-score",
+            "0",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success());
+    assert!(String::from_utf8_lossy(&dry_run.stderr).contains("Would add 2"));
+    fs::write(&queries, query("orders")).unwrap();
+    assert!(!apply(&root).status.success());
+    assert!(marker.exists());
+    assert_eq!(fs::read_to_string(&returns).unwrap(), model("returns"));
+
+    // A third version fails closed. A matching retry keeps the editor's save.
+    let edited = after_orders + "\n# editor save\n";
+    fs::write(&orders, &edited).unwrap();
+    assert!(sqlctx::load_from_directory(&root).is_err());
+    fs::write(&queries, all).unwrap();
+    let retry = apply(&root);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(fs::read_to_string(&orders).unwrap(), edited);
+    assert_eq!(fs::read_to_string(&returns).unwrap(), after_returns);
+    assert!(!marker.exists());
+    let after = sqlctx::load_from_directory(&root).unwrap();
+    for name in ["orders", "returns"] {
+        assert_eq!(after.get_model(name).unwrap().pre_aggregations.len(), 1);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_preagg_apply_dry_run_does_not_modify_model_files() {
     let dir = unique_temp_dir("sqlctx_cli_preagg_apply_dry_run");
     let models_dir = dir.join("models");
