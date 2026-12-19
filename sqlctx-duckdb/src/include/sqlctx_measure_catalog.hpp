@@ -7,7 +7,7 @@ namespace duckdb {
 
 class CatalogEntry;
 struct CreateViewInfo;
-inline constexpr const char *SQLCTX_MEASURE_CATALOG_TAG = "sqlctx_measure_catalog";
+constexpr const char *SQLCTX_MEASURE_CATALOG_TAG = "sqlctx_measure_catalog";
 #if SQLCTX_GRAMMAR_EXTENSION
 inline constexpr const char *SQLCTX_NATIVE_MEASURE = "sqlctx_native_measure";
 void PersistSqlctxMeasureProjection(BoundStatement &bound, const string &name, const string &declaration);

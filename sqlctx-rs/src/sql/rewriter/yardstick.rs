@@ -860,78 +860,59 @@ impl Lowerer<'_, '_> {
         Ok(dimensions)
     }
 
-    fn lower_reaggregation(
-        &mut self,
-        value: &mut Value,
+    fn check_reaggregation(
+        &self,
+        value: &Value,
         sources: &[(String, String)],
-        decorated: bool,
+        windowed: bool,
     ) -> Result<()> {
         if value.get("select").is_some() {
             return Ok(());
         }
-        let decorated = decorated
-            || value.get("window").is_some()
-            || value.get("window_function").is_some()
-            || value.get("filter").is_some()
-            || value.get("within_group").is_some();
         if crate::core::is_aggregate_ast_node(value) {
             let mut measure = None;
             map_columns(&mut value.clone(), &mut |node| {
                 let marker = reference(&node).and_then(|(_, name)| self.calls.get(&name));
+                // SUM(AGGREGATE(m)) OVER (...) operates on evaluated groups.
+                // SUM(m) is still an aggregate over a virtual input column.
+                if windowed && marker.is_some() {
+                    return Ok(node);
+                }
                 let argument = marker.map_or(&node, |call| &call.argument);
                 if let Some((model, _, name)) = self.resolve(argument, sources, marker.is_none())? {
                     if self.rewriter.graph.get_model(&model).is_some_and(|model| {
-                        model
-                            .metadata
-                            .as_ref()
-                            .is_some_and(|metadata| metadata.get("sqlctx_measure_view").is_some())
+                        model.metadata.as_ref().is_some_and(|metadata| {
+                            metadata.get("sqlctx_measure_view").is_some()
+                                || metadata.get("yardstick").is_some()
+                        })
                     }) {
-                        measure.get_or_insert((model, name, argument.clone(), marker.is_some()));
+                        measure.get_or_insert(name);
                     }
                 }
                 Ok(node)
             })?;
-            if let Some((model_name, name, argument, explicit)) = measure {
-                let outer: Expression = decode(value.clone())?;
-                let simple_sum = matches!(&outer, Expression::Sum(sum)
-                    if !decorated && !sum.distinct && sum.filter.is_none() && sum.order_by.is_empty()
-                        && sum.ignore_nulls.is_none() && sum.having_max.is_none() && sum.limit.is_none()
-                        && sum.this == argument);
-                let model = self.rewriter.graph.get_model(&model_name).unwrap();
-                let metric = model.get_metric(&name).unwrap();
-                let definition = self.expression(metric.sql_expr())?;
-                let additive = metric.agg == Some(crate::core::Aggregation::Sum)
-                    || matches!(&definition, Expression::Sum(sum) if !sum.distinct)
-                    || matches!(&definition, Expression::AggregateFunction(sum)
-                        if sum.name.eq_ignore_ascii_case("sum") && !sum.distinct && sum.args.len() == 1);
-                if simple_sum && additive && !explicit {
-                    let marker = self.register(Call {
-                        argument,
-                        modifiers: vec![],
-                        visible: true,
-                        decoration: None,
-                        export_state: false,
-                        window: None,
-                        output_name: None,
-                    });
-                    *value = encode(self.expression(&marker)?)?;
-                    return Ok(());
-                }
+            if let Some(name) = measure {
                 let field = format!("\"{}\"", name.replace('"', "\"\""));
                 return Err(SqlctxError::YardstickBinding(format!(
-                    "Cannot safely reaggregate measure {field} over its source rows. Use AGGREGATE({field}) at the desired grouping, or aggregate an explicitly grouped subquery. Only an undecorated SUM of a simple additive SUM measure is supported directly."
+                    "Cannot safely reaggregate measure {field} over its source rows. Use AGGREGATE({field}) at the desired grouping, or aggregate an explicitly grouped subquery."
                 )));
             }
         }
         match value {
             Value::Object(fields) => {
-                for child in fields.values_mut() {
-                    self.lower_reaggregation(child, sources, decorated)?;
+                for (field, child) in fields {
+                    if matches!(field.as_str(), "window_function" | "window") && child.is_object() {
+                        for (name, expression) in child.as_object().unwrap() {
+                            self.check_reaggregation(expression, sources, name == "this")?;
+                        }
+                    } else {
+                        self.check_reaggregation(child, sources, false)?;
+                    }
                 }
             }
             Value::Array(children) => {
                 for child in children {
-                    self.lower_reaggregation(child, sources, decorated)?;
+                    self.check_reaggregation(child, sources, false)?;
                 }
             }
             _ => {}
@@ -1219,9 +1200,7 @@ impl Lowerer<'_, '_> {
             }
         }
         select.expressions = projections;
-        let mut reaggregation = encode(&select)?;
-        self.lower_reaggregation(&mut reaggregation, &sources, false)?;
-        select = decode(reaggregation)?;
+        self.check_reaggregation(&encode(&select)?, &sources, false)?;
         // Implicit measures apply to projection/HAVING/ORDER only. WHERE columns
         // remain row predicates, unless the caller used an explicit AT call.
         for projection in &mut select.expressions {
@@ -3895,7 +3874,7 @@ mod tests {
     }
 
     #[test]
-    fn native_measure_sum_recomputes_additive_input_and_rejects_unsafe_wrappers() {
+    fn native_measures_require_explicit_evaluation_even_for_additive_sums() {
         let mut revenue = Metric::new("revenue");
         revenue.sql = Some("SUM(amount)".into());
         revenue.agg = None;
@@ -3912,15 +3891,13 @@ mod tests {
         graph.add_model(model).unwrap();
         let rewriter = QueryRewriter::new(&graph);
         let sql = rewriter
-            .rewrite("SELECT region, SUM(revenue) AS total FROM sales GROUP BY region")
+            .rewrite("SELECT region, AGGREGATE(revenue) AS total FROM sales GROUP BY region")
             .unwrap();
         assert!(sql.contains("SELECT SUM(_inner.amount)"), "{sql}");
         assert!(!sql.contains("SUM((SELECT"), "{sql}");
-        let quoted = rewriter
-            .rewrite("SELECT region, \"sum\"(revenue) AS total FROM sales GROUP BY region")
-            .unwrap();
-        assert_eq!(sql, quoted);
         for expression in [
+            "SUM(revenue)",
+            "\"sum\"(revenue)",
             "SUM(average)",
             "AVG(revenue)",
             "\"avg\"(revenue)",

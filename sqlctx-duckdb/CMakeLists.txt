@@ -6,9 +6,9 @@ set(TARGET_NAME sqlctx)
 set(EXTENSION_NAME ${TARGET_NAME}_extension)
 set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 
+# Inherit DuckDB's C++ standard. DuckDB 1.5 defines constexpr members out
+# of line, which conflicts with C++17 inline variables on ELF.
 project(${TARGET_NAME})
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include_directories(src/include)
 
 # Probe the host headers: extension builds can contain multiple DuckDB checkouts.
