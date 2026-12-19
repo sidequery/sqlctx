@@ -707,9 +707,8 @@ jobs:
     needs: check-rust-changes
     if: needs.check-rust-changes.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
-    # This job builds many feature/host combinations. Full debug symbols make
-    # the completed-build cache too large to duplicate into its export tar.
-    # Keep debug assertions and unoptimized tests, but omit symbol data.
+    # The combined cache reached 22.8 GiB and ran out of disk during export.
+    # Isolate standalone builds on another runner and start both caches cold.
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -743,7 +742,7 @@ jobs:
         id: rust-cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}-no-debuginfo
+          suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}-no-debuginfo-split
 
       - name: Install uv
         id: uv
@@ -775,48 +774,11 @@ jobs:
       - name: Check crate package dry run
         run: cargo package --locked --no-verify
 
-      - name: Check standalone feature surfaces
-        run: |
-          cargo check --no-default-features --all-targets
-          cargo check --features python --lib
-          cargo check --features python-adbc --lib
-          cargo check --features mcp-server --bin sqlctx-mcp --test mcp_protocol
-          cargo check --features mcp-adbc --bin sqlctx-mcp
-          cargo check --features runtime-server --bin sqlctx-server --test http_server
-          cargo check --features runtime-server-adbc --bin sqlctx-server
-          cargo check --features runtime-lsp --bin sqlctx-lsp --test lsp_protocol_smoke
-          cargo check --features workbench-tui --bin sqlctx --bin sqlctx-workbench
-          cargo check --features workbench-adbc --bin sqlctx --bin sqlctx-workbench
-
       - name: Install DuckDB ADBC driver
         run: |
           curl -L https://github.com/duckdb/duckdb/releases/download/v1.5.5/libduckdb-linux-amd64.zip -o /tmp/libduckdb.zip
           unzip -q /tmp/libduckdb.zip -d /tmp/libduckdb
           echo "SQLCTX_TEST_ADBC_DUCKDB_DRIVER=/tmp/libduckdb/libduckdb.so" >> "$GITHUB_ENV"
-
-      - name: Install SQLite ADBC driver
-        run: |
-          uv run --no-project --with adbc-driver-sqlite python - <<'PY' >> "$GITHUB_ENV"
-          import adbc_driver_sqlite
-
-          print(f"SQLCTX_TEST_ADBC_SQLITE_DRIVER={adbc_driver_sqlite._driver_path()}")
-          print("SQLCTX_TEST_ADBC_SQLITE_URI=:memory:")
-          print("SQLCTX_TEST_ADBC_REQUIRE=duckdb,sqlite")
-          PY
-
-      - name: Run standalone protocol and UI tests
-        run: |
-          cargo test --features mcp-server --test mcp_protocol
-          cargo test --features runtime-server --test http_server
-          cargo test --features runtime-lsp --bin sqlctx-lsp --test lsp_protocol_smoke
-          cargo test --features workbench-tui --test cli_smoke workbench
-          cargo test --features workbench-adbc --test cli_smoke workbench
-          cargo test --features workbench-tui --test workbench_pty_smoke
-          cargo test --features workbench-adbc --test workbench_pty_smoke
-          cargo test --features workbench-adbc --bin sqlctx
-          cargo test --features adbc-exec --test adbc_driver_matrix
-          cargo test --features adbc-exec --test cli_smoke cli_preagg_refresh
-          cargo test --features mcp-adbc,runtime-server-adbc --bin sqlctx-server --test adbc_duckdb_e2e
 
       - name: Smoke C ABI header and static library
         run: |
@@ -875,6 +837,87 @@ jobs:
 
       - name: Smoke Python extension ADBC wheel
         run: uv run --no-project --with dist-adbc/*.whl tests/python_wheel_adbc_smoke.py
+
+      - name: Save completed build caches
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/save-build-caches
+        with:
+          rust-key: ${{ steps.rust-cache.outputs.key }}
+          uv-key: ${{ steps.uv.outputs.cache-key }}
+
+  rust-standalone:
+    name: Rust (standalone features and protocols)
+    needs: check-rust-changes
+    if: needs.check-rust-changes.outputs.rust_changed == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: sqlctx-rs
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust compilation
+        id: rust-cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}-no-debuginfo-split
+
+      - name: Install uv
+        id: uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+          suffix: ${{ github.workflow }}-${{ github.job }}-${{ strategy.job-index || 0 }}
+
+      - name: Check standalone feature surfaces
+        run: |
+          cargo check --no-default-features --all-targets
+          cargo check --features python --lib
+          cargo check --features python-adbc --lib
+          cargo check --features mcp-server --bin sqlctx-mcp --test mcp_protocol
+          cargo check --features mcp-adbc --bin sqlctx-mcp
+          cargo check --features runtime-server --bin sqlctx-server --test http_server
+          cargo check --features runtime-server-adbc --bin sqlctx-server
+          cargo check --features runtime-lsp --bin sqlctx-lsp --test lsp_protocol_smoke
+          cargo check --features workbench-tui --bin sqlctx --bin sqlctx-workbench
+          cargo check --features workbench-adbc --bin sqlctx --bin sqlctx-workbench
+
+      - name: Install DuckDB ADBC driver
+        run: |
+          curl -L https://github.com/duckdb/duckdb/releases/download/v1.5.5/libduckdb-linux-amd64.zip -o /tmp/libduckdb.zip
+          unzip -q /tmp/libduckdb.zip -d /tmp/libduckdb
+          echo "SQLCTX_TEST_ADBC_DUCKDB_DRIVER=/tmp/libduckdb/libduckdb.so" >> "$GITHUB_ENV"
+
+      - name: Install SQLite ADBC driver
+        run: |
+          uv run --no-project --with adbc-driver-sqlite python - <<'PY' >> "$GITHUB_ENV"
+          import adbc_driver_sqlite
+
+          print(f"SQLCTX_TEST_ADBC_SQLITE_DRIVER={adbc_driver_sqlite._driver_path()}")
+          print("SQLCTX_TEST_ADBC_SQLITE_URI=:memory:")
+          print("SQLCTX_TEST_ADBC_REQUIRE=duckdb,sqlite")
+          PY
+
+      - name: Run standalone protocol and UI tests
+        run: |
+          cargo test --features mcp-server --test mcp_protocol
+          cargo test --features runtime-server --test http_server
+          cargo test --features runtime-lsp --bin sqlctx-lsp --test lsp_protocol_smoke
+          cargo test --features workbench-tui --test cli_smoke workbench
+          cargo test --features workbench-adbc --test cli_smoke workbench
+          cargo test --features workbench-tui --test workbench_pty_smoke
+          cargo test --features workbench-adbc --test workbench_pty_smoke
+          cargo test --features workbench-adbc --bin sqlctx
+          cargo test --features adbc-exec --test adbc_driver_matrix
+          cargo test --features adbc-exec --test cli_smoke cli_preagg_refresh
+          cargo test --features mcp-adbc,runtime-server-adbc --bin sqlctx-server --test adbc_duckdb_e2e
 
       - name: Save completed build caches
         if: ${{ !cancelled() }}
