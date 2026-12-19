@@ -42,7 +42,7 @@ def result(layer, source, sql):
     return layer.adapter.execute(executable).fetchall()
 
 
-def test_scalar_measure_requires_a_visible_group_but_global_count_survives_empty_input(layer, tmp_path):
+def test_scalar_count_returns_zero_on_empty_input_including_filtered_groups(layer, tmp_path):
     from sqlctx.adapters.yardstick import YardstickAdapter
 
     source = tmp_path / "views.sql"
@@ -50,6 +50,7 @@ def test_scalar_measure_requires_a_visible_group_but_global_count_survives_empty
         create view grouped_sales as select year, count(*) as measure n from dialect_sales;
         create view filtered_sales as select year, count(*) as measure n from dialect_sales
             group by year having count(*) > 10;
+        create view limited_sales as select year, count(*) as measure n from dialect_sales limit 0;
         create view global_sales as select count(*) as measure n from dialect_sales;
     """)
     for model in YardstickAdapter().parse(source).models.values():
@@ -59,14 +60,15 @@ def test_scalar_measure_requires_a_visible_group_but_global_count_survives_empty
         return result(layer, "duckdb", f"select aggregate(n) from {view}")
 
     assert count("grouped_sales") == [(4,)]
-    assert count("filtered_sales") == [(None,)]
+    assert count("filtered_sales") == [(0,)]
+    assert result(layer, "duckdb", "select aggregate(n), aggregate(n) at (all) from limited_sales") == [(0, 0)]
     layer.adapter.execute("create schema other")
     layer.adapter.execute("create table other.dialect_sales as select * from dialect_sales limit 0")
     layer.adapter.execute("set schema = 'other'")
     assert count("main.grouped_sales") == [(0,)]
     layer.adapter.execute("set schema = 'main'")
     layer.adapter.execute("delete from dialect_sales")
-    assert count("grouped_sales") == [(None,)]
+    assert count("grouped_sales") == [(0,)]
     assert count("global_sales") == [(0,)]
 
 
@@ -126,7 +128,8 @@ def test_source_modifier_literals_and_unicode_offsets(layer, source, literal, va
 def test_table_function_inner_sql_keeps_authored_dialect(layer, source, quote):
     q = quote
     inner = f"SELECT AGGREGATE({q}revenue{q}) AT (ALL) AS total FROM {q}sales_v{q}"
-    assert result(layer, source, f"SELECT total FROM yardstick('{inner}')") == [(375,)]
+    for function in ("yardstick", "YARDSTICK_SCOPED", "sqlctx_query", "sqlctx_query_scoped"):
+        assert result(layer, source, f"SELECT total FROM {function}('{inner}')") == [(375,)]
 
 
 @pytest.mark.parametrize("source", ["bigquery", "snowflake"])

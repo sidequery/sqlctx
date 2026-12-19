@@ -8,8 +8,10 @@ import pytest
 from sqlctx.sql.query_rewriter import QueryRewriter
 from tests.queries import test_yardstick_query_rewriter as contracts
 from tests.queries import test_yardstick_warnings as warning_contracts
-from tests.queries.test_yardstick_query_rewriter import yardstick_layer, yardstick_paper_layer  # noqa: F401
+from tests.queries.test_yardstick_query_rewriter import yardstick_paper_layer  # noqa: F401
 from tests.queries.test_yardstick_warnings import warning_layer  # noqa: F401
+
+yardstick_layer = contracts.yardstick_layer
 
 
 def contract_cases():
@@ -70,3 +72,39 @@ def test_yardstick_result_contract(contract, parameters, request):
         for name in inspect.signature(contract).parameters
     }
     contract(**arguments)
+
+
+def test_current_respects_the_group_and_the_dimension_type(yardstick_layer):
+    assert yardstick_layer.sql(
+        "SELECT year, AGGREGATE(revenue) AT (SET year=CURRENT year-1), "
+        "SUM(AGGREGATE(revenue)) OVER () FROM sales_yearly "
+        "WHERE year IN (2022,2023) GROUP BY year ORDER BY year"
+    ).fetchall() == [(2022, None, 375), (2023, 150, 375)]
+    assert yardstick_layer.sql(
+        "SELECT AGGREGATE(revenue) AT (SET year=CURRENT year-1), "
+        "AGGREGATE(revenue) AT (SET year=CAST('2023' AS VARCHAR) SET year=CURRENT year-1) "
+        "FROM sales_yearly WHERE year=CAST('2023' AS VARCHAR)"
+    ).fetchall() == [(150, 150)]
+
+
+@pytest.mark.parametrize("predicate", ["abs(year) IN (2023)", "year=2023 OR year IS NOT DISTINCT FROM (1+NULL)"])
+def test_ambiguous_predicates_do_not_prove_current(yardstick_layer, predicate):
+    assert yardstick_layer.sql(
+        f"SELECT AGGREGATE(revenue) AT (SET year=CURRENT year-1) FROM sales_yearly WHERE {predicate}"
+    ).fetchall() == [(None,)]
+
+
+def test_current_does_not_replay_volatile_predicates(yardstick_layer):
+    yardstick_layer.adapter.execute("CREATE SEQUENCE years START 3000")
+    assert yardstick_layer.sql(
+        "SELECT COUNT(*), AGGREGATE(revenue) AT (SET year=CURRENT year-1) FROM sales_yearly WHERE year=nextval('years')"
+    ).fetchall() == [(0, None)]
+    assert yardstick_layer.adapter.execute("SELECT currval('years')").fetchall() == [(3003,)]
+
+
+def test_view_named_inner_keeps_the_outer_group_key(yardstick_layer):
+    model = yardstick_layer.graph.get_model("sales_yearly")
+    yardstick_layer.add_model(model.model_copy(update={"name": "_inner"}))
+    assert yardstick_layer.sql(
+        "SELECT _inner.year, AGGREGATE(_inner.revenue) FROM _inner GROUP BY _inner.year ORDER BY 1"
+    ).fetchall() == [(2022, 150), (2023, 225)]

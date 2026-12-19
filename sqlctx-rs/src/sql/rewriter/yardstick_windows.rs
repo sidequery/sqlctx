@@ -183,14 +183,28 @@ impl Lowerer<'_, '_> {
                 "SET" => {
                     let normalized = self.window_current(remainder)?;
                     let expression = self.expression(&normalized)?;
-                    let Expression::Eq(eq) = expression else {
-                        return Err(invalid("Window AT SET requires dimension = expression"));
-                    };
-                    result.push(vec![
-                        "SET".into(),
-                        self.sql(&eq.left)?,
-                        self.sql(&eq.right)?,
-                    ]);
+                    match expression {
+                        Expression::Eq(eq) => result.push(vec![
+                            "SET".into(),
+                            self.sql(&eq.left)?,
+                            self.sql(&eq.right)?,
+                        ]),
+                        Expression::In(set) if !set.not && !set.expressions.is_empty() => {
+                            let values = set
+                                .expressions
+                                .iter()
+                                .map(|value| self.sql(value))
+                                .collect::<Result<Vec<_>>>()?;
+                            result.push(vec![
+                                "SET_IN".into(),
+                                self.sql(&set.this)?,
+                                format!("({})", values.join(", ")),
+                            ]);
+                        }
+                        _ => {
+                            return Err(invalid("Window AT SET requires an equality or an IN list"))
+                        }
+                    }
                 }
                 _ => return Err(invalid(format!("Unsupported window modifier: {modifier}"))),
             }

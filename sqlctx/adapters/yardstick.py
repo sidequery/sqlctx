@@ -7,6 +7,7 @@ corresponding alias nodes.
 """
 
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal, get_args, get_origin
 
@@ -38,15 +39,16 @@ def _supported_metric_aggs() -> set[str]:
     return _extract_literal_strings(annotation)
 
 
-def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, set[int]]:
+def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[int, str | None]]:
     """Remove MEASURE keyword from ``AS MEASURE <alias>`` sequences.
 
     Uses sqlglot's tokenizer so string literals and comments are handled
-    correctly. Returns the cleaned SQL and the source offsets of measure aliases.
+    correctly. Map each alias offset to its original formula if it contains
+    Yardstick AT modifiers that the underlying dialect cannot parse.
     """
     dialect_instance = Dialect.get_or_raise(dialect)
     tokens = list(dialect_instance.tokenize(sql))
-    measure_alias_starts: set[int] = set()
+    measures: dict[int, str | None] = {}
     remove_indices: set[int] = set()
 
     for i in range(len(tokens) - 2):
@@ -56,11 +58,37 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, set[i
             and tokens[i + 1].text.upper() == "MEASURE"
             and tokens[i + 2].token_type in (TokenType.VAR, TokenType.STRING, TokenType.IDENTIFIER)
         ):
-            measure_alias_starts.add(tokens[i + 2].start)
+            alias_start = tokens[i + 2].start
+            measures[alias_start] = None
             remove_indices.add(i + 1)
+            depth = 0
+            closing = {}
+            start = i
+            for index in range(i - 1, -1, -1):
+                token = tokens[index]
+                if not depth and token.token_type in (TokenType.COMMA, TokenType.SELECT, TokenType.SEMICOLON):
+                    break
+                start = index
+                if token.token_type == TokenType.R_PAREN:
+                    closing[depth] = index
+                    depth += 1
+                elif token.token_type == TokenType.L_PAREN:
+                    depth -= 1
+                elif (
+                    token.token_type == TokenType.VAR
+                    and token.text.upper() == "AT"
+                    and tokens[index + 1].token_type == TokenType.L_PAREN
+                    and depth in closing
+                ):
+                    remove_indices.update(range(index, closing[depth] + 1))
+                    measures[alias_start] = ""
+            if measures[alias_start] == "":
+                if tokens[start].token_type == TokenType.DISTINCT:
+                    start += 1
+                measures[alias_start] = sql[tokens[start].start : tokens[i].start].strip()
 
     if not remove_indices:
-        return sql, set()
+        return sql, {}
 
     # Rebuild SQL by replacing MEASURE token spans with whitespace
     # to preserve character positions for error messages.
@@ -71,7 +99,67 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, set[i
         end = tok.end + 1
         for j in range(start, min(end, len(result))):
             result[j] = " "
-    return "".join(result), measure_alias_starts
+    return "".join(result), measures
+
+
+def _rename_formula(sql: str, aliases: dict[str, exp.Identifier], dialect: str) -> str:
+    """AT expressions are raw SQL. Rename references without changing literal values or function names."""
+    tokens = sqlglot.tokenize(sql, read=dialect)
+    for index in reversed(range(len(tokens))):
+        token = tokens[index]
+        if token.token_type not in {TokenType.VAR, TokenType.IDENTIFIER}:
+            continue
+        if index and tokens[index - 1].token_type == TokenType.DOT:
+            continue
+        if index + 1 < len(tokens) and tokens[index + 1].token_type in {TokenType.L_PAREN, TokenType.DOT}:
+            continue
+        if replacement := aliases.get(token.text.lower()):
+            sql = sql[: token.start] + replacement.sql(dialect=dialect) + sql[token.end + 1 :]
+    return sql
+
+
+def _bind_view_columns(create: exp.Create, dialect: str) -> None:
+    """Apply explicit output names before collecting dimensions and measures."""
+    if not isinstance(create.this, exp.Schema):
+        return
+    names = create.this.expressions
+    projections = list(create.expression.expressions)
+    if any(item.is_star for item in projections):
+        raise NotImplementedError("View column lists with expanded stars require physical column binding")
+    if len(names) > len(projections):
+        raise ValueError("More view column names than projections")
+    aliases = {
+        item.output_name.lower(): name
+        for item, name in zip(projections, names)
+        if item.output_name and item.output_name != name.name
+    }
+    if aliases:
+        # Formulas refer to sibling declarations under their original names.
+        # Columns inside an aggregate still refer to the underlying facts.
+        for item in projections:
+            if not item.args.get("yardstick_measure"):
+                continue
+            if formula := item.args.get("yardstick_formula"):
+                item.set("yardstick_formula", _rename_formula(formula, aliases, dialect))
+            for column in item.find_all(exp.Column):
+                if column.table or column.find_ancestor(exp.AggFunc, exp.Filter, exp.Subquery):
+                    continue
+                if name := aliases.get(column.name.lower()):
+                    column.set("this", name.copy())
+        for key in ("group", "order", "having", "qualify", "distinct"):
+            if clause := create.expression.args.get(key):
+                for column in clause.find_all(exp.Column):
+                    if not column.table and not column.find_ancestor(exp.AggFunc, exp.Subquery):
+                        if name := aliases.get(column.name.lower()):
+                            column.set("this", name.copy())
+    for index, name in enumerate(names):
+        projection = projections[index]
+        if not isinstance(projection, exp.Alias):
+            projection = exp.Alias(this=projection)
+            projections[index] = projection
+        projection.set("alias", name.copy())
+    create.set("this", create.this.this.copy())
+    create.expression.set("expressions", projections)
 
 
 class YardstickAdapter(BaseAdapter):
@@ -144,22 +232,30 @@ class YardstickAdapter(BaseAdapter):
             if model:
                 graph.add_model(model)
 
-    def _parse_statements(self, sql: str) -> list[exp.Expression | None]:
-        cleaned, measure_alias_starts = _strip_measure_tokens(sql, dialect=self.dialect)
+    def _parse_statements(self, sql: str) -> list[exp.Expr | None]:
+        cleaned, measures = _strip_measure_tokens(sql, dialect=self.dialect)
         statements = sqlglot.parse(cleaned, read=self.dialect)
 
-        if measure_alias_starts:
+        if measures:
             for stmt in statements:
                 if stmt:
                     # Only tag aliases in SELECT projections of CREATE VIEW
                     select = stmt.expression if isinstance(stmt, exp.Create) else stmt
                     if isinstance(select, exp.Select):
                         for proj in select.expressions:
-                            if (
-                                isinstance(proj, exp.Alias)
-                                and proj.args["alias"].meta.get("start") in measure_alias_starts
-                            ):
+                            if not isinstance(proj, exp.Alias):
+                                continue
+                            offset = proj.args["alias"].meta.get("start")
+                            if offset in measures:
                                 proj.set("yardstick_measure", True)
+                                if measures[offset]:
+                                    proj.set("yardstick_formula", measures[offset])
+                        if (
+                            isinstance(stmt, exp.Create)
+                            and stmt.kind == "VIEW"
+                            and any(item.args.get("yardstick_measure") for item in select.expressions)
+                        ):
+                            _bind_view_columns(stmt, self.dialect)
 
         return statements
 
@@ -177,6 +273,10 @@ class YardstickAdapter(BaseAdapter):
             return None
 
         source_table, source_sql = self._extract_model_source(select)
+        view_sql = select.sql(dialect=self.dialect)
+        extra_columns: list[str] = []
+        if self.dialect == "duckdb" and select.args.get("from_"):
+            select, source_sql, extra_columns = self._bind_fact_columns(select, source_sql)
         dimensions: list[Dimension] = []
         metrics: list[Metric] = []
         all_measure_names = set(measure_aliases)
@@ -188,11 +288,14 @@ class YardstickAdapter(BaseAdapter):
 
             if output_name in measure_aliases:
                 metric_expr = projection.this if isinstance(projection, exp.Alias) else projection
-                metric = self._metric_from_expression(output_name, metric_expr, all_measure_names)
+                if formula := projection.args.get("yardstick_formula"):
+                    metric = Metric(name=output_name, type="derived", sql=formula)
+                else:
+                    metric = self._metric_from_expression(output_name, metric_expr, all_measure_names)
                 metrics.append(metric)
             else:
                 dim_expr = projection.this if isinstance(projection, exp.Alias) else projection
-                if isinstance(dim_expr, exp.Star):
+                if dim_expr.is_star:
                     continue
                 dim_type, dim_granularity = self._infer_dimension_type(dim_expr)
                 dimensions.append(
@@ -207,11 +310,13 @@ class YardstickAdapter(BaseAdapter):
         if not metrics:
             return None
 
-        yardstick_metadata: dict[str, str] = {"view_sql": select.sql(dialect=self.dialect)}
+        yardstick_metadata: dict[str, str] = {"view_sql": view_sql}
         if source_table:
             yardstick_metadata["base_table"] = source_table
         if source_sql:
             yardstick_metadata["base_relation_sql"] = source_sql
+        if self.dialect == "duckdb" and (source_table or source_sql):
+            yardstick_metadata.update(self._visible_sources(select, source_table, source_sql, extra_columns))
 
         primary_key = dimensions[0].name if dimensions else "id"
         model_kwargs: dict[str, object] = {
@@ -229,6 +334,157 @@ class YardstickAdapter(BaseAdapter):
             model_kwargs["table"] = view_name
 
         return Model(**model_kwargs)
+
+    def _bind_fact_columns(self, select: exp.Select, sql: str | None) -> tuple[exp.Select, str | None, list[str]]:
+        """Bind source qualifiers before wrapping the FROM clause as one fact relation.
+
+        A join can expose two different columns named x. Carry the qualified
+        inputs separately rather than relying on DuckDB's duplicate renaming.
+        """
+        source = select.args["from_"].this
+        joins = select.args.get("joins") or []
+        owners = {item.alias_or_name.lower() for item in (source, *(join.this for join in joins))}
+        bound = select.copy()
+        captured: dict[exp.Column, str] = {}
+        reserved = {item.name.lower() for item in select.find_all(exp.Identifier)}
+        clauses = [bound.args.get(key) for key in ("group", "having", "order", "distinct", "qualify")]
+        for item in [*bound.expressions, *clauses]:
+            if item is None:
+                continue
+            if not joins and not item.args.get("yardstick_measure") and not isinstance(item, exp.Column):
+                continue
+            for column in list(item.find_all(exp.Column)):
+                if not column.table or column.table.lower() not in owners:
+                    continue
+                if column.find_ancestor(exp.Select) is not bound:
+                    continue
+                if column.is_star and (not joins or column is not item):
+                    continue
+                name = column.this.copy()
+                if joins:
+                    label = f"__ys_input_{len(captured)}"
+                    while label in reserved:
+                        label += "_"
+                    name = exp.to_identifier(captured.setdefault(column.copy(), label))
+                replacement: exp.Expression = exp.Column(this=name)
+                if column.is_star:
+                    replacement = exp.Column(this=exp.Star(), table=name)
+                elif joins and item is column:
+                    replacement = exp.Alias(this=replacement, alias=column.this.copy())
+                column.replace(replacement)
+
+        if captured and sql:
+            base = sqlglot.parse_one(sql, read=self.dialect)
+            for column, label in captured.items():
+                # Keep a qualified star scoped to its source even after
+                # replacing the join with a single relation.
+                value = (
+                    sqlglot.parse_one(
+                        f"main.struct_pack(*columns({column.sql(dialect=self.dialect)}))", read=self.dialect
+                    )
+                    if column.is_star
+                    else column
+                )
+                base.append("expressions", exp.alias_(value, label))
+            sql = base.sql(dialect=self.dialect)
+        return bound, sql, list(captured.values())
+
+    def _visible_sources(
+        self, select: exp.Select, table: str | None, sql: str | None, extra_columns: list[str]
+    ) -> dict[str, str]:
+        """Track contributing input rows independently of the visible view grain.
+
+        One fact may occur in several grouping sets. Keeping occurrence IDs
+        lets the rewriter filter by membership without adding overlapping
+        subtotals together or collapsing equal-valued input rows.
+        """
+        fields = [item for item in select.expressions if not item.args.get("yardstick_measure")]
+        reserved = {item.name.lower() for item in select.find_all(exp.Identifier)}
+        # A file import has no schema for a star. Namespace private columns
+        # by declaration so a physical __ys_fact_id or __ys_visible_facts is
+        # still addressable by the caller. Keep the names stable on reimport.
+        suffix = ""
+        if any(field.is_star for field in fields):
+            suffix = "_" + sha256(select.sql(dialect=self.dialect).encode()).hexdigest()[:16]
+
+        def private_name(name: str) -> str:
+            name += suffix
+            while name in reserved:
+                name += "_"
+            return name
+
+        grouped = bool(select.args.get("group")) or any(
+            aggregate.find_ancestor(exp.Window, exp.Subquery) is None
+            for field in fields
+            for aggregate in field.find_all(exp.AggFunc)
+        )
+        selected = any(select.args.get(key) for key in ("distinct", "limit", "offset", "qualify", "having"))
+        if (
+            not grouped
+            and not selected
+            and not extra_columns
+            and all(isinstance(item, (exp.Star, exp.Column)) for item in fields)
+        ):
+            return {"fact_marker": private_name("__ys_fact")}
+
+        source = table or f"({sql})"
+        id_name = private_name("__ys_fact_id")
+        payload_name = private_name("__ys_visible_facts")
+        # Place the generated ID first so DuckDB renames any conflicting
+        # physical column hidden behind a star, never the occurrence ID.
+        facts = f"SELECT ROW_NUMBER() OVER () AS {id_name}, * FROM {source}"
+        visible = select.copy()
+        original = select.args["from_"].this
+        # Column lists such as t(y, x) already apply inside the base relation.
+        alias = exp.TableAlias(this=exp.to_identifier(original.alias_or_name or "__ys_input"))
+        fact_query = sqlglot.parse_one(facts, read=self.dialect, into=exp.Select)
+        visible.set("from_", exp.From(this=fact_query.subquery(alias.copy())))
+        for key in ("with_", "joins", "where"):
+            visible.set(key, None)
+
+        fact_id = exp.column(id_name)
+        outputs = [item.copy() for item in fields]
+        for item in outputs:
+            if item.is_star:
+                if isinstance(item, exp.Column) and item.table in extra_columns:
+                    continue
+                star = item if isinstance(item, exp.Star) else item.this
+                hidden = [fact_id.copy(), *(exp.column(name) for name in extra_columns)]
+                star.set("except_", [*(star.args.get("except_") or []), *hidden])
+
+        # Plain DISTINCT keeps all occurrences of each projected key. Compute
+        # the key after QUALIFY and window evaluation, or a rejected row can
+        # still contribute to the surviving row's list of facts.
+        distinct = select.args.get("distinct")
+        payload: exp.Expression
+        if grouped:
+            payload = exp.ArrayAgg(this=fact_id)
+        elif distinct and not distinct.args.get("on"):
+            if select.args.get("qualify") or any(item.find(exp.Window) for item in outputs):
+                outer = exp.select().distinct()
+                for key in ("order", "limit", "offset"):
+                    outer.set(key, visible.args.pop(key, None))
+                visible.set("distinct", None)
+                visible.set("expressions", [*outputs, fact_id.copy()])
+                visible = outer.from_(visible.subquery(alias.copy()))
+                outputs = [exp.Star(except_=[fact_id.copy()])]
+            keys = [
+                exp.Anonymous(this="ROW", expressions=[exp.Columns(this=item.copy(), unpack=True)])
+                if item.is_star
+                else item.unalias().copy()
+                for item in outputs
+            ]
+            payload = exp.Window(this=exp.ArrayAgg(this=fact_id), partition_by=keys)
+        else:
+            payload = exp.Array(expressions=[fact_id])
+        outputs.append(exp.alias_(payload, payload_name))
+        visible.set("expressions", outputs)
+        return {
+            "visible_source_sql": visible.sql(dialect=self.dialect),
+            "fact_source_sql": facts,
+            "fact_id": id_name,
+            "visible_facts": payload_name,
+        }
 
     def _metric_from_expression(self, name: str, expression: exp.Expression, all_measure_names: set[str]) -> Metric:
         expression_sql = expression.sql(dialect=self.dialect)

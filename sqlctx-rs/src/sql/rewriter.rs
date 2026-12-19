@@ -26,6 +26,13 @@ mod parser_worker;
 mod policy;
 mod yardstick;
 
+pub(crate) const MEASURE_TABLE_FUNCTIONS: &[&str] = &[
+    "yardstick",
+    "yardstick_scoped",
+    "sqlctx_query",
+    "sqlctx_query_scoped",
+];
+
 /// SQL query rewriter using semantic definitions
 pub struct QueryRewriter<'a> {
     graph: &'a SemanticGraph,

@@ -319,8 +319,9 @@ def test_predicate_subquery_does_not_satisfy_outer_read(required_layer):
 @pytest.mark.parametrize("rust", [False, True])
 def test_yardstick_wrapper_cannot_bypass_requirements(required_layer, native_dispatch, rust):
     rewriter = QueryRewriter(required_layer.graph, use_rust_rewriter=rust)
-    with pytest.raises(ValueError, match=r"yardstick\(\) is unsupported"):
-        rewriter.rewrite("select * from yardstick('select count from events')")
+    for function in ("yardstick", "yardstick_scoped", "sqlctx_query", "sqlctx_query_scoped"):
+        with pytest.raises(ValueError, match=rf"{function}\(\) is unsupported"):
+            rewriter.rewrite(f"select * from {function}('select count from events')")
     native_dispatch.rewrite_with_semantic_input.assert_not_called()
 
 

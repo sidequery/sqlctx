@@ -2,9 +2,12 @@
 
 from pathlib import Path
 
+import pytest
+
 from sqlctx import SemanticLayer
 from sqlctx.adapters.yardstick import YardstickAdapter
 from sqlctx.loaders import load_from_directory
+from sqlctx.sql.native_rewrite import YardstickBindingError
 from tests.utils import fetch_dicts
 
 
@@ -584,3 +587,119 @@ def test_measure_alias_tagging_is_scoped_to_its_projection(tmp_path):
     assert [metric.name for metric in graph.models["totals"].metrics] == ["revenue"]
     assert [metric.name for metric in graph.models["details"].metrics] == ["n"]
     assert [dimension.name for dimension in graph.models["details"].dimensions] == ["revenue"]
+
+
+@pytest.fixture(params=["python", "rust"])
+def fact_layer(request, tmp_path):
+    if request.param == "rust":
+        pytest.importorskip("sqlctx_rs")
+    with SemanticLayer(connection="duckdb:///:memory:", engine=request.param) as layer:
+        layer.adapter.execute("create table facts as select * from (values (1,10),(1,10),(2,20)) f(y,x)")
+
+        def load_view(declaration):
+            (tmp_path / "measures.sql").write_text(f"create view v {declaration}")
+            load_from_directory(layer, tmp_path)
+            return layer
+
+        yield load_view
+
+
+@pytest.mark.parametrize(
+    ("declaration", "expected"),
+    [
+        ("select *, sum(x) as measure m from facts order by y limit 2", (2, 20)),
+        ("select distinct f.*, sum(x) as measure m from facts f", (2, 40)),
+        ("select distinct * exclude (x), sum(x) as measure m from facts", (2, 40)),
+        (
+            "select distinct y, sum(x) as measure m from facts qualify row_number() over(partition by y order by x)=1",
+            (2, 30),
+        ),
+        ("select a.y, sum(a.x) as measure m from facts a", (3, 40)),
+        ("select y, sum(x) as measure m from facts a(y, x) order by y limit 2", (2, 20)),
+    ],
+)
+def test_row_selection_preserves_contributing_facts(fact_layer, declaration, expected):
+    layer = fact_layer(f"as {declaration}")
+    assert layer.sql("select count(*), aggregate(m) from v").fetchall() == [expected]
+
+
+def test_joined_declaration_binds_same_named_inputs_before_projection(fact_layer):
+    layer = fact_layer(
+        "as select d.y, sum(a.x * d.x) as measure m from facts a "
+        "join (values (2,3),(3,4)) d(y,x) on d.y=a.y+1 group by d.y"
+    )
+    assert layer.sql("select y, aggregate(m) from v group by y order by 1").fetchall() == [(2, 60), (3, 80)]
+
+
+def test_joined_star_uses_only_columns_from_its_owner(fact_layer):
+    layer = fact_layer(
+        "as select distinct d.*, sum(a.x) as measure m from facts a join (values (2,3),(3,4)) d(y,x) on d.y=a.y+1"
+    )
+    assert layer.sql("select y, x, aggregate(m) from v group by y, x order by 1").fetchall() == [
+        (2, 3, 20),
+        (3, 4, 20),
+    ]
+
+
+def test_private_fact_columns_do_not_shadow_data(fact_layer):
+    layer = fact_layer(
+        "as select y, __ys_fact_id, __ys_visible_facts, sum(x) as measure m "
+        "from (select *, 99 as __ys_fact_id, 42 as __ys_visible_facts from facts) a limit 3"
+    )
+    assert layer.sql(
+        "select y, __ys_fact_id, __ys_visible_facts, aggregate(m) from v group by 1,2,3 order by 1"
+    ).fetchall() == [(1, 99, 42, 20), (2, 99, 42, 20)]
+
+
+def test_unprojected_fact_id_does_not_merge_distinct_facts(fact_layer):
+    layer = fact_layer("as select y, sum(x) as measure m from facts limit 3")
+    layer.adapter.execute("alter table facts add column __ys_fact_id int default 99")
+    assert layer.sql("select y, aggregate(m) from v group by y order by y").fetchall() == [(1, 20), (2, 20)]
+
+
+def test_wildcard_exposes_physical_columns_added_after_import(fact_layer):
+    layer = fact_layer("as select *, sum(x) as measure m from facts order by 1 limit 3")
+    layer.adapter.execute("alter table facts add column __ys_fact_id int default 99")
+    layer.adapter.execute("alter table facts add column __ys_visible_facts int default 42")
+    assert layer.sql(
+        "select y, __ys_fact_id, __ys_visible_facts, aggregate(m) from v group by 1,2,3 order by 1"
+    ).fetchall() == [(1, 99, 42, 20), (2, 99, 42, 20)]
+
+
+def test_view_header_renames_siblings_but_preserves_aggregate_inputs(fact_layer):
+    layer = fact_layer(
+        "(yr, total, doubled, physical) as select y as old_year, sum(x) as measure revenue, "
+        "revenue * 2 as measure twice, sum(revenue) as measure from_input "
+        "from (select *, 1 as revenue from facts) f group by old_year"
+    )
+    assert layer.sql(
+        "select yr, aggregate(total), aggregate(doubled), aggregate(physical) from v group by yr order by 1"
+    ).fetchall() == [(1, 20, 40, 2), (2, 20, 40, 1)]
+
+
+def test_wrapped_join_rejects_volatile_view_before_execution(fact_layer):
+    layer = fact_layer("as select y, sum(x) as measure m from facts")
+    layer.adapter.execute("create sequence seq")
+    layer.adapter.execute("create view keys_v as select nextval('seq') as k")
+    inner = "select count(*), aggregate(m) from v join keys_v on k=1"
+    for function in ("yardstick", "yardstick_scoped", "sqlctx_query", "sqlctx_query_scoped"):
+        for delimiter in ("'", "$$"):
+            with pytest.raises(YardstickBindingError, match="volatile"):
+                layer.sql(f"select * from {function}({delimiter}{inner}{delimiter})")
+    assert layer.adapter.execute("select nextval('seq')").fetchall() == [(1,)]
+
+
+def test_grouping_comma_does_not_bind_a_catalog_view(fact_layer):
+    layer = fact_layer("as select y, x, sum(x) as measure m from facts")
+    layer.adapter.execute("create view x as select random()")
+    assert layer.sql("select y, x, aggregate(m) from v group by y, x order by 1").fetchall() == [
+        (1, 10, 20),
+        (2, 20, 20),
+    ]
+
+
+def test_volatile_outer_order_is_not_part_of_the_join(fact_layer):
+    layer = fact_layer("as select y, sum(x) as measure m from facts")
+    assert layer.sql(
+        "select y, aggregate(m) from v join (select 1 k) d on y=k group by y order by random()"
+    ).fetchall() == [(1, 20)]

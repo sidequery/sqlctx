@@ -120,9 +120,15 @@ def test_repeated_layer_execution_observes_new_warning_policy(warning_layer):
 @pytest.mark.parametrize("warnings_arg", ["", ", ''"])
 def test_literal_yardstick_table_function_preserves_results_and_warnings(warning_layer, warnings_arg):
     inner = query_with("at (all region)").replace("'", "''")
-    with pytest.warns(YardstickWarning, match="year"):
-        result = warning_layer.sql(f"select * from yardstick('{inner}'{warnings_arg}) as report").fetchall()
-    assert result == [("EU", 375.0), ("US", 375.0)]
+    for function in ("yardstick", "yardstick_scoped", "sqlctx_query", "sqlctx_query_scoped"):
+        query = f"select * from {function}('{inner}'{warnings_arg}) as report"
+        if warnings_arg and function.endswith("_scoped"):
+            with pytest.raises(ValueError, match="one literal SQL query"):
+                warning_layer.sql(query)
+            continue
+        with pytest.warns(YardstickWarning, match="year"):
+            result = warning_layer.sql(query).fetchall()
+        assert result == [("EU", 375.0), ("US", 375.0)]
 
 
 @pytest.mark.parametrize(
@@ -148,11 +154,12 @@ def test_yardstick_wrapper_cannot_bypass_semantic_security(warning_layer, attrib
     from sqlctx.core.security import SecurityPolicy
 
     warning_layer.graph.models["sales_v"].security = SecurityPolicy(access=False, row_filters=["year = 2023"])
-    with pytest.raises(ValueError, match="security controls"):
-        QueryRewriter(warning_layer.graph).rewrite(
-            "select * from yardstick('SEMANTIC select aggregate(revenue) from sales_v')",
-            user_attributes=attributes,
-        )
+    for function in ("yardstick", "yardstick_scoped", "sqlctx_query", "sqlctx_query_scoped"):
+        with pytest.raises(ValueError, match="security controls"):
+            QueryRewriter(warning_layer.graph).rewrite(
+                f"select * from {function}('SEMANTIC select aggregate(revenue) from sales_v')",
+                user_attributes=attributes,
+            )
 
 
 def test_semantic_prefix_inside_yardstick_wrapper(warning_layer):

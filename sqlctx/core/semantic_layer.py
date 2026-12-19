@@ -2578,6 +2578,18 @@ class SemanticLayer:
                 "Supported: duckdb, postgres, bigquery, snowflake, clickhouse, databricks, spark, adbc"
             )
 
+    def _validate_yardstick_join(self, query: str) -> None:
+        if self.dialect != "duckdb" or not re.search(r"\b(?:aggregate|visible)\b", query, re.I):
+            return
+        if not any("yardstick" in (model.metadata or {}) for model in self.graph.models.values()):
+            return
+        from sqlctx.core.transport_security import controls_are_active
+        from sqlctx.db.duckdb import DuckDBAdapter
+        from sqlctx.sql.yardstick_catalog import validate_join_replay
+
+        if isinstance(self.adapter, DuckDBAdapter) and not controls_are_active(self):
+            validate_join_replay(self.adapter, self.graph, query)
+
     def sql(self, query: str, *, user_attributes: dict | None = None):
         """Execute a SQL query against the semantic layer.
 
@@ -2604,6 +2616,8 @@ class SemanticLayer:
         handled, result = execute_ossie_view_ddl(self, query, user_attributes=user_attributes)
         if handled:
             return result
+
+        self._validate_yardstick_join(query)
 
         # Recompile warning-sensitive queries so changing a warnings policy also
         # applies to repeated SQL, rather than silently returning cached rewrites.

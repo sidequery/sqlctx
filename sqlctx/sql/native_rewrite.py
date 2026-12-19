@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from sqlctx.core.semantic_layer import SemanticLayer
     from sqlctx.sql.query_rewriter import QueryRewriter
 
+MEASURE_TABLE_FUNCTIONS = ("yardstick", "yardstick_scoped", "sqlctx_query", "sqlctx_query_scoped")
+MEASURE_TABLE_FUNCTION_HINT = re.compile(r"\b(?:" + "|".join(MEASURE_TABLE_FUNCTIONS) + r")\b", re.IGNORECASE)
+
 
 class YardstickWarning(UserWarning):
     """A Yardstick context modifier drops a potentially unintended filter."""
@@ -27,9 +30,9 @@ class YardstickBindingError(ValueError):
 
 def yardstick_warnings_may_apply(graph: SemanticGraph, sql: str) -> bool:
     """Conservatively keep warning-producing compilations out of SQL caches."""
-    return bool(re.search(r"\b(?:SEMANTIC|AGGREGATE|AT)\b|\{|\byardstick\s*\(", sql, re.IGNORECASE)) or any(
-        isinstance(model.metadata, dict) and "yardstick" in model.metadata for model in graph.models.values()
-    )
+    return bool(
+        re.search(r"\b(?:SEMANTIC|AGGREGATE|AT)\b|\{", sql, re.IGNORECASE) or MEASURE_TABLE_FUNCTION_HINT.search(sql)
+    ) or any(isinstance(model.metadata, dict) and "yardstick" in model.metadata for model in graph.models.values())
 
 
 def _inspect(layer: SemanticLayer | QueryRewriter, sql: str) -> dict:
