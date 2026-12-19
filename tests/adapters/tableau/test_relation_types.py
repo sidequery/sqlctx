@@ -123,15 +123,9 @@ def test_pivot_relation_sql_compiles_to_valid_duckdb(adapter):
     sl.add_model(model)
     sql = sl.compile(metrics=["pivoted_sales.Pivot Field Values"])
 
-    con = duckdb.connect()
-    try:
-        con.execute("EXPLAIN " + sql)
-    except duckdb.Error as exc:  # pragma: no cover - failure path
-        message = str(exc).splitlines()[0]
-        # A missing source table is fine (the fixture references an uncreated
-        # table); only a syntax/parser error means we emitted invalid SQL.
-        if "does not exist" not in message and "Catalog Error" not in message:
-            raise AssertionError(f"DuckDB rejected generated UNPIVOT SQL:\n{sql}\n--> {message}") from exc
+    with duckdb.connect() as con:
+        con.execute('create table "sales_wide$" as select 1 Q1, 2 Q2, 3 Q3, 4 Q4')
+        assert con.execute(sql).fetchall() == [(10,)]
 
 
 def test_project_relation_resolves_to_child_table(adapter):
@@ -151,7 +145,7 @@ def test_text_transform_relation_resolves_to_child_table(adapter):
     assert "parsed_logs" in graph.models
     model = graph.models["parsed_logs"]
 
-    assert model.table == "raw_logs.txt"
+    assert model.table == '"raw_logs.txt"'
 
 
 # =============================================================================

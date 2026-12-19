@@ -20,6 +20,8 @@ from sqlctx.fidelity import record_import_note
 _MAX_PACKAGE_MEMBERS = 10_000
 _MAX_PACKAGE_XML_BYTES = 64 * 1024 * 1024
 _MAX_PACKAGE_XML_RATIO = 1_000
+_MAX_EXPANDED_FORMULA = 65_536
+_MAX_CALCULATION_DEPTH = 64
 
 # --- Type mapping ---
 _DATATYPE_MAP: dict[str, str] = {
@@ -162,7 +164,7 @@ def _has_lod_or_table_calc(formula: str) -> bool:
 
 
 def _protect_tableau_literals_and_strip_comments(
-    formula: str, *, field_refs: list[str] | None = None, field_names: dict[str, str] | None = None
+    formula: str, *, field_refs: list[tuple[str, int, int]] | None = None, field_names: dict[str, str] | None = None
 ) -> tuple[str, list[tuple[str, str, bool]]]:
     """Protect Tableau strings/field tokens and remove ``//`` comments."""
     out: list[str] = []
@@ -198,7 +200,7 @@ def _protect_tableau_literals_and_strip_comments(
                 reference = qualifier + normalized_field
                 resolved = (field_names or {}).get(reference, normalized_field)
                 if field_refs is not None:
-                    field_refs.append(reference)
+                    field_refs.append((reference, i, end + 1))
                 replacements.append((sentinel, _quote_identifier_if_needed(resolved), False))
                 out.append(sentinel)
                 i = end + 1
@@ -236,6 +238,48 @@ def _protect_tableau_literals_and_strip_comments(
         out.append(sentinel)
         i = end
     return "".join(out), replacements
+
+
+def _expanded_calculations(columns: list[ET.Element]) -> dict[str, str | None]:
+    """Inline calculated fields before deciding their source table and aggregation grain."""
+    calculations = {
+        _normalize_column_name(column.get("name", "")): calc
+        for column in columns
+        if (calc := column.find("calculation")) is not None
+    }
+    expanded: dict[str, str | None] = {}
+
+    def expand(name: str, depth: int) -> str | None:
+        if name in expanded:
+            return expanded[name]
+        # A reference back to a pending field is a cycle. Bound both deep
+        # dependency chains and repeated references that double at each step.
+        if depth >= _MAX_CALCULATION_DEPTH:
+            return None
+        expanded[name] = None
+        calc = calculations[name]
+        formula = calc.get("formula")
+        if not formula or calc.get("class", "tableau") != "tableau":
+            return None
+        refs: list[tuple[str, int, int]] = []
+        _protect_tableau_literals_and_strip_comments(formula, field_refs=refs)
+        for ref, start, end in reversed(refs):
+            if ref not in calculations:
+                continue
+            child = expand(ref, depth + 1)
+            if not child:
+                return None
+            # A trailing // comment must not swallow the enclosing expression.
+            replacement = f"({child}\n)" if "//" in child else f"({child})"
+            if len(formula) + len(replacement) - (end - start) > _MAX_EXPANDED_FORMULA:
+                return None
+            formula = formula[:start] + replacement + formula[end:]
+        expanded[name] = formula
+        return formula
+
+    for name in calculations:
+        expand(name, 0)
+    return expanded
 
 
 def _find_matching_paren(s: str, open_pos: int) -> int:
@@ -508,6 +552,25 @@ def _translate_iif(text: str) -> str:
     return result
 
 
+def _translate_scalar_extrema(text: str) -> str:
+    """Tableau's two-argument MIN/MAX compare values on one row, including NULLs."""
+    for match in reversed(list(re.finditer(r"\b(MIN|MAX)\s*\(", text, re.I))):
+        end = _find_matching_paren(text, match.end() - 1)
+        if end == -1:
+            continue
+        args = _split_args_balanced(text[match.end() : end])
+        if len(args) != 2:
+            continue
+        left, right = args
+        function = "LEAST" if match.group(1).upper() == "MIN" else "GREATEST"
+        # DuckDB's LEAST/GREATEST ignore NULL operands.
+        comparison = f"CASE WHEN ({left}) IS NULL OR ({right}) IS NULL THEN NULL ELSE {function}({left}, {right}) END"
+        text = text[: match.start()] + comparison + text[end + 1 :]
+        if len(text) > _MAX_EXPANDED_FORMULA:
+            raise ValueError("Tableau scalar comparison exceeds expanded formula limit")
+    return text
+
+
 def _convert_string_concat(text: str) -> str:
     """Convert Tableau's + string concatenation to SQL ||.
 
@@ -544,7 +607,7 @@ def _translate_formula(formula: str | None, *, field_names: dict[str, str] | Non
     if _has_lod_or_table_calc(protected):
         return (formula, False)
 
-    result = protected.strip()
+    result = _translate_scalar_extrema(protected.strip())
 
     # Replace [Field] references with quoted column names (string-literal-aware)
     result = _replace_field_refs(result)
@@ -722,15 +785,28 @@ def _table_source(
         catalog = connection.get("project") or connection.get("CATALOG") or connection.get("dbname")
         if catalog:
             parts.insert(0, catalog)
-    if context is None:
-        return ".".join(parts)
+    from sqlglot.dialects import DuckDB
+
+    reserved = DuckDB.generator_class.RESERVED_KEYWORDS
     sql = ".".join(
-        part if context == "union" and _SIMPLE_SQL_IDENTIFIER_RE.fullmatch(part) else _quote_sql_identifier(part)
+        part
+        if context in (None, "union") and _SIMPLE_SQL_IDENTIFIER_RE.fullmatch(part) and part.lower() not in reserved
+        else _quote_sql_identifier(part)
         for part in parts
     )
     if context == "join" and (name := relation.get("name")):
         sql += f" AS {_quote_sql_identifier(name)}"
     return sql
+
+
+def _uses_parameter_sql(sql: str) -> bool:
+    """Workbook placeholders in SQL comments or literals are ordinary text."""
+    from sqlctx.sql.fragment import protected_sql_spans
+
+    return any(
+        not any(start <= match.start() < end for start, end, _ in protected_sql_spans(sql))
+        for match in re.finditer(r"<\[Parameters\]\.\[[^\]]+\]>", sql, re.I)
+    )
 
 
 def _iter_child_relations(relation_elem: ET.Element) -> list[ET.Element]:
@@ -1056,12 +1132,6 @@ def _quote_column_reference(column_name: str) -> str:
     return ".".join(_quote_identifier_if_needed(part) for part in parts if part)
 
 
-def _quote_table_reference(table_name: str) -> str:
-    """Quote a possibly-qualified table reference."""
-    parts = _strip_brackets(table_name).split(".")
-    return ".".join(_quote_sql_identifier(part) for part in parts if part)
-
-
 def _normalize_parent_name(name: str | None) -> str | None:
     """Normalize a Tableau parent-name/table identifier to its logical table name."""
     if not name:
@@ -1212,6 +1282,7 @@ class TableauAdapter(BaseAdapter):
         joins: list[_JoinInfo] = []
         relationships: list[Relationship] = []
         collection_info: _CollectionInfo | None = None
+        single_owner = None
         connection = ds_elem.find("connection")
         if connection is not None:
             if len(ds_elem.findall("connection")) > 1 or len(connection.findall("relation")) > 1:
@@ -1221,12 +1292,16 @@ class TableauAdapter(BaseAdapter):
                 rel_type = relation.get("type")
                 if rel_type == "table":
                     table = _table_source(relation, connection)
+                    single_owner = relation.get("name") or _normalize_parent_name(relation.get("table"))
                 elif rel_type == "text":
                     # Custom SQL
                     sql = relation.text or relation.get("table")
+                    single_owner = relation.get("name")
                 elif rel_type == "collection":
                     collection_info = self._parse_collection(relation, connection)
                     table = collection_info.base_table_qualified
+                    if len(collection_info.tables) == 1:
+                        single_owner = collection_info.base_table_name
                 elif rel_type in _SET_OPERATION_RELATIONS:
                     # A single member is also derived SQL, never a table name.
                     sql = self._build_union_sql(relation, connection)
@@ -1266,15 +1341,29 @@ class TableauAdapter(BaseAdapter):
             for raw, info in metadata_lookup.items():
                 if (local := _normalize_column_name(raw)) in fields:
                     info["source_column_name"] = local
-        field_names = (
-            _logical_field_names(fields)
-            if logical or joins
-            else {
+        columns = [col for col in ds_elem if col.tag == "column" or col.tag.endswith(".true...column")]
+        field_names = _logical_field_names(fields)
+        if not logical and not joins:
+            physical = {
                 _normalize_column_name(local): info["source_column_name"]
                 for local, info in metadata_lookup.items()
                 if info.get("source_column_name")
             }
-        )
+            field_names = {ref: physical[local] for ref, local in field_names.items()}
+            field_names.update(physical)
+            if single_owner:
+                for col in columns:
+                    if col.find("calculation") is None:
+                        local = _normalize_column_name(col.get("name", ""))
+                        field_names.setdefault(f"{single_owner}.{local}", physical.get(local, local))
+        if sql and _uses_parameter_sql(sql):
+            record_import_note(
+                "tableau.parameter_sql",
+                "Custom SQL requires workbook parameters",
+                severity="unsupported",
+                location=name,
+            )
+            sql = None
 
         # Parse object-graph for relationships (Tableau 2020.2+ data model)
         # The object-graph is a sibling of <connection>, not inside it
@@ -1289,9 +1378,8 @@ class TableauAdapter(BaseAdapter):
 
         count_tables: dict[str, str] = {}
         calculation_owners: dict[str, str | None] = {}
-        for col_elem in ds_elem:
-            if col_elem.tag != "column" and not col_elem.tag.endswith(".true...column"):
-                continue
+        calculations = _expanded_calculations(columns)
+        for col_elem in columns:
             raw_name = col_elem.get("name", "")
             if raw_name.startswith("[__tableau_internal_object_id__].["):
                 object_id = raw_name.removeprefix("[__tableau_internal_object_id__].[").removesuffix("]")
@@ -1312,7 +1400,7 @@ class TableauAdapter(BaseAdapter):
                 )
                 continue
             result = self._parse_column(
-                col_elem, metadata_lookup, field_names, fields if logical else None, calculation_owners
+                col_elem, metadata_lookup, field_names, fields if logical else None, calculation_owners, calculations
             )
             if result is None:
                 continue
@@ -1481,6 +1569,7 @@ class TableauAdapter(BaseAdapter):
         field_names: dict[str, str],
         logical_fields: dict[str, tuple[str, str]] | None,
         calculation_owners: dict[str, str | None],
+        calculations: dict[str, str | None],
     ) -> Dimension | Metric | None:
         """Parse a single <column> element into a Dimension or Metric."""
         raw_name = col_elem.get("name")
@@ -1496,9 +1585,7 @@ class TableauAdapter(BaseAdapter):
 
         # Check for calculated field
         calc_elem = col_elem.find("calculation")
-        formula = None
-        if calc_elem is not None:
-            formula = calc_elem.get("formula")
+        formula = calculations.get(col_name) if calc_elem is not None else None
 
         # Try metadata lookup for additional type info
         meta_info = metadata_lookup.get(raw_name, {})
@@ -1513,20 +1600,22 @@ class TableauAdapter(BaseAdapter):
             sql_expr = _quote_identifier_if_needed(meta_info["source_column_name"])
         is_translatable = True
         metadata = None
-        if calc_elem is not None and not formula and logical_fields is not None:
+        if calc_elem is not None and not formula:
             record_import_note(
-                "tableau.logical_calculation",
-                "Unsupported Tableau calculation without a formula",
+                "tableau.calculation",
+                "Unsupported calculation class, missing formula or unresolved calculation dependency",
                 severity="unsupported",
                 location=col_name,
             )
             metadata = {"tableau_calculation": ET.tostring(calc_elem, encoding="unicode")}
-            source = _normalize_column_name(calc_elem.get("column", ""))
-            calculation_owners[col_name] = logical_fields.get(source, (None,))[0]
+            if logical_fields is not None:
+                source = _normalize_column_name(calc_elem.get("column", "") or calc_elem.get("formula", ""))
+                calculation_owners[col_name] = logical_fields.get(source, (None,))[0]
             is_translatable = False
         if formula:
-            refs: list[str] = []
-            protected, _ = _protect_tableau_literals_and_strip_comments(formula, field_refs=refs)
+            spans: list[tuple[str, int, int]] = []
+            protected, _ = _protect_tableau_literals_and_strip_comments(formula, field_refs=spans)
+            refs = {ref for ref, _, _ in spans}
             if logical_fields is not None:
                 owners = {logical_fields[field_names[ref]][0] for ref in refs if ref in field_names}
                 if len(owners) > 1 or any(ref not in field_names for ref in refs):
@@ -1538,6 +1627,10 @@ class TableauAdapter(BaseAdapter):
                     )
                     is_translatable = False
                 calculation_owners[col_name] = next(iter(owners)) if len(owners) == 1 else None
+            elif any("." in ref and ref not in field_names for ref in refs):
+                # Never turn a workbook parameter or a blended field into a
+                # same-named physical column in the current datasource.
+                is_translatable = False
             if re.search(
                 r"\b(?:USERNAME|FULLNAME|ISMEMBEROF|ISUSERNAME|ISFULLNAME|USERATTRIBUTE|USERATTRIBUTEINCLUDES)\s*\(",
                 protected,
@@ -1559,7 +1652,7 @@ class TableauAdapter(BaseAdapter):
                     severity="unsupported",
                     location=col_name,
                 )
-                metadata = {"tableau_formula": formula}
+                metadata = {"tableau_formula": calc_elem.get("formula")}
 
         # Untranslatable formulas (LOD, table calcs) produce non-queryable fields
         # with NULL sql to prevent raw Tableau syntax in generated SQL
@@ -1571,8 +1664,13 @@ class TableauAdapter(BaseAdapter):
             # A row-level calculated measure is aggregated *after* evaluating
             # its expression. Without an agg the planner treats field references
             # as metrics and [price] * [quantity] becomes SUM(price) * SUM(quantity).
-            aggregate_formula = formula and any(
-                m.group(1).lower() in _AGGREGATION_MAP for m in _FUNC_CALL_RE.finditer(protected)
+            aggregate_formula = (
+                is_translatable
+                and formula
+                and any(
+                    m.group(1).lower() in _AGGREGATION_MAP
+                    for m in _FUNC_CALL_RE.finditer(_translate_scalar_extrema(protected))
+                )
             )
             if aggregate_formula:
                 aggregation = None
@@ -2171,7 +2269,7 @@ class TableauAdapter(BaseAdapter):
             return None
         child_table, child_joins = self._parse_relation_tree(children[0], connection)
         # UNPIVOT needs a single concrete FROM source, not a joined/derived tree.
-        if not child_table or child_joins or child_table.startswith("(") or " " in child_table:
+        if not child_table or child_joins or child_table.startswith("("):
             return None
 
         source_columns = _extract_pivot_source_columns(relation_elem)
@@ -2196,7 +2294,7 @@ class TableauAdapter(BaseAdapter):
 
         on_cols = ", ".join(_quote_sql_identifier(col) for col in source_columns)
         return (
-            f"SELECT * FROM (UNPIVOT {_quote_table_reference(child_table)} "
+            f"SELECT * FROM (UNPIVOT {child_table} "
             f"ON {on_cols} "
             f"INTO NAME {_quote_sql_identifier(name_col)} VALUE {_quote_sql_identifier(value_col)})"
         )

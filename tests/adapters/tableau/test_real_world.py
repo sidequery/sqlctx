@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from sqlctx.adapters.tableau import TableauAdapter
+from sqlctx.fidelity import capture_import_report
 from tests.engine_helpers import compile_graph
 
 REAL_WORLD = Path(__file__).parent.parent.parent / "fixtures" / "tableau" / "real_world"
@@ -114,6 +115,29 @@ def test_shapes_hidden_fields(adapter):
 
     hidden_dims = [d for source in graph.models.values() for d in source.dimensions if not d.public]
     assert len(hidden_dims) >= 5
+
+
+def test_shapes_bin_is_not_a_raw_profit_dimension(adapter):
+    _skip_if_missing()
+    with capture_import_report() as report:
+        graph = adapter.parse(REAL_WORLD / "document_api_shapes.twb")
+    dimension = graph.models["Sample - Superstore"].get_dimension("Profit (bin)")
+    assert report.is_blocked
+    assert not dimension.public and dimension.sql == "NULL"
+    assert "size-parameter" in dimension.metadata["tableau_calculation"]
+
+
+def test_vizalerts_parameterized_sql_and_fields_block_readiness(adapter):
+    _skip_if_missing()
+    with capture_import_report() as report:
+        graph = adapter.parse(REAL_WORLD / "vizalerts_config.twb")
+    model = graph.models["VizAlerts Scheduled Trigger Views"]
+    assert report.is_blocked
+    assert any(note.construct == "tableau.parameter_sql" for note in report.notes)
+    assert not model.sql and not model.table
+    parameter = model.get_dimension("Calculation_0630608185616497")
+    assert not parameter.public and parameter.sql == "NULL"
+    assert "[Parameters].[Parameter 4]" in parameter.metadata["tableau_formula"]
 
 
 def test_shapes_labels(adapter):

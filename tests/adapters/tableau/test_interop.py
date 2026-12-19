@@ -222,6 +222,15 @@ def test_logical_calculation_grain_and_qualified_references(tmp_path):
           <column name="[ratio]" role="measure" datatype="real">
             <calculation formula="SUM([amount]) / SUM([units])"/>
           </column>
+          <column name="[twice_avg]" role="measure" datatype="real">
+            <calculation formula="[avg_sales] * 2"/>
+          </column>
+          <column name="[passthrough]" role="measure" datatype="real" aggregation="User">
+            <calculation formula="[avg_sales] * 2"/>
+          </column>
+          <column name="[avg_sales]" role="measure" datatype="real">
+            <calculation formula="AVG([amount])"/>
+          </column>
           <column name="[adjusted]" role="measure" datatype="real">
             <calculation formula="SUM([amount] * [units]) - MIN([units])"/>
           </column>
@@ -250,7 +259,7 @@ def test_logical_calculation_grain_and_qualified_references(tmp_path):
         db.execute(
             "create table labels as select 1 id, 'east' region union all select 1,'east' union all select 2,'east'"
         )
-        for metric, expected in [("gross", 80), ("ratio", 6), ("adjusted", 78)]:
+        for metric, expected in [("gross", 80), ("ratio", 6), ("adjusted", 78), ("twice_avg", 30), ("passthrough", 30)]:
             sql = compile_graph(graph, metrics=[f"sales.{metric}"], dimensions=["sales_labels.region"])
             assert db.execute(sql).fetchall() == [("east", expected)]
 
@@ -265,12 +274,141 @@ def test_single_table_aliases_in_calculated_fields(tmp_path):
         <column name="[discounted]" role="measure" datatype="real">
           <calculation formula="[Unit Price] * 0.5"/>
         </column>
+        <column name="[avg_sales]" role="measure" datatype="real">
+          <calculation formula="AVG([Unit Price])"/>
+        </column>
+        <column name="[twice_avg]" role="measure" datatype="real">
+          <calculation formula="[avg_sales] * 2"/>
+        </column>
+        <column name="[passthrough]" role="measure" datatype="real" aggregation="User">
+          <calculation formula="[avg_sales] * 2"/>
+        </column>
         </datasource>""",
     )
     with duckdb.connect() as db:
         db.execute("create table items as select 10 amount union all select 20")
+        sql = compile_graph(graph, metrics=["sales.discounted", "sales.twice_avg", "sales.passthrough"], dimensions=[])
+        assert db.execute(sql).fetchall() == [(15, 30, 30)]
+
+
+@pytest.mark.parametrize("source", ["jan.csv", "order"])
+def test_bracketed_table_is_one_identifier(tmp_path, source):
+    graph = _parse(
+        tmp_path,
+        f"""<datasource name="sales"><connection><relation type="table" table="[{source}]"/></connection>
+        <column name="[amount]" role="measure" datatype="real"/></datasource>""",
+    )
+    with duckdb.connect() as db:
+        db.execute(f'create table "{source}" as select 10 amount')
+        sql = compile_graph(graph, metrics=["sales.amount"], dimensions=[])
+        assert db.execute(sql).fetchall() == [(10,)]
+
+
+def test_custom_sql_ignores_quoted_parameter_text(tmp_path):
+    with capture_import_report() as report:
+        graph = _parse(
+            tmp_path,
+            """<datasource name="sales"><connection><relation type="text"><![CDATA[
+              select '<[Parameters].[x]>' as label /* <[Parameters].[other]> */
+            ]]></relation></connection>
+            <column name="[label]" role="dimension" datatype="string"/></datasource>""",
+        )
+    assert report.is_ready
+    with duckdb.connect() as db:
+        sql = compile_graph(graph, metrics=[], dimensions=["sales.label"])
+        assert db.execute(sql).fetchall() == [("<[Parameters].[x]>",)]
+
+
+def test_qualified_aliases_and_calculation_dependencies(tmp_path):
+    with capture_import_report() as report:
+        graph = _parse(
+            tmp_path,
+            """<datasource name="sales"><connection>
+              <relation type="table" name="items" table="[items]"/>
+              <cols><map key="[Price]" value="[items].[amount]"/></cols>
+            </connection>
+            <column name="[discounted]" role="measure" datatype="real">
+              <calculation formula="[gross] * 0.5"/>
+            </column>
+            <column name="[gross]" role="measure" datatype="real">
+              <calculation formula="[items].[Price] * [items].[units] // line total"/>
+            </column>
+            <column name="[units]" role="measure" datatype="integer"/>
+            <column name="[parameter]" role="measure" datatype="real">
+              <calculation formula="[Parameters].[amount] * [units]"/>
+            </column>
+            <column name="[other]" role="measure" datatype="real">
+              <calculation formula="[other].[amount] * [units]"/>
+            </column>
+            <column name="[cycle]" role="measure" datatype="real">
+              <calculation formula="[cycle] + 1"/>
+            </column>
+            </datasource>""",
+        )
+    assert report.is_blocked
+    for name in ("parameter", "other", "cycle"):
+        metric = graph.models["sales"].get_metric(name)
+        assert not metric.public and metric.sql == "NULL"
+    with duckdb.connect() as db:
+        db.execute("create table items as select 10 amount, 2 units union all select 20,3 union all select 40,2")
         sql = compile_graph(graph, metrics=["sales.discounted"], dimensions=[])
-        assert db.execute(sql).fetchall() == [(15,)]
+        assert db.execute(sql).fetchall() == [(80,)]
+
+
+def test_scalar_extrema_preserve_nulls_and_aggregate_after_comparison(tmp_path):
+    graph = _parse(
+        tmp_path,
+        """<datasource name="sales"><connection><relation type="table" table="[items]"/></connection>
+        <column name="[capped]" role="measure" datatype="real" aggregation="sum">
+          <calculation formula="MIN([amount], [units])"/>
+        </column>
+        <column name="[floor_value]" role="measure" datatype="real">
+          <calculation formula="MAX([amount], 0)"/>
+        </column>
+        <column name="[nested]" role="measure" datatype="real">
+          <calculation formula="MIN(MAX([amount], 0), 15)"/>
+        </column>
+        </datasource>""",
+    )
+    with duckdb.connect() as db:
+        db.execute("create table items as select 10 amount, 2 units union all select 20,3 union all select NULL,4")
+        sql = compile_graph(graph, metrics=["sales.capped", "sales.floor_value", "sales.nested"], dimensions=[])
+        assert db.execute(sql).fetchall() == [(5, 30, 25)]
+
+
+def test_one_to_one_does_not_require_matching_rows(tmp_path):
+    graph = _parse(
+        tmp_path,
+        """<datasource name="sales"><connection>
+          <relation type="collection">
+            <relation name="items" type="table" table="[items]"/>
+            <relation name="labels" type="table" table="[labels]"/>
+          </relation>
+          <cols>
+            <map key="[id]" value="[items].[id]"/>
+            <map key="[amount]" value="[items].[amount]"/>
+            <map key="[label_id]" value="[labels].[id]"/>
+            <map key="[cost]" value="[labels].[cost]"/>
+          </cols>
+        </connection>
+        <column name="[amount]" role="measure" datatype="real"/>
+        <column name="[cost]" role="measure" datatype="real"/>
+        <column name="[__tableau_internal_object_id__].[a]" role="measure"/>
+        <column name="[__tableau_internal_object_id__].[b]" role="measure"/>
+        <object-graph>
+          <objects><object id="a" caption="items"/><object id="b" caption="labels"/></objects>
+          <relationships><relationship>
+            <first-end-point object-id="a" unique-key="true"/><second-end-point object-id="b" unique-key="true"/>
+            <expression op="="><expression op="[id]"/><expression op="[label_id]"/></expression>
+          </relationship></relationships>
+        </object-graph></datasource>""",
+    )
+    with duckdb.connect() as db:
+        db.execute("create table items as select 1 id, 10 amount union all select 2,20")
+        db.execute("create table labels as select 1 id, 10 as cost union all select 3,35")
+        metrics = ["sales.amount", "sales.cost", "sales.items_Count", "sales.labels_Count"]
+        sql = compile_graph(graph, metrics=metrics, dimensions=[])
+        assert db.execute(sql).fetchall() == [(30, 45, 2, 2)]
 
 
 def test_workbook_parameter_datasource_is_not_a_blend(tmp_path):
