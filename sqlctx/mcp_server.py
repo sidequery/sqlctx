@@ -925,7 +925,7 @@ def run_query(
         recompile_raw,
         use_preaggs=layer.use_preaggregations,
         strict=layer.preagg_strict,
-        used_preagg="used_preagg=true" in sql,
+        used_preagg=layer._uses_preagg(sql),
         execute=lambda sql: execute_bounded(layer, sql),
     )
 

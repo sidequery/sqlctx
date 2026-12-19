@@ -297,6 +297,24 @@ def test_result_cache_disabled_by_default(tmp_path):
     assert client.app.state.result_cache is None
 
 
+@pytest.mark.parametrize("attribute", ["adapter", "conn"])
+def test_result_cache_invalidates_when_connection_is_replaced(attribute):
+    layer = SemanticLayer(auto_register=False)
+    replacement = SemanticLayer(auto_register=False)
+    layer.adapter.execute("create table facts as select 1 as amount")
+    replacement.adapter.execute("create table facts as select 2 as amount")
+    body = {"query": "select amount from facts"}
+    original = layer.conn
+    try:
+        with TestClient(create_app(layer, result_cache_mb=1)) as client:
+            assert client.post("/raw", json=body).json()["rows"] == [{"amount": 1}]
+            setattr(layer, attribute, getattr(replacement, attribute))
+            assert client.post("/raw", json=body).json()["rows"] == [{"amount": 2}]
+    finally:
+        original.close()
+        replacement.adapter.close()
+
+
 def test_serve_ui_serves_spa_and_keeps_api_gated(tmp_path):
     from sqlctx.api_server import ui_static_dir
 
@@ -672,6 +690,37 @@ def _build_unbuilt_rollup_client(tmp_path: Path, preagg_strict: bool = False) ->
         )
     )
     return TestClient(create_app(layer))
+
+
+@pytest.mark.parametrize(
+    "endpoint, body, use_preaggs",
+    [
+        ("/query", {"metrics": ["orders.revenue"]}, False),
+        ("/query", {"metrics": ["orders.revenue"]}, True),
+        ("/sql", {"query": "SELECT orders.revenue FROM orders"}, False),
+        ("/sql", {"query": "SELECT orders.revenue FROM orders"}, True),
+        ("/raw", {"query": "SELECT sum(amount) AS revenue FROM orders"}, False),
+    ],
+)
+def test_query_generation_changes_before_lookup(tmp_path, monkeypatch, endpoint, body, use_preaggs):
+    """An older compilation must never seed a newer generation's cache."""
+    from sqlctx.core.result_cache import ResultCache
+
+    client = _build_unbuilt_rollup_client(tmp_path)
+    layer = client.app.state.layer
+    client.app.state.result_cache = ResultCache(max_bytes=1024 * 1024)
+    layer.use_preaggregations = use_preaggs
+    original = layer.build_result_key
+
+    def change_generation(*args, **kwargs):
+        monkeypatch.setattr(layer, "build_result_key", original)
+        layer.add_model(Model(name="other", table="orders", primary_key="id"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(layer, "build_result_key", change_generation)
+    assert client.post(endpoint, json=body).json()["rows"] == [{"revenue": 35.0}]
+    layer.adapter.execute("update orders set amount = amount * 2")
+    assert client.post(endpoint, json=body).json()["rows"] == [{"revenue": 70.0}]
 
 
 def test_query_falls_back_to_raw_when_rollup_missing(tmp_path):
