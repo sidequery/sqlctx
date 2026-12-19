@@ -13,10 +13,7 @@ use std::io::{self, Write};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex,
-};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
@@ -24,6 +21,7 @@ use once_cell::sync::Lazy;
 use crate::config::{
     load_from_directory_with_metadata, load_from_file_with_metadata,
     load_from_sql_string_with_metadata, load_literal_yaml_with_metadata, parse_sql_model,
+    LoadedGraphMetadata,
 };
 use crate::core::SemanticGraph;
 use crate::sql::QueryRewriter;
@@ -32,7 +30,6 @@ mod catalog;
 
 const DEFAULT_CONTEXT_KEY: &str = "__sqlctx_default_context__";
 const DEFINITIONS_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFINITIONS_STALE_LOCK_AFTER: Duration = Duration::from_secs(300);
 
 #[derive(Default, Clone)]
 struct FfiState {
@@ -41,9 +38,8 @@ struct FfiState {
 }
 
 /// Semantic graph state keyed by DuckDB database/session context.
-static FFI_STATES: Lazy<Mutex<HashMap<String, FfiState>>> =
+static FFI_STATES: Lazy<Mutex<HashMap<String, Arc<FfiState>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-static DEFINITIONS_LOCK_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Result from rewrite operation
 #[repr(C)]
@@ -95,6 +91,22 @@ fn active_model_for_loaded_models(model_order: &[String]) -> Option<String> {
     }
 }
 
+fn merge_loaded_models(key: String, metadata: LoadedGraphMetadata) -> *mut c_char {
+    let mut states = FFI_STATES.lock().unwrap();
+    let state = states.entry(key).or_default();
+    // A valid input graph can still conflict with existing relationship
+    // roles. Publish only after the complete merge succeeds.
+    let mut candidate = state.as_ref().clone();
+    for model in metadata.graph.models() {
+        if let Err(e) = candidate.graph.replace_model(model.clone()) {
+            return to_c_string(&format!("Error adding model: {e}"));
+        }
+    }
+    candidate.active_model = active_model_for_loaded_models(&metadata.model_order);
+    *state = Arc::new(candidate);
+    ptr::null_mut()
+}
+
 /// Load semantic models from literal YAML supplied by SQL callers.
 /// Environment substitution is reserved for trusted file configuration.
 ///
@@ -121,19 +133,7 @@ pub extern "C" fn sqlctx_load_yaml_for_context(
     };
 
     match load_literal_yaml_with_metadata(&yaml_str) {
-        Ok(metadata) => {
-            let active_model = active_model_for_loaded_models(&metadata.model_order);
-            let mut states = FFI_STATES.lock().unwrap();
-            let state = states.entry(key).or_default();
-            // Merge new models into existing graph, replacing same-name definitions.
-            for model in metadata.graph.models() {
-                if let Err(e) = state.graph.replace_model(model.clone()) {
-                    return to_c_string(&format!("Error adding model: {e}"));
-                }
-            }
-            state.active_model = active_model;
-            ptr::null_mut() // Success
-        }
+        Ok(metadata) => merge_loaded_models(key, metadata),
         Err(e) => to_c_string(&format!("Error: {e}")),
     }
 }
@@ -176,19 +176,7 @@ pub extern "C" fn sqlctx_load_file_for_context(
     };
 
     match result {
-        Ok(metadata) => {
-            let active_model = active_model_for_loaded_models(&metadata.model_order);
-            let mut states = FFI_STATES.lock().unwrap();
-            let state = states.entry(key).or_default();
-            // Merge new models into existing graph, replacing same-name definitions.
-            for model in metadata.graph.models() {
-                if let Err(e) = state.graph.replace_model(model.clone()) {
-                    return to_c_string(&format!("Error adding model: {e}"));
-                }
-            }
-            state.active_model = active_model;
-            ptr::null_mut() // Success
-        }
+        Ok(metadata) => merge_loaded_models(key, metadata),
         Err(e) => to_c_string(&format!("Error: {e}")),
     }
 }
@@ -206,7 +194,7 @@ pub extern "C" fn sqlctx_clear_for_context(context: *const c_char) {
         return;
     };
     let mut states = FFI_STATES.lock().unwrap();
-    states.insert(key, FfiState::default());
+    states.insert(key, Arc::default());
 }
 
 /// Define a semantic model from SQL definition format
@@ -251,11 +239,20 @@ pub extern "C" fn sqlctx_define_for_context(
     let model_name = model.name.clone();
 
     let definitions_path = get_definitions_path(db_path);
+    // Never wait on a different process while holding the registry mutex.
+    let _lock = match definitions_path
+        .as_deref()
+        .map(lock_definitions_file)
+        .transpose()
+    {
+        Ok(lock) => lock,
+        Err(e) => return to_c_string(&format!("Error locking definitions file: {e}")),
+    };
 
-    // Stage all in-memory work first so duplicate/invalid definitions never touch disk.
+    // Stage all in-memory work before updating the sidecar.
     let mut states = FFI_STATES.lock().unwrap();
     let state = states.entry(key).or_default();
-    let mut candidate_state = state.clone();
+    let mut candidate_state = state.as_ref().clone();
     let result = if replace {
         candidate_state.graph.replace_model(model)
     } else {
@@ -267,10 +264,6 @@ pub extern "C" fn sqlctx_define_for_context(
     candidate_state.active_model = Some(model_name.clone());
 
     if let Some(definitions_path) = definitions_path.as_ref() {
-        let _definitions_lock = match lock_definitions_file(definitions_path) {
-            Ok(lock) => lock,
-            Err(e) => return to_c_string(&format!("Error locking definitions file: {e}")),
-        };
         let content = match read_definitions_file(definitions_path) {
             Ok(content) => content,
             Err(e) => return to_c_string(&format!("Error reading definitions file: {e}")),
@@ -289,7 +282,7 @@ pub extern "C" fn sqlctx_define_for_context(
         }
     }
 
-    *state = candidate_state;
+    *state = Arc::new(candidate_state);
 
     ptr::null_mut() // Success
 }
@@ -778,132 +771,48 @@ fn validate_definitions_content(content: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn definitions_lock_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("definitions.sql");
+    parent.join(format!(".{name}.lck"))
+}
+
 struct DefinitionsFileLock {
-    path: PathBuf,
-    file: Option<fs::File>,
-    owner_token: String,
+    _file: fs::File,
+    legacy_path: PathBuf,
 }
 
 impl Drop for DefinitionsFileLock {
     fn drop(&mut self) {
-        self.file.take();
-        if definitions_lock_owned_by(&self.path, &self.owner_token) {
-            let _ = fs::remove_file(&self.path);
-        }
+        // The advisory lock is still held here. A crash can leave the directory
+        // behind, in which case the next advisory lock owner can reuse it.
+        let _ = fs::remove_dir(&self.legacy_path);
     }
 }
 
-fn definitions_lock_path(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("definitions.sql");
-    parent.join(format!(".{file_name}.lock"))
-}
-
-fn definitions_lock_owner_token() -> String {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let sequence = DEFINITIONS_LOCK_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("pid={};time={unique};seq={sequence}", std::process::id())
-}
-
-fn definitions_lock_owned_by(lock_path: &Path, owner_token: &str) -> bool {
-    fs::read_to_string(lock_path)
-        .ok()
-        .and_then(|content| content.lines().next().map(str::to_owned))
-        .is_some_and(|token| token == owner_token)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct DefinitionsLockSnapshot {
-    owner_token: String,
-    modified: SystemTime,
-    len: u64,
-}
-
-fn definitions_lock_snapshot(lock_path: &Path) -> io::Result<DefinitionsLockSnapshot> {
-    let content = fs::read_to_string(lock_path)?;
-    let metadata = fs::metadata(lock_path)?;
-    let owner_token = content.lines().next().unwrap_or_default().to_string();
-    Ok(DefinitionsLockSnapshot {
-        owner_token,
-        modified: metadata.modified()?,
-        len: metadata.len(),
-    })
-}
-
-fn stale_definitions_lock_snapshot(lock_path: &Path) -> Option<DefinitionsLockSnapshot> {
-    let snapshot = definitions_lock_snapshot(lock_path).ok()?;
-    SystemTime::now()
-        .duration_since(snapshot.modified)
-        .ok()
-        .filter(|age| *age > DEFINITIONS_STALE_LOCK_AFTER)
-        .map(|_| snapshot)
-}
-
-fn remove_stale_definitions_lock(
-    lock_path: &Path,
-    stale_snapshot: &DefinitionsLockSnapshot,
-) -> io::Result<bool> {
-    match definitions_lock_snapshot(lock_path) {
-        Ok(current_snapshot) if current_snapshot == *stale_snapshot => {
-            match fs::remove_file(lock_path) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error),
-            }
-        }
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn cleanup_unacquired_definitions_lock(
-    lock_path: &Path,
-    file: fs::File,
-    error: io::Error,
-) -> io::Error {
-    drop(file);
-    let _ = fs::remove_file(lock_path);
-    error
-}
-
+// A paused writer still owns its handle, and a process exit releases it.
+// Never unlink the lock inode: an already-open waiter must contend with new
+// arrivals on the very same file, even across sidecar renames.
 fn lock_definitions_file(path: &Path) -> io::Result<DefinitionsFileLock> {
-    let lock_path = definitions_lock_path(path);
-    let deadline = Instant::now() + DEFINITIONS_LOCK_TIMEOUT;
+    lock_definitions_file_until(path, Instant::now() + DEFINITIONS_LOCK_TIMEOUT)
+}
 
+fn lock_definitions_file_until(path: &Path, deadline: Instant) -> io::Result<DefinitionsFileLock> {
+    let lock_path = definitions_lock_path(path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
     loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let owner_token = definitions_lock_owner_token();
-                if let Err(error) = writeln!(file, "{owner_token}") {
-                    return Err(cleanup_unacquired_definitions_lock(&lock_path, file, error));
-                }
-                if let Err(error) = file.sync_all() {
-                    return Err(cleanup_unacquired_definitions_lock(&lock_path, file, error));
-                }
-                return Ok(DefinitionsFileLock {
-                    path: lock_path,
-                    file: Some(file),
-                    owner_token,
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if let Some(stale_snapshot) = stale_definitions_lock_snapshot(&lock_path) {
-                    if remove_stale_definitions_lock(&lock_path, &stale_snapshot)? {
-                        continue;
-                    }
-                    continue;
-                }
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+            Err(fs::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -912,9 +821,42 @@ fn lock_definitions_file(path: &Path) -> io::Result<DefinitionsFileLock> {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(error) => return Err(error),
         }
     }
+
+    // Older versions use create_new on .lock and can unlink files older
+    // than five minutes. A directory occupies that name without being
+    // subject to stale-file reclamation. Never reclaim a legacy *file*:
+    // the writer may merely be paused.
+    let legacy_path = lock_path.with_extension("lock");
+    loop {
+        match fs::create_dir(&legacy_path) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(&legacy_path) {
+                    Ok(metadata) if metadata.is_dir() => break,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                    _ => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for legacy writer at {}",
+                            legacy_path.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(DefinitionsFileLock {
+        _file: file,
+        legacy_path,
+    })
 }
 
 #[cfg(not(windows))]
@@ -964,16 +906,15 @@ fn write_definitions_file_atomic(path: &Path, content: &str) -> std::io::Result<
         unique
     ));
 
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-
-    if let Err(error) = replace_file_atomic(&temp_path, path) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|_| replace_file_atomic(&temp_path, path)) {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
@@ -1000,42 +941,49 @@ pub extern "C" fn sqlctx_autoload_for_context(
         Ok(key) => key,
         Err(error) => return error,
     };
-    let Some(definitions_path) = get_definitions_path(db_path) else {
-        let mut states = FFI_STATES.lock().unwrap();
-        states.insert(key, FfiState::default());
-        return ptr::null_mut();
-    };
+    autoload_context(key, || match get_definitions_path(db_path) {
+        Some(path) => read_definitions_file(&path),
+        None => Ok(String::new()),
+    })
+}
 
-    let content = match read_definitions_file(&definitions_path) {
-        Ok(c) => c,
+fn autoload_context(key: String, read: impl FnOnce() -> io::Result<String>) -> *mut c_char {
+    // Pin the old allocation across I/O. Writers use Arc::make_mut or replace
+    // the Arc, including when clearing an already-empty graph. This avoids
+    // holding the global mutex during parsing or comparing graph contents.
+    let observed = FFI_STATES
+        .lock()
+        .unwrap()
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    let content = match read() {
+        Ok(content) => content,
         Err(e) => return to_c_string(&format!("Error reading definitions file: {e}")),
     };
-
-    if content.trim().is_empty() {
-        let mut states = FFI_STATES.lock().unwrap();
-        states.insert(key, FfiState::default());
-        return ptr::null_mut(); // Empty file, success
-    }
-
-    let metadata = match load_from_sql_string_with_metadata(&content) {
-        Ok(metadata) => metadata,
-        Err(e) => {
-            let mut states = FFI_STATES.lock().unwrap();
-            states.insert(key, FfiState::default());
-            return to_c_string(&format!("Error loading definitions file: {e}"));
-        }
+    let loaded = if content.trim().is_empty() {
+        Ok(FfiState::default())
+    } else {
+        load_from_sql_string_with_metadata(&content).map(|metadata| FfiState {
+            active_model: active_model_for_loaded_models(&metadata.model_order),
+            graph: metadata.graph,
+        })
     };
 
     let mut states = FFI_STATES.lock().unwrap();
-    states.insert(
-        key,
-        FfiState {
-            active_model: active_model_for_loaded_models(&metadata.model_order),
-            graph: metadata.graph,
-        },
-    );
-
-    ptr::null_mut() // Success
+    if !Arc::ptr_eq(&states[&key], &observed) {
+        return to_c_string("Error: context changed during autoload; retry with a fresh read");
+    }
+    match loaded {
+        Ok(state) => {
+            states.insert(key, Arc::new(state));
+            ptr::null_mut()
+        }
+        Err(e) => {
+            states.insert(key, Arc::default());
+            to_c_string(&format!("Error loading definitions file: {e}"))
+        }
+    }
 }
 
 /// Split content into individual model definitions
@@ -1086,20 +1034,25 @@ pub extern "C" fn sqlctx_add_definition_for_context(
         Err(error) => return error,
     };
 
+    let definitions_path = get_definitions_path(db_path);
+    let _lock = match definitions_path
+        .as_deref()
+        .map(lock_definitions_file)
+        .transpose()
+    {
+        Ok(lock) => lock,
+        Err(e) => return to_c_string(&format!("Error locking definitions file: {e}")),
+    };
     let mut states = FFI_STATES.lock().unwrap();
     let state = states.entry(key).or_default();
-    let mut candidate_state = state.clone();
+    let mut candidate_state = state.as_ref().clone();
     let change = match add_item_definition(&mut candidate_state, &sql_str, is_replace) {
         Ok(change) => change,
         Err(error) => return to_c_string(&format!("Error: {error}")),
     };
 
     // Persist the definition with the owning model so autoload sees the same graph.
-    if let Some(definitions_path) = get_definitions_path(db_path) {
-        let _definitions_lock = match lock_definitions_file(&definitions_path) {
-            Ok(lock) => lock,
-            Err(e) => return to_c_string(&format!("Error locking definitions file: {e}")),
-        };
+    if let Some(definitions_path) = definitions_path {
         let content = match read_definitions_file(&definitions_path) {
             Ok(content) => content,
             Err(e) => return to_c_string(&format!("Error reading definitions file: {e}")),
@@ -1131,7 +1084,7 @@ pub extern "C" fn sqlctx_add_definition_for_context(
         }
     }
 
-    *state = candidate_state;
+    *state = Arc::new(candidate_state);
     ptr::null_mut()
 }
 
@@ -1332,7 +1285,7 @@ pub extern "C" fn sqlctx_use_for_context(
     }
 
     // Set active model
-    state.active_model = Some(name.to_string());
+    Arc::make_mut(state).active_model = Some(name.to_string());
 
     ptr::null_mut() // Success
 }
@@ -1670,6 +1623,7 @@ mod tests {
 
     fn remove_definitions_file(db_path: &CString) {
         if let Some(definitions_path) = get_definitions_path(db_path.as_ptr()) {
+            let _ = fs::remove_file(definitions_lock_path(&definitions_path));
             let _ = fs::remove_file(definitions_path);
         }
     }
@@ -2491,6 +2445,46 @@ models:
     }
 
     #[test]
+    fn test_failed_multi_model_merge_preserves_entire_context() {
+        let _guard = test_lock();
+        let context = CString::new("duckdb:merge-rollback").unwrap();
+        let initial =
+            CString::new("models:\n  - name: billing\n    table: billing\n    primary_key: id")
+                .unwrap();
+        assert_success(sqlctx_load_yaml_for_context(
+            context.as_ptr(),
+            initial.as_ptr(),
+        ));
+        // Only once both models are present does the role name collide
+        // with the existing model. Either insertion order must roll back.
+        let incoming = CString::new(
+            r#"
+models:
+  - name: orders
+    table: orders
+    primary_key: id
+    relationships:
+      - name: billing
+        target_model: customers
+        foreign_key: billing_id
+  - name: customers
+    table: customers
+    primary_key: id
+"#,
+        )
+        .unwrap();
+        let error = take_error(sqlctx_load_yaml_for_context(
+            context.as_ptr(),
+            incoming.as_ptr(),
+        ));
+        assert!(error.contains("collides"), "{error}");
+        let names = sqlctx_list_models_for_context(context.as_ptr());
+        assert_eq!(unsafe { CStr::from_ptr(names) }.to_bytes(), b"billing");
+        sqlctx_free(names);
+        sqlctx_clear_for_context(context.as_ptr());
+    }
+
+    #[test]
     fn test_load_single_model_yaml_sets_active_model() {
         let _guard = test_lock();
 
@@ -2618,7 +2612,7 @@ models:
         assert!(rewritten.contains("SUM"), "{rewritten}");
 
         sqlctx_clear_for_context(context.as_ptr());
-        let _ = fs::remove_file(definitions_path);
+        remove_definitions_file(&db_path);
     }
 
     #[test]
@@ -2807,108 +2801,136 @@ models:
     }
 
     #[test]
-    fn test_atomic_write_replaces_existing_definitions_file_and_cleans_lock() {
-        let _guard = test_lock();
-
-        let db_path = unique_db_path("atomic_replace");
-        let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
-        let lock_path = definitions_lock_path(&definitions_path);
-
-        {
-            let _lock = lock_definitions_file(&definitions_path).unwrap();
-            assert!(lock_path.exists());
-        }
-        assert!(!lock_path.exists());
-
-        write_definitions_file_atomic(&definitions_path, "first\n").unwrap();
-        write_definitions_file_atomic(&definitions_path, "second\n").unwrap();
-
-        assert_eq!(fs::read_to_string(&definitions_path).unwrap(), "second\n");
-        assert!(!lock_path.exists());
-
-        let _ = fs::remove_file(definitions_path);
-    }
-
-    #[test]
-    fn test_unacquired_lock_cleanup_removes_created_lock_file() {
-        let _guard = test_lock();
-
-        let db_path = unique_db_path("unacquired_lock_cleanup");
-        let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
-        let lock_path = definitions_lock_path(&definitions_path);
-
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
+    fn test_lock_survives_age_and_replacement_until_handle_closes() {
+        let path = unique_db_path("atomic_replace");
+        let owner = lock_definitions_file(&path).unwrap();
+        owner
+            ._file
+            .set_modified(UNIX_EPOCH + Duration::from_secs(600000000))
             .unwrap();
-        assert!(lock_path.exists());
-
-        let error = cleanup_unacquired_definitions_lock(
-            &lock_path,
-            file,
-            io::Error::other("token write failed"),
-        );
-
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert!(!lock_path.exists());
-
-        let _ = fs::remove_file(definitions_path);
+        let lock = definitions_lock_path(&path);
+        let waiter = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+        write_definitions_file_atomic(&path, "first").unwrap();
+        assert!(matches!(
+            waiter.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        waiter.try_lock().unwrap();
+        let newcomer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
+        assert!(matches!(
+            newcomer.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(waiter);
+        drop(newcomer);
+        let next = lock_definitions_file(&path).unwrap();
+        write_definitions_file_atomic(&path, "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        drop(next);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(lock).unwrap();
     }
 
     #[test]
-    fn test_lock_drop_does_not_remove_recreated_lock() {
-        let _guard = test_lock();
+    fn test_legacy_lock_file_cannot_be_bypassed_or_reclaimed_by_age() {
+        let path = unique_db_path("legacy_lock");
+        let lock = definitions_lock_path(&path);
+        let legacy = lock.with_extension("lock");
+        let mut previous = fs::File::create_new(&legacy).unwrap();
+        writeln!(previous, "old owner").unwrap();
+        previous
+            .set_modified(UNIX_EPOCH + Duration::from_secs(600000000))
+            .unwrap();
+        assert!(matches!(
+            lock_definitions_file_until(&path, Instant::now()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut
+        ));
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "old owner\n");
+        drop(previous);
+        fs::remove_file(&legacy).unwrap();
 
-        let db_path = unique_db_path("lock_recreated");
-        let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
-        let lock_path = definitions_lock_path(&definitions_path);
-
-        let original_lock = lock_definitions_file(&definitions_path).unwrap();
-        assert!(lock_path.exists());
-
-        fs::remove_file(&lock_path).unwrap();
-        let recreated_token = "pid=recreated;time=1;seq=1";
-        fs::write(&lock_path, format!("{recreated_token}\n")).unwrap();
-
-        drop(original_lock);
-
-        assert_eq!(
-            fs::read_to_string(&lock_path).unwrap(),
-            format!("{recreated_token}\n")
-        );
-
-        let _ = fs::remove_file(lock_path);
-        let _ = fs::remove_file(definitions_path);
+        let owner = lock_definitions_file(&path).unwrap();
+        assert!(legacy.is_dir());
+        assert!(fs::File::create_new(&legacy).is_err());
+        assert!(fs::read_to_string(&legacy).is_err());
+        assert!(fs::remove_file(&legacy).is_err());
+        drop(owner);
+        drop(fs::File::create_new(&legacy).unwrap());
+        fs::remove_file(legacy).unwrap();
+        fs::remove_file(lock).unwrap();
     }
 
     #[test]
-    fn test_stale_lock_cleanup_does_not_remove_recreated_lock() {
+    fn test_process_exit_releases_definitions_lock() {
+        const CHILD_PATH: &str = "SQLCTX_TEST_LOCK_CHILD_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let _owner = lock_definitions_file(Path::new(&path)).unwrap();
+            std::process::exit(73); // Skip destructors, leaving the lock file in place.
+        }
+
+        let path = unique_db_path("process_exit");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ffi::tests::test_process_exit_releases_definitions_lock",
+            ])
+            .env(CHILD_PATH, &path)
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(73));
+        let lock = definitions_lock_path(&path);
+        assert!(lock.exists());
+        assert!(lock.with_extension("lock").is_dir());
+        drop(lock_definitions_file(&path).unwrap());
+        assert!(!lock.with_extension("lock").exists());
+        fs::remove_file(lock).unwrap();
+    }
+
+    #[test]
+    fn test_delayed_autoload_cannot_overwrite_define_or_clear() {
         let _guard = test_lock();
-
-        let db_path = unique_db_path("stale_lock_recreated");
-        let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
-        let lock_path = definitions_lock_path(&definitions_path);
-
-        let stale_token = "pid=stale;time=1;seq=1";
-        fs::write(&lock_path, format!("{stale_token}\n")).unwrap();
-        let stale_snapshot = definitions_lock_snapshot(&lock_path).unwrap();
-
-        let recreated_token = "pid=recreated;time=2;seq=2";
-        fs::write(&lock_path, format!("{recreated_token}\n")).unwrap();
-
-        assert!(!remove_stale_definitions_lock(&lock_path, &stale_snapshot).unwrap());
-        assert_eq!(
-            fs::read_to_string(&lock_path).unwrap(),
-            format!("{recreated_token}\n")
-        );
-
-        let _ = fs::remove_file(lock_path);
-        let _ = fs::remove_file(definitions_path);
+        let context = CString::new("delayed_load").unwrap();
+        let key = context_key(context.as_ptr()).unwrap();
+        let db = CString::new(unique_db_path("delayed_load").to_str().unwrap()).unwrap();
+        let model = CString::new("MODEL (name orders, table orders, primary_key id);").unwrap();
+        let name = CString::new("orders").unwrap();
+        let path = get_definitions_path(db.as_ptr()).unwrap();
+        let conflict = autoload_context(key.clone(), || {
+            let stale = read_definitions_file(&path);
+            assert_success(sqlctx_define_for_context(
+                context.as_ptr(),
+                model.as_ptr(),
+                db.as_ptr(),
+                false,
+            ));
+            stale
+        });
+        assert!(take_error(conflict).contains("retry"));
+        assert!(sqlctx_is_model_for_context(context.as_ptr(), name.as_ptr()));
+        sqlctx_clear_for_context(context.as_ptr());
+        let conflict = autoload_context(key, || {
+            let stale = read_definitions_file(&path);
+            sqlctx_clear_for_context(context.as_ptr());
+            stale
+        });
+        assert!(take_error(conflict).contains("retry"));
+        assert!(!sqlctx_is_model_for_context(
+            context.as_ptr(),
+            name.as_ptr()
+        ));
+        assert_success(sqlctx_autoload_for_context(context.as_ptr(), db.as_ptr()));
+        assert!(sqlctx_is_model_for_context(context.as_ptr(), name.as_ptr()));
+        sqlctx_clear_for_context(context.as_ptr());
+        remove_definitions_file(&db);
     }
 
     #[test]
@@ -2936,7 +2958,7 @@ MODEL (name customers, table customers, primary_key customer_id);
         assert!(!updated.contains("name revenue"), "{updated}");
         assert!(updated.contains("name customers"), "{updated}");
 
-        let _ = fs::remove_file(definitions_path);
+        remove_definitions_file(&db_path);
     }
 
     #[test]
@@ -2970,6 +2992,6 @@ METRIC customer_count AS COUNT(*);
         let loaded = load_from_sql_string_with_metadata(&updated).unwrap();
         assert_eq!(loaded.model_order, vec!["orders"]);
 
-        let _ = fs::remove_file(definitions_path);
+        remove_definitions_file(&db_path);
     }
 }

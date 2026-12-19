@@ -198,6 +198,10 @@ void sqlctx_clear_for_context(const char *context);
  * db_path: Path to the database file (NULL for in-memory/session-local).
  *   - If db_path is "foo.duckdb", definitions are saved to "foo.sqlctx.sql"
  *   - If db_path is NULL or ":memory:", definitions are not persisted
+ *   - Leave the hidden .lck file in place between writes. During upgrades
+ *     a temporary .lock directory excludes a legacy writer. Two legacy
+ *     writers can still race each other. After a crash, retry with a new
+ *     writer. Remove a legacy lock file only after excluding all writers.
  *
  * Returns NULL on success, error message on failure.
  * Caller must free the returned string with sqlctx_free().
@@ -210,6 +214,8 @@ char *sqlctx_define_for_context(const char *context, const char *definition_sql,
  *
  * Called on extension load to restore previously saved definitions.
  * Looks for the definitions file based on db_path (same logic as sqlctx_define).
+ * If the context changes while reading, the newer state is preserved and
+ * the caller can retry from a fresh snapshot.
  *
  * Returns NULL on success (including when file doesn't exist), error message on failure.
  * Caller must free the returned string with sqlctx_free().
