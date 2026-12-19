@@ -56,6 +56,7 @@ def test_exported_counts_preserve_boolean_null_and_empty_semantics(tmp_path, val
         Metric(name="Expression", agg="sum", sql="amount * quantity"),
         Metric(name="Foreign", agg="sum", sql="other.amount"),
         Metric(name="Approximate", agg="approx_count_distinct", sql="flag"),
+        Metric(name="BooleanDeviation", agg="stddev", sql="flag"),
         Metric(name="Filtered", agg="sum", sql="flag", filters=["flag IS NOT NULL"]),
         Metric(name="Filled", agg="sum", sql="flag", fill_nulls_with=0),
         Metric(name="Snapshot", agg="sum", sql="flag", non_additive_dimension="date"),
@@ -128,3 +129,91 @@ def test_graph_level_metrics_are_not_silently_dropped(tmp_path):
     graph.add_metric(Metric(name="Total", agg="count"))
     with pytest.raises(ValueError, match="graph-level metrics"):
         TMDLAdapter().export(graph, tmp_path / "out.tmdl")
+
+
+@pytest.mark.parametrize("destination", ["out.tmdl", "project"])
+def test_standard_calculated_columns_and_physical_edits_survive_export(tmp_path, destination):
+    source = tmp_path / "sales.tmdl"
+    source.write_text(
+        "table Sales\n"
+        "    column Amount\n        dataType: double\n        sourceColumn: amount\n"
+        "    column Tax = Sales[Amount] * 1.2\n        dataType: double\n"
+        "    column Gross =\n        Sales[Amount] + Sales[Tax]\n        dataType: double\n"
+        "    measure Invalid = SUM(Sales[Tax])\n"
+    )
+    adapter = TMDLAdapter()
+    graph = adapter.parse(source)
+    sales = graph.models["Sales"]
+    assert sales.get_metric("Invalid").has_untranslated_dax
+    sales.get_dimension("Amount").sql = "new_amount"
+    target = tmp_path / destination
+    adapter.export(graph, target)
+    reparsed = adapter.parse(target).models["Sales"]
+    assert reparsed.get_dimension("Amount").sql == "new_amount"
+    assert reparsed.get_dimension("Tax").dax == "Sales[Amount] * 1.2"
+    assert reparsed.get_dimension("Gross").dax == "Sales[Amount] + Sales[Tax]"
+
+    tax = sales.get_dimension("Tax")
+    tax.sql = "amount * 3"
+    with pytest.raises(ValueError, match="edited SQL"):
+        adapter.export(graph, target)
+    tax.dax = "Sales[Amount] * 3"
+    adapter.export(graph, target)
+    assert adapter.parse(target).models["Sales"].get_dimension("Tax").dax == tax.dax
+    tax.dax = None
+    with pytest.raises(ValueError, match="cannot translate SQL for column"):
+        adapter.export(graph, tmp_path / "rejected")
+    assert not (tmp_path / "rejected").exists()
+
+
+def test_native_computed_dimension_requires_dax(tmp_path):
+    graph = graph_with_metrics([])
+    graph.models["Sales"].dimensions.append(
+        Dimension(name="Label", type="categorical", sql="CASE WHEN flag THEN 'Yes' ELSE 'No' END")
+    )
+    with pytest.raises(ValueError, match="cannot translate SQL for column"):
+        TMDLAdapter().export(graph, tmp_path / "out.tmdl")
+    assert not (tmp_path / "out.tmdl").exists()
+
+
+@pytest.mark.parametrize("suffix", [".pbip", ".PBIP", ".pbir", ".bim"])
+def test_script_export_does_not_overwrite_project_metadata(tmp_path, suffix):
+    target = tmp_path / f"Sales{suffix}"
+    target.write_text('{"version":"1.0"}')
+    with pytest.raises(ValueError, match="TMDL export cannot write"):
+        TMDLAdapter().export(graph_with_metrics([]), target)
+    assert target.read_text() == '{"version":"1.0"}'
+
+
+@pytest.mark.parametrize("name", ["Sales.SemanticModel", "some.folder"])
+def test_dotted_definition_directories_roundtrip(tmp_path, name):
+    target = tmp_path / name
+    if name == "some.folder":
+        target.mkdir()
+    adapter = TMDLAdapter()
+    adapter.export(graph_with_metrics([]), target)
+    assert (target / "definition" / "tables" / "Sales.tmdl").is_file()
+    assert list(adapter.parse(target).models) == ["Sales"]
+
+
+def test_implicit_physical_name_is_quoted_exactly_once(tmp_path):
+    source = tmp_path / "input.tmdl"
+    source.write_text("table Sales\n    column 'Unit Price'\n        dataType: double\n")
+    adapter = TMDLAdapter()
+    target = tmp_path / "output.tmdl"
+    adapter.export(adapter.parse(source), target)
+    assert 'sourceColumn: "Unit Price"' in target.read_text()
+    assert adapter.parse(target).models["Sales"].get_dimension("Unit Price").sql == '"Unit Price"'
+
+
+def test_sample_statistic_uses_implicit_physical_name_and_skips_dax_columns(tmp_path):
+    adapter = TMDLAdapter()
+    graph = graph_with_metrics([Metric(name="Deviation", agg="stddev", sql='"Unit Price"')])
+    sales = graph.models["Sales"]
+    sales.dimensions.append(Dimension(name="Unit Price", type="numeric"))
+    target = tmp_path / "sample.tmdl"
+    adapter.export(graph, target)
+    assert adapter.parse(target).models["Sales"].get_metric("Deviation").sql == '"Unit Price"'
+    sales.get_dimension("Unit Price").dax = "1"
+    with pytest.raises(ValueError, match="cannot translate SQL"):
+        adapter.export(graph, target)

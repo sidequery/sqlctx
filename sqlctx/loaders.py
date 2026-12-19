@@ -481,7 +481,7 @@ def _load_from_directory(
         adapter = None
         suffix = file_path.suffix.lower()
 
-        if suffix == ".tmdl":
+        if suffix == ".tmdl" or (suffix == ".pbip" and only_file is not None):
             if tmdl_root:
                 continue
             from sqlctx.adapters.tmdl import TMDLAdapter

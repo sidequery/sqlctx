@@ -578,8 +578,8 @@ def test_tmdl_measure_aggregation_mapping():
         assert "COUNT(DISTINCT user_id)" in distinct_users.sql
 
         row_count = model.get_metric("row_count")
-        assert row_count.agg == "count"
-        assert row_count.sql is None
+        assert row_count.sql_is_complete
+        assert row_count.sql == "NULLIF(COUNT(*), 0)"
 
         median_amount = model.get_metric("median_amount")
         assert median_amount.agg == "median"
@@ -614,8 +614,8 @@ def test_tmdl_countrows_only_translates_current_table_counts():
         sales = graph.models["Sales"]
 
         sales_rows = sales.get_metric("Sales Rows")
-        assert sales_rows.agg == "count"
-        assert sales_rows.sql is None
+        assert sales_rows.sql_is_complete
+        assert sales_rows.sql == "NULLIF(COUNT(*), 0)"
         assert not sales_rows.has_untranslated_dax
 
         product_rows = sales.get_metric("Product Rows")

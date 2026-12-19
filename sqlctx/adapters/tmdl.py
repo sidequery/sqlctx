@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sqlctx.adapters.base import BaseAdapter
+from sqlctx.adapters.base import BaseAdapter, embeddable_query
 from sqlctx.adapters.tmdl_parser import TmdlExpression, TmdlNode, TmdlParser, TmdlProperty, merge_documents
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_feature, record_export_note
-from sqlctx.paths import output_child
+from sqlctx.fidelity import record_export_feature, record_export_note, record_import_note
+from sqlctx.paths import is_within, output_child
 
 if TYPE_CHECKING:
     from sqlctx_dax.ast import Expr as DaxExpr
@@ -38,31 +40,29 @@ class TMDLAdapter(BaseAdapter):
 
         tmdl_root, files = _collect_tmdl_files(source_path)
         parser = TmdlParser()
-        documents = [parser.parse(path.read_text(), file=_display_tmdl_path(path, tmdl_root)) for path in files]
+        documents = [
+            parser.parse(path.read_text(encoding="utf-8-sig"), file=_display_tmdl_path(path, tmdl_root))
+            for path in files
+        ]
         merged_nodes = merge_documents(documents)
 
         graph = SemanticGraph()
         warnings: list[TmdlImportWarning] = []
+        for permission in _find_nodes(merged_nodes, {"tablepermission"}):
+            _report_limit(
+                warnings,
+                permission,
+                "table_permission",
+                "Power BI role filters are preserved for TMDL export but are not enforced by SQL queries",
+            )
         database_passthrough_node = _select_database_passthrough_node(merged_nodes)
         model_passthrough_node = _select_model_passthrough_node(merged_nodes)
         relationship_nodes = [node for node in _find_nodes(merged_nodes, {"relationship"}) if not _is_ref_only(node)]
         table_nodes = [
             node for node in _find_nodes(merged_nodes, {"table", "calculatedtable"}) if not _is_ref_only(node)
         ]
-        column_sql_by_table, measure_names_by_table, measure_aggs_by_table, time_dimensions_by_table = (
-            _collect_table_metadata(table_nodes)
-        )
-
         for table_node in table_nodes:
-            model = _table_to_model(
-                table_node,
-                tmdl_root,
-                column_sql_by_table,
-                measure_names_by_table,
-                measure_aggs_by_table,
-                time_dimensions_by_table,
-                warnings,
-            )
+            model = _table_to_model(table_node, tmdl_root, warnings)
             model._source_format = "TMDL"
             graph.add_model(model)
 
@@ -152,6 +152,10 @@ class TMDLAdapter(BaseAdapter):
 
     def export(self, graph: SemanticGraph, output_path: str | Path) -> None:
         """Export semantic graph to a TMDL folder structure."""
+        output_path = Path(output_path)
+        suffix = output_path.suffix.lower()
+        if suffix in {".pbip", ".pbir", ".bim"} and not output_path.is_dir():
+            raise ValueError(f"TMDL export cannot write a {suffix} file. Supply a .tmdl script or a directory")
         owned_metrics = [metric for model in graph.models.values() for metric in model.metrics]
         if any(not any(metric is owned for owned in owned_metrics) for metric in graph.metrics.values()):
             unplaced = ", ".join(
@@ -163,6 +167,14 @@ class TMDLAdapter(BaseAdapter):
             raise ValueError("TMDL export cannot place graph-level metrics; assign them to a model with explicit DAX")
         # Reject unsupported SQL before creating a partially exported project.
         for model in graph.models.values():
+            source_binding = getattr(model, "_tmdl_partition_binding", None)
+            if source_binding is not None and source_binding != (model.table, model.sql):
+                record_export_feature("partition_source", "rejected", location=model.name)
+                raise ValueError(
+                    f"TMDL table '{model.name}' has an edited source incompatible with its preserved partition"
+                )
+            for dimension in model.dimensions:
+                _dimension_source(dimension)
             for metric in model.metrics:
                 _validate_metric_export(metric)
                 if not _dax_expression_for_export(metric):
@@ -177,8 +189,7 @@ class TMDLAdapter(BaseAdapter):
                     "is not a dimension and is not exported",
                     source="tmdl",
                 )
-        output_path = Path(output_path)
-        if output_path.suffix:
+        if suffix and suffix != ".semanticmodel" and not output_path.is_dir():
             output_path.parent.mkdir(parents=True, exist_ok=True)
             export_warnings: list[TmdlExportWarning] = []
             output_path.write_text(_export_script(graph, output_path.stem, export_warnings))
@@ -207,13 +218,51 @@ class TMDLAdapter(BaseAdapter):
         graph.export_warnings = export_warnings
 
 
+def _pbip_definition(manifest: Path) -> Path:
+    """Resolve a single local PBIP report without merging unrelated sibling models."""
+
+    def project_path(base: Path, relative: Any) -> Path:
+        if not isinstance(relative, str) or not relative.strip():
+            raise ValueError("PBIP requires a local report and datasetReference.byPath.path")
+        path = base / relative.replace("\\", "/")
+        if not is_within(path, manifest.parent):
+            raise ValueError(f"PBIP path outside the project: {relative}")
+        return path.resolve()
+
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    artifacts = data.get("artifacts") if isinstance(data, dict) else None
+    if not isinstance(artifacts, list):
+        raise ValueError("PBIP requires a list of artifacts")
+    reports = [item["report"] for item in artifacts if isinstance(item, dict) and isinstance(item.get("report"), dict)]
+    if len(reports) != 1:
+        raise ValueError("PBIP import requires exactly one report artifact")
+    report = project_path(manifest.parent, reports[0].get("path"))
+    document = json.loads(project_path(report, "definition.pbir").read_text(encoding="utf-8-sig"))
+    dataset = document.get("datasetReference") if isinstance(document, dict) else None
+    reference = dataset.get("byPath") if isinstance(dataset, dict) else None
+    model = project_path(report, reference.get("path") if isinstance(reference, dict) else None)
+    return project_path(model, "definition")
+
+
 def _collect_tmdl_files(source_path: Path) -> tuple[Path, list[Path]]:
     if source_path.is_file():
+        if source_path.suffix.lower() == ".bim":
+            raise ValueError("BIM/TMSL JSON is unsupported. Supply a TMDL script or split definition directory")
+        if source_path.suffix.lower() == ".pbip":
+            root = _pbip_definition(source_path)
+            files = sorted(root.rglob("*.tmdl"))
+            if not files:
+                raise ValueError("PBIP project has no TMDL definition. BIM/TMSL JSON is unsupported")
+            if any(not is_within(path, root) for path in files):
+                raise ValueError("PBIP TMDL file outside the model definition")
+            return root, files
         return source_path.parent, [source_path]
 
     definition_dir = source_path / "definition"
     root = definition_dir if definition_dir.is_dir() else source_path
     files = sorted(root.rglob("*.tmdl"))
+    if not files:
+        raise ValueError(f"No TMDL files found in {source_path}")
     return root, files
 
 
@@ -315,60 +364,82 @@ def _collect_graph_root_passthrough_nodes(nodes: list[TmdlNode]) -> list[TmdlNod
     return passthrough
 
 
-def _collect_table_metadata(
-    table_nodes: list[TmdlNode],
-) -> tuple[
-    dict[str, dict[str, str]],
-    dict[str, set[str]],
-    dict[str, dict[str, str]],
-    dict[str, set[str]],
-]:
-    column_sql_by_table: dict[str, dict[str, str]] = {}
-    measure_names_by_table: dict[str, set[str]] = {}
-    measure_aggs_by_table: dict[str, dict[str, str]] = {}
-    time_dimensions_by_table: dict[str, set[str]] = {}
+def _physical_column_sql(name: str) -> str:
+    """A sourceColumn names one field, even when it looks like SQL."""
+    from sqlglot import exp
+    from sqlglot.tokens import Tokenizer
 
-    for table_node in table_nodes:
-        table_name = table_node.name or ""
-        column_sql: dict[str, str] = {}
-        measure_names: set[str] = set()
-        measure_aggs: dict[str, str] = {}
-        time_dimensions: set[str] = set()
+    return exp.to_identifier(name, quoted=name.upper() in Tokenizer.KEYWORDS or not name.isidentifier()).sql()
 
-        for child in table_node.children:
-            child_type = child.type.lower()
-            if child_type in ("column", "calculatedcolumn"):
-                props = _props(child)
-                dim_type, _ = _map_data_type(_string_prop(props.get("datatype")))
-                source_column = _string_prop(props.get("sourcecolumn"))
-                sql = source_column or (child.name or "")
-                column_sql[child.name or ""] = sql
-                if dim_type == "time" and child.name:
-                    time_dimensions.add(child.name)
-            elif child_type == "measure":
-                measure_name = child.name or ""
-                measure_names.add(measure_name)
-                expr_text = _resolve_expression(child, _props(child))
-                if expr_text:
-                    agg, _sql = _extract_dax_agg(expr_text, table_name)
-                    if agg:
-                        measure_aggs[measure_name] = agg
 
-        column_sql_by_table[table_name] = column_sql
-        measure_names_by_table[table_name] = measure_names
-        measure_aggs_by_table[table_name] = measure_aggs
-        time_dimensions_by_table[table_name] = time_dimensions
+def _physical_columns(node: TmdlNode) -> dict[str, tuple[str, str]]:
+    """Resolve only physical columns of the current table, including forward declarations."""
+    columns = {}
+    measures = {child.name.casefold() for child in node.children if child.type.lower() == "measure" and child.name}
+    for child in node.children:
+        if child.type.lower() != "column" or not child.name or child.name.casefold() in measures:
+            continue
+        props = _props(child)
+        if _resolve_expression(child, props):
+            continue
+        physical = _string_prop(props.get("sourcecolumn")) or child.name
+        columns[child.name.casefold()] = (_physical_column_sql(physical), str(props.get("datatype", "")).lower())
+    return columns
 
-    return column_sql_by_table, measure_names_by_table, measure_aggs_by_table, time_dimensions_by_table
+
+def _report_limit(warnings: list[TmdlImportWarning], node: TmdlNode, code: str, message: str) -> None:
+    _append_import_warning(warnings, node, code=code, context=node.type, message=message, model_name=node.name)
+    severity = "unsupported" if code == "table_permission" else "approximated"
+    record_import_note(code, message, severity=severity, source="tmdl", location=node.name)
+
+
+def _partition_source(node: TmdlNode, warnings: list[TmdlImportWarning]) -> tuple[str | None, str | None]:
+    """Resolve a single direct binding. Never ignore later Power Query transformations."""
+    partitions = [child for child in node.children if child.type.lower() == "partition"]
+    if not partitions:
+        return node.name, None
+    if len(partitions) == 1:
+        partition = partitions[0]
+        kind = (_resolve_expression(partition, _props(partition)) or "").lower()
+        sources = [child for child in partition.children if child.type.lower() == "source"]
+        if len(sources) == 1:
+            props = _props(sources[0])
+            if kind == "entity":
+                name = props.get("entityname")
+                schema = props.get("schemaname")
+                if (
+                    isinstance(name, str)
+                    and name.isidentifier()
+                    and (not schema or isinstance(schema, str) and schema.isidentifier())
+                ):
+                    return f"{schema}.{name}" if schema else name, None
+            elif kind == "query":
+                query = _coerce_expression(props.get("query"))
+                if query and (sql := embeddable_query(query.text)):
+                    return None, sql
+        if kind == "m":
+            expression = _coerce_expression(_props(partition).get("source"))
+            if expression:
+                binding = re.fullmatch(
+                    r'\s*let\s+(\w+)\s*=\s*Sql\.Database\(\s*"[^"]+"\s*,\s*"(\w+)"\s*\)\s*,\s*'
+                    r'(\w+)\s*=\s*\1\s*\{\s*\[\s*Schema\s*=\s*"(\w+)"\s*,\s*Item\s*=\s*"(\w+)"\s*'
+                    r"\]\s*\}\s*\[Data\]\s*in\s+\3\s*",
+                    expression.text,
+                )
+                if binding:
+                    return ".".join(binding.group(2, 4, 5)), None
+    _report_limit(
+        warnings,
+        node,
+        "partition_source",
+        f"Power BI partitions are preserved only. SQL expects materialized table '{node.name}'",
+    )
+    return node.name, None
 
 
 def _table_to_model(
     node: TmdlNode,
     root: Path,
-    column_sql_by_table: dict[str, dict[str, str]],
-    measure_names_by_table: dict[str, set[str]],
-    measure_aggs_by_table: dict[str, dict[str, str]],
-    time_dimensions_by_table: dict[str, set[str]],
     warnings: list[TmdlImportWarning],
 ) -> Model:
     props = _props(node)
@@ -381,6 +452,7 @@ def _table_to_model(
     member_order: list[tuple[str, int]] = []
     primary_key = None
     original_expression: str | None = None
+    columns = _physical_columns(node)
 
     for child in node.children:
         child_type = child.type.lower()
@@ -389,9 +461,6 @@ def _table_to_model(
                 child,
                 node.name or "",
                 root,
-                column_sql_by_table,
-                measure_names_by_table,
-                time_dimensions_by_table,
                 warnings,
             )
             member_order.append(("dimension", len(dimensions)))
@@ -403,10 +472,7 @@ def _table_to_model(
                 child,
                 node.name or "",
                 root,
-                column_sql_by_table,
-                measure_names_by_table,
-                measure_aggs_by_table,
-                time_dimensions_by_table,
+                columns,
                 warnings,
             )
             if parsed_metrics:
@@ -417,8 +483,20 @@ def _table_to_model(
             member_order.append(("passthrough", len(passthrough_children)))
             passthrough_children.append(_clone_tmdl_node(child))
 
-    model_sql = None
-    model_table = node.name or None
+    model_table, model_sql = _partition_source(node, warnings)
+    private = _is_true(props.get("isprivate"))
+    internal = (
+        _is_true(props.get("showasvariationsonly"))
+        or _is_true(props.get("calculationgroup"))
+        or any(child.type.lower() == "calculationgroup" for child in node.children)
+    )
+    if private or internal:
+        _report_limit(
+            warnings,
+            node,
+            "special_table",
+            "Private, generated date and calculation-group tables are preserved for TMDL export. Catalog visibility does not enforce Power BI permissions or calculations",
+        )
     model_dax = None
     model_expression_language = None
     if node.type.lower() == "calculatedtable":
@@ -461,6 +539,7 @@ def _table_to_model(
     model = Model(
         name=node.name or "",
         table=model_table,
+        visibility="private" if private else "internal" if internal else "public",
         sql=model_sql,
         dax=model_dax,
         expression_language=model_expression_language,
@@ -471,6 +550,8 @@ def _table_to_model(
         default_time_dimension=_find_default_time_dimension(dimensions),
         default_grain=_find_default_grain(dimensions),
     )
+    if any(child.type.lower() == "partition" for child in passthrough_children):
+        model._tmdl_partition_binding = (model.table, model.sql)
     if primary_key is None:
         model._tmdl_primary_key_inferred = True
     if node.name_raw:
@@ -511,9 +592,6 @@ def _column_to_dimension(
     node: TmdlNode,
     table_name: str,
     root: Path,
-    column_sql_by_table: dict[str, dict[str, str]],
-    measure_names_by_table: dict[str, set[str]],
-    time_dimensions_by_table: dict[str, set[str]],
     warnings: list[TmdlImportWarning],
 ) -> Dimension:
     props = _props(node)
@@ -524,7 +602,7 @@ def _column_to_dimension(
     expression = expression_obj.text if expression_obj else None
 
     source_column = _string_prop(props.get("sourcecolumn"))
-    sql = source_column
+    sql = None
     if expression:
         try:
             dax_expr = _parse_dax_expression(expression, node, "column")
@@ -550,8 +628,7 @@ def _column_to_dimension(
             dax_expr = None
     else:
         dax_expr = None
-    if not sql and not expression:
-        sql = node.name or ""
+        sql = _physical_column_sql(source_column or node.name or "")
 
     dimension = Dimension(
         name=node.name or "",
@@ -566,6 +643,7 @@ def _column_to_dimension(
         public=not _is_true(props.get("ishidden")),
     )
     dimension._source_format = "TMDL"
+    dimension._tmdl_source_sql = sql
     if node.location and node.location.file:
         try:
             dimension._source_file = str(Path(node.location.file).relative_to(root))
@@ -606,10 +684,7 @@ def _measure_to_metric(
     node: TmdlNode,
     table_name: str,
     root: Path,
-    column_sql_by_table: dict[str, dict[str, str]],
-    measure_names_by_table: dict[str, set[str]],
-    measure_aggs_by_table: dict[str, dict[str, str]],
-    time_dimensions_by_table: dict[str, set[str]],
+    columns: dict[str, tuple[str, str]],
     warnings: list[TmdlImportWarning],
 ) -> list[Metric]:
     props = _props(node)
@@ -641,13 +716,21 @@ def _measure_to_metric(
             model_name=table_name,
         )
         dax_expr = None
-    agg, sql = _extract_dax_agg(
-        expression,
-        table_name,
-        dax_expr,
-        column_sql_by_table,
-        measure_names_by_table,
-    )
+    # Only the exact SQL-origin guard may suppress the native small-sample error.
+    guarded = re.fullmatch(r"IF\(COUNT\((.+)\) >= 2, (STDEV\.S|VAR\.S)\(\1\), BLANK\(\)\)", expression, re.I)
+    if guarded:
+        aggregate = f"{guarded[2]}({guarded[1]})"
+        agg, sql = _extract_dax_agg(aggregate, table_name, None, columns)
+    else:
+        agg, sql = _extract_dax_agg(expression, table_name, dax_expr, columns)
+        if agg in {"stddev", "variance"}:
+            message = "SQL returns NULL where DAX sample statistics raise an error for fewer than two nonblank values"
+            _append_import_warning(
+                warnings, node, code="sample_size", context="measure", message=message, model_name=table_name
+            )
+            record_import_note(
+                "sample_size", message, severity="approximated", source="tmdl", location=f"{table_name}.{node.name}"
+            )
     complete_sql = agg is None and sql is not None
     metric_type = None if agg or complete_sql else "derived"
     if agg is None and sql is None and dax_expr is not None:
@@ -1030,6 +1113,11 @@ def _coerce_expression(value: Any) -> TmdlExpression | None:
 
 
 def _dax_expression_for_export(obj: Any) -> TmdlExpression | None:
+    if isinstance(obj, Dimension) and hasattr(obj, "_tmdl_source_sql"):
+        if obj.dax != getattr(obj, "_tmdl_expression", None):
+            return _coerce_expression(obj.dax) if obj.dax else None
+        if obj.dax and obj.sql != obj._tmdl_source_sql:
+            raise ValueError(f"TMDL column '{obj.name}' has edited SQL and preserved DAX; update or clear dax")
     if isinstance(obj, Metric):
         witness = getattr(obj, "_tmdl_expression_witness", None)
         if witness is not None:
@@ -1198,42 +1286,9 @@ def _append_export_warning(
     warnings.append(warning)
 
 
-def _resolve_aggregation_column(
-    name: str,
-    table_name: str,
-    column_sql_by_table: dict[str, dict[str, str]] | None,
-    measure_names_by_table: dict[str, set[str]] | None,
-) -> str | None:
-    """Resolve a DAX member to its physical SQL identifier, without treating it as SQL."""
-    from sqlglot import exp
-    from sqlglot.tokens import Tokenizer
-
-    physical_name = name
-    if column_sql_by_table is not None:
-        columns = next(
-            (columns for table, columns in column_sql_by_table.items() if table.casefold() == table_name.casefold()),
-            {},
-        )
-        measures = next(
-            (
-                names
-                for table, names in (measure_names_by_table or {}).items()
-                if table.casefold() == table_name.casefold()
-            ),
-            set(),
-        )
-        if any(measure.casefold() == name.casefold() for measure in measures):
-            return None
-        physical_name = next((sql for column, sql in columns.items() if column.casefold() == name.casefold()), None)
-        if physical_name is None:
-            return None
-    # Quote punctuation, spaces, and SQL keywords; simple names retain their
-    # existing representation. sourceColumn is a name, never an SQL fragment.
-    quoted = physical_name.upper() in Tokenizer.KEYWORDS or not physical_name.isidentifier()
-    return exp.to_identifier(physical_name, quoted=quoted).sql()
-
-
-def _aggregation_sql(func: str, agg: str, column: str) -> tuple[str | None, str]:
+def _aggregation_sql(
+    func: str, column: str, data_type: str, *, zero_default: bool = False
+) -> tuple[str | None, str | None]:
     if func == "distinctcount":
         # DAX counts BLANK as one distinct value and returns BLANK when there
         # are no input rows. SQL COUNT(DISTINCT) excludes NULL and returns zero.
@@ -1241,40 +1296,14 @@ def _aggregation_sql(func: str, agg: str, column: str) -> tuple[str | None, str]
             f"CASE WHEN COUNT(*) = 0 THEN NULL ELSE COUNT(DISTINCT {column}) "
             f"+ CASE WHEN COUNT(*) > COUNT({column}) THEN 1 ELSE 0 END END"
         )
-    return agg, column
-
-
-def _extract_dax_agg(
-    expression: str,
-    table_name: str,
-    dax_expr: DaxExpr | None = None,
-    column_sql_by_table: dict[str, dict[str, str]] | None = None,
-    measure_names_by_table: dict[str, set[str]] | None = None,
-) -> tuple[str | None, str | None]:
-    if dax_expr is not None:
-        parsed = _extract_dax_agg_from_ast(dax_expr, table_name, column_sql_by_table, measure_names_by_table)
-        if parsed is not None:
-            return parsed
-    expr = " ".join(part.strip() for part in expression.splitlines() if part.strip())
-    if not expr:
+    if func == "count" and (not data_type or _map_data_type(data_type)[0] == "boolean"):
         return None, None
-
-    match = _match_single_function(expr)
-    if not match:
-        return None, None
-
-    func, arg = match
-    func_lower = func.lower()
-    if func_lower == "coalesce":
-        inner, separator, fallback = arg.rpartition(",")
-        inner_call = _match_single_function(inner.strip())
-        if (
-            separator
-            and fallback.strip() == "0"
-            and inner_call
-            and inner_call[0].lower() in {"counta", "countrows", "distinctcountnoblank"}
-        ):
-            return _extract_dax_agg(inner.strip(), table_name, None, column_sql_by_table, measure_names_by_table)
+    if func in {"count", "counta", "countrows"}:
+        # Only the COALESCE wrapper generated for SQL-origin counts requests zero.
+        if zero_default:
+            return "count", None if func == "countrows" else column
+        return None, f"NULLIF(COUNT({column}), 0)"
+    if func in {"stdev.s", "var.s"} and _map_data_type(data_type)[0] != "numeric":
         return None, None
     agg = {
         "sum": "sum",
@@ -1282,46 +1311,70 @@ def _extract_dax_agg(
         "avg": "avg",
         "min": "min",
         "max": "max",
-        "minx": "min",
-        "maxx": "max",
         "median": "median",
-        "medianx": "median",
-        "count": "count",
-        "countrows": "count",
-        "counta": "count",
-        "countx": "count",
-        "countax": "count",
-        "distinctcount": "count_distinct",
+        "stdev.s": "stddev",
+        "var.s": "variance",
         "distinctcountnoblank": "count_distinct",
-        "approximatedistinctcount": "count_distinct",
-    }.get(func_lower)
+    }.get(func)
+    return (agg, column) if agg else (None, None)
 
-    if not agg:
+
+def _extract_dax_agg(
+    expression: str,
+    table_name: str,
+    dax_expr: DaxExpr | None,
+    columns: dict[str, tuple[str, str]],
+) -> tuple[str | None, str | None]:
+    if dax_expr is not None:
+        parsed = _extract_dax_agg_from_ast(dax_expr, table_name, columns)
+        if parsed is not None:
+            return parsed
+    expr = " ".join(part.strip() for part in expression.splitlines() if part.strip())
+    match = _match_single_function(expr)
+    if not match:
         return None, None
-
-    if func_lower == "countrows":
+    func, arg = match
+    zero_default = func.lower() == "coalesce"
+    if zero_default:
+        inner, separator, fallback = arg.rpartition(",")
+        inner_call = _match_single_function(inner.strip())
+        if (
+            not separator
+            or fallback.strip() != "0"
+            or not inner_call
+            or inner_call[0].lower() not in {"counta", "countrows", "distinctcountnoblank"}
+        ):
+            return None, None
+        func, arg = inner_call
+    func = func.lower()
+    if func == "countrows":
         table = _parse_dax_table_ref(arg)
-        if table and table.lower() == table_name.lower():
-            return agg, None
+        if table and table.casefold() == table_name.casefold():
+            return _aggregation_sql(func, "*", "", zero_default=zero_default)
         return None, None
 
-    table, column = _parse_dax_column_ref(arg)
-    if not column:
+    # Double quotes delimit DAX strings. Don't let the permissive TMDL
+    # relationship parser reinterpret literals or expressions as field names.
+    member = re.fullmatch(r"('(?:''|[^'])*'|\w+)?\s*\[((?:\]\]|[^\]])+)\]", arg)
+    if member:
+        table = _unquote_identifier(member[1]) if member[1] else None
+        column = member[2].replace("]]", "]")
+    elif re.fullmatch(r"\w+(?:\.\w+)?", arg):
+        table, column = _parse_dax_column_ref(arg)
+    else:
         return None, None
-
-    if table and table.casefold() != table_name.casefold():
+    if not column or (table and table.casefold() != table_name.casefold()):
         return None, None
-    column_sql = _resolve_aggregation_column(column, table_name, column_sql_by_table, measure_names_by_table)
-    if column_sql is None:
+    resolved = columns.get(column.casefold())
+    if not resolved:
         return None, None
-    return _aggregation_sql(func_lower, agg, column_sql)
+    return _aggregation_sql(func, *resolved, zero_default=zero_default)
 
 
 def _extract_dax_agg_from_ast(
     expr: Any,
     table_name: str,
-    column_sql_by_table: dict[str, dict[str, str]] | None = None,
-    measure_names_by_table: dict[str, set[str]] | None = None,
+    columns: dict[str, tuple[str, str]],
 ) -> tuple[str | None, str | None] | None:
     try:
         from sqlctx_dax import ast as dax_ast
@@ -1333,80 +1386,111 @@ def _extract_dax_agg_from_ast(
             value = value.expr
         return value
 
-    expr = unwrap(expr)
-    if not isinstance(expr, dax_ast.FunctionCall):
-        return None
+    def local_table(value: Any) -> bool:
+        if isinstance(value, dax_ast.TableRef):
+            return value.table.name.casefold() == table_name.casefold()
+        return isinstance(value, dax_ast.Identifier) and value.name.casefold() == table_name.casefold()
 
-    func = expr.name.lower()
-    agg = {
-        "sum": "sum",
-        "average": "avg",
-        "avg": "avg",
-        "min": "min",
-        "max": "max",
-        "minx": "min",
-        "maxx": "max",
-        "median": "median",
-        "medianx": "median",
-        "count": "count",
-        "countrows": "count",
-        "counta": "count",
-        "countx": "count",
-        "countax": "count",
-        "distinctcount": "count_distinct",
-        "distinctcountnoblank": "count_distinct",
-        "approximatedistinctcount": "count_distinct",
-    }.get(func)
-    if not agg:
-        return None
-
-    if len(expr.args) != 1:
-        return None
-
-    arg = unwrap(expr.args[0])
-    if func == "countrows":
-        if isinstance(arg, dax_ast.TableRef):
-            table = arg.table.name
-        elif isinstance(arg, dax_ast.Identifier):
-            table = arg.name
+    def physical(value: Any) -> tuple[str, str] | None:
+        value = unwrap(value)
+        if isinstance(value, dax_ast.TableColumnRef):
+            if value.table.name.casefold() != table_name.casefold():
+                return None
+            name = value.column
+        elif isinstance(value, dax_ast.BracketRef):
+            name = value.name
+        elif isinstance(value, dax_ast.Identifier):
+            name = value.name
+            if "." in name:
+                prefix, _, name = name.partition(".")
+                if prefix.casefold() != table_name.casefold():
+                    return None
         else:
             return None
-        if table.lower() == table_name.lower():
-            return agg, None
-        return None
+        return columns.get(name.casefold())
 
-    if isinstance(arg, dax_ast.TableColumnRef):
-        table = arg.table.name
-        column = arg.column
-    elif isinstance(arg, dax_ast.BracketRef):
-        table = None
-        column = arg.name
-    elif isinstance(arg, dax_ast.Identifier):
-        table = None
-        column = arg.name
-        if "." in column:
-            prefix, _, remainder = column.partition(".")
-            if prefix.lower() == table_name.lower():
-                column = remainder
-            else:
-                # Unbracketed dotted identifier whose prefix is not the current table.
-                return None
+    def typed_column(value: Any, kind: str) -> str | None:
+        resolved = physical(value)
+        if not resolved:
+            return None
+        sql, data_type = resolved
+        if kind == "string":
+            return sql if data_type == "string" else None
+        return sql if _map_data_type(data_type)[0] == "numeric" else None
+
+    def aggregate(value: Any, kind: str, *, predicate: str | None = None) -> str | None:
+        value = unwrap(value)
+        if not isinstance(value, dax_ast.FunctionCall) or len(value.args) != 1:
+            return None
+        func = value.name.upper()
+        if func not in ({"MIN", "MAX"} if kind == "string" else {"SUM", "AVERAGE", "MIN", "MAX"}):
+            return None
+        column = typed_column(value.args[0], kind)
+        if not column:
+            return None
+        if predicate:
+            column = f"CASE WHEN {predicate} THEN {column} END"
+        return f"{'AVG' if func == 'AVERAGE' else func}({column})"
+
+    expr = unwrap(expr)
+    if isinstance(expr, dax_ast.Binary) and expr.op == dax_ast.BinaryOp.concat:
+        func, args = "concatenate", [expr.left, expr.right]
+    elif isinstance(expr, dax_ast.FunctionCall):
+        func, args = expr.name.lower(), expr.args
     else:
         return None
 
-    if table and table.casefold() != table_name.casefold():
+    if len(args) == 2:
+        left, right = map(unwrap, args)
+        if (
+            func == "sumx"
+            and local_table(left)
+            and isinstance(right, dax_ast.Binary)
+            and right.op == dax_ast.BinaryOp.mul
+        ):
+            lhs, rhs = typed_column(right.left, "numeric"), typed_column(right.right, "numeric")
+            if lhs and rhs:
+                return None, f"SUM({lhs} * {rhs})"
+        if func == "divide":
+            numerator, denominator = aggregate(left, "numeric"), aggregate(right, "numeric")
+            if numerator and denominator:
+                return None, f"CAST({numerator} AS DOUBLE) / NULLIF({denominator}, 0)"
+        if func == "concatenate":
+            first, second = aggregate(left, "string"), aggregate(right, "string")
+            if first and second:
+                return None, (
+                    f"CASE WHEN {first} IS NULL AND {second} IS NULL THEN NULL "
+                    f"ELSE CONCAT(COALESCE({first}, ''), COALESCE({second}, '')) END"
+                )
+        if (
+            func == "calculate"
+            and isinstance(right, dax_ast.FunctionCall)
+            and right.name.lower() == "keepfilters"
+            and len(right.args) == 1
+        ):
+            condition = unwrap(right.args[0])
+            if isinstance(condition, dax_ast.Binary) and isinstance(condition.right, dax_ast.Number):
+                field = typed_column(condition.left, "numeric")
+                operator = {"Gt": ">", "Gte": ">=", "Lt": "<", "Lte": "<=", "Eq": "=", "Neq": "<>"}.get(
+                    condition.op.value
+                )
+                if field and operator:
+                    predicate = f"COALESCE({field}, 0) {operator} {condition.right.value}"
+                    return None, aggregate(left, "numeric", predicate=predicate)
+    if len(args) != 1:
         return None
-    column_sql = _resolve_aggregation_column(column, table_name, column_sql_by_table, measure_names_by_table)
-    if column_sql is None:
-        return None
-    return _aggregation_sql(func, agg, column_sql)
+    arg = unwrap(args[0])
+    if func == "countrows":
+        return _aggregation_sql(func, "*", "") if local_table(arg) else None
+    resolved = physical(arg)
+    return _aggregation_sql(func, *resolved) if resolved else None
 
 
 def _match_single_function(expr: str) -> tuple[str, str] | None:
     depth = 0
     func_name = []
     idx = 0
-    while idx < len(expr) and (expr[idx].isalnum() or expr[idx] == "_"):
+    while idx < len(expr) and (expr[idx].isalnum() or expr[idx] in "_."):
         func_name.append(expr[idx])
         idx += 1
     if not func_name:
@@ -1457,7 +1541,7 @@ def _parse_dax_column_ref(expression: str) -> tuple[str | None, str | None]:
 
 def _parse_dax_table_ref(expression: str) -> str | None:
     expr = expression.strip()
-    if not expr or any(char in expr for char in "([."):
+    if not re.fullmatch(r"'(?:''|[^'])*'|\w+", expr):
         return None
     return _unquote_identifier(expr)
 
@@ -1717,6 +1801,36 @@ def _coerce_member_order(
     return order
 
 
+def _dimension_source(dim: Dimension) -> str | None:
+    """Preserve physical TMDL names, but never emit unconverted SQL as DAX."""
+    if _dax_expression_for_export(dim):
+        return None
+    if not dim.sql or dim.sql == getattr(dim, "_tmdl_source_sql", None):
+        if dim.sql:
+            raw = _raw_value_for_key(getattr(dim, "_tmdl_raw_value_properties", None), "sourcecolumn")
+            if raw:
+                return raw
+        # Without an explicit sourceColumn, the name supplied the physical
+        # binding. Do not quote the SQL representation a second time.
+        name = dim.name
+        return name if name.isidentifier() else '"' + name.replace('"', '""') + '"'
+    from sqlglot import exp, parse
+    from sqlglot.errors import ParseError
+
+    try:
+        expressions = parse(dim.sql)
+    except ParseError:
+        expressions = []
+    if len(expressions) == 1:
+        column = expressions[0]
+        if isinstance(column, exp.Column) and not column.table and isinstance(column.this, exp.Identifier):
+            if not column.this.quoted:
+                return column.name
+            return '"' + column.name.replace('"', '""') + '"'
+    record_export_feature("sql_to_dax", "rejected", location=dim.name)
+    raise ValueError(f"TMDL export cannot translate SQL for column '{dim.name}' to DAX; provide explicit dax")
+
+
 def _export_dimension(model: Model, dim: Dimension) -> list[str]:
     lines: list[str] = []
     leading_comments = getattr(dim, "_tmdl_leading_comments", None)
@@ -1726,23 +1840,17 @@ def _export_dimension(model: Model, dim: Dimension) -> list[str]:
                 lines.append(comment.lstrip())
     dim_node_type = str(getattr(dim, "_tmdl_node_type", "")).lower()
     expression_obj = _dax_expression_for_export(dim)
-    if dim_node_type == "calculatedcolumn":
-        kind = "calculatedColumn"
-    elif dim_node_type == "column":
-        kind = "column"
-    else:
-        kind = "column"
-        if expression_obj is not None or (dim.sql and not _is_simple_identifier(dim.sql)):
-            kind = "calculatedColumn"
-
-    expression_sql = dim.sql
-    if kind == "calculatedColumn" and expression_obj and expression_obj.text.strip():
-        expression_sql = expression_obj.text
+    kind = "calculatedColumn" if expression_obj and dim_node_type != "column" else "column"
 
     dim_name_raw = getattr(dim, "_tmdl_name_raw", None)
-    lines.append(f"{kind} {_format_identifier_with_raw(dim.name, dim_name_raw)}")
+    declaration = f"{kind} {_format_identifier_with_raw(dim.name, dim_name_raw)}"
     raw_value_props = getattr(dim, "_tmdl_raw_value_properties", None)
     emitted_keys: set[str] = set()
+    if expression_obj and kind == "column":
+        _append_expression_assignment(lines, declaration, expression_obj, block_indent="    ")
+        emitted_keys.update({"sourcecolumn", "expression"})
+    else:
+        lines.append(declaration)
 
     def _emit_data_type() -> None:
         dim_data_type = getattr(dim, "_tmdl_data_type", None)
@@ -1795,14 +1903,6 @@ def _export_dimension(model: Model, dim: Dimension) -> list[str]:
         emitted_keys.add("description")
 
     def _emit_source_or_expression() -> None:
-        if not expression_sql:
-            return
-        raw_source_column = _raw_value_for_key(raw_value_props, "sourcecolumn")
-        if kind == "column" and (raw_source_column is not None or _is_simple_identifier(expression_sql)):
-            source_column_value = raw_source_column or _format_value(expression_sql)
-            lines.append(f"    sourceColumn: {source_column_value}")
-            emitted_keys.update({"sourcecolumn", "expression"})
-            return
         if expression_obj is not None:
             _append_expression_assignment(
                 lines,
@@ -1810,12 +1910,8 @@ def _export_dimension(model: Model, dim: Dimension) -> list[str]:
                 expression_obj,
                 block_indent="        ",
             )
-        elif "\n" in expression_sql:
-            lines.append("    expression =")
-            for expr_line in _normalize_block_body(expression_sql):
-                lines.append(f"        {expr_line}")
         else:
-            lines.append(f"    expression = {expression_sql}")
+            lines.append(f"    sourceColumn: {_dimension_source(dim)}")
         emitted_keys.update({"sourcecolumn", "expression"})
 
     emitters = {
@@ -2393,6 +2489,8 @@ def _metric_to_dax(metric: Metric, table_name: str, dimensions: list[Dimension] 
             "count": "COUNTA",
             "count_distinct": "DISTINCTCOUNTNOBLANK",
             "median": "MEDIAN",
+            "stddev": "STDEV.S",
+            "variance": "VAR.S",
         }.get(metric.agg)
         if not func:
             unsupported()
@@ -2414,8 +2512,10 @@ def _metric_to_dax(metric: Metric, table_name: str, dimensions: list[Dimension] 
             if dimensions is not None:
                 candidates = []
                 for dimension in dimensions:
+                    if _dax_expression_for_export(dimension):
+                        continue
                     try:
-                        source = parse_one(dimension.sql or dimension.name)
+                        source = parse_one(dimension.sql or _physical_column_sql(dimension.name))
                     except ParseError:
                         continue
                     if (
@@ -2423,13 +2523,18 @@ def _metric_to_dax(metric: Metric, table_name: str, dimensions: list[Dimension] 
                         and not source.table
                         and source.name.casefold() == name.casefold()
                     ):
-                        candidates.append(dimension.name)
+                        candidates.append(dimension)
                 if len(candidates) != 1:
                     unsupported()
-                name = candidates[0]
+                if metric.agg in {"stddev", "variance"} and candidates[0].type != "numeric":
+                    unsupported()
+                name = candidates[0].name
             # DAX bracket identifiers escape closing brackets, not SQL quotes.
             name = name.replace("]", "]]")
-            expression = f"{func}({_format_identifier(table_name)}[{name}])"
+            reference = f"{_format_identifier(table_name)}[{name}]"
+            expression = f"{func}({reference})"
+            if metric.agg in {"stddev", "variance"}:
+                return f"IF(COUNT({reference}) >= 2, {expression}, BLANK())"
             # SQL counts return zero for empty/all-NULL input; DAX counts may
             # return BLANK. Keep the source metric's empty-set behavior too.
             return f"COALESCE({expression}, 0)" if metric.agg in {"count", "count_distinct"} else expression
