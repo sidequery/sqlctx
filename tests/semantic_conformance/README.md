@@ -17,6 +17,77 @@ result using the same compiler parameters.
 
 Run with `uv run pytest --no-cov -q tests/semantic_conformance`.
 
+## Application workloads
+
+`test_workloads.py` discovers `fixtures/workloads/*.yml`. Both engines execute
+each supplied structured request and semantic SQL statement with fallback
+disabled. Each route gets a fresh layer. Within that route, named data changes
+run in sequence on the same connection so repeated queries also exercise caches.
+The dashboard contract checks the example's static TypeScript SQL literals and
+chart queries for missing coverage. Ecommerce uses the example's mixed SQL/YAML
+models. Activity combines computed identity with tenant and deletion filters.
+
+To turn a workload into a lasting regression test, reduce it to a trusted model
+directory, synthetic data and an independent answer. Keep credentials, customer
+data and raw logs out of fixtures. Follow `fixtures/workloads/ecommerce.yml`.
+
+- Point `models` at a repository-relative model directory. Use `states` for
+  ordered DuckDB setup statements, starting with the schema and seed rows.
+  Include changes that distinguish correct from plausible incorrect answers.
+- Give each entry in `cases` a `query`, `sql`, or both, plus `reference_sql`
+  over the physical tables. Write it independently of the compilers.
+  Optional `user_attributes` apply to both routes.
+- Columns must match. Rows use duplicate-preserving comparison. Set
+  `ordered: true` for a deterministic total order or `order_keys` for a
+  partial order with ties. Order the reference query accordingly.
+
+Run `uv run pytest --no-cov -q tests/semantic_conformance/test_workloads.py`.
+See [generated differential tests](differential/README.md) for CI shard
+coverage, reproduction and minimized regression fixtures.
+
+## Rejection and coverage
+
+`test_error_parity.py` compares the ordered reference diagnostics, then
+checks the public compile and execution paths. It traps calls to the adapter
+so a late database error cannot satisfy a compiler rejection. Planner errors
+must identify the same field or constraint. Engine-specific parser context
+can differ. Valid boundary cases exercise zero limits and directed joins.
+
+The [exception inventory](../../docs/rust-parity-exceptions.md) distinguishes
+implementation checks from public behavior. Run
+`uv run python scripts/audit_engine_exceptions.py --check-core` to refresh it
+and fail on unreviewed exclusions. Use the inventory's collection instructions
+to include parametrized cases.
+
+## Performance comparison
+
+With a release build of `sqlctx_rs` installed in the project environment, run
+`uv run python -m scripts.benchmark_semantic_engines --rows 200000 --iterations 50`
+from the repository root on Linux or macOS. Each compiler runs in a fresh
+process. The JSON reports the baseline and peak process RSS in MiB, including
+native allocations, before loading the benchmark tables. These are process
+high-water marks, so their difference can understate allocations. The first
+compile of each shape is separate from the warm median and p95. Compilation
+includes request validation and the public Python bridge for Rust.
+The second warm series changes the requested limit on every call and checks
+that each compiled statement reflects that limit. Add `--require-faster` to
+require a lower Rust median on every workload in both series. Run this on an
+idle machine with a release build.
+
+The Rust bridge reuses the decoded graph while its declarations remain
+unchanged. It checks nested field assignments, collection contents and
+inheritance overrides before reuse. Unknown metadata types disable reuse.
+Each call validates references, renders policies and generates SQL again.
+
+Both statements run against the same single-threaded in-memory DuckDB tables.
+The benchmark verifies nonempty results, column names, row multiplicity and
+rollup routing before timing execution and fetching all rows. Execution order
+alternates. The synthetic workload covers grouping, filtered joins, fanout,
+cumulative calculations, rollups and row policies. CI checks the measurements
+and results without enforcing hardware-dependent speed thresholds.
+
+## Source fixture acceptance
+
 Both tests parameterize explicit `python` and `rust` engine selection. Rust cases
 require the real extension; absence skips only the Rust parameters and is not
 acceptance evidence. The final acceptance run must execute those parameters

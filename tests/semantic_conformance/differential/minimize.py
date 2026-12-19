@@ -83,6 +83,11 @@ def minimize(case: Case, evaluate: Callable[[Case], Outcome], *, max_attempts: i
                 return
             granularity = min(length, granularity * 2)
 
+    # Stored states and their raw source are coupled. Removing rows from only
+    # one side would manufacture a new discrepancy.
+    if case.expected_rollup is not None:
+        return Reduction(current, outcome, attempts, accepted, False)
+
     # Data reduction first keeps later compiler probes cheap and rapidly yields
     # a small reproducer even when the failure is independent of physical rows.
     for table_index in range(len(current.tables)):
@@ -91,6 +96,10 @@ def minimize(case: Case, evaluate: Callable[[Case], Outcome], *, max_attempts: i
             del candidate.tables[ti]["rows"][start:stop]
 
         reduce_list(lambda item, ti=table_index: item.tables[ti]["rows"], remove_rows)
+
+    # Reference SQL specifies the original query and schema. Keep both fixed.
+    if case.reference_sql:
+        return Reduction(current, outcome, attempts, accepted, attempts >= max_attempts)
 
     previous = -1
     while attempts < max_attempts and accepted != previous:

@@ -17,13 +17,12 @@ from time import perf_counter
 from typing import Any
 
 import duckdb
-import sqlglot
-from sqlglot import exp
 
 from sqlctx import Metric, Model, SemanticLayer
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.core.transport_security import rewrite_transport_sql
 from sqlctx.db.duckdb import DuckDBAdapter
+from sqlctx.runtime import authoring_engine
 from sqlctx.sql.order_by import split_order_field
 from sqlctx.validation import validate_model, validate_query
 
@@ -41,6 +40,9 @@ class Case:
     version: int = 1
     data_variant: int = 0
     rewrite_shape: str | None = None
+    reference_sql: str | None = None
+    user_attributes: dict | None = None
+    expected_rollup: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -147,6 +149,9 @@ def validate_case(case: Case) -> SemanticGraph:
     This intentionally validates the generated grammar rather than claiming to
     validate every possible sqlctx feature.
     """
+    import sqlglot
+    from sqlglot import exp
+
     try:
         validate_population(case)
         graph = make_graph(case)
@@ -360,9 +365,13 @@ class Outcome:
 
     rewrites: dict[str, EngineResult] = field(default_factory=dict)
     comparison_route: str = "rust"
+    reference: EngineResult | None = None
 
     def routes(self):
-        return {"python": self.python, "rust": self.rust, **self.rewrites}
+        routes = {"python": self.python, "rust": self.rust, **self.rewrites}
+        if self.reference is not None:
+            routes["reference"] = self.reference
+        return routes
 
     def failure_identity(self) -> tuple:
         """Preserve the diagnostic or public-result discrepancy being reduced.
@@ -457,6 +466,8 @@ class DifferentialRunner:
                 "models": case.models,
                 "metrics": case.metrics,
                 "query": case.query,
+                "user_attributes": case.user_attributes,
+                "expected_rollup": case.expected_rollup,
                 "rewrite_shape": case.rewrite_shape,
                 "schemas": [{"name": t["name"], "columns": t["columns"]} for t in case.tables],
             },
@@ -470,7 +481,8 @@ class DifferentialRunner:
         try:
             engine, _, rewrite = engine.partition("_")
             layer = SemanticLayer(connection=self.adapter, engine=engine, fallback=False, auto_register=False)
-            layer.graph = make_graph(case)
+            with authoring_engine(engine):
+                layer.graph = make_graph(case)
             if engine == "rust":
 
                 def forbidden_python(*args, **kwargs):
@@ -482,15 +494,29 @@ class DifferentialRunner:
             if rewrite:
                 result.semantic_sql = case.semantic_sql()
                 result.sql = rewrite_transport_sql(
-                    layer, result.semantic_sql, user_attributes=None, transport="differential"
+                    layer, result.semantic_sql, user_attributes=deepcopy(case.user_attributes), transport="differential"
                 )
             else:
-                result.sql = layer.compile(**deepcopy(case.query))
+                request = deepcopy(case.query)
+                if case.user_attributes is not None:
+                    request["user_attributes"] = deepcopy(case.user_attributes)
+                result.sql = layer.compile(**request)
             result.compile_seconds = perf_counter() - started
             result.selection = layer.last_engine_selection
             result.stage = "selection"
             if result.selection != {"engine": engine, "reason": None}:
                 raise AssertionError(f"Expected strict {engine} selection, got {result.selection}")
+            if case.expected_rollup is not None:
+                import sqlglot
+                from sqlglot import exp
+
+                result.stage = "rollup"
+                sql_tables = {t.name for t in sqlglot.parse_one(result.sql, read="duckdb").find_all(exp.Table)}
+                raw_tables = {m["table"] for m in case.models}
+                materialized = {table["name"] for table in case.tables} - raw_tables
+                expected = {case.expected_rollup} if case.expected_rollup else raw_tables
+                if sql_tables & (raw_tables | materialized) != expected:
+                    raise AssertionError(f"Expected source tables {expected}, got {sql_tables}")
             result.stage = "execute"
         except Exception as exc:
             result.error_type = type(exc).__name__
@@ -543,6 +569,19 @@ class DifferentialRunner:
         options = {"reuse_compilation": True} if reuse_compilation else {}
         results = {route: self._engine(case, route, **options) for route in routes}
         outcome = Outcome(None, results.pop("python"), results.pop("rust"), rewrites=results)
+        if case.reference_sql:
+            reference = EngineResult(sql=case.reference_sql, stage="execute")
+            started = perf_counter()
+            try:
+                cursor = self.adapter.execute(case.reference_sql)
+                reference.columns = [column[0] for column in cursor.description]
+                reference.rows = cursor.fetchall()
+                reference.stage = "complete"
+            except Exception as exc:
+                reference.error_type = type(exc).__name__
+                reference.error = str(exc)
+            reference.execute_seconds = perf_counter() - started
+            outcome.reference = reference
         errors = [
             f"{route}:{result.stage}:{result.error_type}"
             for route, result in outcome.routes().items()

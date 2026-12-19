@@ -17,7 +17,9 @@ The Rust layer also has a Python compiler tripwire, and both engine selections
 must report the requested engine without a fallback reason. These tests require
 the installed Rust extension built from the checkout being evaluated.
 
-The default campaign has 52 cases. Thirteen rotating families generate base,
+The local smoke campaign uses 78 paired inputs, 13 independent reference
+inputs and 10 additional feature interactions with independent references.
+The original thirteen rotating families generate base,
 derived, nested derived, ratio, cumulative, filtered and graph-level metrics;
 single-source, many-to-one, composite-key, one-to-many, double-fanout and
 cross-source graphs; time grains; query and metric filters; segments; source
@@ -31,6 +33,68 @@ pagination, so hidden group keys cannot invalidate deterministic tie breakers.
 Definitions vary aggregation, arithmetic, SQL dimension expressions, source
 types, window sizes, grouping, predicates and selections as well as data.
 Each `(seed, index)` is independently reproducible.
+
+## Independent checks
+
+Both reference streams store a physical DuckDB `reference_sql` query in every
+fixture. Both compilers must match its column names, row multiplicities and
+requested order. All three streams have separate indices, so adding the
+interaction cases preserves the original paired and reference reproducers.
+
+| Families | Independent calculation |
+| --- | --- |
+| Cohort, conversion, retention | Per-entity grouping, event existence and period counts within the visible tenant |
+| Tenant filters, joined policies | Direct restrictions on both source tables, physical filtered aggregates, invariants and required filters |
+| Rolling windows, grain-to-date, time comparison, snapshot | Calendar range joins, aligned periods and per-account date selection including ties |
+| Exact, reaggregated, filtered and fallback rollups | Query raw rows and separately assert the compiler selected the expected physical table |
+| Scoped cohort, conversion and retention | Combine a required date bound, tenant policy and invariant with time-bucketed entity qualification, funnel entry or retention. Daily counts cannot recover these populations. |
+| Daily rolling windows, grain-to-date and comparisons | Filter by a required region, reconstruct a filtered sum divided by total rows at the requested grain, then apply the calendar calculation. The SQL must read the daily rollup. |
+| Scoped rolling windows, grain-to-date and comparisons | Apply the same calculation to tenant-visible raw rows. The unscoped rollup mixes tenants within a bucket and must be bypassed. |
+| Scoped snapshot | Select the first or last qualifying date per account after tenant and region restrictions. Hidden extremes cannot move the snapshot or contribute to activity. |
+
+The interaction tests also drop each required filter after a valid request
+and require both engines to reject it before returning SQL. Corrupting the
+daily totals must change eligible window results and leave tenant-scoped
+results unchanged.
+
+Reference cases keep the query and schema fixed during reduction. Rollup
+failures retain the complete pair of raw rows and stored states, since deleting
+rows independently would invalidate the comparison.
+
+## CI coverage and reproduction
+
+The five shared-suite jobs take disjoint ranges using the GitHub run ID
+as the seed. Retries of a run keep its seed. Each job generates 1,560 paired
+inputs plus 260 original reference inputs and 200 interaction inputs, each
+with three populations. This requests 30,300 comparisons across the five jobs.
+The conditional native job adds another 6,060 at seed
+20261005. Every job requires Rust. Inputs can repeat across indices. The
+report counts distinct compiler inputs separately.
+
+Each 78-input cycle selects six metric shapes on each of five join families.
+CI sets `SQLCTX_DIFFERENTIAL_MIN_CYCLES=20` to require all 20 cycles, at
+least one nonempty matching result per combination, and both direct and CTE
+rewrites. Each of the 23 reference families must also produce a nonempty result.
+`SQLCTX_DIFFERENTIAL_REFERENCE_CYCLES` sets the number of cycles in both
+reference streams. It defaults to the CI minimum, one cycle for the local smoke run,
+and zero for an explicit custom case count without a CI minimum.
+Small local campaigns may intentionally return only empty rows
+for some combinations. The step summary shows nonempty populations by pair.
+The `differential-*` artifacts contain the report and any reduced examples.
+Use the failed job's Python version, seed and start from its summary to
+reproduce a shard, or replay the downloaded fixtures directly as shown below.
+
+```sh
+SQLCTX_DIFFERENTIAL_REQUIRE_RUST=1 \
+SQLCTX_DIFFERENTIAL_SEED=20261005 SQLCTX_DIFFERENTIAL_START=0 \
+SQLCTX_DIFFERENTIAL_CASES=1560 SQLCTX_DIFFERENTIAL_DATA_VARIANTS=3 \
+SQLCTX_DIFFERENTIAL_MIN_CYCLES=20 \
+uv run --no-sync pytest --no-cov -q tests/semantic_conformance/test_generated_differential.py
+```
+
+After fixing a mismatch, check its minimized `.case.json` into `fixtures/`
+and add an independent result assertion or a [workload](../README.md#application-workloads)
+that would fail even if both engines returned the same wrong answer.
 
 Run the actual pytest campaign at higher volume:
 
@@ -68,7 +132,8 @@ unchanged while keys, fanout, nulls, empty sources and values vary. Every fixtur
 contains the complete actual population and replays without caching.
 
 The cache reuses only successful compilation with the exact same canonical
-model definitions, graph metrics, query, and typed table schemas. Every actual
+model definitions, graph metrics, query, user attributes, rollup expectation,
+and typed table schemas. Every actual
 compile checks strict engine selection; reused SQL executes again against the
 new population. Successful immutable definition validation is also reused for
 that exact key; every population still checks row shape, non-null unique primary
@@ -127,11 +192,10 @@ TIMESTAMP values are equivalent time buckets. Ordered output compares the actual
 row sequence. Every grouping key is an explicit final tie breaker whenever order
 is requested, and pagination is never generated without that deterministic order.
 
-This is differential evidence, not an independent semantic oracle: identical
-compiler bugs can pass. It complements the hand-authored conformance corpus with
-independent expected results. It currently executes DuckDB only, uses a bounded
-grammar rather than arbitrary SQL fuzzing, and does not cover security, remote
-databases, adapter imports, calendars/timezones, or every advanced metric family.
+Cases without a reference query can miss identical compiler bugs. The generated
+campaign executes DuckDB only and uses a bounded grammar. Remote databases,
+adapter imports, timezones and additional policy and metric combinations have
+separate tests.
 Hundreds of thousands of cases are supported without keeping all cases/results
 in memory; runtime is workload-dependent and no such volume is implied by the
-52-case default.
+local smoke campaign.

@@ -1,0 +1,59 @@
+models: examples/ecommerce/models
+states:
+  baseline: |
+    create table customers(customer_id integer primary key, country varchar);
+    create table orders(order_id integer primary key, customer_id integer, status varchar, total_amount integer);
+    create table order_items(order_item_id integer primary key, order_id integer, quantity integer);
+    insert into customers values (1, 'US'), (2, 'GB'), (3, 'GB');
+    insert into orders values (1, 1, 'shipped', 50), (2, 1, 'cancelled', 50), (3, 2, 'delivered', 80);
+    insert into order_items values (1, 1, 2), (2, 2, 1), (3, 3, 1);
+  fanout: |
+    insert into order_items values (4, 1, 2), (5, 1, 1), (6, 3, 4);
+    insert into orders values (4, 3, 'pending', 80), (5, null, 'delivered', null), (6, 99, 'shipped', -5);
+  no_items: delete from order_items
+  empty: delete from orders
+cases:
+  completion_by_country:
+    query:
+      metrics: [orders.completed_revenue, completion_rate]
+      dimensions: [customers.country]
+      order_by: [customers.country]
+    sql: |
+      select customers.country, orders.completed_revenue, completion_rate
+      from metrics order by customers.country nulls first
+    ordered: true
+    reference_sql: |
+      select c.country, sum(o.total_amount) filter (where o.status in ('shipped', 'delivered')) as completed_revenue,
+             count(*) filter (where o.status in ('shipped', 'delivered')) / count(*) as completion_rate
+      from orders o left join customers c using (customer_id) group by c.country order by c.country nulls first
+  item_totals:
+    query:
+      metrics: [orders.revenue, orders.order_count, order_items.quantity_sold]
+      dimensions: [orders.status]
+      order_by: [orders.status]
+    sql: |
+      select orders.status, orders.revenue, orders.order_count, order_items.quantity_sold
+      from metrics order by orders.status
+    ordered: true
+    reference_sql: |
+      with quantities as (select order_id, sum(quantity) as units from order_items group by order_id)
+      select o.status, sum(o.total_amount) as revenue, count(*) as order_count, sum(q.units) as quantity_sold
+      from orders o left join quantities q using (order_id) group by o.status order by o.status
+  top_markets:
+    query:
+      metrics: [orders.revenue]
+      dimensions: [customers.country]
+      filters: ["orders.status <> 'cancelled'"]
+      order_by: [orders.revenue desc nulls last, customers.country asc nulls first]
+      limit: 2
+    sql: |
+      with markets as (
+        select customers.country, orders.revenue from metrics where orders.status <> 'cancelled'
+      )
+      select country, revenue from markets order by revenue desc nulls last, country nulls first limit 2
+    ordered: true
+    reference_sql: |
+      select c.country, sum(o.total_amount) as revenue
+      from orders o left join customers c using (customer_id)
+      where o.status <> 'cancelled' group by c.country
+      order by revenue desc nulls last, c.country nulls first limit 2
