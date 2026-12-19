@@ -347,6 +347,9 @@ class SqlctxAdapter(BaseAdapter):
     ```
     """
 
+    def __init__(self, *, yaml_content: str | None = None):
+        self._yaml_content = yaml_content
+
     def parse(self, source: str | Path) -> SemanticGraph:
         """Parse sqlctx YAML or SQL into semantic graph.
 
@@ -428,8 +431,11 @@ class SqlctxAdapter(BaseAdapter):
             return graph
 
         # Handle YAML files
-        with open(source_path) as f:
-            content = f.read()
+        from sqlctx._yaml_snapshot import read_yaml_snapshot
+
+        content = self._yaml_content
+        if content is None:
+            content = read_yaml_snapshot([source_path])[source_path].decode()
 
         # Substitute environment variables
         content = substitute_env_vars(content)

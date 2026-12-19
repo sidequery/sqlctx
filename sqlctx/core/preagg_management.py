@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import tempfile
@@ -16,6 +17,7 @@ import yaml
 
 from sqlctx import _file_exchange
 from sqlctx._file_transactions import directory_lock
+from sqlctx._yaml_snapshot import JOURNAL, pending_batch, read_yaml_snapshot
 from sqlctx.core.pre_aggregation import PreAggregation
 from sqlctx.core.preagg_recommender import PreAggRecommendation, PreAggregationRecommender
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
@@ -99,18 +101,18 @@ def apply_recommendations_to_yaml(
     *,
     dry_run: bool = False,
 ) -> RecommendationApplyResult:
-    """Publish recommendations with atomic per-file replacement and rollback.
+    """Publish recommendations as one snapshot for SQLCtx readers.
 
     Model names must resolve to exactly one YAML definition. An identical
     recommendation is skipped, while a name collision with different content is
     rejected instead of silently overwriting the user's definition.
 
-    An interrupted process can leave a prefix published. Retrying the same
-    recommendations reparses the current files and skips completed additions.
-    A displaced editor save is preserved for manual reconciliation.
+    Unlinking the pending journal commits all replacements together. After
+    process death, readers use the original documents until a matching retry
+    completes publication. Conflicting editor saves require reconciliation.
     """
 
-    documents, locations, originals = _load_model_documents(directory)
+    documents, locations, originals = _load_model_documents(directory, retry=not dry_run)
     added = 0
     skipped = 0
     changed: set[Path] = set()
@@ -163,7 +165,7 @@ def apply_recommendations_to_yaml(
 
 
 def _load_model_documents(
-    directory: Path,
+    directory: Path, *, locked: bool = False, retry: bool = False
 ) -> tuple[dict[Path, dict[str, Any]], dict[str, list[ModelDefinitionLocation]], dict[Path, bytes]]:
     if not directory.exists():
         raise FileNotFoundError(f"Models directory does not exist: {directory}")
@@ -173,13 +175,14 @@ def _load_model_documents(
     documents: dict[Path, dict[str, Any]] = {}
     originals: dict[Path, bytes] = {}
     locations: dict[str, list[ModelDefinitionLocation]] = {}
-    yaml_files = sorted({*directory.rglob("*.yml"), *directory.rglob("*.yaml")})
+    yaml_files = [
+        path
+        for path in sorted({*directory.rglob("*.yml"), *directory.rglob("*.yaml")})
+        if not any(part.startswith(".sqlctx-promote-") for part in path.relative_to(directory).parts[:-1])
+    ]
+    snapshot = None if locked else read_yaml_snapshot(yaml_files, retry_root=directory if retry else None)
     for path in yaml_files:
-        # Conversion stages and interrupted backups can contain a complete
-        # second copy of a project. Never target either private tree.
-        if any(part.startswith(".sqlctx-promote-") for part in path.relative_to(directory).parts[:-1]):
-            continue
-        source = path.read_bytes()
+        source = path.read_bytes() if snapshot is None else snapshot[path]
         loaded = _yaml_safe_load(source)
         if loaded is None:
             continue
@@ -315,6 +318,46 @@ class _YamlWrite:
             self.staged.unlink()
 
 
+def _install_journal(directory: Path, writes: list[_YamlWrite]) -> None:
+    files = [
+        {
+            "path": write.path.relative_to(directory).as_posix(),
+            "original": write.original.decode(),
+            "rendered": write.rendered.decode(),
+        }
+        for write in writes
+    ]
+    descriptor, name = tempfile.mkstemp(prefix=".sqlctx-apply-journal-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as journal:
+            json.dump({"version": 1, "files": files}, journal)
+            journal.flush()
+            os.fsync(journal.fileno())
+        _file_exchange.rename_exclusive(Path(name), directory / JOURNAL)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _includes_additions(before: bytes, after: bytes, current: bytes) -> bool:
+    """An intervening edit is compatible if it retains all intended additions."""
+
+    def definitions(content: bytes) -> dict[tuple[str, str], dict]:
+        result = {}
+        for model in _yaml_safe_load(content)["models"]:
+            for definition in model.get("pre_aggregations", []):
+                key = (model["name"], definition["name"])
+                if key in result:
+                    raise PreAggregationTargetError("Ambiguous pre-aggregations in interrupted apply")
+                result[key] = definition
+        return result
+
+    old = definitions(before)
+    new = definitions(after)
+    actual = definitions(current)
+    additions = {key: value for key, value in new.items() if old.get(key) != value}
+    return bool(additions) and all(actual.get(key) == value for key, value in additions.items())
+
+
 def _publish_yaml(
     directory: Path,
     targets: dict[str, ModelDefinitionLocation],
@@ -330,32 +373,56 @@ def _publish_yaml(
         for folder in sorted(folders):
             locks.enter_context(directory_lock(folder))
         # A second definition could have appeared in another file during planning.
-        _, locations, _ = _load_model_documents(directory)
+        _, locations, _ = _load_model_documents(directory, locked=True)
         for model, location in targets.items():
             if locations.get(model) != [location]:
                 raise PreAggregationTargetError(f"Definition location for model '{model}' changed. Review and retry.")
         # Even a skipped addition may have come from an in-progress batch
         # that subsequently rolled back.
         expected = {path: originals[path] for path in files}
+        # A broader or narrower apply may have died between planning and
+        # acquisition of the shared ancestor locks.
+        resolved_files = {path.resolve() for path in files}
+        for root in {parent for path in resolved_files for parent in path.parents} - {directory.resolve()}:
+            if resolved_files.intersection(pending_batch(root)):
+                raise PreAggregationTargetError(f"Retry the interrupted recommendation batch in {root} first.")
         for path, content in expected.items():
             _check_source(path, content)
             _recover_stages(path)
 
+        journal = directory / JOURNAL
+        previous = pending_batch(directory)
+        if not previous.keys() <= files:
+            raise PreAggregationTargetError(f"Retry the interrupted recommendation batch in {directory} first.")
         pending: list[_YamlWrite] = []
+        started = False
         try:
             for path in paths:
                 content = yaml.safe_dump(documents[path], sort_keys=False, default_flow_style=False).encode()
                 pending.append(_YamlWrite(path, originals[path], content, _stage_yaml(path, content, originals[path])))
+                expected[path] = content
+            if previous:
+                # Re-plan from current files; never write a journal's contents
+                # into the project. An interrupted retry keeps the same marker.
+                if any(
+                    expected[path] != after and not _includes_additions(before, after, expected[path])
+                    for path, (before, after) in previous.items()
+                ) or any(path not in previous for path in paths):
+                    raise PreAggregationTargetError(f"Retry the interrupted recommendation batch in {directory} first.")
+            elif len(pending) > 1:
+                _install_journal(directory, pending)
+                started = True
             for write in pending:
                 write.publish()
-                expected[write.path] = write.rendered
             for path, content in expected.items():
                 _check_source(path, content)
         except BaseException as error:
+            restored = True
             for write in reversed(pending):
                 try:
                     write.rollback()
                 except OSError as failed:
+                    restored = False
                     error.add_note(
                         f"Rollback failed for {write.path}: {failed}. Original at {write.fallback or write.staged}"
                     )
@@ -363,7 +430,12 @@ def _publish_yaml(
                 try:
                     write.cleanup()
                 except (OSError, PreAggregationTargetError) as failed:
+                    restored = False
                     error.add_note(str(failed))
+            if started and restored and all(_matches_source(write.path, write.original) for write in pending):
+                journal.unlink()
             raise
+        if started or previous:
+            journal.unlink()
         for write in pending:
             write.cleanup()

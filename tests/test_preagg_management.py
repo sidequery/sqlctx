@@ -1,5 +1,7 @@
+import json
 import multiprocessing
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -7,6 +9,8 @@ from threading import Barrier
 import pytest
 import yaml
 
+from sqlctx import SemanticLayer, load_from_directory
+from sqlctx.adapters.sqlctx import SqlctxAdapter
 from sqlctx.core.pre_aggregation import PreAggregation, RefreshKey
 from sqlctx.core.preagg_management import (
     PreAggregationTargetError,
@@ -330,7 +334,7 @@ def test_apply_does_not_acknowledge_a_concurrent_overwrite(tmp_path, monkeypatch
     assert path.read_bytes() == edited
 
 
-def _exit_after_first_publication(directory, mode):
+def _exit_after_first_publication(directory, mode, published=None):
     from sqlctx import _file_exchange
     from sqlctx.core.preagg_management import _YamlWrite
 
@@ -349,12 +353,133 @@ def _exit_after_first_publication(directory, mode):
 
     def publish_and_exit(write):
         publish(write)
+        if published is not None:
+            published.set()
+            multiprocessing.Event().wait(timeout=30)
         os._exit(73)  # No context manager cleanup or exception handling.
 
     _YamlWrite.publish = publish_and_exit
     apply_recommendations_to_yaml(
         directory, [_recommendation("customers"), _recommendation()], PreAggregationRecommender()
     )
+
+
+def _loaded_rollups(directory):
+    layer = SemanticLayer(auto_register=False)
+    try:
+        load_from_directory(layer, directory)
+        return {name: [agg.name for agg in model.pre_aggregations] for name, model in layer.graph.models.items()}
+    finally:
+        layer.adapter.close()
+
+
+def test_snapshot_pins_both_files_if_apply_commits_during_parse(tmp_path, monkeypatch):
+    for name in ("customers", "orders"):
+        _write_model(tmp_path / f"{name}.yml", model=name)
+    parse = SqlctxAdapter.parse
+
+    def parse_and_commit(self, path):
+        graph = parse(self, path)
+        monkeypatch.setattr(SqlctxAdapter, "parse", parse)
+        apply_recommendations_to_yaml(
+            tmp_path, [_recommendation("customers"), _recommendation()], PreAggregationRecommender()
+        )
+        return graph
+
+    monkeypatch.setattr(SqlctxAdapter, "parse", parse_and_commit)
+    assert _loaded_rollups(tmp_path) == {"customers": [], "orders": []}
+    assert _loaded_rollups(tmp_path) == {"customers": ["by_status"], "orders": ["by_status"]}
+
+
+def test_invalid_journal_never_directs_recovery_writes(tmp_path):
+    project = tmp_path / "models"
+    project.mkdir()
+    _write_model(project / "orders.yml")
+    outside = tmp_path / "outside.yml"
+    outside.write_text("preserve")
+    files = [{"path": "../outside.yml", "original": "other", "rendered": "preserve"}]
+    journal = project / ".sqlctx-apply.pending"
+    journal.write_text(json.dumps({"version": 1, "files": files}))
+    with pytest.raises(ValueError, match="Invalid recommendation journal"):
+        _loaded_rollups(project)
+    with pytest.raises(ValueError, match="Invalid recommendation journal"):
+        apply_recommendations_to_yaml(project, [_recommendation()], PreAggregationRecommender())
+    assert journal.exists()
+    assert outside.read_text() == "preserve"
+
+
+def test_killed_batch_hides_prefix_from_project_subtree_and_single_file_readers(tmp_path):
+    for name in ("customers", "orders"):
+        folder = tmp_path / name
+        folder.mkdir()
+        _write_model(folder / "model.yaml", model=name)
+    first = tmp_path / "customers" / "model.yaml"
+    context = multiprocessing.get_context("spawn")
+    published = context.Event()
+    child = context.Process(target=_exit_after_first_publication, args=(tmp_path, "normal", published))
+    child.start()
+    try:
+        assert published.wait(timeout=20)
+    finally:
+        child.kill()
+        child.join()
+    assert b"by_status" in first.read_bytes()
+    assert _loaded_rollups(tmp_path) == {"customers": [], "orders": []}
+    assert _loaded_rollups(first.parent) == {"customers": []}
+    assert not SqlctxAdapter().parse(first).models["customers"].pre_aggregations
+    # Reads and dry runs leave the physical tree untouched.
+    batch = [_recommendation("customers"), _recommendation()]
+    assert apply_recommendations_to_yaml(tmp_path, batch, PreAggregationRecommender(), dry_run=True).added == 2
+    assert b"by_status" in first.read_bytes()
+    with pytest.raises(PreAggregationTargetError, match="interrupted"):
+        apply_recommendations_to_yaml(tmp_path, batch[:1], PreAggregationRecommender())
+    apply_recommendations_to_yaml(tmp_path, batch, PreAggregationRecommender())
+    assert _loaded_rollups(tmp_path) == {"customers": ["by_status"], "orders": ["by_status"]}
+    assert not (tmp_path / ".sqlctx-apply.pending").exists()
+
+
+@pytest.mark.skipif(not os.getenv("SQLCTX_RUST_CLI"), reason="requires the freshly built Rust CLI")
+def test_rust_reader_observes_python_commit_point(tmp_path):
+    for model in ("customers", "orders"):
+        _write_model(tmp_path / f"{model}.yml", model=model)
+    child = multiprocessing.get_context("spawn").Process(
+        target=_exit_after_first_publication, args=(tmp_path, "normal")
+    )
+    child.start()
+    child.join(timeout=20)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 73
+    assert "by_status" in (tmp_path / "customers.yml").read_text()
+
+    def materialize(model):
+        return subprocess.run(
+            [
+                os.environ["SQLCTX_RUST_CLI"],
+                "preagg",
+                "materialize",
+                "--models",
+                str(tmp_path),
+                "--model",
+                model,
+                "--name",
+                "by_status",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    for model in ("customers", "orders"):
+        result = materialize(model)
+        assert result.returncode != 0 and "by_status" in result.stderr, result
+    apply_recommendations_to_yaml(
+        tmp_path, [_recommendation("customers"), _recommendation()], PreAggregationRecommender()
+    )
+    for model in ("customers", "orders"):
+        result = materialize(model)
+        assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("mode", ["normal", "fallback", "late-edit"])
@@ -381,6 +506,8 @@ def test_retry_after_first_file_published_preserves_intervening_edit(tmp_path, m
         return
     edited = first.read_bytes().replace(b"sql: amount", b"sql: edited_amount")
     first.write_bytes(edited)
+    with pytest.raises(ValueError, match="Interrupted recommendation"):
+        _loaded_rollups(tmp_path)
     result = apply_recommendations_to_yaml(
         tmp_path, [_recommendation("customers"), _recommendation()], PreAggregationRecommender()
     )

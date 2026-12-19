@@ -88,16 +88,16 @@ pub fn load_from_file(path: impl AsRef<Path>) -> Result<SemanticGraph> {
 /// - `.sql` (MODEL statements or SQL + YAML frontmatter)
 pub fn load_from_file_with_metadata(path: impl AsRef<Path>) -> Result<LoadedGraphMetadata> {
     let path = path.as_ref();
-    let content = fs::read_to_string(path)
-        .map_err(|e| SqlctxError::Validation(format!("Failed to read file: {e}")))?;
-
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
-        Some("sql") => load_from_sql_string_with_metadata(&content),
-        _ => load_from_string_with_metadata(&content),
+        Some("sql") => load_from_sql_string_with_metadata(&fs::read_to_string(path)?),
+        _ => {
+            let mut files = super::yaml_transaction::snapshot(&[path.to_owned()])?;
+            load_from_string_with_metadata(&files.remove(path).unwrap())
+        }
     }
 }
 
@@ -456,7 +456,14 @@ pub fn load_from_directory_with_metadata(dir: impl AsRef<Path>) -> Result<Loaded
         )));
     }
     let mut sources = Vec::new();
-    for path in walkdir(dir)? {
+    let paths = walkdir(dir)?;
+    let yaml_paths: Vec<_> = paths
+        .iter()
+        .filter(|path| super::yaml_transaction::is_yaml(path))
+        .cloned()
+        .collect();
+    let mut snapshot = super::yaml_transaction::snapshot(&yaml_paths)?;
+    for path in paths {
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
@@ -467,9 +474,10 @@ pub fn load_from_directory_with_metadata(dir: impl AsRef<Path>) -> Result<Loaded
         {
             continue;
         }
-        let content = fs::read_to_string(&path).map_err(|error| {
-            SqlctxError::Validation(format!("Failed to read {}: {error}", path.display()))
-        })?;
+        let content = match snapshot.remove(&path) {
+            Some(content) => content,
+            None => fs::read_to_string(&path)?,
+        };
         let name = path
             .strip_prefix(dir)
             .unwrap_or(&path)
@@ -1311,7 +1319,7 @@ fn infer_relationships(models: &mut HashMap<String, Model>, skip: &HashSet<Strin
 }
 
 /// Simple recursive directory walker
-fn walkdir(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+pub(super) fn walkdir(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut files = Vec::new();
 
     let entries = fs::read_dir(dir)
@@ -1322,9 +1330,17 @@ fn walkdir(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
             entry.map_err(|e| SqlctxError::Validation(format!("Failed to read entry: {e}")))?;
         let path = entry.path();
 
-        if path.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".sqlctx-promote-")
+            {
+                continue;
+            }
             files.extend(walkdir(&path)?);
-        } else {
+        } else if kind.is_file() || (kind.is_symlink() && path.is_file()) {
             files.push(path);
         }
     }

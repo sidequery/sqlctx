@@ -1471,79 +1471,6 @@ fn preagg_recommend_command(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn collect_yaml_files(models_path: &str) -> CliResult<Vec<PathBuf>> {
-    let path = PathBuf::from(models_path);
-    if path.is_file() {
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| value.to_ascii_lowercase())
-            .unwrap_or_default();
-        if extension == "yml" || extension == "yaml" {
-            return Ok(vec![path]);
-        }
-        return Err(format!("models path '{models_path}' is not a YAML file"));
-    }
-
-    if !path.is_dir() {
-        return Err(format!("models path '{models_path}' does not exist"));
-    }
-
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![path];
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| format!("failed to read models directory '{}': {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("failed to read models directory entry: {e}"))?;
-            let entry_path = entry.path();
-            if entry_path.is_dir() {
-                stack.push(entry_path);
-                continue;
-            }
-            if let Some(extension) = entry_path.extension().and_then(|value| value.to_str()) {
-                let extension = extension.to_ascii_lowercase();
-                if extension == "yml" || extension == "yaml" {
-                    files.push(entry_path);
-                }
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn find_model_in_yaml(content: &str, model_name: &str) -> CliResult<bool> {
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_str(content).map_err(|e| format!("failed to parse YAML: {e}"))?;
-    let Some(root) = yaml.as_mapping() else {
-        return Ok(false);
-    };
-
-    let models_key = serde_yaml::Value::String("models".to_string());
-    let Some(models_value) = root.get(&models_key) else {
-        return Ok(false);
-    };
-    let Some(models) = models_value.as_sequence() else {
-        return Ok(false);
-    };
-
-    for model in models {
-        let Some(model_mapping) = model.as_mapping() else {
-            continue;
-        };
-        let name_key = serde_yaml::Value::String("name".to_string());
-        let Some(name_value) = model_mapping.get(&name_key) else {
-            continue;
-        };
-        if name_value.as_str() == Some(model_name) {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
-}
-
 fn preagg_value_name(preagg_value: &serde_yaml::Value) -> Option<String> {
     let mapping = preagg_value.as_mapping()?;
     let key = serde_yaml::Value::String("name".to_string());
@@ -1668,10 +1595,8 @@ fn preagg_apply_command(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
-    let yaml_files = collect_yaml_files(&models)?;
-    if yaml_files.is_empty() {
-        return Err(format!("no YAML model files found under '{models}'"));
-    }
+    let batch =
+        sqlctx::config::YamlBatch::open(Path::new(&models), dry_run).map_err(|e| e.to_string())?;
 
     eprintln!(
         "\nFound {} recommendations to apply\n",
@@ -1686,66 +1611,38 @@ fn preagg_apply_command(args: &[String]) -> CliResult<()> {
     }
 
     let mut updated_count = 0usize;
-    for (model_name, model_recommendations) in by_model {
-        let mut model_file: Option<PathBuf> = None;
-        for yaml_file in &yaml_files {
-            let file_content = fs::read_to_string(yaml_file)
-                .map_err(|e| format!("failed to read model file '{}': {e}", yaml_file.display()))?;
-            if find_model_in_yaml(&file_content, &model_name)? {
-                model_file = Some(yaml_file.clone());
-                break;
-            }
-        }
-
-        let Some(model_file_path) = model_file else {
-            eprintln!("warning: Could not find YAML file for model '{model_name}'");
+    let mut updates = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (model_file_path, content) in batch.files() {
+        let mut yaml_data: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| {
+            format!(
+                "failed to parse YAML file '{}': {e}",
+                model_file_path.display()
+            )
+        })?;
+        let Some(models_seq) = yaml_data
+            .get_mut("models")
+            .and_then(serde_yaml::Value::as_sequence_mut)
+        else {
             continue;
         };
-
-        let mut yaml_data: serde_yaml::Value =
-            serde_yaml::from_str(&fs::read_to_string(&model_file_path).map_err(|e| {
-                format!(
-                    "failed to read model file '{}': {e}",
-                    model_file_path.display()
-                )
-            })?)
-            .map_err(|e| {
-                format!(
-                    "failed to parse YAML file '{}': {e}",
-                    model_file_path.display()
-                )
-            })?;
-        let Some(root_mapping) = yaml_data.as_mapping_mut() else {
-            return Err(format!(
-                "YAML file '{}' must contain a mapping root",
-                model_file_path.display()
-            ));
-        };
-
-        let models_key = serde_yaml::Value::String("models".to_string());
-        let Some(models_value) = root_mapping.get_mut(&models_key) else {
-            continue;
-        };
-        let Some(models_seq) = models_value.as_sequence_mut() else {
-            return Err(format!(
-                "YAML file '{}' has non-sequence 'models' entry",
-                model_file_path.display()
-            ));
-        };
-
         let mut file_modified = false;
         for model in models_seq {
             let Some(model_mapping) = model.as_mapping_mut() else {
                 continue;
             };
-
-            let name_key = serde_yaml::Value::String("name".to_string());
-            if model_mapping
-                .get(&name_key)
+            let Some(model_name) = model_mapping
+                .get("name")
                 .and_then(serde_yaml::Value::as_str)
-                != Some(model_name.as_str())
-            {
+                .map(str::to_owned)
+            else {
                 continue;
+            };
+            let Some(model_recommendations) = by_model.get(&model_name) else {
+                continue;
+            };
+            if !seen.insert(model_name.clone()) {
+                return Err(format!("ambiguous YAML model '{model_name}'"));
             }
 
             let preaggs_key = serde_yaml::Value::String("pre_aggregations".to_string());
@@ -1762,7 +1659,7 @@ fn preagg_apply_command(args: &[String]) -> CliResult<()> {
                 ));
             };
 
-            for recommendation in &model_recommendations {
+            for recommendation in model_recommendations {
                 let recommendation_payload = serde_json::json!({
                     "pattern": {
                         "model": recommendation.pattern.model,
@@ -1784,9 +1681,14 @@ fn preagg_apply_command(args: &[String]) -> CliResult<()> {
                     return Err("generated pre-aggregation definition missing name".to_string());
                 };
 
-                if preaggs_seq.iter().any(|existing| {
+                if let Some(existing) = preaggs_seq.iter().find(|existing| {
                     preagg_value_name(existing).as_deref() == Some(preagg_name.as_str())
                 }) {
+                    if existing != &preagg_value {
+                        return Err(format!(
+                            "conflicting pre-aggregation '{model_name}.{preagg_name}'"
+                        ));
+                    }
                     continue;
                 }
 
@@ -1798,7 +1700,6 @@ fn preagg_apply_command(args: &[String]) -> CliResult<()> {
                     recommendation.query_count
                 );
             }
-            break;
         }
 
         if file_modified && !dry_run {
@@ -1808,13 +1709,14 @@ fn preagg_apply_command(args: &[String]) -> CliResult<()> {
                     model_file_path.display()
                 )
             })?;
-            fs::write(&model_file_path, rendered).map_err(|e| {
-                format!(
-                    "failed to write updated YAML file '{}': {e}",
-                    model_file_path.display()
-                )
-            })?;
+            updates.insert(model_file_path.clone(), rendered);
         }
+    }
+    for model_name in by_model.keys().filter(|name| !seen.contains(*name)) {
+        eprintln!("warning: Could not find YAML file for model '{model_name}'");
+    }
+    if !dry_run {
+        batch.publish(updates).map_err(|e| e.to_string())?;
     }
 
     if dry_run {
