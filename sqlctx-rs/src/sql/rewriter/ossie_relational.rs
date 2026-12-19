@@ -1414,10 +1414,19 @@ impl<'a> Compiler<'a> {
         if distinct {
             return Err(error("AGG DISTINCT is not defined"));
         }
-        context
+        let recipe = context
             .resolve(column)?
             .measure
-            .ok_or_else(|| error("AGG argument is a field, not a measure"))
+            .ok_or_else(|| error("AGG argument is a field, not a measure"))?;
+        if crate::adapters::ossie::is_converter_scope(self.graph) {
+            if let Recipe::Base { formula, .. } = &recipe {
+                let value = serde_json::to_value(formula).map_err(|e| error(e.to_string()))?;
+                if !crate::sql::SqlGenerator::valid_ossie_measure(&value) {
+                    return Err(error("AGG requires a valid aggregate measure"));
+                }
+            }
+        }
+        Ok(recipe)
     }
     fn definition(
         &mut self,

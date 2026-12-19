@@ -235,6 +235,15 @@ struct Planner<'a, 'g> {
     paths: HashMap<(String, String), Vec<Vec<Edge>>>,
 }
 impl SqlGenerator<'_> {
+    /// Composed and relational AGG calls require the same measure shape as
+    /// a directly requested dataset metric.
+    pub(crate) fn valid_ossie_measure(value: &Value) -> bool {
+        !contains_kind(value, is_window)
+            && !unaggregated_field(value)
+            && !nested_aggregate(value, false)
+            && contains_kind(value, crate::core::is_aggregate_ast_node)
+    }
+
     /// Strict JSON binding for Apache Ossie Layer 3 (wide-table semantics §3.7).
     pub fn generate_ossie_wide(&self, query: &Value) -> Result<String> {
         if crate::semantic_input::required_filters::active(self.graph)
@@ -627,9 +636,10 @@ impl<'a, 'g> Planner<'a, 'g> {
             return Err(fail("E_FIELD_IN_METRICS", "metrics must name metrics"));
         }
         if filter_metric
-            || filter_ast
-                .as_ref()
-                .is_some_and(|v| contains_kind(v, crate::core::is_aggregate_ast_node))
+            || filter_ast.as_ref().is_some_and(|v| {
+                contains_kind(v, crate::core::is_aggregate_ast_node)
+                    || (converter && crate::adapters::ossie::contains_agg(v))
+            })
         {
             return Err(fail(
                 "E_AGGREGATE_IN_WHERE",
@@ -684,11 +694,7 @@ impl<'a, 'g> Planner<'a, 'g> {
                 ));
             }
             if let Some(owner) = owner {
-                if contains_kind(&value, is_window)
-                    || unaggregated_field(&value)
-                    || nested_aggregate(&value, false)
-                    || !contains_kind(&value, crate::core::is_aggregate_ast_node)
-                {
+                if !SqlGenerator::valid_ossie_measure(&value) {
                     metric_errors.push((1, "E_INVALID_QUERY", format!("dataset metric {} must be an aggregate measure without windows or unaggregated fields", entry.reference)));
                 }
                 let sql = self.canonical(&value)?;

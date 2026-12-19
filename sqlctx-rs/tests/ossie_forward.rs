@@ -341,8 +341,7 @@ fn converter_revision_keeps_nonportable_expressions_distinct() {
 
 #[test]
 fn converter_wide_filters_and_repeated_outputs_are_revision_specific() {
-    let mut doc = draft_document();
-    doc["datasets"][0]["fields"][0]["display_name"] = "Value".into();
+    let doc = draft_document();
     let graph = draft_scope(&doc).unwrap().into_graph().unwrap();
     let generator = sqlctx::SqlGenerator::new(&graph);
     let mut query = serde_json::json!({"metrics":["orders.total",{"metric":"orders.rows","alias":"total"}],"filters":[]});
@@ -373,8 +372,22 @@ fn converter_wide_filters_and_repeated_outputs_are_revision_specific() {
         .unwrap_err()
         .to_string()
         .contains("E_DEFERRED_MULTIPLE_FILTERS"));
+    query["filters"] = serde_json::json!(["AGG(orders.amount) > 0"]);
+    assert!(generator
+        .generate_ossie_wide(&query)
+        .unwrap_err()
+        .to_string()
+        .contains("E_AGGREGATE_IN_WHERE"));
     query.as_object_mut().unwrap().remove("filters");
-    let old_graph = draft_scope(&draft_document())
+    let old_graph = OssieForwardAdapter
+        .select_scope_with_revision(
+            &doc.to_string(),
+            OssieSerialization::Json,
+            OssieConsumerProfile::OssieCore,
+            OssieTarget::DuckDb,
+            None,
+            Some(DRAFT_REVISION),
+        )
         .unwrap()
         .into_graph()
         .unwrap();
@@ -425,13 +438,15 @@ fn converter_fields_bind_only_local_source_columns_and_preserve_rows() {
 fn converter_calendar_fields_and_metrics_bind_for_every_portable_target() {
     let mut doc = draft_document();
     doc["datasets"][0]["fields"] = serde_json::json!([
-        {"name":"placed","display_name":"Order date","expression":{"sql":"placed"}},
-        {"name":"shipped","expression":{"sql":"shipped"}},
+        {"name":"placed","datatype":"DateTimeTz","expression":{"sql":"placed"}},
+        {"name":"shipped","datatype":"DateTimeTz","expression":{"sql":"shipped"}},
         {"name":"weekday_number","expression":{"sql":"2 * DAYOFWEEK(placed)"}}
     ]);
     doc["datasets"][0]["metrics"] = serde_json::json!([
         {"name":"weeks","expression":{"sql":"MAX(DATEDIFF(week, placed, shipped))"}},
-        {"name":"days","expression":{"sql":"MAX(DATEDIFF(day, placed, shipped))"}}
+        {"name":"days","expression":{"sql":"MAX(DATEDIFF(day, placed, shipped))"}},
+        {"name":"months","expression":{"sql":"MAX(DATEDIFF(month, placed, shipped))"}},
+        {"name":"hours","expression":{"sql":"MAX(DATEDIFF(hour, placed, shipped))"}}
     ]);
     for target in [
         OssieTarget::DuckDb,
@@ -451,14 +466,85 @@ fn converter_calendar_fields_and_metrics_bind_for_every_portable_target() {
             )
             .unwrap_or_else(|e| panic!("{target:?}: {e}"));
         let graph = scope.into_graph().unwrap();
-        let query = serde_json::json!({"dimensions":["orders.weekday_number"], "metrics":["orders.weeks","orders.days"]});
+        let query = serde_json::json!({"dimensions":["orders.weekday_number"], "metrics":["orders.weeks","orders.days","orders.months","orders.hours"]});
+        let dialect = match target {
+            OssieTarget::DuckDb => polyglot_sql::DialectType::DuckDB,
+            OssieTarget::Postgres => polyglot_sql::DialectType::PostgreSQL,
+            OssieTarget::Snowflake => polyglot_sql::DialectType::Snowflake,
+            OssieTarget::BigQuery => polyglot_sql::DialectType::BigQuery,
+            OssieTarget::Databricks => polyglot_sql::DialectType::Databricks,
+            OssieTarget::ClickHouse => polyglot_sql::DialectType::ClickHouse,
+            _ => unreachable!(),
+        };
         let sql = sqlctx::SqlGenerator::new(&graph)
+            .with_dialect(dialect)
             .generate_ossie_wide(&query)
             .unwrap();
+        let upper = sql.to_uppercase();
+        match target {
+            OssieTarget::BigQuery => {
+                assert!(!upper.contains("DATE_TRUNC('WEEK'"), "{sql}");
+                assert!(upper.contains("WEEK(MONDAY)") && upper.contains("DATE_DIFF(CAST(P.__OSSIE_INPUT1 AS DATE), CAST(P.__OSSIE_INPUT0 AS DATE), WEEK(MONDAY))"), "{sql}");
+            }
+            OssieTarget::Snowflake => {
+                assert!(
+                    upper.contains("DATEADD(") && !upper.contains("INTERVAL ("),
+                    "{sql}"
+                );
+            }
+            OssieTarget::Databricks => assert!(
+                upper.contains("MONTH(") && upper.contains("UNIX_MILLIS("),
+                "{sql}"
+            ),
+            _ => {}
+        }
         assert!(
             sql.contains("placed") && sql.contains("shipped"),
             "{target:?}: {sql}"
         );
+    }
+}
+
+#[test]
+fn converter_target_expressions_survive_the_duckdb_intermediate() {
+    use polyglot_sql::DialectType;
+    for (target, dialect, expression, expected, forbidden) in [
+        (
+            OssieTarget::BigQuery,
+            DialectType::BigQuery,
+            "MOD(EXTRACT(DAYOFWEEK FROM placed) + 5, 7) + 1",
+            "EXTRACT(DAYOFWEEK",
+            "%",
+        ),
+        (
+            OssieTarget::Databricks,
+            DialectType::Databricks,
+            "DATE_TRUNC('week', CAST(placed AS TIMESTAMP))",
+            "AS TIMESTAMP)",
+            "TIMESTAMPTZ",
+        ),
+    ] {
+        let mut doc = draft_document();
+        doc["datasets"][0]["fields"][0]["expression"] = serde_json::json!({
+            "nonportable_dialects": [{"dialect": target.label(), "expression": expression}]
+        });
+        let graph = OssieForwardAdapter
+            .select_scope(
+                &doc.to_string(),
+                OssieSerialization::Json,
+                OssieConsumerProfile::OssieCore,
+                target,
+                None,
+            )
+            .unwrap()
+            .into_graph()
+            .unwrap();
+        let sql = sqlctx::SqlGenerator::new(&graph)
+            .with_dialect(dialect)
+            .generate_ossie_wide(&serde_json::json!({"dimensions":["orders.amount"]}))
+            .unwrap()
+            .to_uppercase();
+        assert!(sql.contains(expected) && !sql.contains(forbidden), "{sql}");
     }
 }
 
@@ -630,7 +716,7 @@ fn draft_profile_validates_structured_extensions_and_pinned_revision() {
     assert!(status.valid, "{:?}", status.diagnostics);
     assert_eq!(
         status.profile.unwrap().schema_revision.as_deref(),
-        Some(DRAFT_REVISION)
+        Some(CONVERTER_REVISION)
     );
     let scope = draft_scope(&document).unwrap();
     assert_eq!(
@@ -673,6 +759,99 @@ fn draft_profile_validates_structured_extensions_and_pinned_revision() {
         .remove("nonportable_extensions");
     document["custom_extensions"] = serde_json::json!([]);
     assert!(draft_scope(&document).is_err());
+}
+
+#[test]
+fn converter_agg_checks_the_selected_measure_and_keeps_its_home() {
+    let mut document = draft_document();
+    let selected = |sql: &str| serde_json::json!({"nonportable_dialects":[{"dialect":"DUCKDB","expression":sql}]});
+    let composed =
+        serde_json::json!([{"name":"composed","expression":selected("AGG(orders.total)")}]);
+    for invalid in [
+        "1",
+        "SUM(amount) + amount",
+        "SUM(SUM(amount))",
+        "SUM(amount) OVER ()",
+    ] {
+        document["datasets"][0]["metrics"][0]["expression"]["sql"] = invalid.into();
+        document["metrics"] = composed.clone();
+        assert!(
+            draft_scope(&document)
+                .unwrap_err()
+                .to_string()
+                .contains("valid aggregate measure"),
+            "{invalid}"
+        );
+        document.as_object_mut().unwrap().remove("metrics");
+        let graph = draft_scope(&document).unwrap().into_graph().unwrap();
+        let result = sqlctx::QueryRewriter::new(&graph).rewrite_with_dialect(
+            "SELECT AGG(total) FROM orders",
+            polyglot_sql::DialectType::DuckDB,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("valid aggregate measure"),
+            "{invalid}"
+        );
+    }
+    document["metrics"] = composed;
+    for sql in [
+        "COUNT(1)",
+        "COUNT(DISTINCT 1)",
+        "SUM(1)",
+        "SUM(1) FILTER (WHERE amount > 0)",
+    ] {
+        document["datasets"][0]["metrics"][0]["expression"]["sql"] = sql.into();
+        let graph = draft_scope(&document).unwrap().into_graph().unwrap();
+        let output = sqlctx::SqlGenerator::new(&graph)
+            .generate_ossie_wide(&serde_json::json!({"metrics":["composed"]}))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(
+            output.contains("__ossie_row") && !output.contains("AGG("),
+            "{output}"
+        );
+    }
+    for invalid in [
+        "AGG(orders.amount)",
+        "AGG(orders.total) FILTER (WHERE TRUE)",
+        "AGG(orders.total) OVER ()",
+        "AGG(orders.total) + __ossie_composed_0",
+        "vendor.AGG(orders.total)",
+    ] {
+        document["metrics"][0]["expression"] = selected(invalid);
+        assert!(draft_scope(&document).is_err(), "{invalid}");
+    }
+    document.as_object_mut().unwrap().remove("metrics");
+    document["datasets"][0]["metrics"][0]["expression"] = selected("AGG(source.total)");
+    assert!(draft_scope(&document)
+        .unwrap_err()
+        .to_string()
+        .contains("source measure-relation metadata"));
+}
+
+#[test]
+fn converter_default_changes_only_for_legacy_expression_syntax() {
+    let mut doc = draft_document();
+    let revision = |doc: &serde_json::Value| {
+        OssieForwardAdapter
+            .inspect(
+                &doc.to_string(),
+                OssieSerialization::Json,
+                OssieConsumerProfile::OssieCore,
+            )
+            .profile
+            .unwrap()
+            .schema_revision
+            .unwrap()
+    };
+    assert_eq!(revision(&doc), CONVERTER_REVISION);
+    doc["datasets"][0]["fields"][0]["expression"] = serde_json::json!({
+        "dialects": [{"dialect": "DUCKDB", "expression": "amount * 2"}]
+    });
+    assert_eq!(revision(&doc), DRAFT_REVISION);
+    assert!(draft_scope(&doc).is_ok());
 }
 
 #[test]
@@ -765,18 +944,19 @@ fn draft_keys_require_unique_items_in_the_pinned_schema() {
 }
 
 #[test]
-fn current_upstream_tpcds_file_imports_without_source_edits() {
+fn earlier_draft_tpcds_file_imports_without_source_edits() {
     let content = fs::read_to_string(
         fixture_root().join("upstream/d27a6be/examples/tpcds_semantic_model.yaml"),
     )
     .unwrap();
     let scope = OssieForwardAdapter
-        .select_scope(
+        .select_scope_with_revision(
             &content,
             OssieSerialization::Yaml,
             OssieConsumerProfile::OssieCore,
             OssieTarget::DuckDb,
             None,
+            Some(DRAFT_REVISION),
         )
         .unwrap();
     assert_eq!(scope.scope_id, "tpcds_retail_model");

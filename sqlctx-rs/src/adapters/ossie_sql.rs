@@ -483,6 +483,23 @@ fn iso_week_difference(
     target: DialectType,
 ) -> polyglot_sql::Result<Expression> {
     let dialect = Dialect::get(target);
+    let date = |value: &Expression| -> polyglot_sql::Result<String> {
+        let sql = dialect.generate(value)?;
+        if matches!(value, Expression::Cast(cast) if cast.to == polyglot_sql::expressions::DataType::Date)
+        {
+            Ok(sql)
+        } else {
+            Ok(format!("CAST({sql} AS DATE)"))
+        }
+    };
+    if target == DialectType::BigQuery {
+        // Timestamp arguments select TIMESTAMP_DIFF, which has no WEEK
+        // granularity. Convert both to dates before counting Mondays.
+        return polyglot_sql::parse_one(
+            &format!("DATE_DIFF({}, {}, WEEK(MONDAY))", date(end)?, date(start)?),
+            target,
+        );
+    }
     let start = dialect.generate(start)?;
     let end = dialect.generate(end)?;
     let monday = |s: &str| format!("DATE_TRUNC('week', CAST({s} AS TIMESTAMP))");
@@ -490,7 +507,6 @@ fn iso_week_difference(
         DialectType::DuckDB => format!("DATE_DIFF('week', {}, {})", monday(&start), monday(&end)),
         DialectType::Databricks => format!("(({} - {}) / 7)", databricks_monday(&end), databricks_monday(&start)),
         DialectType::PostgreSQL => format!("(EXTRACT(DAY FROM ({} - {})) / 7)", monday(&end), monday(&start)),
-        DialectType::BigQuery => format!("DATE_DIFF({end}, {start}, WEEK(MONDAY))"),
         DialectType::Snowflake => format!("(DATEDIFF(day, DATEADD(day, 1 - DAYOFWEEKISO({start}), {start}), DATEADD(day, 1 - DAYOFWEEKISO({end}), {end})) / 7)"),
         DialectType::ClickHouse => format!("dateDiff('week', {start}, {end})"),
         _ => return Err(invalid("Unsupported ISO week target")),
@@ -505,7 +521,7 @@ pub(crate) fn converter_output_dates(
     expression: Expression,
     target: DialectType,
 ) -> crate::Result<Expression> {
-    use polyglot_sql::expressions::{DateDiffFunc, Literal};
+    use polyglot_sql::expressions::{DateDiffFunc, IntervalUnitSpec, Literal, Var};
     if !matches!(
         target,
         DialectType::BigQuery
@@ -516,8 +532,50 @@ pub(crate) fn converter_output_dates(
     ) {
         return Ok(expression);
     }
-    polyglot_sql::traversal::transform_all(expression, &|node| {
+    polyglot_sql::traversal::transform_all(expression, &|mut node| {
+        // Native inputs and the shared importer both pass through DuckDB
+        // fragments. Convert the resulting warehouse-specific operands too.
+        if target == DialectType::Databricks {
+            if let Expression::Cast(cast) | Expression::TryCast(cast) = &mut node {
+                if matches!(cast.to, polyglot_sql::expressions::DataType::Timestamp { timezone: true, .. }) {
+                    // DuckDB TIMESTAMPTZ represents a Databricks session-local TIMESTAMP.
+                    cast.to = polyglot_sql::expressions::DataType::Custom { name: "TIMESTAMP".into() };
+                }
+            }
+        }
+        if target == DialectType::BigQuery {
+            if let Some(date) = week_input(&node) {
+                return Ok(Expression::Function(Box::new(Function::new(
+                    "DATE_TRUNC",
+                    vec![date, Expression::Var(Box::new(Var { this: "WEEK(MONDAY)".into() }))],
+                ))));
+            }
+        }
         let f = match node {
+            Expression::Add(add) if target == DialectType::Snowflake => {
+                // DuckDB's computed INTERVAL (offset) DAY isn't Snowflake
+                // syntax. Restore DATEADD for the Monday adjustment.
+                if let Expression::Interval(interval) = &add.right {
+                    if let (Some(amount), Some(IntervalUnitSpec::Simple { unit: IntervalUnit::Day, .. })) =
+                        (&interval.this, &interval.unit)
+                    {
+                        return Ok(Expression::Function(Box::new(Function::new(
+                            "DATEADD",
+                            vec![Expression::Var(Box::new(Var { this: "DAY".into() })), amount.clone(), add.left],
+                        ))));
+                    }
+                }
+                return Ok(Expression::Add(add));
+            }
+            Expression::Mod(op) if target == DialectType::BigQuery => {
+                return Ok(Expression::Function(Box::new(Function::new("MOD", vec![op.left, op.right]))));
+            }
+            Expression::Extract(mut f) if target == DialectType::BigQuery && f.field == DateTimeField::DayOfWeek => {
+                // The Python importer has already adjusted this Sunday-based
+                // extraction with MOD. Preserve BigQuery's input numbering.
+                f.field = DateTimeField::Custom("DAYOFWEEK".into());
+                return Ok(Expression::Extract(f));
+            }
             Expression::Extract(f)
                 if matches!(&f.field, DateTimeField::Custom(name) if name.eq_ignore_ascii_case("ISODOW")) =>
             {
@@ -544,6 +602,7 @@ pub(crate) fn converter_output_dates(
             "hour" => IntervalUnit::Hour,
             "minute" => IntervalUnit::Minute,
             "second" => IntervalUnit::Second,
+            "millisecond" => IntervalUnit::Millisecond,
             _ => return Ok(Expression::Function(f)),
         };
         let mut start = f.args[1].clone();
@@ -568,6 +627,13 @@ fn week_input(expr: &Expression) -> Option<Expression> {
         Expression::Function(f)
             if f.name.eq_ignore_ascii_case("DATE_TRUNC")
                 && f.args.len() == 2
+                && matches!(&f.args[1], Expression::Var(unit) if unit.this == "WEEK(MONDAY)") =>
+        {
+            Some(f.args[0].clone())
+        }
+        Expression::Function(f)
+            if f.name.eq_ignore_ascii_case("DATE_TRUNC")
+                && f.args.len() == 2
                 && matches!(crate::core::literal(&f.args[0]), Some(Literal::String(unit)) if unit.eq_ignore_ascii_case("week")) =>
         {
             Some(f.args[1].clone())
@@ -586,6 +652,17 @@ fn normalize(
     } else {
         node
     };
+    if converter && matches!(target, DialectType::BigQuery | DialectType::Snowflake) {
+        if let Some(date) = week_input(&node) {
+            let date = Dialect::get(target).generate(&date)?;
+            let sql = if target == DialectType::BigQuery {
+                format!("DATE_TRUNC({date}, WEEK(MONDAY))")
+            } else {
+                format!("DATEADD(day, 1 - DAYOFWEEKISO({date}), DATE_TRUNC('day', {date}))")
+            };
+            return polyglot_sql::parse_one(&sql, target);
+        }
+    }
     match node {
         Expression::DayOfWeek(function) if converter => iso_weekday(function.this, target),
         Expression::Extract(function)
@@ -598,41 +675,58 @@ fn normalize(
         {
             iso_week_difference(&function.expression, &function.this, target)
         }
-        Expression::DateDiff(function)
-            if converter
-                && target == DialectType::Databricks
-                && function.unit == Some(IntervalUnit::Day) =>
-        {
+        Expression::DateDiff(function) if converter && target == DialectType::Databricks => {
+            // Three-argument DATEDIFF counts elapsed units and its bare date
+            // part is parsed as a graph input. Count calendar boundaries from
+            // unit ordinals instead, also for partial months and quarters.
+            let unit = function
+                .unit
+                .ok_or_else(|| invalid("DATEDIFF requires a unit"))?;
             let dialect = Dialect::get(target);
             let start = dialect.generate(&function.expression)?;
             let end = dialect.generate(&function.this)?;
-            polyglot_sql::parse_one(
-                &format!("(UNIX_DATE(CAST({end} AS DATE)) - UNIX_DATE(CAST({start} AS DATE)))"),
-                target,
-            )
-        }
-        Expression::DateDiff(function)
-            if converter && matches!(target, DialectType::Databricks | DialectType::ClickHouse) =>
-        {
-            let unit = format!(
-                "{:?}",
-                function
-                    .unit
-                    .ok_or_else(|| invalid("DATEDIFF requires a unit"))?
-            );
-            let (name, part) = if target == DialectType::ClickHouse {
-                ("dateDiff", Expression::string(unit.to_ascii_lowercase()))
-            } else {
-                (
-                    "DATEDIFF",
-                    Expression::Var(Box::new(polyglot_sql::expressions::Var {
-                        this: unit.to_ascii_uppercase(),
-                    })),
-                )
+            let years = format!("(YEAR({end}) - YEAR({start}))");
+            let sql = match unit {
+                IntervalUnit::Year => years,
+                IntervalUnit::Quarter => {
+                    format!("({years} * 4 + QUARTER({end}) - QUARTER({start}))")
+                }
+                IntervalUnit::Month => format!("({years} * 12 + MONTH({end}) - MONTH({start}))"),
+                IntervalUnit::Day => {
+                    format!("(UNIX_DATE(CAST({end} AS DATE)) - UNIX_DATE(CAST({start} AS DATE)))")
+                }
+                IntervalUnit::Hour
+                | IntervalUnit::Minute
+                | IntervalUnit::Second
+                | IntervalUnit::Millisecond => {
+                    let divisor = match unit {
+                        IntervalUnit::Hour => 3_600_000,
+                        IntervalUnit::Minute => 60_000,
+                        IntervalUnit::Second => 1_000,
+                        _ => 1,
+                    };
+                    let part = format!("{unit:?}").to_uppercase();
+                    format!("((UNIX_MILLIS(DATE_TRUNC('{part}', {end})) - UNIX_MILLIS(DATE_TRUNC('{part}', {start}))) / {divisor})")
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "Unsupported Databricks DATEDIFF unit {unit:?}"
+                    )))
+                }
             };
+            polyglot_sql::parse_one(&sql, target)
+        }
+        Expression::DateDiff(function) if converter && target == DialectType::ClickHouse => {
+            let unit = function
+                .unit
+                .ok_or_else(|| invalid("DATEDIFF requires a unit"))?;
             Ok(Expression::Function(Box::new(Function::new(
-                name,
-                vec![part, function.expression, function.this],
+                "dateDiff",
+                vec![
+                    Expression::string(format!("{unit:?}").to_ascii_lowercase()),
+                    function.expression,
+                    function.this,
+                ],
             ))))
         }
         Expression::CurrentTime(_) if target == DialectType::DuckDB => {
@@ -683,12 +777,13 @@ fn normalize(
                 "QUARTER" => format!(
                     "({years} * 4 + EXTRACT(QUARTER FROM {end}) - EXTRACT(QUARTER FROM {start}))"
                 ),
-                "DAY" | "HOUR" | "MINUTE" | "SECOND" => {
+                "DAY" | "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" => {
                     let divisor = match unit.as_str() {
-                        "DAY" => 86400,
-                        "HOUR" => 3600,
-                        "MINUTE" => 60,
-                        _ => 1,
+                        "DAY" => "86400",
+                        "HOUR" => "3600",
+                        "MINUTE" => "60",
+                        "MILLISECOND" => "0.001",
+                        _ => "1",
                     };
                     format!("(EXTRACT(EPOCH FROM (DATE_TRUNC('{unit}', CAST({end} AS TIMESTAMP)) - DATE_TRUNC('{unit}', CAST({start} AS TIMESTAMP)))) / {divisor})")
                 }

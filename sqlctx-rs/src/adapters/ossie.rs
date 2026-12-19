@@ -1072,7 +1072,7 @@ fn agg_function(value: &Value) -> Option<&Value> {
         })
 }
 
-fn contains_agg(value: &Value) -> bool {
+pub(crate) fn contains_agg(value: &Value) -> bool {
     agg_function(value).is_some()
         || match value {
             Value::Object(fields) => fields.values().any(contains_agg),
@@ -1086,6 +1086,10 @@ fn agg_argument(function: &Value) -> std::result::Result<&Value, String> {
         .as_array()
         .ok_or("AGG requires one qualified measure reference.")?;
     if args.len() != 1
+        || function
+            .get("qualified_name")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| !parts.is_empty())
         || function.get("filter").is_some_and(|value| !value.is_null())
         || function.get("distinct").and_then(Value::as_bool) == Some(true)
     {
@@ -1129,8 +1133,29 @@ fn compose_draft_metric(
         value: &mut Value,
         models: &[Model],
         metrics: &[Metric],
+        target: OssieTarget,
         compositions: &mut HashMap<String, String>,
     ) -> std::result::Result<(), String> {
+        // Reject undeclared single-part references before inserting the
+        // private columns used to carry AGG replacements through lowering.
+        if value
+            .get("column")
+            .is_some_and(|column| column["table"].is_null())
+        {
+            return Err("Model metric references must name a declared dataset.field.".into());
+        }
+        if ["filter", "window_function", "within_group"]
+            .iter()
+            .any(|key| {
+                value
+                    .get(*key)
+                    .and_then(|wrapper| wrapper.get("this"))
+                    .and_then(agg_function)
+                    .is_some()
+            })
+        {
+            return Err("AGG does not accept FILTER, OVER or WITHIN GROUP.".into());
+        }
         if let Some(function) = agg_function(value) {
             let argument = agg_argument(function)?;
             let column = &argument["column"];
@@ -1155,14 +1180,19 @@ fn compose_draft_metric(
                 .ok_or_else(|| {
                     format!("AGG requires a declared dataset metric, got {dataset}.{name}.")
                 })?;
+            let sql = metric
+                .sql
+                .as_deref()
+                .ok_or("Dataset metric has no executable expression.")?;
+            let measure = serde_json::to_value(parse_scalar_sql(sql, target)?)
+                .map_err(|error| error.to_string())?;
+            if !crate::sql::SqlGenerator::valid_ossie_measure(&measure) {
+                return Err(format!(
+                    "AGG requires a valid aggregate measure, got {dataset}.{name}."
+                ));
+            }
             let placeholder = format!("__ossie_composed_{}", compositions.len());
-            compositions.insert(
-                placeholder.clone(),
-                metric
-                    .sql
-                    .clone()
-                    .ok_or("Dataset metric has no executable expression.")?,
-            );
+            compositions.insert(placeholder.clone(), sql.to_string());
             *value = serde_json::to_value(Expression::column(placeholder))
                 .map_err(|error| error.to_string())?;
             return Ok(());
@@ -1170,12 +1200,12 @@ fn compose_draft_metric(
         match value {
             Value::Object(fields) => {
                 for child in fields.values_mut() {
-                    walk(child, models, metrics, compositions)?;
+                    walk(child, models, metrics, target, compositions)?;
                 }
             }
             Value::Array(values) => {
                 for child in values {
-                    walk(child, models, metrics, compositions)?;
+                    walk(child, models, metrics, target, compositions)?;
                 }
             }
             _ => {}
@@ -1186,19 +1216,30 @@ fn compose_draft_metric(
     let Some((sql, dialect)) = select_variant(expression, target) else {
         return Ok((expression.cloned(), compositions));
     };
-    if dialect != "OSSIE_SQL_2026" {
+    let portable = dialect == "OSSIE_SQL_2026";
+    let parsed = if portable {
+        super::ossie_sql::parse_portable_expression(&sql)?
+    } else {
+        parse_scalar_sql(&sql, target)?
+    };
+    let mut value = serde_json::to_value(parsed).map_err(|error| error.to_string())?;
+    if !contains_agg(&value) {
         return Ok((expression.cloned(), compositions));
     }
-    let mut value = serde_json::to_value(super::ossie_sql::parse_portable_expression(&sql)?)
-        .map_err(|error| error.to_string())?;
-    walk(&mut value, models, metrics, &mut compositions)?;
-    if compositions.is_empty() {
-        return Ok((expression.cloned(), compositions));
-    }
+    walk(&mut value, models, metrics, target, &mut compositions)?;
     let ast: Expression = serde_json::from_value(value).map_err(|error| error.to_string())?;
-    let sql =
-        polyglot_sql::generate(&ast, DialectType::Snowflake).map_err(|error| error.to_string())?;
-    Ok((Some(serde_json::json!({"sql": sql})), compositions))
+    let source = if portable {
+        DialectType::Snowflake
+    } else {
+        target.parser_dialect()
+    };
+    let sql = polyglot_sql::generate(&ast, source).map_err(|error| error.to_string())?;
+    let selected = if portable {
+        serde_json::json!({"sql": sql})
+    } else {
+        serde_json::json!({"nonportable_dialects":[{"dialect":dialect, "expression":sql}]})
+    };
+    Ok((Some(selected), compositions))
 }
 
 /// Validate every known expression language, including variants not selected for
@@ -1492,11 +1533,7 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
 
 // Inspect declarations only. Opaque vendor payloads cannot select the profile.
 fn converter_logical_shape(root: &Map<String, Value>) -> bool {
-    let relationships = root.get("relationships").and_then(Value::as_array);
-    if relationships.is_some_and(|items| items.iter().any(|r| r.get("cardinality").is_some())) {
-        return true;
-    }
-    let members = root
+    let mut members = root
         .get("metrics")
         .and_then(Value::as_array)
         .into_iter()
@@ -1512,45 +1549,10 @@ fn converter_logical_shape(root: &Map<String, Value>) -> bool {
                         .flat_map(|key| dataset[key].as_array().into_iter().flatten())
                 }),
         );
-    let mut legacy_dialects = false;
-    for member in members {
-        if member.get("display_name").is_some()
-            || member.get("extended_metadata").is_some()
-            || member["expression"].get("nonportable_dialects").is_some()
-        {
-            return true;
-        }
-        legacy_dialects |= member["expression"].get("dialects").is_some();
-    }
-    // Pure portable expressions have the same shape in both drafts. Use
-    // today's default ManyToOne even when the one side omits an optional key.
-    let Some(relationships) = relationships.filter(|items| !items.is_empty() && !legacy_dialects)
-    else {
-        return false;
-    };
-    let datasets: HashMap<_, _> = root
-        .get("datasets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|dataset| {
-            Some((
-                normalize_identifier(dataset["name"].as_str()?),
-                dataset.as_object()?,
-            ))
-        })
-        .collect();
-    relationships.iter().any(|relationship| {
-        let (Some(target), Some(columns)) = (
-            relationship["to"].as_str(),
-            relationship["to_columns"].as_array(),
-        ) else {
-            return false;
-        };
-        datasets
-            .get(&normalize_identifier(target))
-            .is_some_and(|dataset| !is_declared_key(dataset, columns))
-    })
+    // Only the earlier draft accepts dialects. A portable-only model must
+    // keep the same calendar and query semantics when presentation metadata
+    // is added or removed. Explicit revision pins still take precedence.
+    !members.any(|member| member["expression"].get("dialects").is_some())
 }
 
 fn latest_logical_shape(root: &Map<String, Value>) -> bool {
@@ -3632,6 +3634,57 @@ fn bind_latest_metric_sql(
         model.dimensions.push(field);
         name
     }
+    // After inlining an AGG call the wide planner must still know the home
+    // population of SUM(1), COUNT(DISTINCT 1), etc. Keep DISTINCT and FILTER
+    // on the aggregate, and anchor its value argument to a non-null row slot.
+    fn anchor_constant(value: &mut Value, model: &mut Model) -> std::result::Result<(), String> {
+        fn has_column(value: &Value) -> bool {
+            match value {
+                Value::Object(fields) => {
+                    fields.contains_key("column") || fields.values().any(has_column)
+                }
+                Value::Array(values) => values.iter().any(has_column),
+                _ => false,
+            }
+        }
+        let Some(payload) = value
+            .as_object_mut()
+            .and_then(|o| o.values_mut().next())
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(());
+        };
+        let argument = if payload.contains_key("this") {
+            payload.get_mut("this")
+        } else {
+            payload
+                .get_mut("args")
+                .and_then(Value::as_array_mut)
+                .and_then(|args| args.first_mut())
+        };
+        let Some(argument) = argument.filter(|arg| !arg.is_null() && !has_column(arg)) else {
+            return Ok(());
+        };
+        let input: Expression =
+            serde_json::from_value(argument.clone()).map_err(|e| e.to_string())?;
+        let name = hidden_field(model, "1".to_string(), "__ossie_row");
+        let condition = Expression::IsNull(Box::new(polyglot_sql::expressions::IsNull {
+            this: Expression::qualified_column(&model.name, name),
+            not: true,
+            postfix_form: false,
+        }));
+        *argument = serde_json::to_value(Expression::Case(Box::new(
+            polyglot_sql::expressions::Case {
+                operand: None,
+                whens: vec![(condition, input)],
+                else_: Some(Expression::null()),
+                comments: vec![],
+                inferred_type: None,
+            },
+        )))
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     fn walk(
         value: &mut Value,
         models: &mut [Model],
@@ -3641,7 +3694,7 @@ fn bind_latest_metric_sql(
         draft: bool,
         compositions: &HashMap<String, String>,
     ) -> std::result::Result<(), String> {
-        if draft && dialect == "OSSIE_SQL_2026" {
+        if draft {
             if let Some(function) = agg_function(value) {
                 agg_argument(function)?;
                 if owner.is_some() {
@@ -3753,6 +3806,9 @@ fn bind_latest_metric_sql(
                 }
             }
             _ => {}
+        }
+        if let Some(owner) = owner.filter(|_| draft && crate::core::is_aggregate_ast_node(value)) {
+            anchor_constant(value, &mut models[owner])?;
         }
         Ok(())
     }

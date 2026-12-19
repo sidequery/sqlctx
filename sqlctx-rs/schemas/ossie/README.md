@@ -25,11 +25,9 @@ relations requiring `AGG(source.measure)` are explicitly unsupported.
 The [converter schema](https://github.com/apache/ossie/blob/aaa49bc0b9aeef121d537ec2d83dcc623db1a49b/core-spec/ossie-schema.json)
 is pinned by apache/ossie-converters at `20af762c`. Its SHA-256 is
 `ce3974a387143725b416ab8b21e7462aee53e611f2b9995c61353dff1c3b3ce2`.
-The adapter selects it for 0.3 documents containing `nonportable_dialects`,
-`cardinality`, `display_name`, or `extended_metadata` on model declarations.
-Portable SQL documents whose relationships lack an exact target key also use
-this revision so omitted cardinality defaults to `ManyToOne`. Other 0.3
-documents keep the earlier default unless the caller pins a revision.
+This is the default for 0.3 documents. An expression with the earlier
+`dialects` property selects the older draft. Callers can also select either
+revision explicitly, including for portable-only documents.
 
 The shared `schemas/manifest.json` records original URLs, hashes, and any runtime
 identifier transformations. OSI's original path is `core-spec/osi-schema.json`;
