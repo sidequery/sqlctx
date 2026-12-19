@@ -121,10 +121,10 @@ def test_missing_backend_uses_python_without_retrying_import(monkeypatch):
         assert layer.last_engine_selection == {"engine": "python", "reason": "backend missing at startup"}
 
 
-@pytest.mark.parametrize("engine", ["python", "auto"])
-def test_python_rewrite_ignores_ambient_rust_layer(monkeypatch, engine):
+@pytest.mark.parametrize("engine,fallback", [("python", None), ("auto", None), ("rust", True), ("rust", None)])
+def test_python_rewrite_ignores_ambient_rust_layer(monkeypatch, engine, fallback):
     native = pytest.importorskip("sqlctx_rs")
-    with SemanticLayer(engine=engine) as layer:
+    with SemanticLayer(engine=engine, fallback=fallback) as layer:
         Model(
             name="orders",
             table="raw_orders",
@@ -140,11 +140,16 @@ def test_python_rewrite_ignores_ambient_rust_layer(monkeypatch, engine):
 
         with SemanticLayer(engine="rust"):
             monkeypatch.setattr(native, "sql_has_aggregate", unexpected_native_parser)
+            if engine == "rust" and fallback is None:
+                for method in (layer.explain_sql, layer.sql):
+                    with pytest.raises(UnsupportedSemanticFeaturesError, match="metric.dax"):
+                        method(QUERY)
+                return
             plan = layer.explain_sql(QUERY)
             assert layer.conn.execute(plan.rewritten_sql).fetchone() == (42,)
             assert layer.sql(QUERY).fetchone() == (42,)
             assert layer.last_engine_selection["engine"] == "python"
-            if engine == "auto":
+            if engine != "python":
                 assert "metric.dax" in layer.last_engine_selection["reason"]
 
 

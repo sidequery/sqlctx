@@ -8,34 +8,34 @@ The JSON records the source, enclosing conditions, scope and affected tests for 
 
 ```json
 {
-  "source_records": 988,
+  "source_records": 1015,
   "by_kind": {
-    "engine-control": 333,
-    "engine-matrix": 127,
+    "engine-control": 348,
+    "engine-matrix": 132,
     "implementation-import": 107,
-    "importorskip": 292,
+    "importorskip": 299,
     "integration-marker": 14,
     "legacy-adapter-import": 6,
     "public-layer-import": 20,
     "skip": 69,
     "skipif": 20
   },
-  "exception_records": 440,
-  "observation_records": 548,
+  "exception_records": 447,
+  "observation_records": 568,
   "exceptions_by_category": {
     "external-service": 47,
     "intentional-Python-only": 40,
     "intentional-Rust-only": 8,
-    "optional-host": 335,
+    "optional-host": 342,
     "real-gap": 10
   },
   "exceptions_by_direction": {
-    "both-engines": 387,
+    "both-engines": 394,
     "python-only-exclusion": 8,
     "rust-coverage-exclusion": 45
   },
-  "declared_test_functions": 7463,
-  "collected_nodeids": 15679,
+  "declared_test_functions": 7495,
+  "collected_nodeids": 15868,
   "unresolved_core_exclusions": 0,
   "stale_helper_evidence": 0,
   "direct_helper_tests": {
