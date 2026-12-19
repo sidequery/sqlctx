@@ -316,6 +316,7 @@ def export_semantic_graph(
 
     spec = get_semantic_format(target_format, operation="export")
     destination = Path(output)
+    output_is_directory = prepare_conversion_destination(destination)
     with capture_export_report() as report, tempfile.TemporaryDirectory(prefix="sqlctx-export-") as temp:
         if not graph.models:
             record_export_feature(
@@ -325,7 +326,7 @@ def export_semantic_graph(
         staged = Path(temp) / destination.name
         # Some adapters select file or directory output from the existing path,
         # including directories whose names have a suffix (for example data.v1).
-        if destination.is_dir():
+        if output_is_directory:
             staged.mkdir(exist_ok=True)
         try:
             spec.create_adapter(**dict(adapter_options or {})).export(graph, staged, **dict(export_options or {}))
@@ -352,6 +353,10 @@ def convert_semantic_source(
     """Load an exact source, export it, and return the intermediate graph."""
     from sqlctx.fidelity import ConversionFidelityError, capture_import_report
 
+    # A previously interrupted in-place export may hold the only copy of
+    # the source in its recovery directory.
+    if not Path(source).exists():
+        prepare_conversion_destination(Path(output))
     with capture_import_report() as report:
         graph = load_semantic_source(source, source_format=source_format, adapter_options=source_adapter_options)
     if report.is_blocked:
@@ -405,54 +410,116 @@ def validate_conversion_output(output: Path, *, target_format: str | None = None
     raise ValueError("Export produced no non-empty model output; destination was not changed")
 
 
-def promote_converted_output(staged: Path, output: Path) -> None:
+def _promotion_prefix(output: Path) -> str:
+    import hashlib
+    import os
+
+    # The destination name is also used as the staging name inside a
+    # temporary directory. Never let that path escape the staging root.
+    if not output.name or output.name == "..":
+        raise ValueError("Conversion destination must name a file or directory")
+    key = hashlib.sha256(os.fsencode(os.path.normcase(output.name))).hexdigest()
+    return f".sqlctx-promote-{key}-"
+
+
+def prepare_conversion_destination(output: Path, *, overwrite: bool = True) -> bool:
+    """Recover interrupted publication and check the destination shape under lock."""
+    from sqlctx._file_exchange import entry_exists
+    from sqlctx._file_transactions import directory_lock
+
+    prefix = _promotion_prefix(output)
+    if not output.parent.is_dir():
+        return False
+    with directory_lock(output.parent):
+        _recover_promotion(output, prefix)
+        if not overwrite and entry_exists(output):
+            raise ValueError(f"Destination already exists: {output}; pass --force to replace it")
+        return output.is_dir()
+
+
+def _recover_promotion(output: Path, prefix: str) -> None:
+    """A previous tree alongside an unpublished next tree means the writer died mid-swap."""
+    import shutil
+
+    from sqlctx._file_exchange import entry_exists, rename_exclusive
+
+    for transaction in output.parent.glob(prefix + "*"):
+        previous = transaction / "previous"
+        if transaction.is_symlink() or not (transaction / "next").is_dir() or not entry_exists(previous):
+            continue
+        try:
+            rename_exclusive(previous, output)
+        except OSError as exc:
+            raise RuntimeError(f"Directory recovery failed, previous output is preserved at {previous}") from exc
+        shutil.rmtree(transaction, ignore_errors=True)
+
+
+def promote_converted_output(staged: Path, output: Path, *, overwrite: bool = True) -> None:
     """Publish a fidelity-approved staged conversion to its destination."""
+    import os
     import shutil
     import tempfile
+    from contextlib import ExitStack
 
+    from sqlctx._file_exchange import entry_exists, exchange_paths, rename_exclusive
+    from sqlctx._file_transactions import directory_lock
+
+    # Stage on the destination filesystem. A target-specific prefix lets a
+    # later writer recover a fallback rename interrupted by process death.
+    prefix = _promotion_prefix(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    if staged.is_dir():
-        if output.exists() and not output.is_dir():
-            raise ValueError(f"Cannot replace file destination with directory output: {output}")
-
-        # Prepare the complete replacement on the destination filesystem before
-        # touching the current output. Renames below are then atomic, stale files
-        # cannot survive, and a failed promotion can restore the old tree.
-        transaction = Path(tempfile.mkdtemp(prefix=".sqlctx-promote-", dir=output.parent))
-        prepared = transaction / "next"
-        backup = transaction / "previous"
-        had_output = output.exists()
-        cleanup_transaction = True
-        try:
-            shutil.copytree(staged, prepared)
-            if had_output:
-                output.replace(backup)
-            try:
-                prepared.replace(output)
-            except Exception as promotion_error:
-                if had_output and backup.exists():
-                    try:
-                        backup.replace(output)
-                    except Exception as rollback_error:
-                        cleanup_transaction = False
-                        raise RuntimeError(
-                            f"Directory promotion failed and rollback also failed; "
-                            f"previous output is preserved at {backup}: {rollback_error}"
-                        ) from promotion_error
-                raise
-        finally:
-            if cleanup_transaction:
-                shutil.rmtree(transaction, ignore_errors=True)
-        return
-    if output.exists() and output.is_dir():
-        raise ValueError(f"Cannot replace directory destination with file output: {output}")
-    transaction = Path(tempfile.mkdtemp(prefix=".sqlctx-promote-", dir=output.parent))
+    transaction = Path(tempfile.mkdtemp(prefix=prefix, dir=output.parent))
     prepared = transaction / "next"
+    previous = transaction / "previous"
+    cleanup = True
     try:
-        # The conversion staging directory may be on another filesystem. Copy
-        # beside the destination first, then use one same-filesystem atomic
-        # replacement so EXDEV cannot corrupt or remove an existing file.
-        shutil.copy2(staged, prepared)
-        prepared.replace(output)
+        directory = staged.is_dir()
+        if directory:
+            shutil.copytree(staged, prepared)
+        else:
+            shutil.copy2(staged, prepared)
+
+        with directory_lock(output.parent), ExitStack() as locks:
+            _recover_promotion(output, prefix)
+            # The destination may have appeared while the adapter was exporting.
+            if not overwrite or not entry_exists(output):
+                try:
+                    rename_exclusive(prepared, output)
+                except FileExistsError as exc:
+                    raise ValueError(f"Destination already exists: {output}; pass --force to replace it") from exc
+            elif not directory:
+                if output.is_dir():
+                    raise ValueError(f"Cannot replace directory destination with file output: {output}")
+                prepared.replace(output)
+            else:
+                if not output.is_dir():
+                    raise ValueError(f"Cannot replace file destination with directory output: {output}")
+                # Also serialize against writers operating inside this tree.
+                # Windows locks a file inside the tree, which would prevent
+                # the rename itself. Do not follow a symlink into another tree.
+                if os.name == "posix" and not output.is_symlink():
+                    locks.enter_context(directory_lock(output))
+                if exchange_paths(prepared, output):
+                    return
+                # Without atomic exchange readers can observe a gap. Both
+                # renames must be inside the cancellation handler.
+                cleanup = False
+                try:
+                    output.replace(previous)
+                    rename_exclusive(prepared, output)
+                except BaseException:
+                    try:
+                        if entry_exists(previous) and entry_exists(prepared):
+                            rename_exclusive(previous, output)
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Directory rollback failed, previous output is preserved at {previous}"
+                        ) from exc
+                    cleanup = True
+                    raise
+                cleanup = True
     finally:
-        shutil.rmtree(transaction, ignore_errors=True)
+        # Keep the backup if rollback itself was interrupted or could not
+        # establish whether the new tree was published.
+        if cleanup:
+            shutil.rmtree(transaction, ignore_errors=True)
