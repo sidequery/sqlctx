@@ -1,24 +1,25 @@
 //! Rust-native LSP server for sqlctx SQL definitions.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::OnceLock;
 
 use serde_json::Value as JsonValue;
 use sqlctx::runtime::parse_sql_statement_blocks_payload;
 use tokio::sync::RwLock;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::{
-    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams,
+    ClientCapabilities, CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams,
     CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
     CompletionOptions, CompletionParams, CompletionResponse, Diagnostic, DiagnosticSeverity,
-    DidChangeTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentFormattingParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
-    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
-    InitializeParams, InitializeResult, InitializedParams, Location, MarkupContent, MarkupKind,
-    MessageType, OneOf, ParameterInformation, ParameterLabel, Position, Range, ReferenceParams,
-    RenameParams, ServerCapabilities, SignatureHelp, SignatureHelpOptions, SignatureHelpParams,
-    SignatureInformation, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
-    Url, WorkspaceEdit,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentChanges, DocumentFormattingParams, DocumentSymbol,
+    DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams, GotoDefinitionResponse,
+    Hover, HoverContents, HoverParams, InitializeParams, InitializeResult, InitializedParams,
+    Location, MarkupContent, MarkupKind, MessageType, OneOf,
+    OptionalVersionedTextDocumentIdentifier, ParameterInformation, ParameterLabel, Position, Range,
+    ReferenceParams, RenameParams, ServerCapabilities, SignatureHelp, SignatureHelpOptions,
+    SignatureHelpParams, SignatureInformation, SymbolKind, TextDocumentEdit, TextDocumentItem,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
@@ -220,7 +221,12 @@ fn diagnostics_for_text(text: &str) -> Vec<Diagnostic> {
                 },
                 end: Position {
                     line: 0,
-                    character: 100,
+                    character: text
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .encode_utf16()
+                        .count() as u32,
                 },
             },
             severity: Some(DiagnosticSeverity::ERROR),
@@ -233,6 +239,53 @@ fn diagnostics_for_text(text: &str) -> Vec<Diagnostic> {
             data: None,
         }],
     }
+}
+
+// A diagnostic supplied by the client may predate the current document. Only
+// suggest a name for a recognized block whose current text still needs it.
+fn missing_name_edit(text: &str, diagnostic: &Diagnostic) -> Option<TextEdit> {
+    if diagnostic.source.as_deref() != Some("sqlctx-rs") {
+        return None;
+    }
+    if diagnostic.message.starts_with("Parse error:") {
+        if !diagnostics_for_text(text)
+            .iter()
+            .any(|current| current.message == diagnostic.message)
+        {
+            return None;
+        }
+    } else if !(diagnostic.message.contains("name") && diagnostic.message.contains("required")) {
+        return None;
+    }
+
+    let line = diagnostic.range.start.line as usize;
+    let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+    let (keyword, _) = text[start..].lines().next()?.split_once('(')?;
+    let kind = keyword.trim().to_ascii_uppercase();
+    if !KEYWORDS.contains(&kind.as_str()) {
+        return None;
+    }
+    let open = start + keyword.len();
+    let end = find_matching_definition_end(text, open);
+    if find_definition_name(&text[open..end].to_ascii_lowercase(), open).is_some() {
+        return None;
+    }
+    let suffix = text[open + 1..end].trim_start();
+    let separator = if suffix.is_empty() {
+        ");"
+    } else if suffix.starts_with(')') {
+        ""
+    } else {
+        ", "
+    };
+    let new_text = format!("name {}_name{separator}", kind.to_ascii_lowercase());
+    let mut repaired = text.to_owned();
+    repaired.insert_str(open + 1, &new_text);
+    parse_sql_statement_blocks_payload(&repaired).ok()?;
+    Some(TextEdit {
+        range: range_for_offsets(text, open + 1, open + 1),
+        new_text,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -530,24 +583,62 @@ fn reference_locations(
 
 struct Backend {
     client: Client,
-    documents: Arc<RwLock<HashMap<Url, String>>>,
+    documents: RwLock<HashMap<Url, TextDocumentItem>>,
+    capabilities: OnceLock<ClientCapabilities>,
 }
 
 impl Backend {
-    async fn publish_diagnostics_for_uri(&self, uri: &Url) {
-        let docs = self.documents.read().await;
-        if let Some(text) = docs.get(uri) {
-            let diagnostics = diagnostics_for_text(text);
-            self.client
-                .publish_diagnostics(uri.clone(), diagnostics, None)
-                .await;
+    // Keep the document locked through enqueue so a close or newer
+    // snapshot cannot publish first, even for unversioned clients.
+    async fn publish(&self, doc: &TextDocumentItem) {
+        let versioned = self
+            .capabilities
+            .get()
+            .and_then(|c| c.text_document.as_ref())
+            .and_then(|t| t.publish_diagnostics.as_ref())
+            .and_then(|d| d.version_support)
+            .unwrap_or(false);
+        self.client
+            .publish_diagnostics(
+                doc.uri.clone(),
+                diagnostics_for_text(&doc.text),
+                versioned.then_some(doc.version),
+            )
+            .await;
+    }
+
+    fn workspace_edit(&self, doc: &TextDocumentItem, edits: Vec<TextEdit>) -> WorkspaceEdit {
+        let versioned = self
+            .capabilities
+            .get()
+            .and_then(|c| c.workspace.as_ref())
+            .and_then(|w| w.workspace_edit.as_ref())
+            .and_then(|e| e.document_changes)
+            .unwrap_or(false);
+        if versioned {
+            WorkspaceEdit {
+                document_changes: Some(DocumentChanges::Edits(vec![TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier::new(
+                        doc.uri.clone(),
+                        doc.version,
+                    ),
+                    edits: edits.into_iter().map(OneOf::Left).collect(),
+                }])),
+                ..WorkspaceEdit::default()
+            }
+        } else {
+            WorkspaceEdit {
+                changes: Some(HashMap::from([(doc.uri.clone(), edits)])),
+                ..WorkspaceEdit::default()
+            }
         }
     }
 }
 
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
-    async fn initialize(&self, _: InitializeParams) -> Result<InitializeResult> {
+    async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let _ = self.capabilities.set(params.capabilities);
         Ok(InitializeResult {
             server_info: None,
             capabilities: ServerCapabilities {
@@ -579,36 +670,51 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        {
-            let mut docs = self.documents.write().await;
-            docs.insert(
-                params.text_document.uri.clone(),
-                params.text_document.text.clone(),
-            );
-        }
-        self.publish_diagnostics_for_uri(&params.text_document.uri)
-            .await;
+        let mut docs = self.documents.write().await;
+        let doc = params.text_document;
+        let uri = doc.uri.clone();
+        docs.insert(uri.clone(), doc);
+        self.publish(&docs[&uri]).await;
     }
 
-    async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        if let Some(change) = params.content_changes.first() {
-            let mut docs = self.documents.write().await;
-            docs.insert(params.text_document.uri.clone(), change.text.clone());
+    async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
+        // FULL synchronization replaces the entire document. The final
+        // snapshot supersedes all earlier replacements in this notification.
+        let Some(change) = params.content_changes.pop() else {
+            return;
+        };
+        let mut docs = self.documents.write().await;
+        let Some(doc) = docs.get_mut(&params.text_document.uri) else {
+            return;
+        };
+        if change.range.is_some() || params.text_document.version <= doc.version {
+            return;
         }
-        self.publish_diagnostics_for_uri(&params.text_document.uri)
-            .await;
+        doc.version = params.text_document.version;
+        doc.text = change.text;
+        self.publish(doc).await;
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        self.publish_diagnostics_for_uri(&params.text_document.uri)
-            .await;
+        if let Some(doc) = self.documents.read().await.get(&params.text_document.uri) {
+            self.publish(doc).await;
+        }
+    }
+
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        let mut docs = self.documents.write().await;
+        let uri = params.text_document.uri;
+        if docs.remove(&uri).is_some() {
+            self.client.publish_diagnostics(uri, vec![], None).await;
+        }
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let docs = self.documents.read().await;
-        let Some(text) = docs.get(&params.text_document_position.text_document.uri) else {
+        let Some(doc) = docs.get(&params.text_document_position.text_document.uri) else {
             return Ok(Some(CompletionResponse::Array(Vec::new())));
         };
+        let text = &doc.text;
 
         let context = get_completion_context(
             text,
@@ -647,9 +753,10 @@ impl LanguageServer for Backend {
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
         let docs = self.documents.read().await;
-        let Some(text) = docs.get(&params.text_document_position_params.text_document.uri) else {
+        let Some(doc) = docs.get(&params.text_document_position_params.text_document.uri) else {
             return Ok(None);
         };
+        let text = &doc.text;
         let pos = params.text_document_position_params.position;
         let Some(word) = get_word_at_position(text, pos.line, pos.character) else {
             return Ok(None);
@@ -687,9 +794,10 @@ impl LanguageServer for Backend {
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let docs = self.documents.read().await;
-        let Some(text) = docs.get(&params.text_document.uri) else {
+        let Some(doc) = docs.get(&params.text_document.uri) else {
             return Ok(None);
         };
+        let text = &doc.text;
         let Some(formatted) = format_sqlctx_document(text) else {
             return Ok(None);
         };
@@ -711,9 +819,10 @@ impl LanguageServer for Backend {
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
         let docs = self.documents.read().await;
-        let Some(text) = docs.get(&params.text_document.uri) else {
+        let Some(doc) = docs.get(&params.text_document.uri) else {
             return Ok(Some(DocumentSymbolResponse::Nested(Vec::new())));
         };
+        let text = &doc.text;
         let symbols = extract_definitions(text)
             .into_iter()
             .map(|definition| {
@@ -735,9 +844,10 @@ impl LanguageServer for Backend {
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
         let docs = self.documents.read().await;
-        let Some(text) = docs.get(&params.text_document_position_params.text_document.uri) else {
+        let Some(doc) = docs.get(&params.text_document_position_params.text_document.uri) else {
             return Ok(None);
         };
+        let text = &doc.text;
         let pos = params.text_document_position_params.position;
         let context = get_completion_context(text, pos.line, pos.character);
         let word = get_word_at_position(text, pos.line, pos.character);
@@ -750,9 +860,10 @@ impl LanguageServer for Backend {
     ) -> Result<Option<GotoDefinitionResponse>> {
         let docs = self.documents.read().await;
         let uri = params.text_document_position_params.text_document.uri;
-        let Some(text) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri) else {
             return Ok(None);
         };
+        let text = &doc.text;
         let pos = params.text_document_position_params.position;
         let Some(word) = get_word_at_position(text, pos.line, pos.character) else {
             return Ok(None);
@@ -772,9 +883,10 @@ impl LanguageServer for Backend {
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let docs = self.documents.read().await;
         let uri = params.text_document_position.text_document.uri;
-        let Some(text) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri) else {
             return Ok(Some(Vec::new()));
         };
+        let text = &doc.text;
         let pos = params.text_document_position.position;
         let Some(word) = get_word_at_position(text, pos.line, pos.character) else {
             return Ok(Some(Vec::new()));
@@ -790,9 +902,10 @@ impl LanguageServer for Backend {
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
         let docs = self.documents.read().await;
         let uri = params.text_document_position.text_document.uri;
-        let Some(text) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri) else {
             return Ok(None);
         };
+        let text = &doc.text;
         let pos = params.text_document_position.position;
         let Some(word) = get_word_at_position(text, pos.line, pos.character) else {
             return Ok(None);
@@ -810,55 +923,31 @@ impl LanguageServer for Backend {
         if edits.is_empty() {
             return Ok(None);
         }
-        let mut changes = HashMap::new();
-        changes.insert(uri, edits);
-        Ok(Some(WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            change_annotations: None,
-        }))
+        Ok(Some(self.workspace_edit(doc, edits)))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
-        if !params.context.diagnostics.iter().any(|diagnostic| {
-            diagnostic.message.contains("name") || diagnostic.message.contains("Parse error")
-        }) {
-            return Ok(Some(Vec::new()));
-        }
         let docs = self.documents.read().await;
         let uri = params.text_document.uri;
-        let Some(text) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri) else {
             return Ok(Some(Vec::new()));
         };
-        let insertion_line = text
-            .lines()
-            .position(|line| line.contains('('))
-            .map(|line| line as u32 + 1)
-            .unwrap_or(1);
-        let edit = TextEdit {
-            range: Range {
-                start: Position {
-                    line: insertion_line,
-                    character: 0,
-                },
-                end: Position {
-                    line: insertion_line,
-                    character: 0,
-                },
-            },
-            new_text: "    name model_name,\n".to_string(),
+        let Some((diagnostic, edit)) =
+            params
+                .context
+                .diagnostics
+                .into_iter()
+                .find_map(|diagnostic| {
+                    missing_name_edit(&doc.text, &diagnostic).map(|edit| (diagnostic, edit))
+                })
+        else {
+            return Ok(Some(Vec::new()));
         };
-        let mut changes = HashMap::new();
-        changes.insert(uri, vec![edit]);
         Ok(Some(vec![CodeActionOrCommand::CodeAction(CodeAction {
             title: "Add missing name property".to_string(),
             kind: Some(CodeActionKind::QUICKFIX),
-            diagnostics: Some(params.context.diagnostics),
-            edit: Some(WorkspaceEdit {
-                changes: Some(changes),
-                document_changes: None,
-                change_annotations: None,
-            }),
+            diagnostics: Some(vec![diagnostic]),
+            edit: Some(self.workspace_edit(doc, vec![edit])),
             command: None,
             is_preferred: Some(true),
             disabled: None,
@@ -874,7 +963,8 @@ async fn main() {
 
     let (service, socket) = LspService::new(|client| Backend {
         client,
-        documents: Arc::new(RwLock::new(HashMap::new())),
+        documents: RwLock::new(HashMap::new()),
+        capabilities: OnceLock::new(),
     });
 
     Server::new(stdin, stdout, socket).serve(service).await;
