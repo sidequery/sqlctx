@@ -34,6 +34,620 @@ SEMANTIC SELECT year, region, AGGREGATE(revenue) FROM sales_v;
 2023	EU	75.0
 2023	US	150.0
 
+statement ok
+CREATE VIEW sales_unicode_comment_v AS
+SELECT
+    year,
+    region, -- café
+    SUM(amount) AS MEASURE revenue /* 東京 */
+FROM sales;
+
+query IIR rowsort
+SEMANTIC SELECT year, region, AGGREGATE(revenue) FROM sales_unicode_comment_v;
+----
+2022	EU	50.0
+2022	US	100.0
+2023	EU	75.0
+2023	US	150.0
+
+query RI
+SEMANTIC SELECT AGGREGATE(revenue), 1 AS measure FROM sales_v;
+----
+375.0	1
+
+statement error
+DROP VIEW sales_v;
+CREATE VIEW rollback_other_v AS
+SELECT year, SUM(amount) AS MEASURE rollback_other_revenue
+FROM sales;
+SELECT (
+----
+<REGEX>:.*(Parser Error|Catalog Error).*
+
+statement ok
+CREATE OR REPLACE VIEW sales_v AS
+SELECT year, region, SUM(amount) AS MEASURE revenue
+FROM sales;
+
+query R
+SEMANTIC SELECT AGGREGATE(revenue) FROM sales_v;
+----
+375.0
+
+statement ok
+CREATE VIEW false_measure_drop_v AS
+SELECT year, SUM(amount) AS MEASURE false_drop_revenue
+FROM sales;
+
+statement ok
+SELECT ' AS MEASURE ';
+DROP VIEW false_measure_drop_v;
+
+statement error
+SEMANTIC SELECT AGGREGATE(false_drop_revenue) FROM false_measure_drop_v;
+----
+Table with name false_measure_drop_v does not exist
+
+statement ok
+CREATE VIEW false_measure_recreate_v AS
+SELECT year, SUM(amount) AS MEASURE old_false_recreate_revenue
+FROM sales;
+
+statement ok
+SELECT ' AS MEASURE ';
+DROP VIEW false_measure_recreate_v;
+CREATE VIEW false_measure_recreate_v AS
+SELECT year, SUM(amount) AS MEASURE false_recreate_revenue
+FROM sales;
+
+query R
+SEMANTIC SELECT AGGREGATE(false_recreate_revenue) FROM false_measure_recreate_v;
+----
+375.0
+
+statement ok
+CREATE VIEW Sales_Case_V AS
+SELECT year, SUM(amount) AS MEASURE case_revenue
+FROM sales;
+
+statement error
+DROP VIEW sales_case_v;
+SELECT (
+----
+<REGEX>:.*(Parser Error|Catalog Error).*
+
+statement ok
+CREATE OR REPLACE VIEW Sales_Case_V AS
+SELECT year, SUM(amount) AS MEASURE case_revenue
+FROM sales;
+
+query R
+SEMANTIC SELECT AGGREGATE(case_revenue) FROM Sales_Case_V;
+----
+375.0
+
+statement error
+SELECT * FROM missing_false_positive_v /* AS MEASURE */;
+DROP VIEW sales_v;
+----
+Catalog Error
+
+query R
+SEMANTIC SELECT AGGREGATE(revenue) FROM sales_v;
+----
+375.0
+
+# Multi-statement batches should rewrite and register each measure view independently
+statement ok
+CREATE TABLE batch_notes(note TEXT);
+
+statement ok
+INSERT INTO batch_notes VALUES ($$a;b$$);
+CREATE VIEW batch_orders_v AS
+SELECT year, SUM(amount) AS MEASURE order_revenue
+FROM sales;
+CREATE VIEW batch_regions_v AS
+SELECT region, SUM(amount) AS MEASURE regional_revenue
+FROM sales;
+
+query T
+SELECT note FROM batch_notes;
+----
+a;b
+
+statement ok
+CREATE TABLE batch_literal_notes(note TEXT);
+
+statement ok
+CREATE VIEW batch_literal_v AS
+SELECT year, SUM(amount) AS MEASURE literal_revenue
+FROM sales;
+INSERT INTO batch_literal_notes VALUES ($$AGGREGATE(literal_revenue)$$);
+
+query T
+SELECT note FROM batch_literal_notes;
+----
+AGGREGATE(literal_revenue)
+
+statement ok
+CREATE VIEW batch_at_literal_v AS
+SELECT year, SUM(amount) AS MEASURE at_literal_revenue
+FROM sales;
+INSERT INTO batch_literal_notes VALUES ($$at_literal_revenue AT (ALL)$$);
+
+query T
+SELECT note FROM batch_literal_notes WHERE note = 'at_literal_revenue AT (ALL)';
+----
+at_literal_revenue AT (ALL)
+
+query IR rowsort
+SEMANTIC SELECT year, AGGREGATE(order_revenue) FROM batch_orders_v;
+----
+2022	150.0
+2023	225.0
+
+query TR rowsort
+SEMANTIC SELECT region, AGGREGATE(regional_revenue) FROM batch_regions_v;
+----
+EU	125.0
+US	250.0
+
+statement ok
+CREATE VIEW batch_inline_v AS
+SELECT year, SUM(amount) AS MEASURE inline_revenue
+FROM sales;
+CREATE TABLE batch_inline_result AS
+SELECT year, AGGREGATE(inline_revenue) AS revenue
+FROM batch_inline_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_inline_result;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+CREATE VIEW batch_drop_v AS
+SELECT year, SUM(amount) AS MEASURE dropped_revenue
+FROM sales;
+
+statement ok
+DROP VIEW batch_drop_v;
+CREATE VIEW batch_after_drop_v AS
+SELECT year, SUM(amount) AS MEASURE after_drop_revenue
+FROM sales;
+
+query IR rowsort
+SEMANTIC SELECT year, AGGREGATE(after_drop_revenue) FROM batch_after_drop_v;
+----
+2022	150.0
+2023	225.0
+
+statement error
+SEMANTIC SELECT year, AGGREGATE(dropped_revenue) AT (ALL)
+FROM batch_after_drop_v
+GROUP BY year;
+----
+Binder Error
+
+statement ok
+CREATE VIEW batch_drop_cascade_v AS
+SELECT year, SUM(amount) AS MEASURE cascade_drop_revenue
+FROM sales;
+
+statement ok
+DROP VIEW batch_drop_cascade_v CASCADE;
+CREATE VIEW batch_after_cascade_drop_v AS
+SELECT year, SUM(amount) AS MEASURE after_cascade_drop_revenue
+FROM sales;
+
+query IR rowsort
+SEMANTIC SELECT year, AGGREGATE(after_cascade_drop_revenue) FROM batch_after_cascade_drop_v;
+----
+2022	150.0
+2023	225.0
+
+statement error
+SEMANTIC SELECT year, AGGREGATE(cascade_drop_revenue) AT (ALL)
+FROM batch_after_cascade_drop_v
+GROUP BY year;
+----
+Binder Error
+
+statement ok
+CREATE VIEW batch_order_v AS
+SELECT year, SUM(amount) AS MEASURE order_sensitive_revenue
+FROM sales;
+CREATE TABLE batch_order_result AS
+SELECT year, AGGREGATE(order_sensitive_revenue) AS revenue
+FROM batch_order_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_order_result;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+DROP VIEW batch_order_v;
+
+statement ok
+-- leading comment should not prevent measure registration
+CREATE VIEW batch_comment_v AS
+SELECT year, SUM(amount) AS MEASURE comment_revenue
+FROM sales;
+CREATE TABLE batch_comment_result AS
+SELECT year, AGGREGATE(comment_revenue) AS revenue
+FROM batch_comment_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_comment_result;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+CREATE TEMP VIEW batch_temp_v AS
+SELECT year, SUM(amount) AS MEASURE temp_revenue
+FROM sales;
+CREATE TABLE batch_temp_result AS
+SELECT year, AGGREGATE(temp_revenue) AS revenue
+FROM batch_temp_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_temp_result;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+CREATE TEMP VIEW batch_temp_cte_v AS
+SELECT year, SUM(amount) AS MEASURE temp_cte_revenue
+FROM sales;
+CREATE TABLE batch_temp_cte_result AS
+WITH x AS (
+    SELECT year, AGGREGATE(temp_cte_revenue) AS revenue
+    FROM batch_temp_cte_v
+    GROUP BY year
+)
+SELECT * FROM x;
+
+query IR rowsort
+SELECT year, revenue FROM batch_temp_cte_result;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+CREATE TEMP VIEW batch_temp_derived_v AS
+SELECT year, SUM(amount) AS MEASURE temp_derived_revenue
+FROM sales;
+CREATE TABLE batch_temp_derived_result AS
+SELECT *
+FROM (
+    SELECT AGGREGATE(temp_derived_revenue) AS revenue
+    FROM batch_temp_derived_v
+) s;
+
+query R
+SELECT revenue FROM batch_temp_derived_result;
+----
+375.0
+
+statement error
+CREATE TEMP VIEW batch_temp_alias_only_v AS
+SELECT year, SUM(amount) AS MEASURE temp_alias_only_revenue
+FROM sales;
+CREATE TABLE batch_temp_alias_only_result AS
+SELECT AGGREGATE(revenue) AS revenue
+FROM sales_v
+JOIN (SELECT 1) batch_temp_alias_only_v ON true;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE\(\)|Parser Error).*
+
+query IR rowsort
+CREATE VIEW batch_select_v AS
+SELECT year, SUM(amount) AS MEASURE batch_select_revenue
+FROM sales;
+SEMANTIC SELECT year, AGGREGATE(batch_select_revenue) AS revenue
+FROM batch_select_v
+GROUP BY year;
+----
+2022	150.0
+2023	225.0
+
+query IR rowsort
+CREATE VIEW batch_mid_semantic_v AS
+SELECT year, SUM(amount) AS MEASURE batch_mid_semantic_revenue
+FROM sales;
+-- prefix applies only to the second statement in this batch
+SEMANTIC SELECT year, AGGREGATE(batch_mid_semantic_revenue) AS revenue
+FROM batch_mid_semantic_v
+GROUP BY year;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+CREATE TABLE batch_semantic_create_marker(i INT);
+SEMANTIC CREATE VIEW batch_semantic_create_v AS
+SELECT year, SUM(amount) AS MEASURE semantic_create_revenue
+FROM sales;
+CREATE TABLE batch_semantic_create_result AS
+SELECT year, AGGREGATE(semantic_create_revenue) AS revenue
+FROM batch_semantic_create_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_semantic_create_result;
+----
+2022	150.0
+2023	225.0
+
+statement error
+CREATE TEMP VIEW batch_temp_select_v AS
+SELECT year, SUM(amount) AS MEASURE temp_select_revenue
+FROM sales;
+SELECT year, AGGREGATE(temp_select_revenue) AS revenue
+FROM batch_temp_select_v
+GROUP BY year;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE\(\)|Parser Error).*
+
+statement error
+CREATE TEMP VIEW batch_temp_reuse_v AS
+SELECT year, SUM(amount) AS MEASURE temp_reuse_revenue
+FROM sales;
+CREATE TABLE batch_temp_reuse_result AS
+SELECT year, AGGREGATE(temp_reuse_revenue) AS revenue
+FROM batch_temp_reuse_v;
+SELECT year, AGGREGATE(temp_reuse_revenue) AS revenue
+FROM batch_temp_reuse_v
+GROUP BY year;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE\(\)|Parser Error).*
+
+query IR rowsort
+CREATE VIEW batch_catalog_guard_v AS
+SELECT year, SUM(amount) AS MEASURE catalog_guard_revenue
+FROM sales;
+SELECT year, AGGREGATE(catalog_guard_revenue) AS revenue
+FROM batch_catalog_guard_v
+GROUP BY year;
+----
+2022	150.0
+2023	225.0
+
+statement error
+SEMANTIC SELECT year, AGGREGATE(temp_revenue) AS revenue
+FROM batch_temp_v
+GROUP BY year;
+----
+Table with name batch_temp_v does not exist
+
+statement error
+CREATE TEMP VIEW batch_temp_standalone_v AS
+SELECT year, SUM(amount) AS MEASURE standalone_temp_revenue
+FROM sales;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE\(\)|Parser Error).*
+
+statement error
+CREATE TEMP VIEW batch_temp_unused_v AS
+SELECT year, SUM(amount) AS MEASURE unused_temp_revenue
+FROM sales;
+CREATE TABLE batch_temp_unused_result AS
+SELECT AGGREGATE(revenue) AS revenue FROM sales_v;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE\(\)|Parser Error).*
+
+statement error
+CREATE TEMP VIEW batch_temp_alias_v AS
+SELECT year, SUM(amount) AS MEASURE alias_temp_revenue
+FROM sales;
+CREATE TABLE batch_temp_alias_result AS
+SELECT AGGREGATE(revenue) AS batch_temp_alias_v FROM sales_v;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE\(\)|Parser Error).*
+
+statement ok
+CREATE VIEW batch_shadow_v AS
+SELECT year, SUM(amount) AS MEASURE shadow_revenue
+FROM sales;
+
+statement ok
+CREATE TEMP VIEW batch_shadow_v AS
+SELECT year, SUM(amount * 10) AS MEASURE shadow_revenue
+FROM sales;
+CREATE TABLE batch_shadow_temp_result AS
+SELECT year, AGGREGATE(shadow_revenue) AS revenue
+FROM batch_shadow_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_shadow_temp_result;
+----
+2022	1500.0
+2023	2250.0
+
+query IR rowsort
+SEMANTIC SELECT year, AGGREGATE(shadow_revenue) AS revenue
+FROM batch_shadow_v
+GROUP BY year;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+CREATE VIEW batch_qualified_read_v AS
+SELECT year, SUM(amount) AS MEASURE qualified_read_revenue
+FROM sales;
+
+statement ok
+CREATE TEMP VIEW batch_qualified_read_v AS
+SELECT year, SUM(amount * 50) AS MEASURE qualified_read_revenue
+FROM sales;
+CREATE TABLE batch_qualified_permanent_read_result AS
+SELECT year, AGGREGATE(qualified_read_revenue) AS revenue
+FROM main.batch_qualified_read_v
+GROUP BY year;
+CREATE TABLE batch_qualified_temp_read_result AS
+SELECT year, AGGREGATE(qualified_read_revenue) AS revenue
+FROM batch_qualified_read_v
+GROUP BY year;
+
+query IR rowsort
+SELECT year, revenue FROM batch_qualified_permanent_read_result;
+----
+2022	150.0
+2023	225.0
+
+query IR rowsort
+SELECT year, revenue FROM batch_qualified_temp_read_result;
+----
+2022	7500.0
+2023	11250.0
+
+statement ok
+CREATE VIEW batch_shadow_drop_v AS
+SELECT year, SUM(amount) AS MEASURE shadow_drop_revenue
+FROM sales;
+
+statement ok
+CREATE TEMP VIEW batch_shadow_drop_v AS
+SELECT year, SUM(amount * 30) AS MEASURE shadow_drop_revenue
+FROM sales;
+DROP VIEW batch_shadow_drop_v;
+CREATE TABLE batch_shadow_after_temp_drop_result AS
+SELECT year, AGGREGATE(shadow_drop_revenue) AS revenue
+FROM batch_shadow_drop_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_shadow_after_temp_drop_result;
+----
+2022	150.0
+2023	225.0
+
+statement ok
+CREATE VIEW batch_qualified_shadow_drop_v AS
+SELECT year, SUM(amount) AS MEASURE qualified_shadow_revenue
+FROM sales;
+
+statement ok
+CREATE TEMP VIEW batch_qualified_shadow_drop_v AS
+SELECT year, SUM(amount * 40) AS MEASURE qualified_shadow_revenue
+FROM sales;
+DROP VIEW main.batch_qualified_shadow_drop_v;
+CREATE TABLE batch_qualified_shadow_drop_result AS
+SELECT year, AGGREGATE(qualified_shadow_revenue) AS revenue
+FROM batch_qualified_shadow_drop_v;
+
+query IR rowsort
+SELECT year, revenue FROM batch_qualified_shadow_drop_result;
+----
+2022	6000.0
+2023	9000.0
+
+statement ok
+CREATE VIEW batch_drop_temp_replace_v AS
+SELECT year, SUM(amount) AS MEASURE drop_temp_permanent_revenue
+FROM sales;
+
+statement ok
+DROP VIEW batch_drop_temp_replace_v;
+CREATE TEMP VIEW batch_drop_temp_replace_v AS
+SELECT year, SUM(amount * 10) AS MEASURE drop_temp_replacement_revenue
+FROM sales;
+CREATE TABLE batch_drop_temp_replace_result AS
+SELECT year, AGGREGATE(drop_temp_replacement_revenue) AS revenue
+FROM batch_drop_temp_replace_v
+GROUP BY year;
+
+query IR rowsort
+SELECT year, revenue FROM batch_drop_temp_replace_result;
+----
+2022	1500.0
+2023	2250.0
+
+statement error
+SEMANTIC SELECT AGGREGATE(drop_temp_permanent_revenue) FROM batch_drop_temp_replace_v;
+----
+<REGEX>:.*(Catalog Error|Binder Error|Invalid Input Error).*
+
+statement error
+SEMANTIC SELECT AGGREGATE(drop_temp_replacement_revenue) FROM batch_drop_temp_replace_v;
+----
+<REGEX>:.*(Catalog Error|Binder Error|Invalid Input Error).*
+
+statement error
+CREATE TEMP VIEW batch_extract_unused_tmp_v AS
+SELECT year, SUM(amount) AS MEASURE extract_unused_revenue
+FROM sales;
+CREATE TABLE batch_extract_unused_result AS
+WITH x AS (
+    SELECT EXTRACT(year FROM batch_extract_unused_tmp_v) AS extracted_year
+)
+SELECT x.extracted_year, AGGREGATE(revenue) AS revenue
+FROM x, sales_v;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used.*|syntax error at or near "extract_unused_revenue").*
+
+statement ok
+CREATE VIEW batch_drop_temp_direct_v AS
+SELECT year, SUM(amount) AS MEASURE drop_temp_direct_permanent_revenue
+FROM sales;
+
+statement error
+DROP VIEW batch_drop_temp_direct_v;
+CREATE TEMP VIEW batch_drop_temp_direct_v AS
+SELECT year, SUM(amount * 10) AS MEASURE drop_temp_direct_revenue
+FROM sales;
+SELECT year, AGGREGATE(drop_temp_direct_revenue) AS revenue
+FROM batch_drop_temp_direct_v
+GROUP BY year;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views|syntax error at or near "drop_temp_direct_revenue").*
+
+statement ok
+CREATE VIEW batch_semantic_drop_v AS
+SELECT year, SUM(amount) AS MEASURE semantic_drop_revenue
+FROM sales;
+SEMANTIC DROP VIEW batch_semantic_drop_v;
+
+statement error
+SEMANTIC SELECT AGGREGATE(semantic_drop_revenue) FROM batch_semantic_drop_v;
+----
+<REGEX>:.*(Catalog Error|Binder Error|Invalid Input Error).*
+
+statement ok
+CREATE TEMP VIEW batch_temp_replace_drop_v AS
+SELECT year, SUM(amount) AS MEASURE temp_replace_drop_revenue
+FROM sales;
+CREATE OR REPLACE TEMP VIEW batch_temp_replace_drop_v AS
+SELECT year, SUM(amount * 10) AS MEASURE temp_replace_drop_revenue
+FROM sales;
+DROP VIEW batch_temp_replace_drop_v;
+
+statement error
+SEMANTIC SELECT AGGREGATE(temp_replace_drop_revenue) FROM batch_temp_replace_drop_v;
+----
+<REGEX>:.*(Catalog Error|Binder Error|Invalid Input Error).*
+
+statement error
+CREATE TEMP VIEW batch_shadow_v AS
+SELECT year, SUM(amount * 20) AS MEASURE shadow_revenue
+FROM sales;
+DROP VIEW batch_shadow_v;
+SELECT (
+----
+<REGEX>:.*(Parser Error|Catalog Error).*
+
+query IR rowsort
+SEMANTIC SELECT year, AGGREGATE(shadow_revenue) AS revenue
+FROM batch_shadow_v
+GROUP BY year;
+----
+2022	150.0
+2023	225.0
+
 # =============================================================================
 # Test: CTE with AGGREGATE
 # =============================================================================
@@ -108,6 +722,588 @@ ORDER BY 1, 2;
 query IIR rowsort
 SEMANTIC SELECT year, region, AGGREGATE(revenue) AT (ALL region) AS year_total
 FROM sales_v;
+----
+2022	EU	150.0
+2022	US	150.0
+2023	EU	225.0
+2023	US	225.0
+
+# AT (ALL dim) drops outer WHERE filters on dimensions that are not grouped.
+# Surface a warning through DuckDB; warnings_as_errors makes this test assert it is emitted.
+statement ok
+SET enable_logging = true;
+
+statement ok
+SET warnings_as_errors = true;
+
+statement error
+SEMANTIC SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023;
+----
+
+statement error
+SELECT * FROM yardstick('SELECT region, AGGREGATE(revenue) AT (ALL region) AS pct_of_total FROM sales_v WHERE year = 2023 GROUP BY region');
+----
+
+statement error
+SELECT region, AGGREGATE(revenue) AT (ALL) AS grand_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement error
+SELECT region, AGGREGATE(revenue) AT (ALL) AT (VISIBLE) AS grand_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement error
+SELECT region, AGGREGATE(revenue) AT (WHERE year = 2023) AT (ALL) AS grand_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement error
+SELECT region, AGGREGATE(revenue) AT (ALL) AT (WHERE year = 2023) AS grand_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement error
+SELECT region, AGGREGATE(revenue) AT (ALL) AT (SET year = 2023) AS grand_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement error
+WITH cte_warning AS (
+    SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+    FROM sales_v
+    WHERE year = 2023
+    GROUP BY region
+)
+SELECT * FROM cte_warning;
+----
+
+statement error
+CREATE VIEW warning_error_view AS
+SELECT region, AGGREGATE(revenue) AT (ALL region) AS year_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+query TR rowsort
+SELECT region, AGGREGATE(revenue) AT (ALL region) AS all_region_revenue
+FROM sales_v
+WHERE EXISTS (/* calendar */ SELECT 1 FROM sales_v c WHERE c.year = 2023)
+GROUP BY region;
+----
+EU	375.0
+US	375.0
+
+statement ok
+CREATE TABLE warning_calendar (year INT);
+
+statement ok
+INSERT INTO warning_calendar VALUES (2023);
+
+query TR rowsort
+SELECT s.region, AGGREGATE(revenue) AT (ALL region) AS all_region_revenue
+FROM sales_v s JOIN warning_calendar c ON TRUE
+WHERE c.year = 2023
+GROUP BY s.region;
+----
+EU	375.0
+US	375.0
+
+query TR
+SELECT region, ROUND(100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region WHERE year = 2023), 1) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region
+ORDER BY region;
+----
+EU	33.3
+US	66.7
+
+query TR
+SELECT region, ROUND(100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region SET year = 2023), 1) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region
+ORDER BY region;
+----
+EU	33.3
+US	66.7
+
+# The outer SET runs first; the inner ALL removes it and warns about year.
+statement error
+SELECT region, AGGREGATE(revenue) AT (ALL year) AT (SET year = 2023) AS region_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region
+ORDER BY region;
+----
+does not preserve outer WHERE
+
+query TR
+SELECT region, AGGREGATE(revenue) AT (SET year = 2023) AT (ALL year) AS region_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region
+ORDER BY region;
+----
+EU	75.0
+US	150.0
+
+query TR
+SELECT region, ROUND(100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region VISIBLE), 1) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region
+ORDER BY region;
+----
+EU	33.3
+US	66.7
+
+statement error
+SELECT region, AGGREGATE(revenue) AT (ALL region) AT (WHERE region = 'US') AT (VISIBLE) AS region_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+# ALL removes region; VISIBLE restores only year, so CURRENT(region) is NULL.
+query TR rowsort
+SELECT region, AGGREGATE(revenue) AT (ALL region VISIBLE SET region = CURRENT(region)) AS region_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+EU	NULL
+US	NULL
+
+statement ok
+CREATE TABLE alias_warning_sales (fiscal_year INT, region TEXT, amount DOUBLE);
+
+statement ok
+INSERT INTO alias_warning_sales VALUES
+    (2023, 'US', 150), (2023, 'EU', 75),
+    (2024, 'US', 300), (2024, 'EU', 100);
+
+statement ok
+CREATE VIEW alias_warning_sales_v AS
+SELECT fiscal_year AS year, region, SUM(amount) AS MEASURE alias_warning_revenue
+FROM alias_warning_sales;
+
+statement error
+SELECT region, AGGREGATE(alias_warning_revenue) AT (ALL region) AS pct_of_total
+FROM alias_warning_sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement ok
+CREATE TABLE date_warning_sales (date DATE, region TEXT, amount DOUBLE);
+
+statement ok
+INSERT INTO date_warning_sales VALUES
+    (DATE '2023-01-01', 'US', 150), (DATE '2023-01-01', 'EU', 75),
+    (DATE '2024-01-01', 'US', 300), (DATE '2024-01-01', 'EU', 100);
+
+statement ok
+CREATE VIEW date_warning_sales_v AS
+SELECT date, region, SUM(amount) AS MEASURE date_warning_revenue
+FROM date_warning_sales;
+
+statement error
+SELECT region, AGGREGATE(date_warning_revenue) AT (ALL region) AS pct_of_total
+FROM date_warning_sales_v
+WHERE date = DATE '2023-01-01'
+GROUP BY region;
+----
+
+statement ok
+CREATE TABLE warning_cast_calendar (dt TIMESTAMP);
+
+statement ok
+INSERT INTO warning_cast_calendar VALUES (TIMESTAMP '2023-01-01 12:00:00');
+
+query TR rowsort
+SELECT s.region, AGGREGATE(date_warning_revenue) AT (ALL region) AS all_region_revenue
+FROM date_warning_sales_v s JOIN warning_cast_calendar c ON TRUE
+WHERE CAST(c.dt AS DATE) = DATE '2023-01-01'
+GROUP BY s.region;
+----
+EU	625.0
+US	625.0
+
+statement error
+SEMANTIC SELECT year, region, AGGREGATE(revenue) AT (ALL year) AS region_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY year, region;
+----
+
+query ITR rowsort
+SELECT year, region, AGGREGATE(revenue) AT (SET year = 2023) AT (ALL year) AS region_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY year, region;
+----
+2023	EU	75.0
+2023	US	150.0
+
+statement error
+CREATE TABLE ctas_warning_result AS
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement error
+CREATE TABLE ctas_warning_parenthesized_result AS (
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region
+);
+----
+
+statement error
+CREATE TABLE ctas_warning_parenthesized_cte_result AS (
+WITH cte_warning_parenthesized AS (
+    SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+    FROM sales_v
+    WHERE year = 2023
+    GROUP BY region
+)
+SELECT * FROM cte_warning_parenthesized
+);
+----
+
+statement error
+CREATE TABLE ctas_warning_empty_result AS
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 9999
+GROUP BY region;
+----
+
+statement ok
+CREATE TABLE warning_insert_target (region TEXT, pct_of_total DOUBLE);
+
+statement error
+INSERT INTO warning_insert_target
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+----
+
+statement error
+INSERT INTO warning_insert_target BY NAME (
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region
+);
+----
+
+statement ok
+SET warnings_as_errors = false;
+
+statement ok
+PREPARE warning_insert_stmt AS
+INSERT INTO warning_insert_target
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+
+statement ok
+EXECUTE warning_insert_stmt;
+
+statement ok
+DEALLOCATE warning_insert_stmt;
+
+query I
+SELECT COUNT(*) FROM warning_insert_target;
+----
+2
+
+statement ok
+CREATE TABLE warning_insert_by_name_target (region TEXT, pct_of_total DOUBLE);
+
+statement ok
+PREPARE warning_insert_parenthesized_stmt AS
+INSERT INTO warning_insert_by_name_target BY NAME (
+/* leading query comment */
+SELECT region, 100.0 * AGGREGATE(date_warning_revenue) / AGGREGATE(date_warning_revenue) AT (ALL region) AS pct_of_total
+FROM date_warning_sales_v
+WHERE date = DATE '2023-01-01'
+GROUP BY region
+);
+
+statement ok
+EXECUTE warning_insert_parenthesized_stmt;
+
+statement ok
+DEALLOCATE warning_insert_parenthesized_stmt;
+
+query I
+SELECT COUNT(*) FROM warning_insert_by_name_target;
+----
+2
+
+statement ok
+CREATE TABLE ctas_warning_cte_result AS
+WITH cte_warning AS (
+    SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+    FROM sales_v
+    WHERE year = 2023
+    GROUP BY region
+)
+SELECT * FROM cte_warning;
+
+query I
+SELECT COUNT(*) FROM ctas_warning_cte_result;
+----
+2
+
+statement ok
+CREATE TEMP TABLE warning_temp_sales (year INT, region TEXT, amount DOUBLE);
+
+statement ok
+INSERT INTO warning_temp_sales VALUES
+    (2023, 'US', 150), (2023, 'EU', 75),
+    (2024, 'US', 300), (2024, 'EU', 100);
+
+statement ok
+CREATE TEMP VIEW warning_temp_sales_v AS
+SELECT year, region, SUM(amount) AS MEASURE warning_temp_revenue
+FROM warning_temp_sales;
+CREATE TABLE ctas_warning_temp_result AS
+SELECT region, 100.0 * AGGREGATE(warning_temp_revenue) / AGGREGATE(warning_temp_revenue) AT (ALL region) AS pct_of_total
+FROM warning_temp_sales_v
+WHERE year = 2023
+GROUP BY region;
+
+query I
+SELECT COUNT(*) FROM ctas_warning_temp_result;
+----
+2
+
+statement ok
+CREATE TABLE ctas_warning_comment_result AS -- SELECT ignored by warning wrapper
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+
+query I
+SELECT COUNT(*) FROM ctas_warning_comment_result;
+----
+2
+
+statement ok
+CREATE TABLE ctas_warning_trailing_comment_result AS
+SELECT region, 100.0 * AGGREGATE(revenue) / AGGREGATE(revenue) AT (ALL region) AS pct_of_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region -- warning wrapper should not append after this comment
+;
+
+query I
+SELECT COUNT(*) FROM ctas_warning_trailing_comment_result;
+----
+2
+
+statement ok
+CREATE VIEW warning_persist_view AS
+SELECT region, AGGREGATE(revenue) AT (ALL region) AS year_total
+FROM sales_v
+WHERE year = 2023
+GROUP BY region;
+
+statement ok
+SET warnings_as_errors = true;
+
+query I
+SELECT COUNT(*) FROM warning_persist_view;
+----
+2
+
+statement ok
+SET warnings_as_errors = false;
+
+statement ok
+DROP TABLE ctas_warning_cte_result;
+
+statement ok
+DROP TABLE warning_insert_target;
+
+# ORDER BY expression referencing a named aggregate that expands to a subquery (#28)
+query IIRR
+SEMANTIC SELECT
+    year,
+    region,
+    AGGREGATE(revenue) AS revenue,
+    AGGREGATE(revenue) AT (ALL region) AS year_total
+FROM sales_v
+ORDER BY revenue/year_total, year, region;
+----
+2022	EU	50.0	150.0
+2023	EU	75.0	225.0
+2022	US	100.0	150.0
+2023	US	150.0	225.0
+
+# Qualified ORDER BY tie-breakers should remain in the original query scope (#28)
+query IIRR
+SEMANTIC SELECT
+    o.year,
+    o.region,
+    AGGREGATE(revenue) AS revenue,
+    AGGREGATE(revenue) AT (ALL region) AS year_total
+FROM sales_v o
+ORDER BY revenue/year_total, o.region, o.year;
+----
+2022	EU	50.0	150.0
+2023	EU	75.0	225.0
+2022	US	100.0	150.0
+2023	US	150.0	225.0
+
+# Simple subquery aliases in ORDER BY should not force query wrapping (#28)
+query IIR
+SEMANTIC SELECT
+    o.year,
+    o.region,
+    AGGREGATE(revenue) AT (ALL region) AS year_total
+FROM sales_v o
+ORDER BY year_total, o.region, o.year;
+----
+2022	EU	150.0
+2022	US	150.0
+2023	EU	225.0
+2023	US	225.0
+
+# DuckDB's alias namespace should still work when no table qualifier shadows it (#28)
+query IIR
+SEMANTIC SELECT
+    o.year,
+    o.region,
+    AGGREGATE(revenue) AT (ALL region) AS year_total
+FROM sales_v o
+ORDER BY alias.year_total + 1, o.region, o.year;
+----
+2022	EU	150.0
+2022	US	150.0
+2023	EU	225.0
+2023	US	225.0
+
+# A real table qualifier named alias should not be treated as the alias namespace (#28)
+statement ok
+CREATE TABLE alias_collision_sales(bucket INT, year_total INT, amount DOUBLE);
+
+statement ok
+INSERT INTO alias_collision_sales VALUES (1, 2, 10), (2, 1, 20);
+
+statement ok
+CREATE VIEW alias_collision_v AS
+SELECT bucket, year_total, SUM(amount) AS MEASURE revenue
+FROM alias_collision_sales;
+
+query IR
+SEMANTIC SELECT
+    alias.bucket,
+    AGGREGATE(revenue) AT (ALL bucket) AS year_total
+FROM alias_collision_v alias
+GROUP BY alias.bucket, alias.year_total
+ORDER BY ANY_VALUE(alias.year_total) + 1;
+----
+2	20.0
+1	10.0
+
+# Non-subquery aliases in mixed ORDER BY expressions should stay alias refs (#28)
+statement ok
+CREATE TABLE order_alias_rows AS
+SELECT i::INT AS id, 1.0 AS amount
+FROM range(32) t(i);
+
+statement ok
+CREATE VIEW order_alias_v AS
+SELECT id, SUM(amount) AS MEASURE revenue
+FROM order_alias_rows;
+
+query I
+SELECT setseed(0.42);
+----
+NULL
+
+query I
+SEMANTIC WITH q AS (
+    SELECT
+        random() AS r,
+        id,
+        AGGREGATE(revenue) AT (ALL id) AS all_revenue
+    FROM order_alias_v
+    ORDER BY r / all_revenue
+)
+SELECT COUNT(*)::INTEGER
+FROM (
+    SELECT r, LAG(r) OVER () AS prev_r
+    FROM q
+)
+WHERE prev_r IS NOT NULL AND r < prev_r;
+----
+0
+
+# ORDER BY scalar subquery scopes should not be searched for outer aliases (#28)
+statement ok
+CREATE TABLE order_subquery_totals(year INT, total DOUBLE);
+
+statement ok
+INSERT INTO order_subquery_totals VALUES (2022, 2), (2023, 1);
+
+query IIR
+SEMANTIC SELECT
+    o.year,
+    o.region,
+    AGGREGATE(revenue) AT (ALL region) AS total
+FROM sales_v o
+ORDER BY (
+    SELECT total
+    FROM order_subquery_totals st
+    WHERE st.year = o.year
+), o.region;
+----
+2023	EU	225.0
+2023	US	225.0
+2022	EU	150.0
+2022	US	150.0
+
+# The outer side of IN/ANY still belongs to the ORDER BY alias scope (#28)
+statement ok
+CREATE TABLE order_allowed_totals(total DOUBLE);
+
+statement ok
+INSERT INTO order_allowed_totals VALUES (225);
+
+query IIR
+SEMANTIC SELECT
+    o.year,
+    o.region,
+    AGGREGATE(revenue) AT (ALL region) AS total
+FROM sales_v o
+ORDER BY total IN (SELECT total FROM order_allowed_totals), o.region, o.year;
 ----
 2022	EU	150.0
 2022	US	150.0
@@ -573,7 +1769,7 @@ query IRR rowsort
 SEMANTIC SELECT
     year,
     AGGREGATE(revenue) AT (SET year = year - 1) as prior_year,
-    AGGREGATE(revenue) AT (SET year = year - 1) AT (ALL year) as prior_grand
+    AGGREGATE(revenue) AT (SET year = year - 1) AT (ALL year) as prior_after_all
 FROM sales_yearly;
 ----
 2022	NULL	NULL
@@ -839,6 +2035,20 @@ CREATE VIEW daily_orders_v AS
 SELECT order_date, SUM(amount) AS MEASURE revenue
 FROM daily_orders;
 
+statement ok
+SET warnings_as_errors = true;
+
+query IR
+SEMANTIC SELECT MONTH(order_date), AGGREGATE(revenue) AT (ALL MONTH(order_date) SET MONTH(order_date) = 2) AS feb_revenue
+FROM daily_orders_v
+WHERE MONTH(order_date) = 2
+GROUP BY MONTH(order_date);
+----
+2	320.0
+
+statement ok
+SET warnings_as_errors = false;
+
 # SET with expression dimension: fix to a specific month
 # This generates WHERE MONTH(_inner.order_date) = 2
 query IRR rowsort
@@ -883,10 +2093,10 @@ SEMANTIC SELECT month, region, AGGREGATE(revenue), AGGREGATE(revenue) AT (ALL re
 FROM monthly_sales_v
 ;
 ----
-2023-01-01	EU	50.0	150.0
-2023-01-01	US	100.0	150.0
-2023-02-01	EU	20.0	220.0
-2023-02-01	US	200.0	220.0
+2023-01-01 00:00:00	EU	50.0	150.0
+2023-01-01 00:00:00	US	100.0	150.0
+2023-02-01 00:00:00	EU	20.0	220.0
+2023-02-01 00:00:00	US	200.0	220.0
 
 # =============================================================================
 # Test: Multi-fact JOINs (wide tables)
@@ -944,6 +2154,449 @@ FROM fact_orders_v o JOIN fact_returns_v r ON o.year = r.year AND o.region = r.r
 2022	US	100.0	150.0
 2023	EU	75.0	225.0
 2023	US	150.0	225.0
+
+# =============================================================================
+# Test: Join fan-out prevention (§3.6, §5.3)
+# =============================================================================
+# Measures evaluate via correlated scalar subquery against their defining table,
+# so a one-to-many join should NOT inflate measure values via row duplication.
+
+# -- Setup: customers (1 side) and orders (N side) --
+
+statement ok
+CREATE TABLE fanout_customers (cust_id INT, name TEXT, age INT);
+
+statement ok
+INSERT INTO fanout_customers VALUES
+    (1, 'Alice', 30),
+    (2, 'Bob', 25),
+    (3, 'Carol', 40);
+
+statement ok
+CREATE TABLE fanout_orders (order_id INT, cust_id INT, product TEXT, amount DOUBLE);
+
+statement ok
+INSERT INTO fanout_orders VALUES
+    (101, 1, 'Widget', 100),
+    (102, 1, 'Gadget', 200),
+    (103, 1, 'Doohickey', 50),
+    (104, 2, 'Widget', 75),
+    (105, 3, 'Gadget', 300),
+    (106, 3, 'Widget', 150);
+
+statement ok
+CREATE VIEW fanout_customers_v AS
+SELECT *, AVG(age) AS MEASURE avg_cust_age, SUM(age) AS MEASURE sum_age, COUNT(age) AS MEASURE cust_count
+FROM fanout_customers;
+
+# -- Test 1: AVG measure immune to one-to-many fan-out --
+# Alice has 3 orders, Bob 1, Carol 2. Without fan-out prevention, AVG(age)
+# would weight Alice 3x and Carol 2x: (30*3+25+40*2)/6 = 32.5 (WRONG).
+# Correct: (30+25+40)/3 = 31.666...
+
+query R
+SEMANTIC SELECT AGGREGATE(avg_cust_age)
+FROM fanout_customers_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+31.666666666666668
+
+# -- Test 2: SUM measure immune to fan-out --
+# sum_age should be 30+25+40=95, not 30*3+25+40*2=195
+
+query R
+SEMANTIC SELECT AGGREGATE(sum_age)
+FROM fanout_customers_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+95.0
+
+# -- Test 3: COUNT measure immune to fan-out --
+# cust_count should be 3, not 6
+
+query I
+SEMANTIC SELECT AGGREGATE(cust_count)
+FROM fanout_customers_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+3
+
+# -- Test 4: grouped join with multiple customers per group --
+# Group by tier so each group has >1 customer with different order counts.
+# Gold: Alice(30, 3 orders) + Bob(25, 1 order). Correct AVG = 27.5.
+# Fan-out would weight Alice 3x: (30*3+25)/4 = 28.75 (WRONG).
+# Silver: Carol(40, 2 orders) alone. AVG = 40 either way.
+
+statement ok
+CREATE TABLE fanout_tiered_custs (cust_id INT, tier TEXT, age INT);
+
+statement ok
+INSERT INTO fanout_tiered_custs VALUES
+    (1, 'gold', 30),
+    (2, 'gold', 25),
+    (3, 'silver', 40);
+
+statement ok
+CREATE VIEW fanout_tiered_custs_v AS
+SELECT *, AVG(age) AS MEASURE avg_tier_age
+FROM fanout_tiered_custs;
+
+query TIR rowsort
+SEMANTIC SELECT t.tier, COUNT(*) AS order_rows, AGGREGATE(avg_tier_age)
+FROM fanout_tiered_custs_v t
+JOIN fanout_orders o ON t.cust_id = o.cust_id
+GROUP BY t.tier;
+----
+gold	4	27.5
+silver	2	40.0
+
+# -- Test 5: WHERE filter with fan-out join --
+
+query RI
+SEMANTIC SELECT AGGREGATE(avg_cust_age), AGGREGATE(cust_count)
+FROM fanout_customers_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id
+WHERE c.name = 'Alice';
+----
+30.0	1
+
+# -- Test 6: LEFT JOIN with unmatched rows --
+# Add a customer with no orders. Measure should still count all customers.
+
+statement ok
+INSERT INTO fanout_customers VALUES (4, 'Dave', 35);
+
+query IR
+SEMANTIC SELECT AGGREGATE(cust_count), AGGREGATE(avg_cust_age)
+FROM fanout_customers_v c
+LEFT JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+4	32.5
+
+# -- Test 7: many-to-many fan-out through bridge table --
+# Alice: 2 tags * 3 orders = 6 joined rows
+# Bob:   1 tag  * 1 order  = 1 joined row
+# Carol: 1 tag  * 2 orders = 2 joined rows
+# The 9 joined rows represent 3 visible customers and exclude Dave.
+
+statement ok
+CREATE TABLE fanout_cust_tags (cust_id INT, tag_id INT);
+
+statement ok
+INSERT INTO fanout_cust_tags VALUES
+    (1, 1), (1, 2),
+    (2, 2),
+    (3, 1);
+
+query II
+SEMANTIC SELECT AGGREGATE(cust_count), cust_count
+FROM fanout_customers_v c
+JOIN fanout_cust_tags ct ON c.cust_id = ct.cust_id
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+3	4
+
+# -- Test 8: MIN/MAX measures immune to fan-out --
+# The youngest and oldest people have no tasks.
+
+statement ok
+CREATE TABLE fanout_minmax_people (id INT, age INT);
+
+statement ok
+INSERT INTO fanout_minmax_people VALUES (1, 30), (2, 25), (3, 35), (4, 15), (5, 50);
+
+statement ok
+CREATE TABLE fanout_minmax_tasks (id INT, task TEXT);
+
+statement ok
+INSERT INTO fanout_minmax_tasks VALUES (1, 'A'), (2, 'B'), (3, 'C');
+
+statement ok
+CREATE VIEW fanout_minmax_v AS
+SELECT *, MIN(age) AS MEASURE youngest, MAX(age) AS MEASURE oldest
+FROM fanout_minmax_people;
+
+# AGGREGATE sees only matched people. Bare references retain the full range.
+
+query IIII
+SEMANTIC SELECT AGGREGATE(youngest), AGGREGATE(oldest), youngest, oldest
+FROM fanout_minmax_v p
+JOIN fanout_minmax_tasks t ON p.id = t.id;
+----
+25	35	15	50
+
+# -- Test 9: non-additive (ratio) measure immune to fan-out --
+# A ratio measure cannot be re-aggregated by summing. The measure must
+# evaluate the formula against the defining table, not the fanned-out rows.
+
+statement ok
+CREATE TABLE fanout_products (product TEXT, revenue DOUBLE, cost DOUBLE);
+
+statement ok
+INSERT INTO fanout_products VALUES
+    ('Widget', 500, 200),
+    ('Gadget', 300, 150),
+    ('Doohickey', 100, 80);
+
+statement ok
+CREATE VIEW fanout_products_v AS
+SELECT *, (SUM(revenue) - SUM(cost)) / SUM(revenue) AS MEASURE profit_margin
+FROM fanout_products;
+
+# Overall profit margin: (500+300+100 - 200+150+80) / (500+300+100) = 470/900 = 0.5222...
+
+statement ok
+CREATE TABLE fanout_product_regions (product TEXT, region TEXT);
+
+statement ok
+INSERT INTO fanout_product_regions VALUES
+    ('Widget', 'US'), ('Widget', 'EU'),
+    ('Gadget', 'US'),
+    ('Doohickey', 'EU');
+
+# Widget appears in 2 regions -> 2 joined rows, but profit_margin must not double-count.
+
+query R
+SEMANTIC SELECT AGGREGATE(profit_margin)
+FROM fanout_products_v p
+JOIN fanout_product_regions pr ON p.product = pr.product;
+----
+0.5222222222222223
+
+# -- Test 10: COUNT DISTINCT measure immune to fan-out --
+# Add an order with a unique product from a customer not in the join target.
+
+statement ok
+CREATE TABLE fanout_cd_orders (order_id INT, cust_id INT, product TEXT);
+
+statement ok
+INSERT INTO fanout_cd_orders VALUES
+    (1, 1, 'Widget'), (2, 1, 'Gadget'),
+    (3, 2, 'Widget'),
+    (4, 99, 'Thingamajig');
+
+statement ok
+CREATE TABLE fanout_cd_custs (cust_id INT, name TEXT);
+
+statement ok
+INSERT INTO fanout_cd_custs VALUES (1, 'Alice'), (1, 'Alice2'), (2, 'Bob');
+
+statement ok
+CREATE VIEW fanout_cd_orders_v AS
+SELECT *, COUNT(DISTINCT product) AS MEASURE distinct_products
+FROM fanout_cd_orders;
+
+# Only the bare measure includes Thingamajig, whose customer has no match.
+
+query II
+SEMANTIC SELECT AGGREGATE(distinct_products), distinct_products
+FROM fanout_cd_orders_v o
+JOIN fanout_cd_custs c ON o.cust_id = c.cust_id;
+----
+2	3
+
+# -- Test 11: STDDEV_SAMP measure immune to fan-out --
+# Fanned-out stddev of (30,30,30,25,40,40) = 6.1237
+# Visible stddev of (25,30,40) = 7.6376
+
+statement ok
+CREATE VIEW fanout_customers_stats_v AS
+SELECT *,
+    STDDEV_SAMP(age) AS MEASURE age_stddev,
+    VARIANCE(age) AS MEASURE age_variance
+FROM fanout_customers;
+
+query RR
+SEMANTIC SELECT AGGREGATE(age_stddev), AGGREGATE(age_variance)
+FROM fanout_customers_stats_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+7.637626158259733	58.33333333333333
+
+# -- Test 12: MEDIAN measure immune to fan-out --
+# Fanned-out median of (25,30,30,30,35,40,40) = 30.0
+# Correct median of (25,30,35,40) = 32.5 (includes Dave)
+
+statement ok
+CREATE VIEW fanout_customers_median_v AS
+SELECT *, MEDIAN(age) AS MEASURE median_age
+FROM fanout_customers;
+
+query R
+SEMANTIC SELECT AGGREGATE(median_age)
+FROM fanout_customers_median_v c
+LEFT JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+32.5
+
+# -- Test 13: STRING_AGG measure immune to fan-out --
+# Fanned-out: Alice,Alice,Alice,Bob,Carol,Carol
+# Correct: Alice,Bob,Carol
+
+statement ok
+CREATE VIEW fanout_customers_str_v AS
+SELECT *, STRING_AGG(name, ',' ORDER BY name) AS MEASURE all_names
+FROM fanout_customers;
+
+query T
+SEMANTIC SELECT AGGREGATE(all_names)
+FROM fanout_customers_str_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+Alice,Bob,Carol
+
+# -- Test 14: MODE measure immune to fan-out --
+# Base data: (10, 20, 20, 30) -> mode=20 (20 appears twice)
+# id=1 (age=10) has 3 orders, so fan-out produces (10,10,10,20,20,30) -> mode=10
+# Correct answer is 20; a fan-out bug would return 10.
+
+statement ok
+CREATE TABLE fanout_mode_data (id INT, age INT);
+
+statement ok
+INSERT INTO fanout_mode_data VALUES (1, 10), (2, 20), (3, 20), (4, 30);
+
+statement ok
+CREATE TABLE fanout_mode_orders (id INT, order_id INT);
+
+statement ok
+INSERT INTO fanout_mode_orders VALUES (1, 1), (1, 2), (1, 3), (2, 4), (3, 5), (4, 6);
+
+statement ok
+CREATE VIEW fanout_mode_v AS
+SELECT *, MODE(age) AS MEASURE mode_age
+FROM fanout_mode_data;
+
+query I
+SEMANTIC SELECT AGGREGATE(mode_age)
+FROM fanout_mode_v a
+JOIN fanout_mode_orders ao ON a.id = ao.id;
+----
+20
+
+# -- Test 15: PRODUCT measure immune to fan-out --
+# Fanned-out product of (30^3 * 25 * 40^2) = 1,080,000,000
+# Correct product of (25 * 30 * 40) = 30,000
+
+statement ok
+CREATE VIEW fanout_customers_prod_v AS
+SELECT *, PRODUCT(age) AS MEASURE age_product
+FROM fanout_customers;
+
+query R
+SEMANTIC SELECT AGGREGATE(age_product)
+FROM fanout_customers_prod_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+30000.0
+
+# -- Test 16: BIT_XOR measure immune to fan-out --
+# XOR is its own inverse: duplicates cancel. Fanned-out = 7, correct = 47.
+
+statement ok
+CREATE VIEW fanout_customers_xor_v AS
+SELECT *, BIT_XOR(age) AS MEASURE age_xor
+FROM fanout_customers;
+
+query I
+SEMANTIC SELECT AGGREGATE(age_xor)
+FROM fanout_customers_xor_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+47
+
+# -- Test 17: KURTOSIS and SKEWNESS measures immune to fan-out --
+# Correct: kurtosis=-1.2, skewness=0.0 (symmetric uniform-like)
+# LEFT JOIN keeps Dave, providing the fourth observation required for kurtosis.
+
+statement ok
+CREATE VIEW fanout_customers_moments_v AS
+SELECT *,
+    KURTOSIS(age) AS MEASURE age_kurtosis,
+    SKEWNESS(age) AS MEASURE age_skewness
+FROM fanout_customers;
+
+query RR
+SEMANTIC SELECT AGGREGATE(age_kurtosis), AGGREGATE(age_skewness)
+FROM fanout_customers_moments_v c
+LEFT JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+-1.200000000000001	0.0
+
+# -- Test 18: ENTROPY measure immune to fan-out --
+# Correct: log2(3) (3 distinct values, uniform)
+# Fanned-out: 1.46 (duplicates reduce entropy)
+
+statement ok
+CREATE VIEW fanout_customers_entropy_v AS
+SELECT *, ENTROPY(age) AS MEASURE age_entropy
+FROM fanout_customers;
+
+query R
+SEMANTIC SELECT AGGREGATE(age_entropy)
+FROM fanout_customers_entropy_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+1.584962500721156
+
+# -- Test 19: LIST measure immune to fan-out --
+# Fanned-out: [25,30,30,30,40,40]
+# Correct: [25,30,40]
+
+statement ok
+CREATE VIEW fanout_customers_list_v AS
+SELECT *, LIST(age ORDER BY age) AS MEASURE age_list
+FROM fanout_customers;
+
+query T
+SEMANTIC SELECT AGGREGATE(age_list)
+FROM fanout_customers_list_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+[25, 30, 40]
+
+# Global AT recomputation also collapses repeated LIST values without an
+# ordering aggregate around the scalar subquery (DuckDB 2.0 cannot bind MAX).
+query T
+SEMANTIC SELECT AGGREGATE(age_list) AT (ALL)
+FROM fanout_customers_list_v c
+JOIN fanout_orders o ON c.cust_id = o.cust_id;
+----
+[25, 30, 35, 40]
+
+query T
+SEMANTIC SELECT AGGREGATE(age_list)
+FROM fanout_customers_list_v WHERE false;
+----
+NULL
+
+# -- Test 20: BOOL_AND / BOOL_OR measures immune to fan-out --
+# Dave (cust_id=4) has no orders, so the join excludes him.
+# He is the only non-premium and the only trial user.
+
+statement ok
+CREATE TABLE fanout_flags (cust_id INT, is_premium BOOLEAN, is_trial BOOLEAN);
+
+statement ok
+INSERT INTO fanout_flags VALUES
+    (1, true, false),
+    (2, true, false),
+    (3, true, false),
+    (4, false, true);
+
+statement ok
+CREATE VIEW fanout_flags_v AS
+SELECT *,
+    BOOL_AND(is_premium) AS MEASURE all_premium,
+    BOOL_OR(is_trial) AS MEASURE any_trial
+FROM fanout_flags;
+
+query TTTT
+SEMANTIC SELECT AGGREGATE(all_premium), AGGREGATE(any_trial), all_premium, any_trial
+FROM fanout_flags_v f
+JOIN fanout_orders o ON f.cust_id = o.cust_id;
+----
+true	false	false	true
 
 # =============================================================================
 # Test: JOIN with extra dimension from second table
@@ -1036,6 +2689,19 @@ CREATE VIEW dated_sales_v AS
 SELECT sale_date, SUM(amount) AS MEASURE revenue
 FROM dated_sales;
 
+statement ok
+SET warnings_as_errors = true;
+
+statement error
+SELECT DATE_TRUNC('month', sale_date) AS month, AGGREGATE(revenue) AT (ALL) AS total
+FROM dated_sales_v
+WHERE sale_date >= DATE '2023-01-15'
+GROUP BY DATE_TRUNC('month', sale_date);
+----
+
+statement ok
+SET warnings_as_errors = false;
+
 # YEAR() and MONTH() in GROUP BY with AGGREGATE
 query IIR rowsort
 SEMANTIC SELECT YEAR(sale_date), MONTH(sale_date), AGGREGATE(revenue)
@@ -1054,8 +2720,8 @@ SEMANTIC SELECT DATE_TRUNC('year', sale_date) AS yr, AGGREGATE(revenue)
 FROM dated_sales_v
 ;
 ----
-2023-01-01	530.0
-2024-01-01	430.0
+2023-01-01 00:00:00	530.0
+2024-01-01 00:00:00	430.0
 
 # =============================================================================
 # Test: DuckDB string functions in measures
@@ -1771,3 +3437,28 @@ FROM sales_v
 WHERE year = 2023;
 ----
 150.0
+
+# =============================================================================
+# Test: Expression dimensions (issue #29)
+# =============================================================================
+
+# Expression dimension with string concatenation
+query TR rowsort
+SEMANTIC SELECT region || 'foo' AS regionfoo, AGGREGATE(revenue) FROM sales_v;
+----
+EUfoo	125.0
+USfoo	250.0
+
+# Expression dimension with arithmetic
+query IR rowsort
+SEMANTIC SELECT year + 1 AS next_year, AGGREGATE(revenue) FROM sales_v;
+----
+2023	150.0
+2024	225.0
+
+# Expression dimension with qualified column reference
+query TR rowsort
+SEMANTIC SELECT sales_v.region || 'foo' AS regionfoo, AGGREGATE(revenue) FROM sales_v;
+----
+EUfoo	125.0
+USfoo	250.0

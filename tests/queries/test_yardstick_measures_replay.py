@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pytest
@@ -18,6 +21,9 @@ from sqlctx import SemanticLayer
 from sqlctx.adapters.yardstick import YardstickAdapter
 from tests.duckdb_compat import date_bucket
 from tests.utils import fetch_rows
+
+_INVENTORY_PATH = Path(__file__).resolve().parents[2] / "sqlctx-duckdb" / "test" / "yardstick_upstream.json"
+_VENDORED_MEASURES = Path(__file__).resolve().parents[1] / "fixtures" / "sql" / "yardstick" / "measures.test"
 
 
 @dataclass
@@ -64,11 +70,7 @@ def _yardstick_measures_test_path() -> Path:
     if override:
         return Path(override).expanduser()
 
-    vendored = Path(__file__).resolve().parents[1] / "fixtures" / "sql" / "yardstick" / "measures.test"
-    if vendored.exists():
-        return vendored
-
-    return Path("~/Code/yardstick/test/sql/measures.test").expanduser()
+    return _VENDORED_MEASURES
 
 
 def _run_git(args: list[str], cwd: Path | None = None) -> str:
@@ -107,8 +109,9 @@ def _yardstick_upstream_checkout() -> Path:
     if not _env_flag("SQLCTX_YARDSTICK_UPSTREAM_TESTS"):
         pytest.skip("Set SQLCTX_YARDSTICK_UPSTREAM_TESTS=1 to fetch and replay live upstream Yardstick tests")
 
-    repo_url = os.environ.get("YARDSTICK_UPSTREAM_REPO", "https://github.com/sidequery/yardstick.git")
-    ref = os.environ.get("YARDSTICK_UPSTREAM_REF", "main")
+    inventory = json.loads(_INVENTORY_PATH.read_text())
+    repo_url = os.environ.get("YARDSTICK_UPSTREAM_REPO") or inventory["repository"] + ".git"
+    ref = os.environ.get("YARDSTICK_UPSTREAM_REF") or inventory["revision"]
     checkout = Path(
         os.environ.get(
             "YARDSTICK_UPSTREAM_CACHE_DIR",
@@ -122,9 +125,23 @@ def _yardstick_upstream_checkout() -> Path:
         checkout.parent.mkdir(parents=True, exist_ok=True)
         _run_git(["clone", "--depth", "1", repo_url, str(checkout)])
 
-    _run_git(["fetch", "--depth", "1", "origin", ref], cwd=checkout)
+    _run_git(["fetch", "--depth", "1", repo_url, ref], cwd=checkout)
     _run_git(["checkout", "--detach", "FETCH_HEAD"], cwd=checkout)
+    if ref == inventory["revision"]:
+        _verify_upstream_inventory(checkout, inventory)
     return checkout
+
+
+def _verify_upstream_inventory(checkout: Path, inventory: dict) -> None:
+    expected = {path: entry for path, entry in inventory["files"].items() if path.endswith(".test")}
+    actual = {path.relative_to(checkout).as_posix() for path in (checkout / "test" / "sql").glob("*.test")}
+    assert actual == expected.keys(), f"SQLLogicTest inventory differs from {inventory['revision']}"
+    for relative_path, entry in expected.items():
+        path = checkout / relative_path
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == entry["sha256"], path
+        if not _unmet_environment_requirements(path):
+            statements, queries = _parse_measures_test(path)
+            assert len(statements) + len(queries) == entry["records"], path
 
 
 def _unmet_environment_requirements(path: Path) -> list[str]:
@@ -317,9 +334,12 @@ def _cell_matches(actual: object, expected: object) -> bool:
     if isinstance(expected, int):
         if actual is None or isinstance(actual, bool):
             return False
+        # BIGINT and HUGEINT values can differ beyond a double's precision.
+        if not isinstance(actual, str):
+            return actual == expected
         try:
-            return float(actual) == float(expected)
-        except (TypeError, ValueError):
+            return Decimal(actual) == expected
+        except InvalidOperation:
             return False
 
     return str(actual) == str(expected)
@@ -803,44 +823,32 @@ def _apply_statement(layer: SemanticLayer, adapter: YardstickAdapter, statement:
             )
 
 
-def _replay_yardstick_sql_test(path: Path) -> None:
+def _replay_yardstick_sql_test(path: Path, failures: list[str] | None = None) -> None:
+    from tests.queries.yardstick_replay_runtime import replay_runtime
+
     if not path.exists():
-        pytest.skip(f"Yardstick SQL test file not found: {path}")
+        pytest.fail(f"Yardstick SQL test file not found: {path}")
 
     statements, queries = _parse_measures_test(path)
-    assert queries, f"No query blocks parsed from Yardstick SQL test: {path}"
+    assert statements or queries, f"No SQLLogicTest records parsed from Yardstick SQL test: {path}"
 
     layer = SemanticLayer(connection="duckdb:///:memory:")
     adapter = YardstickAdapter()
 
     try:
-        statement_index = 0
-        for query in queries:
-            while statement_index < len(statements) and statements[statement_index].line < query.line:
-                statement = statements[statement_index]
-                _apply_statement(layer, adapter, statement)
-                statement_index += 1
-
+        for record in sorted([*statements, *queries], key=lambda item: item.line):
             try:
-                from tests.queries.yardstick_replay_runtime import replay_runtime
-
-                actual_rows = replay_runtime(layer, adapter).session(query.header).execute(query.sql)
-            except Exception as exc:
-                pytest.fail(
-                    "\n".join(
-                        [
-                            f"Execution failed for query at {path}:{query.line}: {query.header}",
-                            "SQL:",
-                            query.sql,
-                            f"Error: {exc}",
-                        ]
-                    )
-                )
-            _assert_query_rows_match(query, actual_rows)
-
-        # Setup/error assertions following the final query are still executable records.
-        for statement in statements[statement_index:]:
-            _apply_statement(layer, adapter, statement)
+                if isinstance(record, _StatementBlock):
+                    _apply_statement(layer, adapter, record)
+                else:
+                    actual_rows = replay_runtime(layer, adapter).session(record.header).execute(record.sql)
+                    _assert_query_rows_match(record, actual_rows)
+            except (Exception, pytest.fail.Exception) as exc:
+                if failures is None:
+                    raise
+                # Report every failing record in a single upstream run. A
+                # failed setup statement can also affect later assertions.
+                failures.append(f"{path.name}:{record.line} ({record.header})\n{record.sql}\n{exc}")
     finally:
         if hasattr(layer, "_yardstick_replay_runtime"):
             layer._yardstick_replay_runtime.close_sessions()
@@ -852,15 +860,159 @@ def test_yardstick_measures_test_replay():
     _replay_yardstick_sql_test(_yardstick_measures_test_path())
 
 
-@pytest.mark.yardstick_upstream
-def test_yardstick_upstream_create_view_definitions():
-    _assert_definition_corpus_matches(_yardstick_upstream_sql_test_paths())
+def test_vendored_measures_match_shared_upstream_revision():
+    inventory = json.loads(_INVENTORY_PATH.read_text())
+    expected = inventory["files"]["test/sql/measures.test"]
+    assert hashlib.sha256(_VENDORED_MEASURES.read_bytes()).hexdigest() == expected["sha256"], inventory["revision"]
+    statements, queries = _parse_measures_test(_VENDORED_MEASURES)
+    assert len(statements) + len(queries) == expected["records"]
 
 
-@pytest.mark.yardstick_upstream
-def test_yardstick_upstream_sql_replay():
-    for path in _yardstick_upstream_sql_test_paths():
+def test_upstream_inventory_rejects_missing_and_changed_sql(tmp_path):
+    sql_dir = tmp_path / "test" / "sql"
+    sql_dir.mkdir(parents=True)
+    path = sql_dir / "sample.test"
+    sql = "query I\nSELECT 1;\n----\n1\n"
+    entry = {"sha256": hashlib.sha256(sql.encode()).hexdigest(), "records": 1}
+    inventory = {"revision": "example", "files": {"test/sql/sample.test": entry}}
+    with pytest.raises(AssertionError, match="inventory"):
+        _verify_upstream_inventory(tmp_path, inventory)
+    path.write_text(sql)
+    _verify_upstream_inventory(tmp_path, inventory)
+    path.write_text(sql.replace("1", "2"))
+    with pytest.raises(AssertionError, match="sample.test"):
+        _verify_upstream_inventory(tmp_path, inventory)
+
+
+def test_replay_reports_every_failing_record_including_trailing_statements(tmp_path):
+    path = tmp_path / "broken.test"
+    path.write_text("query I\nSELECT 1;\n----\n2\n\nstatement ok\nSELECT * FROM missing_table;\n")
+    failures = []
+    _replay_yardstick_sql_test(path, failures)
+    assert len(failures) == 2
+    assert "broken.test:1" in failures[0] and "Value mismatch" in failures[0]
+    assert "broken.test:6" in failures[1] and "missing_table" in failures[1]
+
+
+def test_replay_compares_large_integer_results_exactly(tmp_path):
+    path = tmp_path / "large_integer.test"
+    path.write_text("query I\nSELECT 9007199254740993;\n----\n9007199254740992\n")
+    with pytest.raises(pytest.fail.Exception, match="Value mismatch"):
         _replay_yardstick_sql_test(path)
+
+
+def test_replay_executes_statement_only_files(tmp_path):
+    path = tmp_path / "statements.test"
+    path.write_text("statement ok\nSELECT 1;\n\nstatement error\nSELECT * FROM absent;\n----\nabsent\n")
+    _replay_yardstick_sql_test(path)
+
+
+def test_selected_replay_file_cannot_disappear(tmp_path):
+    with pytest.raises(pytest.fail.Exception, match="not found"):
+        _replay_yardstick_sql_test(tmp_path / "missing.test")
+
+
+def test_layer_rejects_indirect_volatile_joins_before_execution(tmp_path):
+    from sqlctx.sql.native_rewrite import YardstickBindingError
+
+    path = tmp_path / "facts.sql"
+    path.write_text("CREATE VIEW facts_v AS SELECT y, SUM(x) AS MEASURE m FROM facts")
+    layer = SemanticLayer(connection="duckdb:///:memory:", auto_register=False)
+    try:
+        layer.adapter.execute("CREATE TABLE facts AS SELECT 1 AS y, 10 AS x")
+        layer.adapter.execute("CREATE SEQUENCE hits")
+        layer.adapter.execute("CREATE VIEW changing AS SELECT nextval('hits') AS k")
+        layer.adapter.execute("CREATE MACRO indirect() AS TABLE SELECT k FROM changing")
+        layer.adapter.execute("CREATE MACRO median(a,b) AS nextval('hits')")
+        layer.graph.add_model(YardstickAdapter().parse(path).get_model("facts_v"))
+        query = "SELECT AGGREGATE(m) FROM facts_v JOIN "
+        for join in ("changing ON k=y", "indirect() d ON d.k=y", "(VALUES (1)) d(k) ON median(k,y)=1"):
+            with pytest.raises(YardstickBindingError, match="volatile or unproven join predicate"):
+                layer.sql(query + join)
+        assert layer.adapter.execute("SELECT nextval('hits')").fetchone() == (1,)
+        layer.adapter.execute("CREATE OR REPLACE VIEW changing AS SELECT 1 AS k")
+        assert layer.sql(query + "indirect() d ON d.k=y").fetchall() == [(10,)]
+    finally:
+        layer.adapter.close()
+
+
+def test_adapter_preserves_shifted_sibling_formulas_and_column_names(tmp_path):
+    path = tmp_path / "context.sql"
+    path.write_text(
+        """CREATE VIEW context_v(year, revenue, prior, share) AS
+        SELECT y, SUM(x) AS MEASURE revenue,
+               revenue AT (SET y = CURRENT y - 1) AS MEASURE prior,
+               ROUND(revenue / revenue AT (ALL), 3) AS MEASURE share
+        FROM sales;
+        CREATE VIEW other_v AS SELECT 'AT (ALL)' AS text_value, SUM(x) AS MEASURE amount FROM sales;
+        """
+    )
+    graph = YardstickAdapter().parse(path)
+    model = graph.get_model("context_v")
+    assert model.dimensions[0].name == "year"
+    assert model.get_metric("prior").type == "derived"
+    assert model.get_metric("prior").sql == "revenue AT (SET year = CURRENT year - 1)"
+    assert model.get_metric("share").sql == "ROUND(revenue / revenue AT (ALL), 3)"
+    assert graph.get_model("other_v").dimensions[0].sql == "'AT (ALL)'"
+
+
+def test_replay_shifted_sibling_formula_with_view_column_list():
+    from tests.queries.yardstick_replay_runtime import replay_runtime
+
+    layer = SemanticLayer(connection="duckdb:///:memory:")
+    try:
+        runtime = replay_runtime(layer, YardstickAdapter())
+        runtime.execute("CREATE TABLE sales AS SELECT * FROM (VALUES (2022, 20), (2023, 30)) s(y, x)")
+        runtime.execute(
+            """CREATE VIEW context_v(year, revenue, prior, share) AS
+            SELECT y, SUM(x) AS MEASURE revenue,
+                   revenue AT (SET y = CURRENT y - 1) AS MEASURE prior,
+                   ROUND(revenue / revenue AT (ALL), 3) AS MEASURE share
+            FROM sales"""
+        )
+        assert runtime.execute(
+            "SELECT year, AGGREGATE(prior), AGGREGATE(share) FROM context_v GROUP BY year ORDER BY year"
+        ) == [(2022, None, 0.4), (2023, 20, 0.6)]
+    finally:
+        layer.adapter.close()
+
+
+def test_view_membership_preserves_duplicates_and_unions_overlapping_groups():
+    from tests.queries.yardstick_replay_runtime import replay_runtime
+
+    layer = SemanticLayer(connection="duckdb:///:memory:")
+    try:
+        runtime = replay_runtime(layer, YardstickAdapter())
+        runtime.execute("CREATE TABLE facts AS SELECT * FROM (VALUES (1,10),(1,10),(2,20)) t(y,x)")
+        runtime.execute(
+            "CREATE VIEW facts_v AS SELECT y, SUM(x) AS MEASURE total, COUNT(*) AS MEASURE n "
+            "FROM facts GROUP BY ROLLUP(y)"
+        )
+        assert runtime.execute(
+            "SELECT COUNT(*), AGGREGATE(total), AGGREGATE(n) FROM facts_v WHERE y=1 OR y IS NULL"
+        ) == [(2, 40, 3)]
+    finally:
+        layer.adapter.close()
+
+
+@pytest.fixture(scope="module")
+def upstream_sql_paths() -> list[Path]:
+    """Keep definition and execution checks on the same fetched revision."""
+    return _yardstick_upstream_sql_test_paths()
+
+
+@pytest.mark.yardstick_upstream
+def test_yardstick_upstream_create_view_definitions(upstream_sql_paths):
+    _assert_definition_corpus_matches(upstream_sql_paths)
+
+
+@pytest.mark.yardstick_upstream
+def test_yardstick_upstream_sql_replay(upstream_sql_paths):
+    failures = []
+    for path in upstream_sql_paths:
+        _replay_yardstick_sql_test(path, failures)
+    if failures:
+        pytest.fail(f"{len(failures)} failing upstream records\n\n" + "\n\n".join(failures), pytrace=False)
 
 
 def test_replay_auto_uses_available_native_rewriter():
