@@ -12,6 +12,7 @@ import sqlglot
 
 from sqlctx.core.table_calculation import TableCalculation
 from sqlctx.sql.order_by import split_order_field
+from sqlctx.sql.rendering import split_instrumentation
 
 
 def wrap_table_calculations(sql, catalog, names, order_by, dialect, *, aliases=None):
@@ -66,10 +67,7 @@ def wrap_table_calculations(sql, catalog, names, order_by, dialect, *, aliases=N
     ordinal = quote(reserved + "ordinal")
     # Keep compiler routing metadata on the outer result, where query()
     # can distinguish it from comments in user-supplied expressions.
-    body, _, last = sql.rstrip().rpartition("\n")
-    metadata = ""
-    if last.startswith("-- sqlctx: "):
-        sql, metadata = body, "\n" + last
+    sql, metadata = split_instrumentation(sql)
     ctes = [f"{reserved}base AS (\n{sql.rstrip().rstrip(';')}\n)"]
     window_order = "ORDER BY " + ", ".join(ordering) if ordering else ""
     ctes.append(f"{reserved}0 AS (SELECT *, ROW_NUMBER() OVER ({window_order}) AS {ordinal} FROM {reserved}base)")

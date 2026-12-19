@@ -6,6 +6,14 @@ import sqlglot
 from sqlglot import exp
 
 
+def split_instrumentation(sql: str) -> tuple[str, str]:
+    """Keep the compiler's final metadata line outside SQL wrappers."""
+    body, _, last = sql.rstrip().rpartition("\n")
+    if last.startswith("-- sqlctx: "):
+        return body, "\n" + last
+    return sql, ""
+
+
 def render_sql(expression: exp.Expression, *, dialect: str | sqlglot.Dialect, **options) -> str:
     """Render window sort items with explicit NULLS FIRST or NULLS LAST.
 

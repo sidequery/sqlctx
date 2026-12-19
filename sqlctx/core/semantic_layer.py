@@ -58,7 +58,7 @@ class SchemaIntrospectionError(RuntimeError):
 # dimension table or a failed post-processing join must not trigger fallback.
 _MISSING_RELATION = re.compile(
     r"\b(?:no such table:|unknown table(?: expression identifier)?|not found:\s*table)\s+(\S+)"
-    r"|\b(?:table(?: with name| or view)?|relation|view)\s+(\S+)\s+"
+    r"|\b(?:table(?: with name| or view)?|relation|view|object)\s+(\S+)\s+"
     r"(?:does not exist|doesn't exist|not found|cannot be found)\b",
     re.IGNORECASE,
 )
