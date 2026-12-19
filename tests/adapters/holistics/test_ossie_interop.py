@@ -137,7 +137,10 @@ def test_incomplete_join_rejected(tmp_path, clause, error):
         HolisticsAdapter().parse(source)
 
 
-def test_model_metadata_and_interpolation_respect_edits(tmp_path):
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_model_metadata_and_interpolation_respect_edits(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
     source = tmp_path / "users.aml"
     source.write_text("""
     Model users {
@@ -168,7 +171,7 @@ def test_model_metadata_and_interpolation_respect_edits(tmp_path):
     ):
         assert snippet in text
     users = graph.models["users"]
-    layer = SemanticLayer(auto_register=False, engine="python")
+    layer = SemanticLayer(auto_register=False, engine=engine, fallback=False)
     layer.graph = graph
     with duckdb.connect() as db:
         db.execute("create table users as select 42 raw_age, 99 age")
@@ -210,7 +213,10 @@ def test_dataset_only_relationships_remain_scoped_across_modules(tmp_path):
         ]
 
 
-def test_local_dataset_dimension_binds_aliases_and_preserves_source(tmp_path):
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_local_dataset_dimension_binds_aliases_and_preserves_source(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
     source = tmp_path / "commerce.aml"
     source.write_text("""
     Model items {
@@ -229,7 +235,7 @@ def test_local_dataset_dimension_binds_aliases_and_preserves_source(tmp_path):
     adapter.export(graph, destination)
     assert "@aql items.price * 0.1;;" in (destination / "commerce.dataset.aml").read_text()
     for candidate in (graph, adapter.parse(destination)):
-        layer = SemanticLayer(auto_register=False, engine="python")
+        layer = SemanticLayer(auto_register=False, engine=engine, fallback=False)
         layer.graph = candidate
         with duckdb.connect() as db:
             db.execute("create table order_items as select 5000 cents, 200 price")
@@ -385,7 +391,10 @@ def test_expansion_rejects_competing_dataset_dimension_grains(tmp_path):
         HolisticsAdapter().parse(source)
 
 
-def test_sibling_edits_cannot_change_inlined_expressions_on_export(tmp_path):
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_sibling_edits_cannot_change_inlined_expressions_on_export(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
     source = tmp_path / "users.aml"
     source.write_text("""
     Model users {
@@ -401,7 +410,7 @@ def test_sibling_edits_cannot_change_inlined_expressions_on_export(tmp_path):
     destination = tmp_path / "out.aml"
     adapter.export(graph, destination)
     for candidate in (graph, adapter.parse(destination)):
-        layer = SemanticLayer(auto_register=False, engine="python")
+        layer = SemanticLayer(auto_register=False, engine=engine, fallback=False)
         layer.graph = candidate
         with duckdb.connect() as db:
             db.execute("create table users as select 42 raw_age, 90 corrected")
