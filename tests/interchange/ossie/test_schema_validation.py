@@ -7,13 +7,20 @@ import socket
 import subprocess
 import sys
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
-from sqlctx.interchange.ossie import validation
+from sqlctx.adapters.ossie import OssieAdapter
+from sqlctx.fidelity import capture_import_report
+from sqlctx.interchange.ossie import (
+    DRAFT_OSSIE_SCHEMA_COMMIT,
+    OSSIE_CORE_0_3_0_DEV0,
+    validation,
+)
 from sqlctx.interchange.ossie.profiles import DBT_1_12_0_1_0_ALIAS, OssieConsumerProfile
 
 TEST_ROOT = Path(__file__).parents[2]
@@ -128,6 +135,11 @@ def test_schema_profiles_have_exact_pins_and_integrity() -> None:
         "8db74be12cda94e23240cc502bb2ac0580b69a05431fda35ee0c9e8b7e6f096b",
     )
 
+    expected["logical-0.3.0.dev0-aaa49bc"] = (
+        "aaa49bc0b9aeef121d537ec2d83dcc623db1a49b",
+        "ce3974a387143725b416ab8b21e7462aee53e611f2b9995c61353dff1c3b3ce2",
+        "ce3974a387143725b416ab8b21e7462aee53e611f2b9995c61353dff1c3b3ce2",
+    )
     profiles = {profile.name: profile for profile in validation.available_schema_profiles()}
     assert set(profiles) == set(expected)
 
@@ -231,6 +243,81 @@ def test_auto_detection_requires_an_unambiguous_upstream_profile() -> None:
     assert result.failure_stage == "profile"
 
 
+@pytest.mark.parametrize("other_root", ["ontology", "ontology_mappings", "concept_mappings", "semantic_model_ref"])
+def test_draft_auto_detection_requires_only_logical_roots(other_root):
+    data = {"version": "0.3.0.dev0", "name": "sales", "datasets": [], other_root: []}
+    assert validation.detect_schema_profile(data) is None
+    assert validation.validate_ossie_schema(data).failure_stage == "profile"
+
+
+def test_draft_validation_checks_full_revision_and_manifest_identity():
+    data = {"version": "0.3.0.dev0", "name": "sales", "datasets": [{"name": "orders", "source": "orders"}]}
+    profile = validation.detect_schema_profile(data)
+    assert profile.name == "logical-0.3.0.dev0-aaa49bc"
+    for valid in (profile, OSSIE_CORE_0_3_0_DEV0, replace(OSSIE_CORE_0_3_0_DEV0, schema_revision="aaa49bc")):
+        result = validation.validate_ossie_schema(data, profile=valid)
+        assert result.valid and result.schema_commit == DRAFT_OSSIE_SCHEMA_COMMIT
+    wrong_revision = "aaa49bc" + "0" * 33
+    for invalid in (
+        replace(OSSIE_CORE_0_3_0_DEV0, schema_revision=wrong_revision),
+        replace(profile, source_commit=wrong_revision),
+    ):
+        result = validation.validate_ossie_schema(data, profile=invalid)
+        assert result.failure_stage == "profile"
+        assert result.diagnostics[0].code == "ossie.schema.profile_context_mismatch"
+
+
+def test_dbt_alias_cannot_override_explicit_draft_schema():
+    data = json.loads((FIXTURE_ROOT / "cases/logical-0.1.1-valid/document.json").read_text())
+    data["version"] = "0.1.0"
+    result = validation.validate_ossie_schema(data, consumer_profile="dbt-1.12", profile="logical-0.3.0.dev0-aaa49bc")
+    assert result.failure_stage == "profile"
+    assert result.diagnostics[0].code == "ossie.schema.profile_context_mismatch"
+
+
+@pytest.mark.parametrize("option", ["schema_revision", "schema_version"])
+def test_draft_export_rejects_empty_profile_overrides_before_writing(tmp_path, option):
+    data = {"version": "0.3.0.dev0", "name": "sales", "datasets": [{"name": "orders", "source": "orders"}]}
+    source = tmp_path / "sales.json"
+    source.write_text(json.dumps(data))
+    adapter = OssieAdapter(schema_revision="aaa49bc", schema_version="0.3.0.dev0")
+    graph = adapter.parse(source)
+    with pytest.raises(ValueError, match="revision|version"):
+        adapter.export(graph, source, expression_dialect="ANSI_SQL", scope_name="sales", **{option: ""})
+    assert json.loads(source.read_text()) == data
+
+
+def test_draft_graph_projection_reports_only_selected_scope_and_omitted_variants(tmp_path):
+    variant = {"dialect": "DUCKDB", "expression": "raw_amount"}
+    field = {
+        "name": "amount",
+        "expression": {"sql": "raw_amount * 2", "nonportable_dialects": [variant]},
+        "nonportable_extensions": [{"vendor_name": "SQLCTX", "data": {"hint": "custom"}}],
+    }
+    data = {
+        "version": "0.3.0.dev0",
+        "name": "sales",
+        "datasets": [{"name": "orders", "source": "orders", "fields": [field]}],
+    }
+    source = tmp_path / "selected.json"
+    source.write_text(json.dumps(data))
+    (tmp_path / "other.json").write_text(json.dumps({**data, "ai_context": "Not selected"}))
+    adapter = OssieAdapter(scope_id="selected.json::sales")
+    with capture_import_report() as report:
+        graph = adapter.parse(tmp_path)
+    assert graph.models["orders"].get_dimension("amount").sql == "raw_amount * 2"
+    assert [(item.construct, item.source, item.location) for item in report.notes] == [
+        ("ossie.nonportable_dialects", str(source), "/datasets/0/fields/0/expression/nonportable_dialects"),
+        ("ossie.nonportable_extensions", str(source), "/datasets/0/fields/0/nonportable_extensions"),
+    ]
+    del field["expression"]["sql"]
+    del field["nonportable_extensions"]
+    source.write_text(json.dumps(data))
+    with capture_import_report() as report:
+        adapter.parse(tmp_path)
+    assert not report.has_losses
+
+
 def test_validation_result_is_serialization_friendly() -> None:
     invalid_case = next(case for case in _load_manifest()["cases"] if case["id"] == "logical-0.1.0-not-upstream-valid")
     result = validation.validate_ossie_schema(
@@ -330,3 +417,16 @@ def test_declared_transformations_must_reproduce_runtime_asset(temporary_schema_
     result = validation.validate_ossie_schema(document, profile="ontology-0.2.0.dev0")
 
     assert result.diagnostics[0].code == "ossie.schema.transformation_integrity"
+
+
+def test_draft_manifest_must_match_full_registered_commit(temporary_schema_root: Path):
+    manifest_path = temporary_schema_root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    source = manifest["profiles"]["logical-0.3.0.dev0-aaa49bc"]["source"]
+    source["commit"] = "aaa49bc" + "0" * 33
+    source["url"] = source["url"].replace(DRAFT_OSSIE_SCHEMA_COMMIT, source["commit"])
+    manifest_path.write_text(json.dumps(manifest))
+    data = {"version": "0.3.0.dev0", "name": "sales", "datasets": [{"name": "orders", "source": "orders"}]}
+    result = validation.validate_ossie_schema(data)
+    assert result.failure_stage == "integrity"
+    assert result.diagnostics[0].code == "ossie.schema.provenance_integrity"

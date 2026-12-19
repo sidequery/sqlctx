@@ -1,8 +1,7 @@
 """Portable export subset for the pinned official converter interoperability corpus.
 
-The reference converters at 011ea9f9a1e2c941f351e18e071622339ccae881
-share flat Ossie 0.2.0.dev0, but several read only model-scoped metrics.
-This transformation changes placement, not metric names or aggregate expressions.
+The current 0.3 converters support dataset metrics. Only the historical
+0.2 profile requires moving them into the model namespace.
 It does not claim support for every feature of every downstream vendor.
 """
 
@@ -24,7 +23,7 @@ _DIALECTS = {"ANSI_SQL": None, "SNOWFLAKE": "snowflake", "BIGQUERY": "bigquery",
 
 
 def for_official_converters(document: OssieLogicalDocument) -> OssieLogicalDocument:
-    """Hoist dataset metrics and validate the conservative shared document shape.
+    """Report datatype risks and adapt older exports to model-scoped metrics.
 
     Name collisions and row-count aggregates without a field binding are rejected:
     model-scoped COUNT(*) would otherwise lose its owning dataset.
@@ -46,6 +45,8 @@ def for_official_converters(document: OssieLogicalDocument) -> OssieLogicalDocum
                     source="ossie",
                     location=f"/datasets/{dataset_index}/fields/{field_index}/datatype",
                 )
+        if document.version == "0.3.0.dev0":
+            continue
         for metric in dataset.pop("metrics", []):
             name = normalize_identifier(metric["name"])
             if name in names:
@@ -75,6 +76,9 @@ def for_official_converters(document: OssieLogicalDocument) -> OssieLogicalDocum
                     column.set("table", owner.copy())
                 variant["expression"] = expression.sql(dialect=dialect)
             metrics.append(metric)
+    if document.version == "0.3.0.dev0":
+        # Synthesis already validated this document against the current pin.
+        return document
     if not metrics:
         data.pop("metrics", None)
     profile = OSSIE_CORE_0_2_0_CURRENT

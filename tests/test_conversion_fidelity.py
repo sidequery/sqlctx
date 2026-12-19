@@ -9,7 +9,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from sqlctx import Dimension, Model
+from sqlctx import Dimension, Metric, Model
 from sqlctx.adapters.ossie import OssieAdapter
 from sqlctx.cli import app
 from sqlctx.core.semantic_graph import SemanticGraph
@@ -228,6 +228,7 @@ def test_official_subset_hoists_dataset_metrics_and_preserves_aggregate_binding(
             source_format="ossie",
             target_format="ossie",
             target_export_options={
+                "schema_version": "0.2.0.dev0",
                 "scope_name": "sales",
                 "expression_dialect": "ANSI_SQL",
                 "official_compatible": True,
@@ -350,7 +351,90 @@ def test_cli_official_compatible(tmp_path):
         ],
     )
     assert result.exit_code == 0, result.output
-    assert "metrics" not in yaml.safe_load(output.read_text())["datasets"][0]
+    data = yaml.safe_load(output.read_text())
+    assert data["version"] == "0.3.0.dev0"
+    assert data["datasets"][0]["metrics"][0]["expression"] == {
+        "nonportable_dialects": [{"dialect": "ANSI_SQL", "expression": "SUM(amount)"}]
+    }
+
+
+def test_current_export_distinguishes_physical_and_logical_columns(tmp_path):
+    data = {
+        "version": "0.3.0.dev0",
+        "name": "sales",
+        "datasets": [
+            {
+                "name": "orders",
+                "source": "order_rows",
+                "fields": [
+                    {
+                        "name": "amount",
+                        "expression": {"sql": "raw_amount * 2"},
+                        "dimension": {},
+                        "display_name": "Sales",
+                        "extended_metadata": {"hidden": True},
+                    }
+                ],
+                "metrics": [
+                    {"name": "physical", "expression": {"sql": "SUM(source.amount)"}},
+                    {"name": "logical", "expression": {"sql": "SUM(amount)"}},
+                    {"name": "rows_counted", "expression": {"sql": "COUNT(*)"}},
+                ],
+            }
+        ],
+    }
+    adapter = OssieAdapter()
+    graph = adapter.parse(write_document(tmp_path, data))
+    output = tmp_path / "current.json"
+    adapter.export(graph, output, scope_name="sales", expression_dialect="OSSIE_SQL_2026", official_compatible=True)
+    dataset = json.loads(output.read_text())["datasets"][0]
+    assert dataset["fields"] == data["datasets"][0]["fields"]
+    assert [item["expression"]["sql"] for item in dataset["metrics"]] == [
+        "SUM(source.amount)",
+        "SUM(amount)",
+        "COUNT(1)",
+    ]
+    from sqlctx.sql.ossie_wide import compile_ossie_wide_query
+
+    query = {"metrics": ["orders.physical", "orders.logical", "orders.rows_counted"]}
+    with duckdb.connect() as connection:
+        connection.execute("create table order_rows as select 20 as amount, 50 as raw_amount")
+        assert connection.execute(compile_ossie_wide_query(adapter.parse(output), query)).fetchall() == [(20, 100, 1)]
+
+
+def test_current_runtime_extension_restores_explicit_row_count_and_rejects_stale_core(tmp_path):
+    graph = native_graph()
+    graph.models["orders"].metrics = [Metric(name="rows_counted", agg="count", sql="*")]
+    graph.models["orders"].invariant_filters = ["amount > 0"]
+    adapter = OssieAdapter(schema_version="0.3.0.dev0")
+    path = tmp_path / "native.yaml"
+    with pytest.warns(UserWarning, match="runtime extension"):
+        adapter.export(graph, path, scope_name="sales", expression_dialect="ANSI_SQL")
+    document = yaml.safe_load(path.read_text())
+    assert document["nonportable_extensions"][0]["data"]["format"] == "sqlctx.runtime"
+    assert document["datasets"][0]["name"] == "sqlctx_runtime_required"
+    restored = adapter.parse(path).models["orders"]
+    assert restored.invariant_filters == ["amount > 0"]
+    assert restored.metrics[0].sql == "*"
+    document["datasets"][0]["source"] = "orders"
+    path.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValueError, match="stale"):
+        adapter.parse(path)
+
+
+def test_current_export_keeps_literal_placeholders_and_rejects_incompatible_revision(tmp_path):
+    graph = native_graph()
+    graph.models["orders"].metrics = [
+        Metric(name="matched", agg="sum", sql="{model}.amount", filters=["'{model}' = 'orders'"])
+    ]
+    output = tmp_path / "sales.yaml"
+    adapter = OssieAdapter(schema_version="0.3.0.dev0", export_scope_name="sales", expression_dialect="ANSI_SQL")
+    adapter.export(graph, output, official_compatible=True)
+    metric = yaml.safe_load(output.read_text())["metrics"][0]
+    expression = metric["expression"]["nonportable_dialects"][0]["expression"]
+    assert "'{model}'" in expression and "orders.amount" in expression
+    with pytest.raises(ValueError, match="revision"):
+        adapter.export(graph, output, schema_revision=LATEST_OSSIE_SCHEMA_COMMIT)
 
 
 @pytest.mark.parametrize("target", ["lightdash", "sigma"])
@@ -359,6 +443,31 @@ def test_cli_bridge_export_requires_explicit_dialect(tmp_path, target):
     rejected = RUNNER.invoke(app, ["convert", str(source), "--to", target, "--output", str(tmp_path / target)])
     assert rejected.exit_code == 2
     assert "--ossie-expression-dialect is required" in rejected.stderr
+
+
+@pytest.mark.parametrize("target", ["lightdash", "sigma"])
+def test_cli_bridge_rejects_mismatched_output_revision(tmp_path, target):
+    output = tmp_path / target
+    result = RUNNER.invoke(
+        app,
+        [
+            "convert",
+            str(write_document(tmp_path)),
+            "--to",
+            target,
+            "--output",
+            str(output),
+            "--ossie-expression-dialect",
+            "ANSI_SQL",
+            "--ossie-schema-version",
+            "0.3.0.dev0",
+            "--ossie-schema-revision",
+            LATEST_OSSIE_SCHEMA_COMMIT,
+        ],
+    )
+    assert result.exit_code != 0
+    assert "revision" in result.stderr.lower()
+    assert not output.exists()
 
 
 def test_auto_projection_also_reports_foreign_metadata(tmp_path):
@@ -382,6 +491,7 @@ def test_latest_sql_expression_exports_to_pinned_official_dialect_form(tmp_path)
         source_format="ossie",
         target_format="ossie",
         target_export_options={
+            "schema_version": "0.2.0.dev0",
             "scope_name": "sales",
             "expression_dialect": "ANSI_SQL",
             "official_compatible": True,

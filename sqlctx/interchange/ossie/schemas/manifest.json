@@ -1,6 +1,25 @@
 {
   "manifest_version": 1,
   "profiles": {
+    "logical-0.3.0.dev0-aaa49bc": {
+      "document_kind": "logical",
+      "version": "0.3.0.dev0",
+      "schema_revision": "aaa49bc",
+      "schema_dialect": "https://json-schema.org/draft/2020-12/schema",
+      "resource_uri": "urn:sidemantic:ossie:schema:logical:0.3.0.dev0:aaa49bc",
+      "runtime_path": "logical/0.3.0.dev0-aaa49bc/schema.json",
+      "runtime_sha256": "ce3974a387143725b416ab8b21e7462aee53e611f2b9995c61353dff1c3b3ce2",
+      "upstream_path": "logical/0.3.0.dev0-aaa49bc/schema.json",
+      "upstream_sha256": "ce3974a387143725b416ab8b21e7462aee53e611f2b9995c61353dff1c3b3ce2",
+      "source": {
+        "repository": "https://github.com/apache/ossie",
+        "commit": "aaa49bc0b9aeef121d537ec2d83dcc623db1a49b",
+        "path": "core-spec/ossie-schema.json",
+        "url": "https://raw.githubusercontent.com/apache/ossie/aaa49bc0b9aeef121d537ec2d83dcc623db1a49b/core-spec/ossie-schema.json",
+        "license": "Apache-2.0"
+      },
+      "transformations": []
+    },
     "logical-0.1.1": {
       "document_kind": "logical",
       "version": "0.1.1",

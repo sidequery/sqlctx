@@ -213,6 +213,7 @@ class OssieLogicalDocument(_OssieDocumentBase):
             "relationships",
             "metrics",
             "custom_extensions",
+            "nonportable_extensions",
         }
     )
 

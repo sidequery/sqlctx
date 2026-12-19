@@ -34,7 +34,8 @@ from sqlctx.interchange.ossie.identifier import (
     normalize_identifier,
 )
 from sqlctx.interchange.ossie.profiles import (
-    LATEST_OSSIE_SCHEMA_COMMIT,
+    DATASET_METRIC_REVISIONS,
+    OSSIE_CORE_0_3_0_DEV0,
     OssieConsumerProfile,
     OssieProfile,
     OssieProfileError,
@@ -159,10 +160,11 @@ class _SemanticValidator:
         json_pointer: str,
         *,
         scope: str | None = None,
+        severity: OssieDiagnosticSeverity = OssieDiagnosticSeverity.ERROR,
     ) -> None:
         self.diagnostics.append(
             OssieDiagnostic(
-                severity=OssieDiagnosticSeverity.ERROR,
+                severity=severity,
                 code=code,
                 message=message,
                 json_pointer=json_pointer,
@@ -258,11 +260,12 @@ class _SemanticValidator:
                 _pointer(expression_pointer, "sql"),
                 scope=scope,
             )
-        if "dialects" not in expression_object:
+        dialect_key = "nonportable_dialects" if self.profile == OSSIE_CORE_0_3_0_DEV0 else "dialects"
+        if dialect_key not in expression_object:
             return
 
-        dialects_pointer = _pointer(expression_pointer, "dialects")
-        dialects = _array(expression_object.get("dialects"))
+        dialects_pointer = _pointer(expression_pointer, dialect_key)
+        dialects = _array(expression_object.get(dialect_key))
         if dialects is None:
             return
         if not dialects:
@@ -346,7 +349,7 @@ class _SemanticValidator:
         semantic_model_pointer: str,
         scope: str,
     ) -> None:
-        if self.profile and self.profile.schema_revision == LATEST_OSSIE_SCHEMA_COMMIT:
+        if self.profile and self.profile.schema_revision in DATASET_METRIC_REVISIONS:
             from sqlctx.interchange.ossie.latest_semantics import validate_latest_scope
 
             validate_latest_scope(self, semantic_model, semantic_model_pointer, scope)
@@ -532,7 +535,7 @@ class _SemanticValidator:
                 scope=scope,
             )
 
-        self.validate_relationship_fields(
+        from_key = self.validate_relationship_fields(
             from_columns,
             dataset=from_dataset,
             columns_pointer=_pointer(relationship_pointer, "from_columns"),
@@ -547,7 +550,25 @@ class _SemanticValidator:
             scope=scope,
         )
 
-        if to_dataset is not None and to_key is not None:
+        if self.profile == OSSIE_CORE_0_3_0_DEV0:
+            # The draft declares cardinality independently of optional keys.
+            # A key covered by a larger join predicate still proves uniqueness.
+            cardinality = relationship.get("cardinality", "ManyToOne")
+            for side, dataset, key in (("from", from_dataset, from_key), ("to", to_dataset, to_key)):
+                if dataset is None or key is None:
+                    continue
+                if (side == "from" and cardinality == "ManyToOne") or (side == "to" and cardinality == "OneToMany"):
+                    continue
+                keys = self.declared_unique_keys(dataset[0])
+                if keys and not any(columns.issubset(key) for columns in keys):
+                    self.emit(
+                        "ossie.semantic.relationship.key_coverage",
+                        f"Relationship {side} columns do not cover a declared key on the one side.",
+                        _pointer(relationship_pointer, f"{side}_columns"),
+                        scope=scope,
+                        severity=OssieDiagnosticSeverity.WARNING,
+                    )
+        elif to_dataset is not None and to_key is not None:
             target, _ = to_dataset
             declared_keys = self.declared_unique_keys(target)
             if frozenset(to_key) not in declared_keys:
@@ -687,6 +708,9 @@ class _SemanticValidator:
                     f"Declared key duplicates the key first declared at {first_key_pointer[normalized_key]}.",
                     key_pointer,
                     scope=scope,
+                    severity=OssieDiagnosticSeverity.WARNING
+                    if self.profile == OSSIE_CORE_0_3_0_DEV0
+                    else OssieDiagnosticSeverity.ERROR,
                 )
             elif valid and is_unique_key:
                 first_key_pointer[normalized_key] = key_pointer
@@ -1129,7 +1153,7 @@ def validate_ossie_semantics(
             )
         else:
             name = _name(canonical_data.get("name"))
-            if name and (not validator.profile or validator.profile.schema_revision != LATEST_OSSIE_SCHEMA_COMMIT):
+            if name and (not validator.profile or validator.profile.schema_revision not in DATASET_METRIC_REVISIONS):
                 validator.validate_identifier_length(name, "/name")
             scope = name or "semantic_model"
             validator.checked_scopes.append(scope)

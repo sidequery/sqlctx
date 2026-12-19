@@ -1,4 +1,4 @@
-"""Apache Ossie 172a3e5 wide-table binding and independent population planner.
+"""Apache Ossie wide-table binding and independent population planner.
 
 Each home dataset supplies a branch. Joining and filtering selects a set of
 source row identities per grouping tuple; aggregation happens only after those
@@ -17,17 +17,19 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlctx.interchange.ossie.identifier import (
     identifier_syntax_valid,
     identifier_within_limit,
+    is_quoted_identifier,
     normalize_identifier,
 )
+from sqlctx.interchange.ossie.latest_semantics import is_dataset_measure, is_measure_call
 from sqlctx.interchange.ossie.portable import lower_ossie_sql, parse_portable_expression
-from sqlctx.interchange.ossie.profiles import LATEST_OSSIE_SCHEMA_COMMIT
+from sqlctx.interchange.ossie.profiles import DATASET_METRIC_REVISIONS, DRAFT_OSSIE_SCHEMA_COMMIT
 from sqlctx.sql.native_ossie import OssieWideQueryError
 from sqlctx.sql.rendering import render_ossie_sql as render_sql
 
 
 def is_latest_ossie_graph(graph) -> bool:
     return bool(graph.models) and all(
-        (model.metadata or {}).get("ossie_schema_revision") == LATEST_OSSIE_SCHEMA_COMMIT
+        (model.metadata or {}).get("ossie_schema_revision") in DATASET_METRIC_REVISIONS
         for model in graph.models.values()
     )
 
@@ -98,6 +100,29 @@ class _Planner:
         self.dialect = dialect
         self.input_dialect = input_dialect or dialect
         self.models = graph.models
+        self.draft = graph.metadata.get("ossie_schema_revision") == DRAFT_OSSIE_SCHEMA_COMMIT
+        self.steps = {name: [] for name in self.models}
+        for name, model in self.models.items():
+            for relationship in model.relationships:
+                target = relationship.related_model
+                if not relationship.active or target not in self.models:
+                    continue
+                if relationship.type == "many_to_one":
+                    self.steps[name].append(relationship)
+                elif self.draft:
+                    # A wide-table step may only end on a declared one side.
+                    # Native one-to-many and one-to-one store the FK remotely.
+                    if relationship.type in ("one_to_many", "one_to_one"):
+                        self.steps[target].append(relationship.model_copy(update={"name": name, "target_model": None}))
+                    if relationship.type == "one_to_one":
+                        self.steps[name].append(
+                            relationship.model_copy(
+                                update={
+                                    "foreign_key": relationship.primary_key,
+                                    "primary_key": relationship.foreign_key,
+                                }
+                            )
+                        )
         self.fields = {}
         self.metrics = {}
         self.model_keys = {}
@@ -158,8 +183,14 @@ class _Planner:
             else:
                 _fail("E_INVALID_QUERY", f"Malformed {kind} entry: {item!r}")
             column = _reference(reference)
-            output = sqlglot.parse_one(alias, read="snowflake").this if alias is not None else column.this
-            result.append(_Selection(reference, column, output.name, _key(output)))
+            # Aliases are identifiers, even when their text is a SQL literal
+            # or keyword such as TRUE or FROM.
+            if alias is None:
+                output, output_key = column.name, _key(column.this)
+            else:
+                output_key = normalize_identifier(alias)
+                output = output_key if is_quoted_identifier(alias) else alias
+            result.append(_Selection(reference, column, output, output_key))
         return result
 
     def resolve(self, key, reference):
@@ -170,16 +201,27 @@ class _Planner:
         _fail("E_NAME_NOT_FOUND", f"Reference {reference!r} does not resolve", reference=reference)
 
     def validate_shape(self):
-        if not isinstance(self.query, Mapping) or set(self.query) - {"dimensions", "metrics", "filter"}:
-            _fail("E_INVALID_QUERY", "A wide-table query accepts only dimensions, metrics and filter")
+        filter_key = "filters" if self.draft else "filter"
+        if not isinstance(self.query, Mapping) or set(self.query) - {"dimensions", "metrics", filter_key}:
+            _fail("E_INVALID_QUERY", f"A wide-table query accepts only dimensions, metrics and {filter_key}")
         for kind in ("dimensions", "metrics"):
             if kind in self.query and not isinstance(self.query[kind], list):
                 _fail("E_INVALID_QUERY", f"{kind} must be an array")
         self.dimensions = self.selections("dimensions")
         self.selected_metrics = self.selections("metrics")
         self.filter_tree = None
-        if "filter" in self.query:
-            text = self.query["filter"]
+        if self.draft:
+            predicates = self.query.get("filters", [])
+            if not isinstance(predicates, list) or any(
+                not isinstance(item, str) or not item.strip() for item in predicates
+            ):
+                _fail("E_INVALID_QUERY", "filters must be an array of expression strings")
+            if len(predicates) > 1:
+                _fail("E_DEFERRED_MULTIPLE_FILTERS", "At most one row filter is supported")
+        else:
+            predicates = [self.query["filter"]] if "filter" in self.query else []
+        if predicates:
+            text = self.filter_text = predicates[0]
             if not isinstance(text, str) or not text.strip():
                 _fail("E_INVALID_QUERY", "filter must be one nonempty expression string")
             try:
@@ -218,7 +260,11 @@ class _Planner:
         if any(selection.kind == "field" for selection in self.selected_metrics):
             _fail("E_FIELD_IN_METRICS", "A metric entry names a field")
         if self.filter_tree is not None:
-            if self.filter_has_metric or self.filter_tree.find(exp.AggFunc):
+            if (
+                self.filter_has_metric
+                or self.filter_tree.find(exp.AggFunc)
+                or any(is_measure_call(call) for call in self.filter_tree.find_all(exp.Anonymous))
+            ):
                 _fail("E_AGGREGATE_IN_WHERE", "The filter cannot reference metrics or contain aggregates")
             if self.filter_tree.find(exp.Window):
                 _fail("E_WINDOW_IN_WHERE", "The filter cannot contain window functions")
@@ -227,7 +273,7 @@ class _Planner:
             _fail("E_CROSS_DATASET_FILTER", "The filter reads more than one dataset")
         self.filter_home = next(iter(filter_models), None)
         names = [selection.output_key for selection in [*self.dimensions, *self.selected_metrics]]
-        if len(names) != len(set(names)):
+        if not self.draft and len(names) != len(set(names)):
             _fail("E_NAME_COLLISION", "Output names must be unique; supply aliases")
 
     def runtime_home(self, column):
@@ -248,20 +294,12 @@ class _Planner:
                 )
             except sqlglot.errors.SqlglotError as exc:
                 _fail("E_INVALID_QUERY", f"Invalid metric expression: {exc}")
-            if any(aggregate.find_ancestor(exp.AggFunc) for aggregate in tree.find_all(exp.AggFunc)):
+            if not (self.draft and tree.find(exp.Window)) and any(
+                aggregate.find_ancestor(exp.AggFunc) for aggregate in tree.find_all(exp.AggFunc)
+            ):
                 _fail("E_INVALID_QUERY", f"Metric {selection.reference!r} contains nested aggregate calls")
             if dataset_home:
-                aggregate_nodes = set()
-                for aggregate in tree.find_all(exp.AggFunc):
-                    atom = aggregate
-                    while isinstance(atom.parent, (exp.Filter, exp.WithinGroup)) and atom.parent.this is atom:
-                        atom = atom.parent
-                    aggregate_nodes.update(id(node) for node in atom.walk())
-                if (
-                    not aggregate_nodes
-                    or tree.find(exp.Window)
-                    or any(id(column) not in aggregate_nodes for column in tree.find_all(exp.Column))
-                ):
+                if not is_dataset_measure(tree):
                     _fail("E_INVALID_QUERY", f"Dataset metric {selection.reference!r} is not a valid aggregate measure")
                 component = _Component(len(self.components), dataset_home, tree)
                 self.components.append(component)
@@ -322,14 +360,9 @@ class _Planner:
             if current == end:
                 result.append(path)
                 return
-            for index, relationship in enumerate(self.models[current].relationships):
+            for index, relationship in enumerate(self.steps[current]):
                 target = relationship.related_model
-                if (
-                    relationship.type != "many_to_one"
-                    or not relationship.active
-                    or target not in self.models
-                    or target in seen
-                ):
+                if target in seen:
                     continue
                 visit(target, seen | {target}, [*path, (current, index, relationship)])
                 if len(result) >= 2:
@@ -383,7 +416,7 @@ class _Planner:
                     _fail(
                         "E_UNSUPPORTED_FILTER_PATH",
                         f"Metric or anchor {metric!r} cannot reach filter dataset {self.filter_home!r}",
-                        filter=self.query.get("filter"),
+                        filter=self.filter_text,
                         metric=metric,
                         anchor=home,
                     )
@@ -446,7 +479,7 @@ class _Planner:
                 if dimension.name not in required[name]:
                     continue
                 tree = sqlglot.parse_one(
-                    dimension.sql_expr.replace("{model}", name),
+                    dimension.sql_expr,
                     read=(model.metadata or {}).get("ossie_target_dialect") or self.input_dialect,
                 )
                 for column in tree.find_all(exp.Column):
@@ -459,6 +492,8 @@ class _Planner:
                 or (model.metadata or {}).get("ossie_target_dialect")
                 or self.input_dialect
             )
+            if source_dialect == "ansi_sql":
+                source_dialect = None
             if model.sql:
                 source = "(" + self.sql_expression(sqlglot.parse_one(model.sql, read=source_dialect)) + ")"
             else:
@@ -470,7 +505,7 @@ class _Planner:
     def rewritten_filter(self):
         if self.filter_tree is None:
             return ""
-        text = lower_ossie_sql(self.query["filter"], self.dialect)
+        text = lower_ossie_sql(self.filter_text, self.dialect, draft=self.draft)
         tree = sqlglot.parse_one(text, read=self.dialect)
         for column in tree.find_all(exp.Column):
             model, field = self.filter_fields[_column_key(column)]
@@ -643,7 +678,10 @@ def compile_ossie_wide_extended(
     if filters:
         if not isinstance(filters, (list, tuple)) or not all(isinstance(value, str) for value in filters):
             _fail("E_INVALID_QUERY", "filters must be a list of expression strings")
-        query["filter"] = " AND ".join(f"({value})" for value in filters)
+        if graph.metadata.get("ossie_schema_revision") == DRAFT_OSSIE_SCHEMA_COMMIT:
+            query["filters"] = list(filters)
+        else:
+            query["filter"] = " AND ".join(f"({value})" for value in filters)
     sql = compile_ossie_wide_query(graph, query, dialect)
     if not order_by and limit is None and offset is None:
         return sql

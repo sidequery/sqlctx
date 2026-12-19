@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+DRAFT_OSSIE_SCHEMA_COMMIT = "aaa49bc0b9aeef121d537ec2d83dcc623db1a49b"
 LATEST_OSSIE_SCHEMA_COMMIT = "172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1"
+DATASET_METRIC_REVISIONS = frozenset({LATEST_OSSIE_SCHEMA_COMMIT, DRAFT_OSSIE_SCHEMA_COMMIT})
 CURRENT_OSSIE_SCHEMA_COMMIT = "b6c702ed1c07e91382a69e870c875cbd19570828"
 LEGACY_OSSIE_SCHEMA_COMMIT = "831f48e582731cf1ee2e65380ca5abf8157869c7"
 
@@ -103,6 +105,12 @@ OSSIE_CORE_0_2_0_LATEST = OssieProfile(
     upstream_schema_version="0.2.0.dev0",
     schema_revision=LATEST_OSSIE_SCHEMA_COMMIT,
 )
+OSSIE_CORE_0_3_0_DEV0 = OssieProfile(
+    schema_version="0.3.0.dev0",
+    consumer_profile=OssieConsumerProfile.OSSIE_CORE,
+    upstream_schema_version="0.3.0.dev0",
+    schema_revision=DRAFT_OSSIE_SCHEMA_COMMIT,
+)
 DBT_1_12_0_1_0_ALIAS = OssieProfile(
     schema_version="0.1.0",
     consumer_profile=OssieConsumerProfile.DBT_1_12,
@@ -122,6 +130,7 @@ OSSIE_PROFILES = (
     DBT_1_12_0_1_1,
     OSSIE_CORE_0_2_0_CURRENT,
     OSSIE_CORE_0_2_0_LATEST,
+    OSSIE_CORE_0_3_0_DEV0,
 )
 _PROFILE_INDEX = {
     (profile.schema_version, profile.consumer_profile): profile
@@ -142,11 +151,16 @@ def resolve_ossie_profile(
     except ValueError as exc:
         raise OssieProfileError(f"Unsupported Ossie consumer profile: {consumer_profile!r}") from exc
 
+    if schema_version == "0.3.0.dev0" and normalized_consumer is OssieConsumerProfile.OSSIE_CORE:
+        if schema_revision not in (None, DRAFT_OSSIE_SCHEMA_COMMIT, DRAFT_OSSIE_SCHEMA_COMMIT[:7]):
+            raise OssieProfileError(f"Unsupported Ossie schema revision: {schema_revision!r}")
+        return OSSIE_CORE_0_3_0_DEV0
+
     if schema_revision is not None:
         if not isinstance(schema_revision, str):
             raise OssieProfileError("schema_revision must be a pinned commit string")
         if schema_version != "0.2.0.dev0" or normalized_consumer is not OssieConsumerProfile.OSSIE_CORE:
-            raise OssieProfileError("A schema revision is supported only for ossie-core 0.2.0.dev0")
+            raise OssieProfileError("A schema revision is supported only for ossie-core 0.2.0.dev0 or 0.3.0.dev0")
         if schema_revision in {LATEST_OSSIE_SCHEMA_COMMIT, LATEST_OSSIE_SCHEMA_COMMIT[:7]}:
             return OSSIE_CORE_0_2_0_LATEST
         if schema_revision in {CURRENT_OSSIE_SCHEMA_COMMIT, CURRENT_OSSIE_SCHEMA_COMMIT[:7]}:
@@ -164,7 +178,9 @@ def resolve_ossie_profile(
         )
 
     supported = ", ".join(
-        profile.schema_version for profile in OSSIE_PROFILES if profile.consumer_profile is normalized_consumer
+        dict.fromkeys(
+            profile.schema_version for profile in OSSIE_PROFILES if profile.consumer_profile is normalized_consumer
+        )
     )
     raise OssieProfileError(
         f"Unsupported schema version {schema_version!r} for {normalized_consumer.value}; supported: {supported}"

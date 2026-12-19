@@ -152,7 +152,7 @@ def supports_ossie_sql_target(target_dialect: str | None) -> bool:
     return _TARGETS.get(target, target) in _SUPPORTED_TARGETS
 
 
-def lower_ossie_sql(expression: str, target_dialect: str | None) -> str:
+def lower_ossie_sql(expression: str, target_dialect: str | None, *, draft: bool = False) -> str:
     """Translate portable SQL without silently approximating required operations.
 
     A warehouse limitation raises ValueError instead of publishing SQL that has
@@ -168,6 +168,8 @@ def lower_ossie_sql(expression: str, target_dialect: str | None) -> str:
         if isinstance(node, exp.Anonymous) and node.name.upper() == "TO_TIMESTAMP":
             if len(node.expressions) == 1:
                 return exp.Cast(this=node.expressions[0].copy(), to=exp.DataType.build("TIMESTAMPNTZ"))
+        if draft and isinstance(node, exp.DayOfWeek):
+            node = exp.Extract(this=exp.Var(this="DAYOFWEEK"), expression=node.this.copy())
         if type(node) in _EXTRACTIONS:
             part = _EXTRACTIONS[type(node)]
             if part == "DAYOFYEAR" and target == "postgres":
@@ -175,6 +177,17 @@ def lower_ossie_sql(expression: str, target_dialect: str | None) -> str:
             return exp.Extract(this=exp.Var(this=part), expression=node.this.copy())
         if isinstance(node, exp.Extract):
             part = _part(node.this)
+            if draft and part == "DAYOFWEEK":
+                # The draft fixes Monday=1 to Sunday=7 independently of session settings.
+                if target in {"postgres", "duckdb"}:
+                    return exp.Extract(this=exp.Var(this="ISODOW"), expression=node.expression.copy())
+                if target == "bigquery":
+                    # DATE_PART also accepts a string, but EXTRACT needs an unquoted part.
+                    weekday = exp.Extract(this=exp.Var(this="DAYOFWEEK"), expression=node.expression.copy())
+                    return exp.Paren(this=_call("MOD", weekday + 5, exp.Literal.number(7)) + 1)
+                if target == "databricks":
+                    return exp.Paren(this=_call("WEEKDAY", node.expression) + 1)
+                return _call("DAYOFWEEKISO" if target == "snowflake" else "toDayOfWeek", node.expression)
             if target == "postgres":
                 part = {"DAYOFYEAR": "DOY", "DAYOFWEEK": "DOW"}.get(part, part)
             return exp.Extract(this=exp.Var(this=part), expression=node.expression.copy())
@@ -236,6 +249,46 @@ def lower_ossie_sql(expression: str, target_dialect: str | None) -> str:
                     f"DATE_TRUNC('day', {node.this.sql(dialect=target)}))",
                     read=target,
                 )
+        if draft and isinstance(node, exp.DateDiff) and _part(node.args["unit"]) == "WEEK":
+            start, end = node.expression.copy(), node.this.copy()
+            if target == "bigquery":
+                return _call("DATE_DIFF", end, start, _call("WEEK", exp.Var(this="MONDAY")))
+            if target == "snowflake":
+
+                def monday(value):
+                    return _call(
+                        "DATEADD",
+                        exp.Var(this="DAY"),
+                        exp.Sub(this=exp.Literal.number(1), expression=_call("DAYOFWEEKISO", value)),
+                        value,
+                    )
+
+                return exp.Paren(
+                    this=exp.Div(
+                        this=_call("DATEDIFF", exp.Var(this="DAY"), monday(start), monday(end)),
+                        expression=exp.Literal.number(7),
+                    )
+                )
+            if target in {"postgres", "databricks", "duckdb"}:
+
+                def monday(value):
+                    return _call(
+                        "DATE_TRUNC",
+                        exp.Literal.string("week"),
+                        exp.Cast(this=value, to=exp.DataType.build("TIMESTAMP")),
+                    )
+
+                start, end = monday(start), monday(end)
+                if target == "postgres":
+                    days = exp.Extract(
+                        this=exp.Var(this="DAY"), expression=exp.Paren(this=exp.Sub(this=end, expression=start))
+                    )
+                    return exp.Paren(this=days.div(7))
+                if target == "databricks":
+                    return exp.Paren(this=_call("DATEDIFF", end, start).div(7))
+                return _call("DATE_DIFF", exp.Literal.string("week"), start, end)
+            if target == "clickhouse":
+                return _call("dateDiff", exp.Literal.string("week"), start, end)
         if isinstance(node, exp.DateDiff) and target == "postgres":
             part = _part(node.args["unit"])
             start, end = node.expression.copy(), node.this.copy()

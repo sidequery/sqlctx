@@ -152,7 +152,7 @@ def test_new_native_targets_import_portable_and_exact_variants(target, exact):
 
 def test_schema_assets_in_standalone_crate_are_exact_pinned_copies():
     root = Path(__file__).resolve().parents[3]
-    for version in ["0.1.1", "0.2.0.dev0", "0.2.0.dev0-b6c702e", "0.2.0.dev0-172a3e5"]:
+    for version in ["0.1.1", "0.2.0.dev0", "0.2.0.dev0-b6c702e", "0.2.0.dev0-172a3e5", "0.3.0.dev0-aaa49bc"]:
         assert (root / f"sqlctx-rs/schemas/ossie/{version}.json").read_bytes() == (
             root / f"sqlctx/interchange/ossie/schemas/logical/{version}/schema.json"
         ).read_bytes()

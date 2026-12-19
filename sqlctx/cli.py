@@ -1741,7 +1741,7 @@ def convert(
     ossie_official_compatible: bool = typer.Option(
         False,
         "--ossie-official-compatible",
-        help="Export portable flat Ossie core with model-scoped metrics for official converters",
+        help="Export flat Ossie core for Apache converters (0.3.0.dev0 by default, legacy 0.2.0.dev0 on request)",
     ),
     force: bool = typer.Option(False, "--force", help="Allow writing to an existing destination"),
 ):
@@ -1865,6 +1865,10 @@ def convert(
                 if ossie_expression_dialect is None:
                     raise InvocationError("--ossie-expression-dialect is required for official bridge export")
                 target_adapter_options = {"expression_dialect": ossie_expression_dialect}
+                if ossie_schema_version is not None:
+                    target_adapter_options["schema_version"] = ossie_schema_version
+                if ossie_schema_revision is not None:
+                    target_adapter_options["schema_revision"] = ossie_schema_revision
                 if ossie_scope is not None:
                     target_adapter_options["export_scope_name"] = ossie_scope
             if target_spec.name == "ossie":

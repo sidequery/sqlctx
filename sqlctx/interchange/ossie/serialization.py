@@ -78,7 +78,8 @@ def _diagnostic(
 def _schema_profile_name(document: OssieDocument) -> str | None:
     if document.version is None:
         return None
-    suffix = f"-{document.schema_revision[:7]}" if document.schema_revision else ""
+    revision = document.schema_revision
+    suffix = f"-{revision[:7]}" if isinstance(revision, str) and revision else ""
     if isinstance(document, OssieLogicalDocument):
         return f"logical-{document.version}{suffix}"
     if isinstance(document, OssieOntologyDocument):
@@ -125,7 +126,7 @@ def _validate_canonical_data(
 
     validation_profile = profile
     if validation_profile is None and (
-        document.schema_revision or document.version not in {"0.1.0", "0.1.1", "0.2.0.dev0"}
+        document.schema_revision or document.version not in {"0.1.0", "0.1.1", "0.2.0.dev0", "0.3.0.dev0"}
     ):
         validation_profile = profile_name
     validation = validate_ossie_schema(
@@ -135,6 +136,19 @@ def _validate_canonical_data(
     )
     if not validation.valid:
         raise OssieSerializationError(validation.diagnostics)
+    if document.schema_revision is not None and (
+        not validation.schema_commit
+        or document.schema_revision not in (validation.schema_commit, validation.schema_commit[:7])
+    ):
+        raise OssieSerializationError(
+            (
+                _diagnostic(
+                    document,
+                    code="ossie.schema.profile_context_mismatch",
+                    message=f"Document revision {document.schema_revision!r} does not match the pinned schema",
+                ),
+            )
+        )
     return validation.diagnostics
 
 

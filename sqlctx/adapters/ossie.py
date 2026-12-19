@@ -21,6 +21,7 @@ from sqlctx.interchange.ossie import (
     OssieDiagnostic,
     OssieDocument,
     OssieImportPolicy,
+    OssieLogicalDocument,
     OssieLoweringResult,
     OssieParseOptions,
     OssieParseResult,
@@ -34,7 +35,7 @@ from sqlctx.interchange.ossie import (
     sort_diagnostics,
     synthesize_ossie_document,
 )
-from sqlctx.interchange.ossie.profiles import LATEST_OSSIE_SCHEMA_COMMIT
+from sqlctx.interchange.ossie.profiles import DRAFT_OSSIE_SCHEMA_COMMIT, LATEST_OSSIE_SCHEMA_COMMIT
 
 _GENERATED_DIRECTORIES = frozenset({"dbt_packages", "target"})
 
@@ -86,7 +87,7 @@ class OssieAdapter(BaseAdapter):
         consumer_profile: OssieConsumerProfile | str = OssieConsumerProfile.OSSIE_CORE,
         export_scope_name: str | None = None,
         expression_dialect: str | None = None,
-        schema_version: str = "0.2.0.dev0",
+        schema_version: str | None = None,
         schema_revision: str | None = None,
         serialization: OssieSerialization | str | None = None,
     ) -> None:
@@ -178,15 +179,23 @@ class OssieAdapter(BaseAdapter):
                 diagnostics=project.diagnostics,
             )
         try:
-            graph = project.catalog.resolve_scope(self._scope_id).graph
-            for lowering in project.lowerings:
-                self._report_projection_losses(lowering.document.canonical_data, source=str(source))
-            return graph
+            scope = project.catalog.resolve_scope(self._scope_id)
         except (AmbiguousSemanticScopeError, SemanticScopeNotFoundError) as exc:
             raise OssieImportError(str(exc), diagnostics=project.diagnostics) from exc
+        # Directory imports qualify scope IDs but keep their source identity.
+        # Only report losses from the model actually projected into this graph.
+        for lowering in project.lowerings:
+            document = lowering.document
+            if not isinstance(document, OssieLogicalDocument) or document.source is None:
+                continue
+            if document.source.identifier == scope.provenance["source_identifier"]:
+                pointer, model = document.semantic_model_entries[scope.provenance["semantic_model_index"]]
+                self._report_projection_losses(model, source=document.source.identifier, pointer=pointer, root=True)
+                break
+        return scope.graph
 
     @staticmethod
-    def _report_projection_losses(value: object, *, source: str, pointer: str = "") -> None:
+    def _report_projection_losses(value: object, *, source: str, pointer: str = "", root: bool = False) -> None:
         """Document preservation is lossless; a runtime graph omits vendor annotations."""
         if isinstance(value, Mapping):
             for key, child in value.items():
@@ -198,14 +207,20 @@ class OssieAdapter(BaseAdapter):
                         source=source,
                         location=location,
                     )
-                elif key == "custom_extensions" and isinstance(child, (list, tuple)):
-                    foreign = [
-                        item for item in child if isinstance(item, Mapping) and item.get("vendor_name") != "SQLCTX"
-                    ]
-                    if foreign:
+                elif key in {"custom_extensions", "nonportable_extensions"} and isinstance(child, (list, tuple)):
+                    # Only the scope-level runtime extension is restored.
+                    if any(not root or item.get("vendor_name") not in {"SQLCTX", "SIDEMANTIC"} for item in child):
                         record_import_note(
-                            "ossie.custom_extensions",
-                            "Foreign vendor extensions are retained only by document preservation, not graph conversion.",
+                            f"ossie.{key}",
+                            "Use document preservation to retain vendor annotations omitted from the graph.",
+                            source=source,
+                            location=location,
+                        )
+                elif key in {"dialects", "nonportable_dialects"} and pointer.endswith("/expression"):
+                    if len(child) > 1 or "sql" in value:
+                        record_import_note(
+                            f"ossie.{key}",
+                            "Graph conversion selects one expression. Use document preservation to retain alternatives.",
                             source=source,
                             location=location,
                         )
@@ -304,18 +319,23 @@ class OssieAdapter(BaseAdapter):
             raise ValueError("Ossie graph export requires an explicit scope_name")
         if selected_dialect is None:
             raise ValueError("Ossie graph export requires an explicit expression_dialect")
-        selected_revision = schema_revision or self._schema_revision or LATEST_OSSIE_SCHEMA_COMMIT
-        selected_version = schema_version or self._schema_version
+        selected_revision = self._schema_revision if schema_revision is None else schema_revision
+        selected_version = self._schema_version if schema_version is None else schema_version
+        if selected_version is None:
+            draft = selected_revision in (DRAFT_OSSIE_SCHEMA_COMMIT, DRAFT_OSSIE_SCHEMA_COMMIT[:7])
+            selected_version = (
+                "0.3.0.dev0" if draft or (official_compatible and not selected_revision) else "0.2.0.dev0"
+            )
+        if selected_revision is None and selected_version == "0.2.0.dev0":
+            selected_revision = LATEST_OSSIE_SCHEMA_COMMIT
         if official_compatible:
-            if selected_version != "0.2.0.dev0":
-                raise ValueError("Official converter compatibility requires Ossie 0.2.0.dev0")
-            if (schema_revision or self._schema_revision) not in (
-                None,
+            if selected_version not in {"0.2.0.dev0", "0.3.0.dev0"}:
+                raise ValueError("Official converter compatibility requires Ossie 0.2.0.dev0 or 0.3.0.dev0")
+            if selected_version == "0.2.0.dev0" and selected_revision not in (
                 LATEST_OSSIE_SCHEMA_COMMIT,
                 LATEST_OSSIE_SCHEMA_COMMIT[:7],
             ):
                 raise ValueError("Official converter compatibility cannot be combined with a different schema revision")
-            selected_revision = LATEST_OSSIE_SCHEMA_COMMIT
             portable_only = True
         synthesis = synthesize_ossie_document(
             graph,
@@ -350,6 +370,6 @@ class OssieAdapter(BaseAdapter):
             record_export_feature(
                 "ossie.official_compatible",
                 "exact",
-                detail="Portable flat core with model-scoped metrics; vendor-specific feature support still varies.",
+                detail=f"Flat Ossie {selected_version} core. Vendor-specific feature support varies.",
                 source="ossie",
             )

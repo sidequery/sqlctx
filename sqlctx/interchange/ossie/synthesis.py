@@ -27,8 +27,12 @@ from sqlctx.interchange.ossie.diagnostics import (
 from sqlctx.interchange.ossie.documents import OssieLogicalDocument
 from sqlctx.interchange.ossie.expression_validation import scalar_sql_expression_error
 from sqlctx.interchange.ossie.identifier import normalize_identifier
+from sqlctx.interchange.ossie.latest_semantics import identifier_key, is_measure_call
+from sqlctx.interchange.ossie.lowering import _bind_dataset_metric, _bind_metric_expression, _dimension_declarations
+from sqlctx.interchange.ossie.portable import lower_ossie_sql, parse_portable_expression
 from sqlctx.interchange.ossie.profiles import (
     CURRENT_OSSIE_SCHEMA_COMMIT,
+    DATASET_METRIC_REVISIONS,
     LATEST_OSSIE_SCHEMA_COMMIT,
     LEGACY_OSSIE_SCHEMA_COMMIT,
     OssieConsumerProfile,
@@ -39,9 +43,19 @@ from sqlctx.interchange.ossie.profiles import (
 from sqlctx.interchange.ossie.runtime_extension import encode_runtime_extension
 from sqlctx.interchange.ossie.semantic_validation import validate_ossie_semantics
 from sqlctx.interchange.ossie.validation import validate_ossie_schema
+from sqlctx.sql.fragment import replace_outside_sql_protected
 
 _SQL_DIALECTS = frozenset({"ANSI_SQL", "BIGQUERY", "DATABRICKS", "SNOWFLAKE"})
-_SQLGLOT_DIALECTS = {"ANSI_SQL": None, "BIGQUERY": "bigquery", "DATABRICKS": "databricks", "SNOWFLAKE": "snowflake"}
+_SQLGLOT_DIALECTS = {
+    "ANSI_SQL": None,
+    "BIGQUERY": "bigquery",
+    "DATABRICKS": "databricks",
+    "SNOWFLAKE": "snowflake",
+    "OSSIE_SQL_2026": "snowflake",
+    "DUCKDB": "duckdb",
+    "POSTGRES": "postgres",
+}
+_CARDINALITIES = {"many_to_one": "ManyToOne", "one_to_many": "OneToMany", "one_to_one": "OneToOne"}
 _DATA_TYPES = frozenset(
     {"String", "Integer", "Decimal", "Float", "Boolean", "Date", "Time", "DateTime", "DateTimeTz", "Opaque"}
 )
@@ -90,12 +104,162 @@ def _warning(code: str, message: str, pointer: str = "") -> OssieDiagnostic:
     )
 
 
-def _expression(text: str, dialect: str) -> dict[str, object]:
-    return {"dialects": [{"dialect": dialect, "expression": text}]}
+def _expression(text: str, dialect: str, *, draft: bool) -> dict[str, object]:
+    # Only explicitly authored Ossie SQL may occupy the portable slot. An ANSI
+    # or warehouse expression is not necessarily equivalent in OSSIE_SQL_2026.
+    if dialect == "OSSIE_SQL_2026":
+        return {"sql": text}
+    key = "nonportable_dialects" if draft else "dialects"
+    return {key: [{"dialect": dialect, "expression": text}]}
 
 
 def _scalar_expression_error(text: str, dialect: str) -> str | None:
     return scalar_sql_expression_error(text, sqlglot_dialect=_SQLGLOT_DIALECTS[dialect])
+
+
+def _portable_source(sql: str, metadata: dict | None) -> str | None:
+    """Only reuse the source of an unchanged projection."""
+    if metadata and metadata.get("ossie_lowered_sql") == sql:
+        source = metadata.get("ossie_portable_sql")
+        if isinstance(source, str):
+            return source
+    return None
+
+
+def _portable_measures(graph: SemanticGraph) -> dict[tuple[str, str], str]:
+    """Map source measure names to their current, fully bound bodies for AGG."""
+    measures = {}
+    for name, dependency in graph.metrics.items():
+        info = dependency.metadata or {}
+        dataset = graph.metric_owners.get(name)
+        if (
+            info.get("ossie_dataset_metric")
+            and dataset in graph.models
+            and isinstance(info.get("ossie_source_name"), str)
+            and dependency.sql_is_complete
+            and dependency.sql
+            and dependency.fill_nulls_with is None
+        ):
+            dataset_name = (graph.models[dataset].metadata or {}).get("ossie_source_name", dataset)
+            key = normalize_identifier(dataset_name), normalize_identifier(info["ossie_source_name"])
+            measures[key] = dependency.sql
+    return measures
+
+
+def _portable_metric_source(
+    metric: Metric, owner: Model | None, datasets: dict[str, Model], measures: dict[tuple[str, str], str]
+) -> str | None:
+    """Rebind before restoring source SQL. AGG may have been inlined from a now-edited measure."""
+    if not metric.sql_is_complete or not metric.sql or metric.fill_nulls_with is not None:
+        return None
+    source = _portable_source(metric.sql, metric.metadata)
+    if source is None:
+        return None
+    metadata = metric.metadata or {}
+    runtime = metadata.get("ossie_target_dialect")
+    if not isinstance(runtime, str):
+        return None
+    try:
+        lowered = lower_ossie_sql(source, runtime, draft=True)
+        if metadata.get("ossie_dataset_metric"):
+            if owner is None:
+                return None
+            if any(
+                "ossie_internal_expression" in (field.metadata or {})
+                and field.metadata["ossie_internal_expression"] != field.sql_expr
+                for field in owner.dimensions
+            ):
+                return None
+            # Binding may add row anchors. Never mutate the caller's graph.
+            probe = owner.model_copy(update={"dimensions": list(owner.dimensions)})
+            current = _bind_dataset_metric(lowered, probe, runtime, "OSSIE_SQL_2026", draft=True)
+            if len(probe.dimensions) != len(owner.dimensions):
+                return None
+        else:
+            current = _bind_metric_expression(
+                lowered,
+                models=datasets,
+                metric_expressions={},
+                target_dialect=runtime,
+                expression_dialect="OSSIE_SQL_2026",
+                active_metrics=(),
+                dataset_metrics=measures,
+            )
+        if current != metric.sql:
+            return None
+        parsed = parse_portable_expression(source)
+        # The emitted datasets and fields use the graph's runtime aliases.
+        # Keep physical source.column and AGG's measure name as authored.
+        renamed = False
+        for column in parsed.find_all(exp.Column):
+            if metadata.get("ossie_dataset_metric"):
+                if column.table:
+                    continue
+                model = owner
+            else:
+                model = datasets[identifier_key(column.args["table"], "OSSIE_SQL_2026")]
+                if column.table != model.name or column.args["table"].quoted:
+                    column.set("table", exp.to_identifier(model.name))
+                    renamed = True
+                if is_measure_call(column.parent):
+                    continue
+            name = _dimension_declarations(model)[identifier_key(column.this, "OSSIE_SQL_2026")]
+            if column.name != name or column.this.quoted:
+                column.set("this", exp.to_identifier(name))
+                renamed = True
+        if isinstance(parsed, exp.Count) and isinstance(parsed.this, exp.Star) and not parsed.expressions:
+            parsed.set("this", exp.Literal.number(1))
+        # The source parser's generator can emit vendor-specific spellings,
+        # e.g. COUNT_IF in place of a portable FILTER. Keep those untouched.
+        canonical = parsed.sql(dialect="snowflake")
+        if parse_portable_expression(canonical) == parsed:
+            return canonical
+        return None if renamed else source
+    except (KeyError, ValueError, sqlglot.errors.SqlglotError):
+        return None
+
+
+def _portable_date_parts(text: str, metadata: dict | None, dialect: str) -> str:
+    """Restore part-first Ossie syntax before parsing a lowered expression as portable SQL."""
+    if dialect != "OSSIE_SQL_2026" or not metadata or not metadata.get("ossie_target_dialect"):
+        return text
+    runtime = metadata["ossie_target_dialect"]
+    # The same DATEDIFF spelling binds different arguments in different
+    # dialects. Only the runtime parser knows which argument is the unit.
+    try:
+        expressions = sqlglot.parse(text, read=runtime)
+    except (sqlglot.errors.SqlglotError, ValueError) as exc:
+        raise ValueError(f"Invalid lowered {runtime} expression: {exc}") from exc
+    if len(expressions) != 1 or expressions[0] is None:
+        raise ValueError(f"Expected one lowered {runtime} expression")
+    tree = expressions[0]
+    if isinstance(tree, exp.Column):
+        # Private physical inputs from BigQuery and Databricks use backticks.
+        return tree.sql(dialect=_SQLGLOT_DIALECTS[dialect])
+    changed = False
+    for node in reversed(list(tree.walk())):
+        if isinstance(node, exp.DateDiff):
+            unit = node.args.get("unit")
+            if unit is None or not unit.name:
+                raise ValueError("Cannot export a date difference without an explicit date part")
+            part = unit.name.upper()
+            if runtime == "bigquery" and isinstance(unit, exp.WeekStart):
+                if part != "MONDAY":
+                    raise ValueError("Ossie week boundaries require Monday as the first day of the week")
+                part = "WEEK"
+            replacement = exp.Anonymous(
+                this="DATEDIFF", expressions=[exp.Var(this=part), node.expression.copy(), node.this.copy()]
+            )
+        elif isinstance(node, exp.Extract) and node.this.name.upper() == "ISODOW":
+            replacement = exp.Extract(this=exp.Var(this="DAYOFWEEK"), expression=node.expression.copy())
+        else:
+            continue
+        if node is tree:
+            tree = replacement
+        else:
+            node.replace(replacement)
+        changed = True
+    return tree.sql(dialect=runtime) if changed else text
 
 
 def _field_expression(text: str, dialect: str) -> str:
@@ -250,8 +414,9 @@ def _latest_metric_expression(
     expression = _metric_expression(metric)
     if expression is None:
         raise ValueError(f"Metric {metric.name!r} has no portable scalar expression")
+    expression = _portable_date_parts(expression, metric.metadata, dialect)
     if owner:
-        expression = expression.replace("{model}", owner)
+        expression = replace_outside_sql_protected(expression, "{model}", owner)
     if metric.fill_nulls_with is not None:
         value = exp.convert(metric.fill_nulls_with).sql(dialect=_SQLGLOT_DIALECTS[dialect])
         expression = f"COALESCE({expression}, {value})"
@@ -345,7 +510,7 @@ def _unsupported_metric_options(metric: Metric) -> list[str]:
     return unsupported
 
 
-def _unrepresented_state_diagnostics(graph: SemanticGraph) -> list[OssieDiagnostic]:
+def _unrepresented_state_diagnostics(graph: SemanticGraph, *, draft: bool) -> list[OssieDiagnostic]:
     """Fail closed for populated fields outside the core projection's contract.
 
     List handled fields rather than omitted ones so new native options cannot
@@ -353,7 +518,12 @@ def _unrepresented_state_diagnostics(graph: SemanticGraph) -> list[OssieDiagnost
     supported combinations of these fields.
     """
     diagnostics: list[OssieDiagnostic] = []
-    source_revisions = (LATEST_OSSIE_SCHEMA_COMMIT, CURRENT_OSSIE_SCHEMA_COMMIT, LEGACY_OSSIE_SCHEMA_COMMIT)
+    source_revisions = (*DATASET_METRIC_REVISIONS, CURRENT_OSSIE_SCHEMA_COMMIT, LEGACY_OSSIE_SCHEMA_COMMIT)
+    presentation = {"ossie_display_name", "ossie_extended_metadata"} if draft else set()
+    portable_source = {"ossie_portable_sql", "ossie_lowered_sql"}
+    field_annotations = {"ossie_source_name", "ossie_internal_expression"} | portable_source
+    if draft:
+        field_annotations.update(presentation | {"ossie_measure_only"})
 
     def check(item: BaseModel, handled: set[str], location: str) -> None:
         omitted = [
@@ -375,6 +545,8 @@ def _unrepresented_state_diagnostics(graph: SemanticGraph) -> list[OssieDiagnost
         model_source_annotations = {"ossie_source_kind", "ossie_pointer", "ossie_source_name", "ossie_scope_name"}
         for dialect_annotation in ("ossie_source_dialect", "ossie_target_dialect"):
             if (model.metadata or {}).get(dialect_annotation) in (
+                "ansi_sql",
+                "clickhouse",
                 "duckdb",
                 "snowflake",
                 "bigquery",
@@ -406,11 +578,7 @@ def _unrepresented_state_diagnostics(graph: SemanticGraph) -> list[OssieDiagnost
         for dimension in model.dimensions:
             # Imported identifiers are already bound to runtime names. Their
             # original spelling is archival provenance, not executable state.
-            source_annotations = (
-                {"metadata"}
-                if not set(dimension.metadata or {}) - {"ossie_source_name", "ossie_internal_expression"}
-                else set()
-            )
+            source_annotations = {"metadata"} if not set(dimension.metadata or {}) - field_annotations else set()
             check(
                 dimension,
                 {"name", "type", "sql", "logical_data_type", "declared_is_time", "description", "label", "public"}
@@ -437,7 +605,11 @@ def _unrepresented_state_diagnostics(graph: SemanticGraph) -> list[OssieDiagnost
         declaration_index = (metric.metadata or {}).get("ossie_dataset_metric_index")
         if type(declaration_index) is int and declaration_index >= 0:
             metric_source_annotations.add("ossie_dataset_metric_index")
-        source_annotations = {"metadata"} if not set(metric.metadata or {}) - metric_source_annotations else set()
+        source_annotations = (
+            {"metadata"}
+            if not set(metric.metadata or {}) - metric_source_annotations - presentation - portable_source
+            else set()
+        )
         check(
             metric,
             {
@@ -497,7 +669,8 @@ def _runtime_expression_diagnostics(graph: SemanticGraph, dialect: str) -> list[
                     f"Metric {metric.name!r} contains untranslated DAX.",
                 )
             )
-        if metric.sql:
+        # A bare star is a valid COUNT argument, never a standalone scalar.
+        if metric.sql and not (metric.agg == "count" and not metric.sql_is_complete and metric.sql.strip() == "*"):
             expressions.append((metric.name, metric.sql))
         expressions.extend((metric.name, item) for item in metric.filters or ())
     for name, expression in expressions:
@@ -505,7 +678,7 @@ def _runtime_expression_diagnostics(graph: SemanticGraph, dialect: str) -> list[
         # them verbatim; it never renders them using the exporting user's data.
         if "{{" in expression or "{%" in expression:
             continue
-        error = _scalar_expression_error(expression.replace("{model}", "runtime_model"), dialect)
+        error = _scalar_expression_error(replace_outside_sql_protected(expression, "{model}", "runtime_model"), dialect)
         if error is not None:
             diagnostics.append(
                 _error("ossie.synthesis.expression_invalid", f"Expression for {name!r} is invalid: {error}")
@@ -513,8 +686,16 @@ def _runtime_expression_diagnostics(graph: SemanticGraph, dialect: str) -> list[
     return diagnostics
 
 
+def _presentation(metadata: dict | None) -> dict[str, object]:
+    return {
+        key: metadata[f"ossie_{key}"]
+        for key in ("display_name", "extended_metadata")
+        if metadata and f"ossie_{key}" in metadata
+    }
+
+
 def _dataset(
-    model: Model, dialect: str, index: int, diagnostics: list[OssieDiagnostic], scope_pointer: str
+    model: Model, dialect: str, index: int, diagnostics: list[OssieDiagnostic], scope_pointer: str, *, draft: bool
 ) -> dict[str, object] | None:
     pointer = f"{scope_pointer}/datasets/{index}"
     if (
@@ -591,6 +772,12 @@ def _dataset(
             )
             continue
         expression = _field_expression(dimension.sql_expr, dialect)
+        try:
+            source_sql = _portable_source(expression, dimension.metadata) if dialect == "OSSIE_SQL_2026" else None
+            expression = source_sql or _portable_date_parts(expression, model.metadata, dialect)
+        except ValueError as exc:
+            diagnostics.append(_error("ossie.synthesis.expression_invalid", str(exc), f"{field_pointer}/expression"))
+            continue
         expression_error = _scalar_expression_error(expression, dialect)
         if expression_error is not None:
             diagnostics.append(
@@ -603,8 +790,14 @@ def _dataset(
             continue
         field: dict[str, object] = {
             "name": dimension.name,
-            "expression": _expression(expression, dialect),
+            "expression": _expression(expression, dialect, draft=draft),
         }
+        if draft:
+            field.update(_presentation(dimension.metadata))
+            if not (dimension.metadata or {}).get("ossie_measure_only") and "ossie_internal_expression" not in (
+                dimension.metadata or {}
+            ):
+                field["dimension"] = {}
         if dimension.logical_data_type is not None:
             if dimension.logical_data_type not in _DATA_TYPES:
                 diagnostics.append(
@@ -636,7 +829,7 @@ def _dataset(
 
 
 def _relationships(
-    models: dict[str, Model], diagnostics: list[OssieDiagnostic], scope_pointer: str
+    models: dict[str, Model], diagnostics: list[OssieDiagnostic], scope_pointer: str, *, draft: bool
 ) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     used_names: set[str] = set()
@@ -663,11 +856,11 @@ def _relationships(
                     )
                 )
                 continue
-            if relationship.type != "many_to_one":
+            if relationship.type not in _CARDINALITIES or (not draft and relationship.type != "many_to_one"):
                 diagnostics.append(
                     _error(
                         "ossie.synthesis.relationship_cardinality_unsupported",
-                        f"Relationship from {from_model.name!r} to {relationship.name!r} is {relationship.type!r}; Ossie core requires from-many/to-one.",
+                        f"Relationship from {from_model.name!r} to {relationship.name!r} is {relationship.type!r}, unsupported by this Ossie profile.",
                         pointer,
                     )
                 )
@@ -695,6 +888,8 @@ def _relationships(
             target = models.get(relationship.name)
             from_columns = relationship.foreign_key_columns
             to_columns = relationship.primary_key_columns
+            if relationship.type != "many_to_one":
+                from_columns, to_columns = to_columns, from_columns
             if target is None or not from_columns or not to_columns or len(from_columns) != len(to_columns):
                 diagnostics.append(
                     _error(
@@ -704,33 +899,58 @@ def _relationships(
                     )
                 )
                 continue
-            target_keys = (
-                {frozenset(normalize_identifier(column) for column in target.primary_key_columns)}
-                if target.primary_key_columns
-                else set()
-            )
-            target_keys.update(
-                frozenset(normalize_identifier(column) for column in key) for key in target.unique_keys or ()
-            )
-            if frozenset(normalize_identifier(column) for column in to_columns) not in target_keys:
-                diagnostics.append(
-                    _error(
-                        "ossie.synthesis.relationship_target_not_unique",
-                        f"Relationship {edge_id!r} targets columns that are not declared primary or unique.",
-                        f"{pointer}/to_columns",
+            for side, model, columns, many in (
+                ("to", target, to_columns, "one_to_many"),
+                ("from", from_model, from_columns, "many_to_one"),
+            ):
+                if relationship.type == many:
+                    continue
+                keys = [key for key in [model.primary_key_columns, *(model.unique_keys or ())] if key]
+                bound = {normalize_identifier(column) for column in columns}
+                # Current Ossie permits an explicit cardinality without a declared
+                # key. When keys exist the one side must cover one of them.
+                declared = [{normalize_identifier(column) for column in key} for key in keys]
+                if draft and (not declared or any(key <= bound for key in declared)):
+                    continue
+                if bound not in declared:
+                    diagnostics.append(
+                        _error(
+                            "ossie.synthesis.relationship_target_not_unique",
+                            f"Relationship {edge_id!r} {side} columns are not declared primary or unique.",
+                            f"{pointer}/{side}_columns",
+                        )
                     )
+                    break
+            else:
+                result.append(
+                    {
+                        "name": edge_id,
+                        "from": from_model.name,
+                        "to": relationship.name,
+                        "from_columns": from_columns,
+                        "to_columns": to_columns,
+                        **({"cardinality": _CARDINALITIES[relationship.type]} if draft else {}),
+                    }
                 )
-                continue
-            result.append(
-                {
-                    "name": edge_id,
-                    "from": from_model.name,
-                    "to": relationship.name,
-                    "from_columns": from_columns,
-                    "to_columns": to_columns,
-                }
-            )
     return result
+
+
+def _restore_local_sources(parsed: exp.Expression, model: Model, dialect: str, restored: set[tuple[str, str]]) -> None:
+    """Restore physical references that lowering isolated from logical names."""
+    for column in list(parsed.find_all(exp.Column)):
+        dimension = model.get_dimension(column.name)
+        if dimension is None:
+            continue
+        original = (dimension.metadata or {}).get("ossie_internal_expression")
+        if not original or original != dimension.sql_expr:
+            continue
+        source = sqlglot.parse_one(original, read=_SQLGLOT_DIALECTS[dialect])
+        if isinstance(source, exp.Column) and len(source.parts) == 1:
+            source.set("table", exp.to_identifier("source"))
+        elif not (isinstance(source, exp.Literal) and original == "1"):
+            continue
+        column.replace(source)
+        restored.add((model.name, dimension.name))
 
 
 def _metrics(
@@ -739,7 +959,9 @@ def _metrics(
     dialect: str,
     diagnostics: list[OssieDiagnostic],
     generated_fields: dict[str, dict[str, str]],
+    fields_to_omit: dict[str, set[str]],
     latest: bool = False,
+    draft: bool = False,
     dataset_metrics: dict[str, list[dict[str, object]]] | None = None,
 ) -> list[dict[str, object]]:
     candidates: list[tuple[Metric, str | None, bool]] = [
@@ -748,6 +970,14 @@ def _metrics(
     candidates.extend((metric, model.name, True) for model in models.values() for metric in model.metrics)
     result: list[dict[str, object]] = []
     seen: dict[str, str] = {}
+    restored: set[tuple[str, str]] = set()
+    referenced: set[tuple[str, str]] = set()
+    if dialect == "OSSIE_SQL_2026":
+        datasets = {
+            normalize_identifier((model.metadata or {}).get("ossie_source_name", model.name)): model
+            for model in models.values()
+        }
+        measures = _portable_measures(graph)
     for metric, owner, model_local in candidates:
         unsupported = _unsupported_metric_options(metric)
         if unsupported or metric.has_untranslated_dax:
@@ -769,8 +999,13 @@ def _metrics(
                 )
             )
             continue
-        if owner:
-            expression = expression.replace("{model}", owner)
+        retained = None
+        if dialect == "OSSIE_SQL_2026":
+            retained = _portable_metric_source(metric, models.get(owner), datasets, measures)
+        if retained:
+            expression = retained
+        elif owner:
+            expression = replace_outside_sql_protected(expression, "{model}", owner)
         if metric.fill_nulls_with is not None:
             value = exp.convert(metric.fill_nulls_with).sql(dialect=_SQLGLOT_DIALECTS[dialect])
             expression = f"COALESCE({expression}, {value})"
@@ -783,13 +1018,13 @@ def _metrics(
                 )
             )
             continue
-        if latest:
+        if latest and not retained:
             try:
                 expression = _latest_metric_expression(metric, owner, model_local, graph, dialect, generated_fields)
             except ValueError as exc:
                 diagnostics.append(_error("ossie.synthesis.metric_reference_invalid", str(exc)))
                 continue
-        else:
+        elif not latest:
             expression = _qualify_metric_expression(
                 expression, metric, owner, graph, dialect, generated_fields, model_local
             )
@@ -814,7 +1049,13 @@ def _metrics(
         seen[metric.name] = expression
         metadata = metric.metadata or {}
         dataset_metric = latest and metadata.get("ossie_dataset_metric") is True
-        if dataset_metric:
+        if dataset_metric and retained:
+            restored.update(
+                (owner, field.name)
+                for field in models[owner].dimensions
+                if (field.metadata or {}).get("ossie_internal_expression") == field.sql_expr
+            )
+        elif dataset_metric:
             parsed = sqlglot.parse_one(expression, read=_SQLGLOT_DIALECTS[dialect])
             if owner not in models or any(column.table != owner for column in parsed.find_all(exp.Column)):
                 diagnostics.append(
@@ -826,11 +1067,21 @@ def _metrics(
                 continue
             for column in parsed.find_all(exp.Column):
                 column.set("table", None)
+            if draft:
+                _restore_local_sources(parsed, models[owner], dialect, restored)
+                referenced.update((owner, col.name) for col in parsed.find_all(exp.Column) if not col.table)
             expression = parsed.sql(dialect=_SQLGLOT_DIALECTS[dialect])
+        elif draft:
+            # A model metric may contain the inlined body of a dataset metric.
+            # Its raw inputs must remain declared fields at model scope.
+            parsed = sqlglot.parse_one(expression, read=_SQLGLOT_DIALECTS[dialect])
+            referenced.update((col.table, col.name) for col in parsed.find_all(exp.Column))
         value: dict[str, object] = {
             "name": metadata.get("ossie_source_name", metric.name) if dataset_metric else metric.name,
-            "expression": _expression(expression, dialect),
+            "expression": _expression(expression, dialect, draft=draft),
         }
+        if draft:
+            value.update(_presentation(metric.metadata))
         if metric.logical_data_type is not None:
             if metric.logical_data_type not in _DATA_TYPES:
                 diagnostics.append(
@@ -847,6 +1098,9 @@ def _metrics(
             dataset_metrics.setdefault(owner, []).append(value)
         else:
             result.append(value)
+    if restored:
+        for model_name, name in restored - referenced:
+            fields_to_omit.setdefault(model_name, set()).add(name)
     return result
 
 
@@ -856,7 +1110,7 @@ def synthesize_ossie_document(
     scope_name: str,
     expression_dialect: str,
     schema_version: str = "0.2.0.dev0",
-    schema_revision: str | None = LATEST_OSSIE_SCHEMA_COMMIT,
+    schema_revision: str | None = None,
     serialization: OssieSerialization | str = OssieSerialization.YAML,
     consumer_profile: OssieConsumerProfile | str = OssieConsumerProfile.OSSIE_CORE,
     portable_only: bool = False,
@@ -870,42 +1124,58 @@ def synthesize_ossie_document(
     if not isinstance(expression_dialect, str):
         raise TypeError("expression_dialect must be a string")
     dialect = expression_dialect.strip().upper()
-    if dialect not in _SQL_DIALECTS:
-        supported = ", ".join(sorted(_SQL_DIALECTS))
+    draft = schema_version == "0.3.0.dev0"
+    dialects = set(_SQLGLOT_DIALECTS) if draft else _SQL_DIALECTS
+    if dialect not in dialects:
+        supported = ", ".join(sorted(dialects))
         raise ValueError(f"expression_dialect must identify emitted SQL exactly; supported: {supported}")
 
     diagnostics: list[OssieDiagnostic] = []
     try:
-        profile = resolve_ossie_profile(
-            schema_version, consumer_profile, schema_revision if schema_version == "0.2.0.dev0" else None
-        )
+        revision = schema_revision
+        if revision is None and schema_version == "0.2.0.dev0":
+            revision = LATEST_OSSIE_SCHEMA_COMMIT
+        profile = resolve_ossie_profile(schema_version, consumer_profile, revision)
     except OssieProfileError as exc:
         return OssieSynthesisResult(
             document=None,
             diagnostics=(_error("ossie.synthesis.profile_unsupported", str(exc), "/version"),),
         )
-    latest = profile.schema_revision == LATEST_OSSIE_SCHEMA_COMMIT
-    current_shape = profile.schema_revision in {CURRENT_OSSIE_SCHEMA_COMMIT, LATEST_OSSIE_SCHEMA_COMMIT}
+    latest = profile.schema_revision in DATASET_METRIC_REVISIONS
+    current_shape = latest or profile.schema_revision == CURRENT_OSSIE_SCHEMA_COMMIT
     scope_pointer = "" if current_shape else "/semantic_model/0"
     models = dict(graph.models)
     datasets = [
         dataset
         for index, model in enumerate(models.values())
-        if (dataset := _dataset(model, dialect, index, diagnostics, scope_pointer)) is not None
+        if (dataset := _dataset(model, dialect, index, diagnostics, scope_pointer, draft=draft)) is not None
     ]
     semantic_model: dict[str, object] = {"name": scope_name, "datasets": datasets}
-    relationships = _relationships(models, diagnostics, scope_pointer)
+    relationships = _relationships(models, diagnostics, scope_pointer, draft=draft)
     generated_fields: dict[str, dict[str, str]] = {}
     dataset_metrics: dict[str, list[dict[str, object]]] = {}
+    fields_to_omit: dict[str, set[str]] = {}
     metrics = _metrics(
-        graph, models, dialect, diagnostics, generated_fields, latest=latest, dataset_metrics=dataset_metrics
+        graph,
+        models,
+        dialect,
+        diagnostics,
+        generated_fields,
+        fields_to_omit,
+        latest=latest,
+        draft=draft,
+        dataset_metrics=dataset_metrics,
     )
     for dataset in datasets:
+        if omitted := fields_to_omit.get(dataset["name"]):
+            fields = [field for field in dataset.pop("fields", []) if field["name"] not in omitted]
+            if fields:
+                dataset["fields"] = fields
         if dataset["name"] in dataset_metrics:
             dataset["metrics"] = dataset_metrics[dataset["name"]]
         for field_name, expression in generated_fields.get(dataset["name"], {}).items():
             dataset.setdefault("fields", []).append(
-                {"name": field_name, "expression": _expression(expression, dialect)}
+                {"name": field_name, "expression": _expression(expression, dialect, draft=draft)}
             )
     if relationships:
         semantic_model["relationships"] = relationships
@@ -917,7 +1187,7 @@ def synthesize_ossie_document(
         else {"version": schema_version, "semantic_model": [semantic_model]}
     )
 
-    diagnostics.extend(_unrepresented_state_diagnostics(graph))
+    diagnostics.extend(_unrepresented_state_diagnostics(graph, draft=draft))
     extension_codes = {
         "ossie.synthesis.native_state_unrepresented",
         "ossie.synthesis.model_semantics_unsupported",
@@ -955,7 +1225,7 @@ def synthesize_ossie_document(
         except (TypeError, ValueError) as exc:
             diagnostics.append(_error("ossie.synthesis.runtime_extension_invalid", str(exc)))
         else:
-            semantic_model["custom_extensions"] = [extension]
+            semantic_model["nonportable_extensions" if draft else "custom_extensions"] = [extension]
             data = (
                 semantic_model
                 if current_shape

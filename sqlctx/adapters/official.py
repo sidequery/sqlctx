@@ -3,12 +3,13 @@
 These adapters accept a deliberately narrow native subset. They never install
 packages or call a vendor API. Install ``ossie-lightdash`` or ``ossie-sigma`` in
 an isolated environment and put its entry point on PATH (or supply executable).
-Native presentation metadata/IDs are not retained in the executable graph.
+Only selected presentation hints survive projection to the executable graph.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -40,7 +41,7 @@ def _object(value: Any, allowed: set[str], location: str) -> dict:
     unknown = set(value) - allowed
     if unknown:
         raise OfficialConverterError(
-            f"{location}: unsupported native properties {', '.join(sorted(unknown))}; "
+            f"{location}: unsupported native properties {', '.join(sorted(map(str, unknown)))}; "
             "the official bridge cannot preserve their execution or access semantics"
         )
     return value
@@ -63,6 +64,109 @@ def _no_templates(value: Any, location: str) -> None:
             _no_templates(child, f"{location}/{index}")
 
 
+_LIGHTDASH_CARDINALITIES = {
+    "many-to-one": "ManyToOne",
+    "one-to-many": "OneToMany",
+    "one-to-one": "OneToOne",
+}
+
+
+def _lightdash_files(source: Path) -> list[Path]:
+    if source.is_file():
+        return [source]
+    # Match the official project walk before flattening files into the staging directory.
+    generated = {
+        "target",
+        "dbt_packages",
+        "logs",
+        ".git",
+        "node_modules",
+        "env",
+        "venv",
+        ".venv",
+        "site-packages",
+        "__pycache__",
+    }
+    files = []
+    for root, directories, names in os.walk(source):
+        directories[:] = [name for name in directories if name not in generated]
+        for name in names:
+            path = Path(root) / name
+            if path.suffix in {".yaml", ".yml"} and path.is_file():
+                files.append(path)
+    return sorted(files)
+
+
+def _preserve_lightdash_visibility(document: dict) -> None:
+    """Promote Lightdash visibility hints into Ossie 0.3 presentation metadata."""
+    metrics = list(document.get("metrics", []))
+    for dataset in document["datasets"]:
+        metrics.extend(dataset.get("metrics", []))
+        for field in dataset.get("fields", []):
+            # The native importer represents hidden dimensions as measure-only fields.
+            if field.get("dimension") is None:
+                field.setdefault("extended_metadata", {})["hidden"] = True
+                # For hidden fields the CLI leaves OFF in the vendor extension.
+                # Restore the role independently of the visibility hint.
+                for extension in field.get("nonportable_extensions", []):
+                    data = extension.get("data")
+                    if extension.get("vendor_name") == "LIGHTDASH" and isinstance(data, dict):
+                        intervals = data.get("time_intervals")
+                        if intervals is False or intervals == "OFF":
+                            field["dimension"] = {"is_time": False}
+    for metric in metrics:
+        for extension in metric.get("nonportable_extensions", []):
+            if extension.get("vendor_name") != "LIGHTDASH":
+                continue
+            data = extension.get("data")
+            if isinstance(data, dict) and isinstance(data.get("hidden"), bool):
+                metric.setdefault("extended_metadata", {})["hidden"] = data["hidden"]
+
+
+def _stage_lightdash_metrics(model: dict) -> None:
+    # The converter only disambiguates ${TABLE}.x from a calculated dimension
+    # named x for model metrics. Explicit physical SQL overrides a dimension
+    # metric's implicit input, so it is safe to move that definition up.
+    for dimension in model["dimensions"]:
+        metrics = dimension.get("metrics", {})
+        for name, metric in list(metrics.items()):
+            sql = metric.get("sql")
+            if isinstance(sql, str) and "${TABLE}" in sql.upper():
+                model_metrics = model.setdefault("metrics", {})
+                if name in model_metrics:
+                    raise OfficialConverterError(f"Duplicate Lightdash metric {model['name']}.{name}")
+                model_metrics[name] = metrics.pop(name)
+
+
+def _check_lightdash_conversion(models: list[dict], document: dict) -> None:
+    datasets = {item["name"]: item for item in document["datasets"]}
+    for model in models:
+        name = model["name"]
+        dataset = datasets.get(name)
+        if not dataset or dataset.get("source") != model["sql_from"].strip():
+            raise OfficialConverterError(f"Lightdash converter changed dataset or source for {name}")
+        keys = model.get("primary_key", [])
+        if isinstance(keys, str):
+            keys = [keys]
+        if keys != (dataset.get("primary_key") or []):
+            raise OfficialConverterError(f"Lightdash converter changed primary key for {name}")
+        if document.get("version") == "0.2.0.dev0":
+            # Older CLIs always use the logical namespace for ${TABLE} in
+            # metrics. In a model with calculated fields that is ambiguous.
+            calculated = any(
+                field.get("sql") and field["sql"] not in (field["name"], "${TABLE}." + field["name"])
+                for field in model["dimensions"]
+            )
+            if calculated and any(
+                "${TABLE}" in metric.get("sql", "").upper()
+                for owner in [model, *model["dimensions"]]
+                for metric in owner.get("metrics", {}).values()
+            ):
+                raise OfficialConverterError(
+                    f"Lightdash physical metric SQL on calculated models requires an Ossie 0.3 converter for {name}"
+                )
+
+
 def _check_lightdash(document: Any, location: str) -> None:
     model = _object(
         document,
@@ -80,19 +184,30 @@ def _check_lightdash(document: Any, location: str) -> None:
         },
         location,
     )
-    if model.get("type") not in {"model", "model/v1", "model/v1beta"}:
+    if model.get("type") not in ("model", "model/v1", "model/v1beta"):
         raise OfficialConverterError(f"{location}: only native Lightdash model files are supported, not dbt schemas")
     if not isinstance(model.get("sql_from"), str) or not model["sql_from"].strip():
         raise OfficialConverterError(f"{location}: native model requires sql_from")
     if not isinstance(model.get("name"), str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", model["name"]):
         raise OfficialConverterError(f"{location}: invalid Lightdash model name")
+    if "primary_key" in model:
+        key = model["primary_key"]
+        keys = [key] if isinstance(key, str) else _items(key, f"{location}/primary_key", nonempty=True)
+        if any(not isinstance(part, str) or not part.strip() for part in keys) or len(set(keys)) != len(keys):
+            raise OfficialConverterError(f"{location}: primary_key requires distinct nonempty column names")
     _no_templates(model, location)
 
     def metrics(value: Any, where: str) -> None:
         if not isinstance(value, dict):
             raise OfficialConverterError(f"{where}: expected named metrics")
         for name, metric in value.items():
-            _object(metric, {"type", "sql", "description", "label", "ai_hint", "percentile"}, f"{where}/{name}")
+            _object(
+                metric, {"type", "sql", "description", "label", "ai_hint", "percentile", "hidden"}, f"{where}/{name}"
+            )
+            if "sql" in metric and (not isinstance(metric["sql"], str) or not metric["sql"].strip()):
+                raise OfficialConverterError(f"{where}/{name}: expected nonempty metric SQL")
+            if "hidden" in metric and not isinstance(metric["hidden"], bool):
+                raise OfficialConverterError(f"{where}/{name}: hidden must be a boolean")
 
     for index, dimension in enumerate(_items(model.get("dimensions"), f"{location}/dimensions", nonempty=True)):
         field = _object(
@@ -110,16 +225,24 @@ def _check_lightdash(document: Any, location: str) -> None:
             },
             f"{location}/dimensions/{index}",
         )
+        if not isinstance(field.get("name"), str) or not field["name"].strip():
+            raise OfficialConverterError(f"{location}/dimensions/{index}: expected a nonempty dimension name")
         # Hidden measure-only dimensions are an official export representation;
         # they are a visibility hint, not a security restriction.
-        if field.get("time_intervals") not in (None, "OFF"):
+        if "hidden" in field and not isinstance(field["hidden"], bool):
+            raise OfficialConverterError(f"{location}/dimensions/{index}: hidden must be a boolean")
+        # PyYAML reads an unquoted OFF as False. Reject 0 even though it compares equal.
+        intervals = field.get("time_intervals")
+        if intervals is not False and intervals not in (None, "OFF"):
             raise OfficialConverterError(f"{location}: custom time_intervals are unsupported")
         # The converter emits dimension references as physical columns instead
         # of expanding the referenced dimension's SQL. Keep physical expressions
         # explicit so a renamed/calculated dimension cannot bind to another
         # warehouse column with the same name.
         sql = field.get("sql", "")
-        if isinstance(sql, str) and any(reference != "TABLE" for reference in re.findall(r"\$\{([^}]+)\}", sql)):
+        if "sql" in field and (not isinstance(sql, str) or not sql.strip()):
+            raise OfficialConverterError(f"{location}/dimensions/{index}: expected nonempty dimension SQL")
+        if any(reference != "TABLE" for reference in re.findall(r"\$\{([^}]+)\}", sql)):
             raise OfficialConverterError(
                 f"{location}/dimensions/{index}: calculated-field references are unsupported; "
                 "dimension SQL may reference physical columns through ${TABLE} only"
@@ -130,8 +253,131 @@ def _check_lightdash(document: Any, location: str) -> None:
         metrics(model["metrics"], f"{location}/metrics")
     for index, join in enumerate(_items(model.get("joins", []), f"{location}/joins")):
         edge = _object(join, {"join", "sql_on", "relationship"}, f"{location}/joins/{index}")
-        if edge.get("relationship", "many-to-one") != "many-to-one":
-            raise OfficialConverterError(f"{location}: only many-to-one Lightdash joins are supported")
+        if not isinstance(edge.get("join"), str) or not isinstance(edge.get("sql_on"), str):
+            raise OfficialConverterError(f"{location}/joins/{index}: join and sql_on must be strings")
+        cardinality = edge.get("relationship", "many-to-one")
+        if not isinstance(cardinality, str) or cardinality not in _LIGHTDASH_CARDINALITIES:
+            raise OfficialConverterError(f"{location}/joins/{index}: unsupported Lightdash join cardinality")
+
+
+_SIGMA_CARDINALITIES = {"N:1": "ManyToOne", "1:N": "OneToMany", "1:1": "OneToOne"}
+
+
+def _sigma_references(formula: str) -> list[str]:
+    # Sigma strings are double quoted with doubled quote escapes. Brackets
+    # inside a literal are text, even when they spell a real field name.
+    return [ref for ref in re.findall(r'"(?:[^"]|"")*"|\[([^\[\]]+)\]', formula) if ref]
+
+
+def _sigma_field_name(column: dict) -> str:
+    if column.get("name"):
+        return column["name"]
+    match = re.fullmatch(r"\[([^\[\]]+)\]", column["formula"].strip())
+    return match[1].rsplit("/", 1)[-1] if match else column["id"]
+
+
+def _sigma_field_sources(element: dict, where: str, *, legacy: bool = False) -> dict[str, set[str]]:
+    """Resolve the physical inputs independently of the converter's sibling expansion."""
+    from graphlib import CycleError, TopologicalSorter
+
+    columns = element["columns"]
+    names = {name.casefold(): name for name in map(_sigma_field_name, columns)}
+    if len(names) != len(columns):
+        raise OfficialConverterError(f"{where}: ambiguous Sigma column names")
+    table = element["source"]["path"][-1]
+    inputs: dict[str, set[str]] = {}
+    dependencies: dict[str, set[str]] = {}
+    for column in columns:
+        name = _sigma_field_name(column)
+        inputs[name] = set()
+        dependencies[name] = set()
+        for ref in _sigma_references(column["formula"]):
+            qualifier, _, field = ref.rpartition("/")
+            if "/" in ref:
+                if qualifier != table or not field:
+                    raise OfficialConverterError(f"{where}: Sigma reference [{ref}] must name its own source table")
+                inputs[name].add(field)
+            elif field.casefold() in names and names[field.casefold()] != field:
+                raise OfficialConverterError(f"{where}: ambiguous Sigma sibling reference [{field}]")
+            elif field.casefold() in names and field != name:
+                if legacy:
+                    # A v0.2 converter can emit [amount] instead of expanding
+                    # [orders/amount] * 2. Both have the same physical inputs.
+                    raise OfficialConverterError(
+                        f"Legacy Sigma converter may have changed physical references for {where}.{name}; "
+                        "sibling references require an Ossie 0.3 converter"
+                    )
+                dependencies[name].add(field)
+            else:
+                inputs[name].add(field)
+    try:
+        for name in TopologicalSorter(dependencies).static_order():
+            for dependency in dependencies[name]:
+                inputs[name].update(inputs[dependency])
+    except CycleError as exc:
+        raise OfficialConverterError(f"{where}: cyclic Sigma column references") from exc
+    return inputs
+
+
+def _sigma_sql_tree(sql: str, where: str):
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        tree = sqlglot.parse_one(sql)
+    except sqlglot.errors.SqlglotError as exc:
+        raise OfficialConverterError(f"Invalid translated Sigma SQL for {where}: {exc}") from exc
+    # The pinned converter expects the date unit last, while Sigma's native
+    # functions put it first. The resulting SQL is not a portable translation.
+    if tree.find(exp.DateAdd, exp.DateDiff):
+        raise OfficialConverterError(f"Sigma DateAdd and DateDiff are unsupported for {where}")
+    for like in tree.find_all(exp.Like):
+        # Contains, StartsWith and EndsWith use literal substring matching.
+        # The converter concatenates % onto an unescaped SQL pattern.
+        pattern = like.expression
+        parts = list(pattern.flatten()) if isinstance(pattern, exp.DPipe) else []
+        if parts and parts[0].is_string and parts[0].this == "%":
+            parts.pop(0)
+        if parts and parts[-1].is_string and parts[-1].this == "%":
+            parts.pop()
+        if len(parts) != 1 or not parts[0].is_string or re.search(r"[%_\\]", parts[0].this):
+            raise OfficialConverterError(f"Sigma substring search for {where} cannot safely use SQL LIKE")
+    return tree
+
+
+def _check_sigma_conversion(native: dict, document: dict) -> None:
+    """Check physical field bindings, including for older CLIs that did not inline siblings."""
+    from sqlglot import exp
+
+    datasets = {dataset["name"]: dataset for dataset in document["datasets"]}
+    dialects = "nonportable_dialects" if document.get("version") == "0.3.0.dev0" else "dialects"
+    for element in (item for page in native["pages"] for item in page["elements"]):
+        name = element.get("name") or element["id"]
+        dataset = datasets.get(name)
+        if not dataset or dataset.get("source") != ".".join(element["source"]["path"]):
+            raise OfficialConverterError(f"Sigma converter changed dataset or source for {name}")
+        names = {column["id"]: _sigma_field_name(column) for column in element["columns"]}
+        unique_keys = [names.get(key) for key in element.get("uniqueKeys", [])]
+        if unique_keys != (dataset.get("primary_key") or []):
+            raise OfficialConverterError(f"Sigma converter changed primary key for {name}")
+        fields = {field["name"]: field["expression"] for field in dataset["fields"]}
+        for field, expected in _sigma_field_sources(element, name, legacy=dialects == "dialects").items():
+            expression = fields.get(field, {})
+            sql = expression.get("sql") or next(
+                (entry["expression"] for entry in expression.get(dialects, []) if entry["dialect"] == "ANSI_SQL"),
+                None,
+            )
+            if not sql:
+                raise OfficialConverterError(f"No portable or ANSI SQL for Sigma column {name}.{field}")
+            tree = _sigma_sql_tree(sql, f"{name}.{field}")
+            if tree.find(exp.AggFunc, exp.Window, exp.Query):
+                raise OfficialConverterError(f"Sigma column {name}.{field} requires a row-level expression")
+            actual = {column.name for column in tree.find_all(exp.Column)}
+            if actual != expected:
+                raise OfficialConverterError(
+                    f"Sigma converter changed physical references for {name}.{field}: "
+                    f"expected {sorted(expected)}, got {sorted(actual)}"
+                )
 
 
 def _check_sigma(document: Any, location: str) -> None:
@@ -164,13 +410,20 @@ def _check_sigma(document: Any, location: str) -> None:
         elements.extend(_items(node.get("elements"), f"{location}/pages/{index}/elements"))
     if not elements:
         raise OfficialConverterError(f"{location}: no Sigma table elements")
-    connections = {element.get("source", {}).get("connectionId") for element in elements if isinstance(element, dict)}
-    if len(connections) != 1 or not all(value is None or (isinstance(value, str) and value) for value in connections):
+    if not all(isinstance(item, dict) and isinstance(item.get("source"), dict) for item in elements):
+        raise OfficialConverterError(f"{location}: Sigma tables require a source object")
+    connections = [element["source"].get("connectionId") for element in elements]
+    if (
+        not all(value is None or (isinstance(value, str) and value) for value in connections)
+        or len(set(connections)) != 1
+    ):
         raise OfficialConverterError(
             f"{location}: Sigma tables cannot mix connectionId values; explicit source mapping is required"
         )
-    elements_by_id = {element.get("id"): element for element in elements if isinstance(element, dict)}
-    if len(elements_by_id) != len(elements) or any(not isinstance(key, str) or not key for key in elements_by_id):
+    if any(not isinstance(item.get("id"), str) or not item["id"] for item in elements):
+        raise OfficialConverterError(f"{location}: Sigma tables require unique nonempty IDs")
+    elements_by_id = {element["id"]: element for element in elements}
+    if len(elements_by_id) != len(elements):
         raise OfficialConverterError(f"{location}: Sigma tables require unique nonempty IDs")
     for index, element in enumerate(elements):
         where = f"{location}/elements/{index}"
@@ -186,11 +439,20 @@ def _check_sigma(document: Any, location: str) -> None:
                 "metrics",
                 "relationships",
                 "uniqueKeys",
+                "folders",
+                "order",
+                "sort",
+                "summary",
+                "visibleAsSource",
             },
             where,
         )
         if node.get("kind") != "table":
             raise OfficialConverterError(f"{where}: only table elements are supported")
+        if "name" in node and not isinstance(node["name"], str):
+            raise OfficialConverterError(f"{where}: Sigma table name must be a string")
+        if "visibleAsSource" in node and not isinstance(node["visibleAsSource"], bool):
+            raise OfficialConverterError(f"{where}: visibleAsSource must be a boolean")
         source = _object(node.get("source"), {"kind", "connectionId", "path"}, f"{where}/source")
         if source.get("kind") != "warehouse-table":
             raise OfficialConverterError(f"{where}: only warehouse-table sources are supported")
@@ -200,20 +462,34 @@ def _check_sigma(document: Any, location: str) -> None:
                 f"{where}/source/path: Sigma source path components must be simple unquoted identifiers; "
                 "the official converter cannot preserve quoted names or component boundaries containing dots"
             )
-        for kind in ("columns", "metrics"):
+        for kind, hint in (("columns", "hidden"), ("metrics", "isHighlighted")):
+            identifiers = set()
             for item_index, item in enumerate(
                 _items(node.get(kind, []), f"{where}/{kind}", nonempty=kind == "columns")
             ):
-                _object(item, {"id", "name", "formula", "description", "format"}, f"{where}/{kind}/{item_index}")
-        columns = node["columns"]
-        for column in columns:
-            formula = column.get("formula")
-            match = re.fullmatch(r"\[([^\[\]/]+)\]", formula) if isinstance(formula, str) else None
-            if not match or any(other is not column and other.get("name") == match[1] for other in columns):
-                raise OfficialConverterError(
-                    f"{where}/columns: calculated-field references are unsupported; "
-                    "Sigma columns require direct unqualified physical references, without sibling-column references"
-                )
+                member = f"{where}/{kind}/{item_index}"
+                _object(item, {"id", "name", "formula", "description", "format", hint}, member)
+                identifier = item.get("id")
+                if not isinstance(identifier, str) or not identifier or identifier in identifiers:
+                    raise OfficialConverterError(f"{member}: Sigma members require unique nonempty IDs")
+                identifiers.add(identifier)
+                if not isinstance(item.get("formula"), str) or not item["formula"].strip():
+                    raise OfficialConverterError(f"{member}: Sigma members require a formula")
+                if "name" in item and not isinstance(item["name"], str):
+                    raise OfficialConverterError(f"{member}: Sigma member name must be a string")
+                if hint in item and not isinstance(item[hint], bool):
+                    raise OfficialConverterError(f"{member}: {hint} must be a boolean")
+        field_names = _sigma_field_sources(node, where)
+        for metric in node.get("metrics", []):
+            for reference in _sigma_references(metric["formula"]):
+                if "/" in reference or reference not in field_names:
+                    raise OfficialConverterError(
+                        f"{where}: Sigma metric reference [{reference}] must name an unqualified modeled column"
+                    )
+        column_ids = {column["id"] for column in node["columns"]}
+        keys = _items(node.get("uniqueKeys", []), f"{where}/uniqueKeys")
+        if any(not isinstance(key, str) or key not in column_ids for key in keys) or len(set(keys)) != len(keys):
+            raise OfficialConverterError(f"{where}: Sigma uniqueKeys require distinct modeled column IDs")
         for item_index, item in enumerate(_items(node.get("relationships", []), f"{where}/relationships")):
             rel = _object(
                 item,
@@ -227,17 +503,21 @@ def _check_sigma(document: Any, location: str) -> None:
                 },
                 f"{where}/relationships/{item_index}",
             )
-            if rel.get("relationshipType", "N:1") != "N:1":
-                raise OfficialConverterError(f"{where}: only N:1 Sigma relationships are supported")
+            cardinality = rel.get("relationshipType", "N:1")
+            if not isinstance(cardinality, str) or cardinality not in _SIGMA_CARDINALITIES:
+                raise OfficialConverterError(f"{where}: unsupported Sigma relationship cardinality")
             for pair in _items(rel.get("keys"), f"{where}/relationships/{item_index}/keys", nonempty=True):
                 _object(pair, {"sourceColumnId", "targetColumnId"}, f"{where}/relationship/key")
-                target = elements_by_id.get(rel.get("targetElementId"))
+                target_id = rel.get("targetElementId")
+                target = elements_by_id.get(target_id) if isinstance(target_id, str) else None
                 if target is None:
                     raise OfficialConverterError(f"{where}: relationship target must be a modeled table")
                 for key, owner in (("sourceColumnId", node), ("targetColumnId", target)):
                     identifier = pair.get(key)
-                    columns = owner.get("columns", [])
-                    matches = [column for column in columns if column.get("id") == identifier]
+                    columns = _items(owner.get("columns"), f"{where}/relationship/columns")
+                    matches = [
+                        column for column in columns if isinstance(column, dict) and column.get("id") == identifier
+                    ]
                     if not isinstance(identifier, str) or not identifier or len(matches) != 1:
                         raise OfficialConverterError(
                             f"{where}: every relationship key requires {key} naming exactly one modeled column"
@@ -254,6 +534,8 @@ class _OfficialAdapter(BaseAdapter):
         target_dialect: str = "duckdb",
         expression_dialect: str | None = None,
         export_scope_name: str = "sqlctx",
+        schema_version: str | None = None,
+        schema_revision: str | None = None,
         executable: str | Path | None = None,
         timeout: float = 60,
     ) -> None:
@@ -262,6 +544,8 @@ class _OfficialAdapter(BaseAdapter):
         self.target_dialect = target_dialect
         self.expression_dialect = expression_dialect.upper() if expression_dialect else None
         self.export_scope_name = export_scope_name
+        self.schema_version = schema_version
+        self.schema_revision = schema_revision
         self.executable = str(executable) if executable is not None else self.command
         self.timeout = timeout
 
@@ -335,16 +619,12 @@ class _OfficialAdapter(BaseAdapter):
             raise OfficialConverterError(
                 "Lightdash conversion requires an explicit expression_dialect (--ossie-expression-dialect)"
             )
-        return [
-            "export" if exporting else "import",
-            "-i",
-            str(source),
-            "-o",
-            str(output),
-            "--dialect",
-            self.expression_dialect,
-            "--verbose",
-        ]
+        arguments = ["export" if exporting else "import", "-i", str(source), "-o", str(output)]
+        # The CLI accepts OSSIE_SQL_2026 only on import. On export the portable
+        # expression already occupies the top-level sql slot, with no dialect to select.
+        if not exporting or self.expression_dialect != "OSSIE_SQL_2026":
+            arguments.extend(["--dialect", self.expression_dialect])
+        return [*arguments, "--verbose"]
 
     def _stage_native(self, source: Path, directory: Path) -> Path:
         if not source.exists():
@@ -357,15 +637,10 @@ class _OfficialAdapter(BaseAdapter):
             staged = directory / "source.json"
             staged.write_text(json.dumps(document))
             return staged
-        files = (
-            [source]
-            if source.is_file()
-            else sorted(path for path in source.rglob("*") if path.is_file() and path.suffix in {".yaml", ".yml"})
-        )
         staged = directory / "source"
         staged.mkdir()
         count = 0
-        for path in files:
+        for path in _lightdash_files(source):
             document = self._read(path)
             if path.name == "lightdash.config.yml":
                 # Only the generated connection-free project envelope is accepted.
@@ -373,6 +648,7 @@ class _OfficialAdapter(BaseAdapter):
                 _object(config.get("warehouse", {}), {"type"}, f"{path}/warehouse")
                 continue
             _check_lightdash(document, str(path))
+            _stage_lightdash_metrics(document)
             (staged / f"model_{count}.yml").write_text(yaml.safe_dump(document, sort_keys=False))
             count += 1
         if not count:
@@ -400,14 +676,28 @@ class _OfficialAdapter(BaseAdapter):
             if self.vendor == "sigma":
                 self._bind_sigma_metric_references(document)
                 output.write_text(yaml.safe_dump(document, sort_keys=False))
+            elif self.vendor == "lightdash" and document.get("version") == "0.3.0.dev0":
+                _preserve_lightdash_visibility(document)
+                output.write_text(yaml.safe_dump(document, sort_keys=False))
             self._check_counts(self._native_counts(staged), self._ossie_counts(document))
             self._check_relationships(native_relationships, self._ossie_relationships(document))
+            if self.vendor == "sigma":
+                _check_sigma_conversion(self._read(staged), document)
+            else:
+                _check_lightdash_conversion([self._read(file) for file in staged.glob("*.yml")], document)
             record_import_note(
                 "native_presentation",
-                "The official bridge imports executable core semantics; native IDs and presentation metadata are not retained.",
+                "The official bridge imports executable core semantics. Native IDs and some presentation metadata are omitted.",
                 severity="approximated",
             )
-            graph = OssieAdapter(target_dialect=self.target_dialect).parse(output)
+            source_dialect = self.expression_dialect if self.vendor == "lightdash" else None
+            if source_dialect in {"ANSI_SQL", "OSSIE_SQL_2026"}:
+                # These are expression labels, not warehouse source grammars.
+                source_dialect = None
+            graph = OssieAdapter(
+                target_dialect=self.target_dialect,
+                source_dialect=source_dialect.lower() if source_dialect else None,
+            ).parse(output)
             if not graph.models:
                 raise OfficialConverterError("Official converter returned an empty graph")
             return graph
@@ -421,17 +711,17 @@ class _OfficialAdapter(BaseAdapter):
         to uppercase. Bind exact native names before lowering; never change the
         physical SQL expressions on dataset fields or guess unresolved names.
         """
-        import sqlglot
         from sqlglot import exp
 
         from sqlctx.interchange.ossie.identifier import normalize_identifier
 
         datasets = {dataset["name"]: dataset for dataset in document["datasets"]}
+        dialects = "nonportable_dialects" if document.get("version") == "0.3.0.dev0" else "dialects"
         for metric in document.get("metrics", []):
-            for entry in metric.get("expression", {}).get("dialects", []):
+            for entry in metric.get("expression", {}).get(dialects, []):
                 if entry.get("dialect") != "ANSI_SQL":
                     continue
-                tree = sqlglot.parse_one(entry["expression"])
+                tree = _sigma_sql_tree(entry["expression"], metric["name"])
                 for column in tree.find_all(exp.Column):
                     if column.table not in datasets:
                         continue
@@ -493,7 +783,14 @@ class _OfficialAdapter(BaseAdapter):
             left, right = relationship.get("from_columns", []), relationship.get("to_columns", [])
             if len(left) != len(right):
                 raise OfficialConverterError("Official converter produced unequal relationship key lengths")
-            result.append((relationship["from"], relationship["to"], tuple(zip(left, right))))
+            result.append(
+                (
+                    relationship["from"],
+                    relationship["to"],
+                    tuple(zip(left, right)),
+                    relationship.get("cardinality") or "ManyToOne",
+                )
+            )
         return sorted(result)
 
     def _native_relationships(self, path: Path) -> list[tuple]:
@@ -502,21 +799,21 @@ class _OfficialAdapter(BaseAdapter):
             document = self._read(path)
             elements = {item["id"]: item for page in document["pages"] for item in page["elements"]}
 
-            def field_name(element: dict, identifier: str) -> str:
-                field = next(column for column in element["columns"] if column["id"] == identifier)
-                if field.get("name"):
-                    return field["name"]
-                match = re.fullmatch(r"\[([^\[\]]+)\]", field.get("formula", ""))
-                return match[1].rsplit("/", 1)[-1] if match else field["id"]
-
+            fields = {
+                element["id"]: {column["id"]: _sigma_field_name(column) for column in element["columns"]}
+                for element in elements.values()
+            }
             for element in elements.values():
                 for relationship in element.get("relationships", []):
                     target = elements[relationship["targetElementId"]]
                     pairs = tuple(
-                        (field_name(element, pair["sourceColumnId"]), field_name(target, pair["targetColumnId"]))
+                        (fields[element["id"]][pair["sourceColumnId"]], fields[target["id"]][pair["targetColumnId"]])
                         for pair in relationship["keys"]
                     )
-                    result.append((element.get("name", element["id"]), target.get("name", target["id"]), pairs))
+                    cardinality = _SIGMA_CARDINALITIES[relationship.get("relationshipType", "N:1")]
+                    result.append(
+                        (element.get("name") or element["id"], target.get("name") or target["id"], pairs, cardinality)
+                    )
         else:
             files = [path] if path.is_file() else sorted(path.rglob("*.yml"))
             for file in files:
@@ -537,14 +834,15 @@ class _OfficialAdapter(BaseAdapter):
                                 "Lightdash bridge supports only direct equality join pairs joined by AND"
                             )
                         pairs.append((match[2], match[4]) if match[1] == source else (match[4], match[2]))
-                    result.append((source, target, tuple(pairs)))
+                    cardinality = _LIGHTDASH_CARDINALITIES[relationship.get("relationship", "many-to-one")]
+                    result.append((source, target, tuple(pairs), cardinality))
         return sorted(result)
 
     @staticmethod
     def _check_relationships(expected: list[tuple], actual: list[tuple]) -> None:
         if expected != actual:
             raise OfficialConverterError(
-                "Official converter changed relationship identity or ordered key pairs; "
+                "Official converter changed relationship identity, cardinality or ordered key pairs; "
                 f"expected {expected!r}, got {actual!r}"
             )
 
@@ -589,6 +887,8 @@ class _OfficialAdapter(BaseAdapter):
                 source,
                 scope_name=self.export_scope_name,
                 expression_dialect=self.expression_dialect,
+                schema_version=self.schema_version,
+                schema_revision=self.schema_revision,
                 portable_only=True,
                 official_compatible=True,
             )
@@ -597,9 +897,11 @@ class _OfficialAdapter(BaseAdapter):
             output = directory / ("native.json" if self.vendor == "sigma" else "project")
             self._run(self._arguments(True, source, output), exporting=True)
             if self.vendor == "sigma":
-                _check_sigma(self._read(output), str(output))
+                native = self._read(output)
+                _check_sigma(native, str(output))
                 self._check_counts(self._ossie_counts(document), self._native_counts(output))
                 self._check_relationships(self._ossie_relationships(document), self._native_relationships(output))
+                _check_sigma_conversion(native, document)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(output, destination)
             else:
@@ -611,6 +913,7 @@ class _OfficialAdapter(BaseAdapter):
                 self._read(output / "lightdash.config.yml")
                 self._check_counts(self._ossie_counts(document), self._native_counts(output))
                 self._check_relationships(self._ossie_relationships(document), self._native_relationships(output))
+                _check_lightdash_conversion([self._read(file) for file in models], document)
                 shutil.copytree(output, destination, dirs_exist_ok=True)
             record_export_feature(
                 "official_converter_delivery",
