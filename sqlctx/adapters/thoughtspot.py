@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -40,6 +40,14 @@ _CARDINALITY_MAP = {
     "ONE_TO_ONE": "one_to_one",
     "ONE_TO_MANY": "one_to_many",
     "MANY_TO_MANY": "many_to_many",
+}
+
+_JOIN_KEYWORDS = {
+    "LEFT_OUTER": "LEFT",
+    "RIGHT_OUTER": "RIGHT",
+    "OUTER": "FULL OUTER",
+    "FULL_OUTER": "FULL OUTER",
+    "INNER": "INNER",
 }
 
 _AGGREGATION_MAP = {
@@ -627,7 +635,7 @@ def _expose_joined_columns(
     for metric in metrics:
         _collect(metric.sql)
 
-    if not projection:
+    if not projection and not foreign_keys:
         return sql
 
     # ThoughtSpot formulas also use unqualified references (e.g.
@@ -712,6 +720,10 @@ def _expose_joined_columns(
             select_parts.append(f"{fk_table}.{fk_column} AS {fk}")
             exposed.add(fk)
 
+    if not projection:
+        # Formula-only Models (e.g. COUNT(*)) still need to expose the
+        # correct side of a join when both inputs contain an "id" column.
+        select_parts.append("*")
     select_list = ", ".join(select_parts)
     return sql.replace("SELECT * FROM ", f"SELECT {select_list} FROM ", 1)
 
@@ -822,6 +834,58 @@ def _fanout_roles(joins: list[dict]) -> set[str]:
         if len(reached) != len(to_one):
             repeated.add(role)
     return repeated
+
+
+def _outer_join_tree(
+    roles: set[str], joins: list[dict], paths: dict[str, str], relation_sql: Callable[[str], str]
+) -> tuple[str, str]:
+    """Group a nullable branch before attaching it to its preserved parent.
+
+    A LEFT B, B INNER C is A LEFT (B INNER C). A flat sequence drops
+    unmatched A rows when the file happens to declare A first.
+    """
+    children = {role: [] for role in roles}
+    targets = set()
+    for join in joins:
+        source, target = join["source"], join["destination"]
+        kind = _normalize(join.get("type")) or "INNER"
+        if kind == "RIGHT_OUTER":
+            source, target, kind = target, source, "LEFT_OUTER"
+        if kind not in _JOIN_KEYWORDS:
+            raise ValueError(f"ThoughtSpot: unsupported join type {kind!r}")
+        targets.add(target)
+        predicate = _convert_tml_expr(join["on"], paths)
+        children[source].append((target, kind, predicate))
+        if kind == "INNER":
+            children[target].append((source, kind, predicate))
+
+    # Inner edges are reversible. Prefer a declared source as the root,
+    # but only when all outer edges can be traversed in their own direction.
+    if len(joins) != len(roles) - 1:
+        raise ValueError("ThoughtSpot: ambiguous outer join graph")
+    for root in sorted(roles, key=lambda role: (role in targets, role)):
+        reached = {root}
+        pending = [root]
+        while pending:
+            for child, _, _ in children[pending.pop()]:
+                if child not in reached:
+                    pending.append(child)
+                    reached.add(child)
+        if reached == roles:
+            break
+    else:
+        raise ValueError("ThoughtSpot: disconnected or ambiguous outer join graph")
+
+    def render(role: str, parent: str | None = None) -> str:
+        sql = relation_sql(role)
+        for child, kind, condition in children[role]:
+            if child != parent:
+                sql += f"\n{_JOIN_KEYWORDS[kind]} JOIN {render(child, role)} ON {condition}"
+        if parent and any(child != parent for child, _, _ in children[role]):
+            return f"({sql})"
+        return sql
+
+    return "SELECT * FROM " + render(root), root
 
 
 def _measure_can_repeat(expr: str | None, agg: str | None, repeated: set[str], column_roles: dict[str, str]) -> bool:
@@ -972,6 +1036,14 @@ def _bind_model_sources(
                     return f"[{name}{sep}{column}]"
 
                 join["on"] = _sub_outside_strings(_TML_REF, qualify, join["on"])
+                if source == target:
+                    # The target must be distinguishable (e.g. a qualified
+                    # object identifier). Otherwise both sides bind to the
+                    # declaring role and the other role is cross joined.
+                    refs = _TML_REF.findall(_STRING_LITERAL.sub("", join["on"]))
+                    qualifiers = {token.partition("::")[0] for token in refs if "::" in token}
+                    if not {table.get("alias") or source, role} <= qualifiers:
+                        raise ValueError(f"ThoughtSpot: ambiguous self-join {ref!r} on {source!r}")
             if expr := join.get("on"):
                 join["on"] = _sub_outside_strings(_TML_REF, lambda m: f"[{physical(m[1])}]", expr)
             else:
@@ -1414,7 +1486,8 @@ class ThoughtSpotAdapter(BaseAdapter):
         sql, base_table = self._build_join_sql(
             model_tables, flat_joins, path_lookup, alias_to_table=alias_to_table, bindings=bindings
         )
-        relationships = self._parse_model_relationships(flat_joins, path_lookup)
+        edges = self._parse_model_relationships(flat_joins, path_lookup, flattened=True)
+        relationships = [rel for _, rel in edges]
         for relationship in relationships:
             target = alias_to_table.get(relationship.name)
             if target and target != relationship.name and target in sources:
@@ -1579,7 +1652,8 @@ class ThoughtSpotAdapter(BaseAdapter):
         # table. Prefer a dimension named `id`; otherwise infer the key from a
         # base-table column so a model whose key is not literally `id` (e.g.
         # `order_key`) does not project a non-existent `id` column.
-        primary_key = self._infer_model_primary_key(dimensions, metrics, base_table)
+        # A repeated base row cannot identify a row of the flattened Model.
+        primary_key = None if base_table in repeated else self._infer_model_primary_key(dimensions, metrics, base_table)
         base_source = sources.get(alias_to_table.get(base_table, base_table))
         if base_source and primary_key not in {
             f.metadata["thoughtspot"]["source_column"] for f in (*base_source.dimensions, *base_source.metrics)
@@ -1590,24 +1664,34 @@ class ThoughtSpotAdapter(BaseAdapter):
         # its `SELECT *` into explicit aliased columns and update the dimension/
         # metric SQL so the inner table qualifiers stay in scope when queried.
         if sql:
-            # Resolve each relationship's join keys to the `(table, column)` they
-            # come from in the join `on` clauses, so the derived projection can
-            # expose them for cross-model queries. The SQL generator passes through
-            # the foreign key (many_to_one) or the local primary key (one_to_one/
-            # one_to_many) as bare columns from this derived subquery, so cover
-            # both sides.
+            # Project each local key from its declaring role. The SQL generator
+            # expects the foreign key (many_to_one) or the local primary key
+            # (one_to_one/one_to_many) as bare columns of the derived table.
             fk_refs: dict[str, tuple[str, str]] = {}
-            key_names: set[str] = set()
-            for rel in relationships:
-                if rel.foreign_key:
-                    key_names.update(rel.foreign_key_columns)
-                if rel.primary_key:
-                    key_names.update(rel.primary_key_columns)
-            for join_def in flat_joins:
-                for left, right in _extract_all_join_refs(join_def.get("on"), path_lookup):
-                    for ref in (left, right):
-                        if ref and ref[1] in key_names and ref[0] in roles:
-                            fk_refs.setdefault(ref[1], ref)
+            occupied = {d.name: _simple_table_column(d.sql, roles) for d in dimensions}
+            if primary_key:
+                occupied.setdefault(primary_key, (base_table, primary_key))
+            for source, rel in edges:
+                local_pk = rel.type in ("one_to_many", "one_to_one")
+                keys = rel.primary_key_columns if local_pk else rel.foreign_key_columns
+                projected = []
+                for key in keys:
+                    # A chained join's local "id" may be buyers.id, even
+                    # though the flattened Model's id names orders.id.
+                    ref = (source, key)
+                    alias = key
+                    if alias in occupied and occupied[alias] != ref:
+                        alias = f"__tml_key_{len(fk_refs)}"
+                        while alias in occupied:
+                            alias += "_"
+                    occupied[alias] = fk_refs[alias] = ref
+                    projected.append(alias)
+                if projected != keys:
+                    key = projected[0] if len(projected) == 1 else projected
+                    if local_pk:
+                        rel.primary_key = key
+                    else:
+                        rel.foreign_key = key
 
             sql = _expose_joined_columns(sql, roles, dimensions, metrics, base_table, primary_key, fk_refs)
         else:
@@ -1691,14 +1775,16 @@ class ThoughtSpotAdapter(BaseAdapter):
         self,
         joins: list[dict[str, Any]],
         table_path_lookup: dict[str, str] | None = None,
-    ) -> list[Relationship]:
-        """Build relationships from flattened model_tables joins.
+        *,
+        flattened: bool = False,
+    ) -> list[tuple[str, Relationship]]:
+        """Build relationships paired with the role owning their local keys.
 
         Model joins carry `cardinality:` directly (MANY_TO_ONE/ONE_TO_ONE/
         ONE_TO_MANY/MANY_TO_MANY), unlike worksheet joins which only flag
         `is_one_to_one`.
         """
-        relationships: list[Relationship] = []
+        relationships = []
 
         for join_def in joins:
             source = join_def.get("source")
@@ -1753,12 +1839,33 @@ class ThoughtSpotAdapter(BaseAdapter):
             if rel_type in ("one_to_many", "one_to_one"):
                 foreign_key, primary_key = primary_key, foreign_key
 
+            # Keep the native key information for export, but only expose a
+            # query path when the keys capture the entire join. In particular,
+            # joining a flattened Model back to a child on the parent's key
+            # pairs each detail row with *all* its siblings.
+            reason = None
+            if len(foreign_keys) != len(_split_join_conjunctions(on_value)):
+                reason = "the join predicate contains conditions beyond the equality keys"
+            elif cardinality not in _CARDINALITY_MAP:
+                reason = "the join cardinality is unknown"
+            elif flattened and rel_type in ("one_to_many", "many_to_many"):
+                reason = "the flattened Model already includes the child rows"
+            if reason:
+                record_import_note(
+                    "relationship",
+                    f"Disabled cross-model relationship because {reason}. The native join is preserved.",
+                    location=f"{source}.{destination}",
+                )
             relationships.append(
-                Relationship(
-                    name=destination,
-                    type=rel_type,
-                    foreign_key=foreign_key,
-                    primary_key=primary_key,
+                (
+                    source,
+                    Relationship(
+                        name=destination,
+                        type=rel_type,
+                        foreign_key=foreign_key,
+                        primary_key=primary_key,
+                        active=reason is None,
+                    ),
                 )
             )
 
@@ -1798,6 +1905,9 @@ class ThoughtSpotAdapter(BaseAdapter):
             if table != role:
                 return ".".join(_physical_identifier(p) for p in table.split(".")) + f" AS {role}"
             return role
+
+        if alias_to_table and len(joins) > 1 and any((_normalize(j.get("type")) or "INNER") != "INNER" for j in joins):
+            return _outer_join_tree(set(alias_to_table), joins, table_path_lookup or {}, relation_sql)
 
         if base_relation:
             clauses.append(relation_sql(base_relation))
@@ -1849,13 +1959,7 @@ class ThoughtSpotAdapter(BaseAdapter):
                 right = source
                 join_type = {"LEFT_OUTER": "RIGHT_OUTER", "RIGHT_OUTER": "LEFT_OUTER"}.get(join_type, join_type)
 
-            join_keyword = {
-                "LEFT_OUTER": "LEFT",
-                "RIGHT_OUTER": "RIGHT",
-                "OUTER": "FULL OUTER",
-                "FULL_OUTER": "FULL OUTER",
-                "INNER": "INNER",
-            }.get(join_type, "INNER")
+            join_keyword = _JOIN_KEYWORDS.get(join_type, "INNER")
 
             # Role-playing joins keep the alias as the relation name; emit
             # `<table> AS <alias>` so two roles backed by the same table do not
@@ -1963,7 +2067,7 @@ class ThoughtSpotAdapter(BaseAdapter):
                     if table and table.startswith(f"{destination} ("):
                         lookup[table] = destination
             joins.append(join)
-        return self._parse_model_relationships(joins, lookup)
+        return [rel for _, rel in self._parse_model_relationships(joins, lookup)]
 
     def _table_name_lookup(self, tables: list[dict[str, Any]]) -> dict[str, str]:
         lookup: dict[str, str] = {}

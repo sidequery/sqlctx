@@ -206,6 +206,20 @@ def test_implicit_physical_name_is_quoted_exactly_once(tmp_path):
     assert adapter.parse(target).models["Sales"].get_dimension("Unit Price").sql == '"Unit Price"'
 
 
+@pytest.mark.parametrize("column", ["Amount", "'Unit Price'"])
+def test_renaming_an_implicit_column_keeps_its_physical_binding(tmp_path, column):
+    source = tmp_path / "input.tmdl"
+    source.write_text(f"table Sales\n    column {column}\n        dataType: double\n")
+    adapter = TMDLAdapter()
+    graph = adapter.parse(source)
+    dim = graph.models["Sales"].dimensions[0]
+    original_sql = dim.sql
+    dim.name = "Renamed"
+    target = tmp_path / "output.tmdl"
+    adapter.export(graph, target)
+    assert adapter.parse(target).models["Sales"].get_dimension("Renamed").sql == original_sql
+
+
 def test_sample_statistic_uses_implicit_physical_name_and_skips_dax_columns(tmp_path):
     adapter = TMDLAdapter()
     graph = graph_with_metrics([Metric(name="Deviation", agg="stddev", sql='"Unit Price"')])

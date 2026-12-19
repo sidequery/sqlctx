@@ -382,8 +382,11 @@ def test_no_cardinality_does_not_prove_uniqueness(documents):
     orders = documents / "orders.table.tml"
     orders.write_text(orders.read_text().replace("cardinality: ONE_TO_ONE", ""))
     with capture_import_report() as report:
-        model = ThoughtSpotAdapter().parse(documents).models["report"]
+        graph = ThoughtSpotAdapter().parse(documents)
+    model = graph.models["report"]
     assert report.is_blocked
+    assert not model.relationships[0].active
+    assert not graph.models["orders"].relationships[0].active
     assert model.get_metric("revenue") is None
     assert model.get_metric("buyers") is not None
 
@@ -463,3 +466,163 @@ def test_modern_model_roundtrip_preserves_inline_join_and_literals(tmp_path):
     model["formulas"][0]["expr"] = "if('[x]' = 'x', [sales::gross_revenue], 0)"
     output.write_text(yaml.safe_dump({"model": model}))
     assert "'[x]' = 'x'" in adapter.parse(output).models["sales_model"].get_metric("net_revenue").sql
+
+
+def test_flattened_child_measure_cannot_rejoin_all_its_siblings(tmp_path):
+    (tmp_path / "orders.table.tml").write_text("""
+table:
+  name: orders
+  columns: [{name: id}]
+  joins_with:
+    - name: details
+      destination: {name: lines}
+      cardinality: ONE_TO_MANY
+      'on': '[orders::id] = [lines::order_id]'
+""")
+    (tmp_path / "lines.table.tml").write_text("""
+table:
+  name: lines
+  columns: [{name: order_id}, {name: item}, {name: price}]
+""")
+    (tmp_path / "report.model.tml").write_text("""
+model:
+  name: report
+  model_tables:
+    - name: orders
+      joins: [{with: lines, referencing_join: details}]
+    - name: lines
+  columns:
+    - {name: id, column_id: 'orders::id'}
+    - {name: item, column_id: 'lines::item'}
+    - {name: paid, column_id: 'lines::price', properties: {column_type: MEASURE, aggregation: SUM}}
+""")
+    adapter = ThoughtSpotAdapter()
+    with capture_import_report() as report:
+        graph = adapter.parse(tmp_path)
+    assert any("already includes the child rows" in note.detail for note in report.notes)
+    assert graph.models["orders"].relationships[0].active
+    assert graph.models["report"].primary_key is None
+    output = tmp_path / "output"
+    adapter.export(graph, output)
+    layer = SemanticLayer()
+    for model in adapter.parse(output).models.values():
+        layer.add_model(model)
+    with duckdb.connect() as con:
+        con.execute("create table orders as select 1 id")
+        con.execute("create table lines as select * from (values (1,'Book',10),(1,'Card',2)) t(order_id,item,price)")
+        query = layer.compile(metrics=["report.paid"], dimensions=["report.item"])
+        assert sorted(con.execute(query).fetchall()) == [("Book", 10), ("Card", 2)]
+        with pytest.raises(ValueError, match="No join path"):
+            layer.compile(metrics=["report.paid"], dimensions=["lines.item"])
+
+
+def test_residual_join_filter_cannot_be_lost_by_a_cross_model_query(documents):
+    orders = documents / "orders.table.tml"
+    orders.write_text(
+        orders.read_text()
+        .replace("[customers::organization]", "[customers::organization] and [customers::active] = true")
+        .replace(
+            "db_column_name: amount", "db_column_name: amount, properties: {column_type: MEASURE, aggregation: SUM}"
+        )
+    )
+    customers = documents / "customers.sql_view.tml"
+    customers.write_text(customers.read_text().replace("select id,", "select id, active,"))
+    layer = SemanticLayer()
+    with capture_import_report() as report:
+        graph = ThoughtSpotAdapter().parse(documents)
+    assert any("beyond the equality keys" in note.detail for note in report.notes)
+    for model in graph.models.values():
+        layer.add_model(model)
+    with duckdb.connect() as con:
+        con.execute("create table raw_orders as select 1 order_id, 2 buyer_id, 3 tenant, 12 amount")
+        con.execute("""
+            create table buyers as select * from (values (2,3,'New',true),(2,3,'Old',false))
+            t(id,organization,full_name,active)
+        """)
+        query = layer.compile(metrics=["report.revenue"], dimensions=["report.buyer"])
+        assert con.execute(query).fetchall() == [("New", 12)]
+        for metric in ("report.revenue", "orders.price"):
+            with pytest.raises(ValueError, match="No join path"):
+                layer.compile(metrics=[metric], dimensions=["customers.name"])
+
+
+def test_named_self_join_requires_distinguishable_target(tmp_path):
+    source = tmp_path / "employees.table.tml"
+    source.write_text("""
+table:
+  name: employees
+  columns: [{name: id}, {name: manager_id}, {name: full_name}, {name: salary}]
+  joins_with:
+    - name: reports_to
+      destination: {name: employees}
+      cardinality: MANY_TO_ONE
+      'on': '[employees::manager_id] = [employees::id]'
+""")
+    (tmp_path / "report.model.tml").write_text("""
+model:
+  name: report
+  model_tables:
+    - name: employees
+      joins: [{with: manager, referencing_join: reports_to}]
+    - {name: employees, alias: manager}
+  columns:
+    - {name: boss, column_id: 'manager::full_name'}
+    - {name: pay, column_id: 'employees::salary', properties: {column_type: MEASURE, aggregation: SUM}}
+""")
+    with pytest.raises(ValueError, match="ambiguous self-join"):
+        ThoughtSpotAdapter().parse(tmp_path)
+    source.write_text(source.read_text().replace("employees::id", "employees (hr.employees)::id"))
+    layer = SemanticLayer()
+    for model in ThoughtSpotAdapter().parse(tmp_path).models.values():
+        layer.add_model(model)
+    with duckdb.connect() as con:
+        con.execute("""
+            create table employees as select * from (values (1,2,'Frank',10),(2,2,'Boss',20))
+            t(id,manager_id,full_name,salary)
+        """)
+        query = layer.compile(metrics=["report.pay"], dimensions=["report.boss"])
+        assert con.execute(query).fetchall() == [("Boss", 30)]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("formula_only", [True, False])
+def test_outer_branch_keeps_unmatched_orders_and_projects_correct_chained_key(tmp_path, reverse, formula_only):
+    data = yaml.safe_load("""
+model:
+  name: report
+  model_tables:
+    - name: orders
+      joins:
+        - {with: buyers, type: LEFT_OUTER, cardinality: MANY_TO_ONE, 'on': '[orders::buyer_id] = [buyers::id]'}
+    - name: buyers
+      joins:
+        - {with: profiles, type: INNER, cardinality: ONE_TO_ONE, 'on': '[buyers::id] = [profiles::id]'}
+    - name: profiles
+  columns:
+    - {name: id, column_id: 'orders::id'}
+    - {name: region, column_id: 'profiles::region'}
+    - {name: amount, column_id: 'orders::amount', properties: {column_type: MEASURE, aggregation: SUM}}
+""")
+    if formula_only:
+        model = data["model"]
+        model["model_tables"][0]["joins"][0]["cardinality"] = "ONE_TO_ONE"
+        model["formulas"] = [{"id": "n", "expr": "count(*)"}]
+        model["columns"] = [{"name": "rows_counted", "formula_id": "n", "properties": {"column_type": "MEASURE"}}]
+    if reverse:
+        data["model"]["model_tables"].reverse()
+    (tmp_path / "report.model.tml").write_text(yaml.safe_dump(data))
+    (tmp_path / "profiles.table.tml").write_text("table: {name: profiles, columns: [{name: id}, {name: region}]}")
+    layer = SemanticLayer()
+    for model in ThoughtSpotAdapter().parse(tmp_path).models.values():
+        layer.add_model(model)
+    with duckdb.connect() as con:
+        con.execute("create table orders as select * from (values (1,11,12),(2,22,25)) t(id,buyer_id,amount)")
+        con.execute("create table buyers as select 11 id")
+        con.execute("create table profiles as select * from (values (11,'Europe'),(1,'US')) t(id,region)")
+        if formula_only:
+            query = layer.compile(metrics=["report.rows_counted"], dimensions=["profiles.region"])
+            assert set(con.execute(query).fetchall()) == {("Europe", 1), (None, 1)}
+        else:
+            for dimension in ("report.region", "profiles.region"):
+                query = layer.compile(metrics=["report.amount"], dimensions=[dimension])
+                assert set(con.execute(query).fetchall()) == {("Europe", 12), (None, 25)}

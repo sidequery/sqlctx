@@ -21,7 +21,9 @@ def parser_mode(request, monkeypatch):
     return request.param
 
 
-@pytest.mark.parametrize("physical_name", ["amount", "source amount", "select", "amount.raw", 'amount"quoted'])
+@pytest.mark.parametrize(
+    "physical_name", ["amount", "source amount", "select", "group", "by", "check", "amount.raw", 'amount"quoted']
+)
 @pytest.mark.parametrize("reference", ["sAlEs[rEvEnUe]", "[rEvEnUe]"])
 def test_aggregations_use_physical_source_column(tmp_path, parser_mode, physical_name, reference):
     path = tmp_path / "Sales.tmdl"
@@ -47,6 +49,65 @@ def test_aggregations_use_physical_source_column(tmp_path, parser_mode, physical
         conn.execute("DROP TABLE Sales")
         conn.execute(f"CREATE TABLE Sales AS SELECT 10 AS {quoted}")
         assert conn.execute(sql).fetchone() == (10,)
+
+
+@pytest.mark.parametrize("dialect", ["bigquery", "mysql"])
+@pytest.mark.parametrize("via_yaml", [False, True])
+def test_quoted_inputs_keep_column_semantics_in_backtick_dialects(tmp_path, dialect, via_yaml):
+    import sqlglot
+
+    from sqlctx.adapters.sqlctx import SqlctxAdapter
+    from sqlctx.rust_bridge import compile_semantic_input
+    from tests.engine_helpers import _use_rust
+
+    pytest.importorskip("sqlctx_dax")
+    path = tmp_path / "Sales.tmdl"
+    path.write_text(
+        "table Sales\n"
+        "    column Quantity\n        dataType: int64\n        sourceColumn: unit count\n"
+        "    column Price\n        dataType: double\n        sourceColumn: unit price\n"
+        "    measure Revenue = SUMX(Sales, Sales[Quantity] * Sales[Price])\n"
+        "    measure Total = SUM(Sales[Price])\n"
+        "    measure N = COUNT(Sales[Price])\n"
+    )
+    graph = tmdl.TMDLAdapter().parse(path)
+    if via_yaml:
+        target = tmp_path / "sales.yml"
+        SqlctxAdapter().export(graph, target)
+        graph = SqlctxAdapter().parse(target)
+    query = dict(metrics=["Sales.Total", "Sales.Revenue", "Sales.N"], dimensions=["Sales.Quantity"], dialect=dialect)
+    if _use_rust():
+        sql = compile_semantic_input(graph, query, input_dialect=dialect)
+    else:
+        sql = compile_graph(graph, **query)
+    executable = sqlglot.transpile(sql, read=dialect, write="duckdb")[0]
+    with duckdb.connect() as db:
+        db.execute('create table Sales("unit count" int, "unit price" double)')
+        db.execute("insert into Sales values (3, 7), (3, null), (2, 4)")
+        assert sorted(db.execute(executable).fetchall()) == [(2, 4, 8, 1), (3, 7, 21, 1)]
+    sales = graph.models["Sales"]
+    assert sales.get_dimension("Price").sql == '"unit price"'
+    assert sales.get_metric("Total").sql == '"unit price"'
+    assert sales.get_metric("N").sql == 'NULLIF(COUNT("unit price"), 0)'
+
+
+@pytest.mark.parametrize("literal", ["1", "TRUE", "FALSE"])
+def test_dax_literals_never_bind_to_matching_physical_names(tmp_path, parser_mode, literal):
+    path = tmp_path / "Sales.tmdl"
+    path.write_text(
+        f"table '{literal}'\n"
+        f"    column '{literal}'\n        dataType: int64\n        sourceColumn: {literal}\n"
+        f"    measure Literal = MAX({literal})\n"
+        f"    measure Named = MAX([{literal}])\n"
+        f"    measure LiteralRows = COUNTROWS({literal})\n"
+        f"    measure NamedRows = COUNTROWS('{literal}')\n"
+    )
+    model = tmdl.TMDLAdapter().parse(path).models[literal]
+    assert model.get_metric("Literal").has_untranslated_dax
+    assert model.get_metric("LiteralRows").has_untranslated_dax
+    assert model.get_metric("NamedRows").sql == "NULLIF(COUNT(*), 0)"
+    assert model.get_metric("Named").agg == "max"
+    assert model.get_metric("Named").sql == f'"{literal}"'
 
 
 @pytest.mark.parametrize(

@@ -24,6 +24,13 @@ if TYPE_CHECKING:
 TmdlImportWarning = dict[str, Any]
 TmdlExportWarning = dict[str, Any]
 
+# DuckDB also restricts some names to type/function positions. SQLGlot
+# lists GROUP BY as a single keyword and misses standalone GROUP and BY.
+_EXTRA_DUCKDB_KEYWORDS = frozenset(
+    "at authorization by check collation concurrently freeze group lambda pivot_longer pivot_wider "
+    "positional similar summarize unpack verbose".split()
+)
+
 
 class DaxRuntimeUnavailableError(RuntimeError):
     """Raised when TMDL contains DAX but the optional DAX parser is unavailable."""
@@ -367,9 +374,16 @@ def _collect_graph_root_passthrough_nodes(nodes: list[TmdlNode]) -> list[TmdlNod
 def _physical_column_sql(name: str) -> str:
     """A sourceColumn names one field, even when it looks like SQL."""
     from sqlglot import exp
+    from sqlglot.dialects.duckdb import DuckDB
     from sqlglot.tokens import Tokenizer
 
-    return exp.to_identifier(name, quoted=name.upper() in Tokenizer.KEYWORDS or not name.isidentifier()).sql()
+    quoted = (
+        not name.isidentifier()
+        or name.upper() in Tokenizer.KEYWORDS
+        or name.lower() in DuckDB.generator_class.RESERVED_KEYWORDS
+        or name.lower() in _EXTRA_DUCKDB_KEYWORDS
+    )
+    return exp.to_identifier(name, quoted=quoted).sql()
 
 
 def _physical_columns(node: TmdlNode) -> dict[str, tuple[str, str]]:
@@ -634,6 +648,7 @@ def _column_to_dimension(
         name=node.name or "",
         type=dim_type,
         sql=sql,
+        metadata={"tmdl_quoted_sql": sql} if sql and '"' in sql else None,
         dax=expression,
         expression_language="dax" if expression else None,
         granularity=granularity,
@@ -749,6 +764,7 @@ def _measure_to_metric(
         name=node.name or "",
         agg=agg,
         sql=sql,
+        metadata={"tmdl_quoted_sql": sql} if sql and '"' in sql else None,
         dax=expression,
         expression_language="dax",
         sql_is_complete=complete_sql,
@@ -1078,7 +1094,14 @@ def _find_default_grain(dimensions: list[Dimension]) -> str | None:
 
 
 def _props(node: TmdlNode) -> dict[str, Any]:
-    return {prop.name.lower(): prop.value for prop in node.properties}
+    # A source column named TRUE or FALSE is a case-sensitive identifier,
+    # even when the parser classified the unquoted property as a Boolean.
+    return {
+        prop.name.lower(): prop.raw
+        if prop.name.lower() == "sourcecolumn" and isinstance(prop.value, bool) and prop.raw
+        else prop.value
+        for prop in node.properties
+    }
 
 
 def _string_prop(value: Any) -> str | None:
@@ -1359,7 +1382,7 @@ def _extract_dax_agg(
     if member:
         table = _unquote_identifier(member[1]) if member[1] else None
         column = member[2].replace("]]", "]")
-    elif re.fullmatch(r"\w+(?:\.\w+)?", arg):
+    elif arg.count(".") <= 1 and all(_is_dax_identifier(part) for part in arg.split(".")):
         table, column = _parse_dax_column_ref(arg)
     else:
         return None, None
@@ -1539,9 +1562,14 @@ def _parse_dax_column_ref(expression: str) -> tuple[str | None, str | None]:
     return None, _unquote_identifier(expr)
 
 
+def _is_dax_identifier(value: str) -> bool:
+    """Bare names cannot represent numeric or Boolean literals."""
+    return value.isidentifier() and value.casefold() not in {"true", "false"}
+
+
 def _parse_dax_table_ref(expression: str) -> str | None:
     expr = expression.strip()
-    if not re.fullmatch(r"'(?:''|[^'])*'|\w+", expr):
+    if not _is_dax_identifier(expr) and not re.fullmatch(r"'(?:''|[^'])*'", expr):
         return None
     return _unquote_identifier(expr)
 
@@ -1805,15 +1833,15 @@ def _dimension_source(dim: Dimension) -> str | None:
     """Preserve physical TMDL names, but never emit unconverted SQL as DAX."""
     if _dax_expression_for_export(dim):
         return None
-    if not dim.sql or dim.sql == getattr(dim, "_tmdl_source_sql", None):
-        if dim.sql:
-            raw = _raw_value_for_key(getattr(dim, "_tmdl_raw_value_properties", None), "sourcecolumn")
-            if raw:
-                return raw
-        # Without an explicit sourceColumn, the name supplied the physical
-        # binding. Do not quote the SQL representation a second time.
+    if not dim.sql:
         name = dim.name
         return name if name.isidentifier() else '"' + name.replace('"', '""') + '"'
+    if dim.sql == getattr(dim, "_tmdl_source_sql", None):
+        raw = _raw_value_for_key(getattr(dim, "_tmdl_raw_value_properties", None), "sourcecolumn")
+        if raw:
+            return raw
+        # With no sourceColumn the original name supplied the binding. Read
+        # it from the SQL below so a display-name edit cannot change it.
     from sqlglot import exp, parse
     from sqlglot.errors import ParseError
 
@@ -2574,7 +2602,7 @@ def _format_identifier(name: str) -> str:
 
 
 def _format_identifier_with_raw(name: str, raw_name: Any) -> str:
-    if isinstance(raw_name, str) and raw_name.strip():
+    if isinstance(raw_name, str) and raw_name.strip() and _unquote_identifier(raw_name.strip()) == name:
         return raw_name.strip()
     return _format_identifier(name)
 

@@ -63,11 +63,15 @@ def graph_to_semantic_input(graph: SemanticGraph, *, input_dialect: str = "duckd
     """Create an inert versioned snapshot of a semantic graph.
 
     Graph metrics stay at graph scope. Only owners explicitly recorded by the
-    graph are transmitted. SQL is copied verbatim; reference binding, dialect
-    interpretation, and capability acceptance belong to the receiving engine.
+    graph are transmitted. Native SQL is copied verbatim. Generated physical
+    identifiers use the input dialect's quoting. Reference binding and
+    capability acceptance belong to the receiving engine.
     """
     if not isinstance(input_dialect, str) or not input_dialect.strip():
         raise ValueError("A non-empty input SQL dialect is required")
+    from sqlctx.sql.rendering import render_imported_identifiers
+
+    graph = render_imported_identifiers(graph, input_dialect)
     models = []
     for model in graph.models.values():
         definition = _definition(model)

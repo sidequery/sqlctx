@@ -12,7 +12,7 @@ Import can bind a single entity partition, a single SQL query or direct Power Qu
 
 The adapter retains partition definitions and table permissions for native export. Export rejects changes to a table's SQL or physical source that conflict with its preserved partition. **SQL queries do not enforce Power BI roles.** Table permissions block `sqlctx convert`.
 
-Calculated columns written as `column Tax = Sales[Amount] * 0.2` retain their DAX on export. Editing a physical column binding updates `sourceColumn`. To change a calculated column, supply the new DAX explicitly. The exporter cannot turn arbitrary column SQL into DAX.
+Calculated columns written as `column Tax = Sales[Amount] * 0.2` retain their DAX on export. Editing a physical column binding updates `sourceColumn`. Renaming the display column alone keeps the original binding even when the source omitted `sourceColumn`. Physical names such as `unit price` use the target SQL dialect's identifier quotes. To change a calculated column, supply the new DAX explicitly. The exporter cannot turn arbitrary column SQL into DAX.
 
 Imported measures retain their DAX while the metric's SQL, aggregation, type and expression language are unchanged. After an edit, update `dax` explicitly or clear it to request SQL-to-DAX conversion.
 
@@ -36,6 +36,12 @@ which tables can repeat. Without a cardinality, either side may repeat.
 Measures and formulas at risk of double counting stay in the native TML but
 are excluded from SQL queries. The resulting `join_fanout` diagnostic blocks
 `sqlctx convert`. Simple minima, maxima and distinct counts can still execute.
+
+The Model keeps its original joins for native export. A separate query against
+the underlying tables can reuse a join only when its keys, cardinality and
+predicates preserve the same rows. Otherwise the importer marks the relationship
+inactive and reports why. A self-join needs distinct roles. Mixed outer joins
+must identify an unambiguous join tree.
 
 Import a directory containing a Model and its Table and SQL View documents together. The importer resolves named `referencing_join` entries against the source documents, including composite joins and physical column aliases. An unresolved named join fails import. SQL Views require a name, a single query in `sql_query` and named `sql_view_columns`. Legacy Worksheets remain supported. A document with nonempty `rls_rules` is rejected because sqlctx cannot enforce those restrictions.
 

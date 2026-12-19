@@ -138,6 +138,9 @@ pub(super) fn generate_entity_aggregates(
             }
         }
     }
+    // The projected input is parsed as a semantic expression before target
+    // emission. TSQL brackets and BigQuery backticks are output syntax here.
+    let source_dialect = SqlGenerator::new(generator.graph);
     let mut selections = Vec::new();
     for (metric, alias) in metrics {
         let sql = if metric.sql_is_complete || sources.len() > 1 {
@@ -180,9 +183,9 @@ pub(super) fn generate_entity_aggregates(
                         source_model
                             .get_dimension(&column.field)
                             .map(|dimension| dimension.sql_expr().to_string())
-                            .unwrap_or_else(|| generator.quote_identifier(&column.field))
+                            .unwrap_or_else(|| source_dialect.quote_identifier(&column.field))
                     } else {
-                        generator.quote_identifier(&column.field)
+                        source_dialect.quote_identifier(&column.field)
                     };
                     let input = inputs.add(source, raw, &metric.filters);
                     entry.insert(input);
