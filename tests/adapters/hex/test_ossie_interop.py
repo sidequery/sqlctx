@@ -229,7 +229,10 @@ def test_physical_aggregate_does_not_bind_to_calculated_dimension_with_same_name
     assert _result(adapter.parse(destination), "total", engine) == (800,)
 
 
-def test_filter_uses_semantic_dimension_and_custom_filter_cannot_disappear(tmp_path):
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_filter_uses_semantic_dimension_and_custom_filter_cannot_disappear(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
     source = tmp_path / "source.yml"
     model = {
         "id": "orders",
@@ -245,7 +248,7 @@ def test_filter_uses_semantic_dimension_and_custom_filter_cannot_disappear(tmp_p
     with duckdb.connect() as db:
         db.execute("create table orders as select * from (values (4,'x','y'),(7,'y','x')) t(amount,raw_status,status)")
         for candidate in (graph, adapter.parse(destination)):
-            layer = SemanticLayer(auto_register=False, engine="python")
+            layer = SemanticLayer(auto_register=False, engine=engine, fallback=False)
             layer.graph = candidate
             assert db.execute(layer.compile(metrics=["orders.value"])).fetchone() == (7,)
     measure = model["measures"][0]
