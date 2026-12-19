@@ -29,6 +29,10 @@ TPC-DS files, queries their metrics against seeded physical tables, and repeats
 the results after a read-only reopen. Provenance and licenses live beside the
 fixtures under `tests/ossie-fixtures/upstream/{faf5810,d27a6be}`; CI needs no network.
 
+`test_prepared_catalog_host.py` checks rebinding of prepared reads and writes
+across active model changes and rollback. Its two-connection snapshot test
+requires the Python `duckdb` wheel matching the extension version.
+
 `test_client_routing_host.py` additionally requires the Python `duckdb` wheel
 matching the built host version. It exercises `con.sql().show()` and fetches,
 relation composition, parameters, physical-name collisions, transaction rollback,
@@ -42,7 +46,32 @@ bound predicates, result metadata, discovery, and definition transactions.
 `test_release_workflow.py` exercises the release input allowlist without building
 or publishing artifacts.
 
-## Iceberg definition-store reopen
+## Lake definition-store transactions
+
+The DuckDB 2.0.1 host tests use independent CLI processes for a private
+write, a competing commit and a fresh read. They check guard rollback,
+visibility of staged changes, stale snapshots, and simultaneous first writes.
+DuckLake uses SQLite WAL metadata with both inline and Parquet storage.
+CI also sets `SQLCTX_DUCKLAKE_POSTGRES_TEST=1` to repeat the same checks
+with PostgreSQL metadata. This starts a disposable PostgreSQL 17 Docker
+container on a random loopback port and creates one database per case.
+The tests check the actual storage mode through `ducklake_list_files`.
+Set `SQLCTX_DUCKDB_BINARY` and `SQLCTX_DUCKDB_EXTENSION` to the matching build.
+
+```sh
+"$SQLCTX_DUCKDB_BINARY" -no-init -bail :memory: -c 'install sqlite_scanner; install postgres_scanner; install ducklake;'
+SQLCTX_DUCKLAKE_POSTGRES_TEST=1 uv run --no-project --python 3.12 --with pytest pytest -q -o addopts= \
+  sqlctx-duckdb/test/test_ducklake_definition_host.py
+```
+
+The Iceberg tests also exercise [bootstrap recovery](../../formal/DefinitionBootstrap.tla).
+An interrupted first writer can leave a visible empty table without a guard.
+A new view write on that empty table stages the guard and definition in the
+same Iceberg transaction. The REST catalog must reject a commit if the
+expected branch snapshot changed, including when another transaction
+created the first snapshot. These tests cover both commit orders with a
+live creator or two recovery writers, rollback and process loss. Manual
+guard insertion from a stale observation can still corrupt the table.
 
 The SQLCtx-specific Iceberg reopen test runs independently of the upstream suite.
 It starts an Apache Iceberg REST catalog with a disposable warehouse. One DuckDB

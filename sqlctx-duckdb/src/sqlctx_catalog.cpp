@@ -829,6 +829,17 @@ void ExecuteDefinitionWrite(ClientContext &context, const SqlctxDefinitionStore 
             StoreLiteral(DEFINITION_GUARD_PREFIX + UUID::ToString(UUID::GenerateRandomUUID())) + "::VARCHAR AS definition_sql");
         auto rows = ExecuteDefinitionSQL(context, "SELECT definition_sql FROM " + store.table + " WHERE " + DEFINITION_GUARD_PREDICATE);
         guard = rows.at(0).at(0).GetValue<string>();
+    } else if (guard.empty() && store.views.empty() && SemanticCatalog(context, store.catalog).GetCatalogType() == "iceberg") {
+        // Without staged creation, Iceberg can expose the physical table
+        // before its first snapshot commits. Recover *in this transaction*,
+        // even if the creator is still live. Iceberg checks the original
+        // branch snapshot at commit, including an absent main branch. The
+        // guard update below and the view must win or lose together. Other
+        // catalogs may merge concurrent appends into an empty table.
+        guard = DEFINITION_GUARD_PREFIX + UUID::ToString(UUID::GenerateRandomUUID());
+        ExecuteDefinitionSQL(context, "INSERT INTO " + store.table +
+            " (view_catalog, view_schema, view_name, definition_sql) SELECT '', '', '', " +
+            StoreLiteral(guard) + " WHERE NOT EXISTS (SELECT 1 FROM " + store.table + ")");
     }
     if (guard.empty()) {
         throw InvalidInputException("Yardstick definitions table %s has no concurrency guard. With exclusive writer access, "
