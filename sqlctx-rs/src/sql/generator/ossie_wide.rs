@@ -142,20 +142,56 @@ fn id_normal(id: &Identifier) -> String {
 
 /// Structured sorting binds unquoted names case-insensitively, including
 /// their dataset qualifiers. Keep validation and output lookup in sync.
+fn order_key(name: &str) -> Option<(Option<String>, String)> {
+    let column = parse_reference(name)?;
+    Some((
+        column.table.as_ref().map(id_normal),
+        id_normal(&column.name),
+    ))
+}
 pub(super) fn selected_order_field<'a>(query: &'a SemanticQuery, name: &str) -> Option<&'a str> {
-    let ordered = parse_reference(name)?;
+    let ordered = order_key(name)?;
     query
-        .metrics
+        .dimensions
         .iter()
-        .chain(&query.dimensions)
-        .find(|reference| {
-            parse_reference(reference).is_some_and(|selected| {
-                id_normal(&selected.name) == id_normal(&ordered.name)
-                    && selected.table.as_ref().map(id_normal)
-                        == ordered.table.as_ref().map(id_normal)
-            })
-        })
+        .chain(&query.metrics)
+        .find(|reference| order_key(reference).as_ref() == Some(&ordered))
         .map(String::as_str)
+}
+
+// Converter outputs may repeat names. Resolve a logical reference first,
+// then a literal output label, and order by its one-based SELECT position.
+fn converter_order_position(
+    query: &SemanticQuery,
+    name: &str,
+    output_name: &impl Fn(&str) -> String,
+) -> Result<usize> {
+    let reference = selected_order_field(query, name);
+    let label = identifier(name)
+        .map(|(_, decoded)| decoded)
+        .unwrap_or_else(|| name.to_owned());
+    let mut matches = query
+        .dimensions
+        .iter()
+        .chain(&query.metrics)
+        .enumerate()
+        .filter(|(_, field)| match reference {
+            Some(selected) => field.as_str() == selected,
+            None => output_name(field) == label,
+        });
+    let Some((index, first)) = matches.next() else {
+        return Err(fail(
+            "E_NAME_NOT_FOUND",
+            format!("ordering field {name} is not selected"),
+        ));
+    };
+    if matches.any(|(_, field)| order_key(field) != order_key(first)) {
+        return Err(fail(
+            "E_NAME_COLLISION",
+            format!("ordering field {name} is ambiguous"),
+        ));
+    }
+    Ok(index + 1)
 }
 
 #[derive(Clone)]
@@ -335,7 +371,8 @@ impl SqlGenerator<'_> {
                 .collect::<Vec<_>>()
         };
         let mut request = serde_json::json!({"dimensions": entries(&query.dimensions, "field"), "metrics": entries(&query.metrics, "metric")});
-        if crate::adapters::ossie::is_converter_scope(self.graph) {
+        let converter = crate::adapters::ossie::is_converter_scope(self.graph);
+        if converter {
             request["filters"] = serde_json::json!(query.filters);
         } else if let [filter] = query.filters.as_slice() {
             request["filter"] = filter.clone().into();
@@ -360,8 +397,12 @@ impl SqlGenerator<'_> {
                 .collect::<Vec<_>>();
             for order in &query.order_by {
                 let (name, suffix) = crate::sql::split_order_field(order, &known_names);
-                let output = output_name(selected_order_field(query, name).unwrap_or(name));
-                let rendered = self.quote_identifier(&output);
+                let rendered = if converter {
+                    converter_order_position(query, name, &output_name)?.to_string()
+                } else {
+                    let output = output_name(selected_order_field(query, name).unwrap_or(name));
+                    self.quote_identifier(&output)
+                };
                 orders.push(if suffix.is_empty() {
                     rendered
                 } else {

@@ -403,6 +403,62 @@ fn converter_wide_filters_and_repeated_outputs_are_revision_specific() {
 }
 
 #[test]
+fn converter_sort_uses_qualified_positions_with_duplicate_labels() {
+    let doc = serde_json::json!({
+        "version":"0.3.0.dev0", "name":"sales",
+        "datasets":[
+            {"name":"orders","source":"order_rows","fields":[
+                {"name":"account_id","expression":{"sql":"account_id"}},
+                {"name":"amount","expression":{"sql":"raw * 2"}}
+            ],"metrics":[{"name":"total","expression":{"sql":"SUM(amount)"}}]},
+            {"name":"accounts","source":"account_rows","fields":[
+                {"name":"id","expression":{"sql":"id"}},
+                {"name":"account_id","expression":{"sql":"number"}}
+            ]}
+        ],
+        "relationships":[{"name":"account","from":"orders","to":"accounts",
+            "from_columns":["account_id"],"to_columns":["id"]}]
+    });
+    let graph = draft_scope(&doc).unwrap().into_graph().unwrap();
+    let generator = sqlctx::SqlGenerator::new(&graph);
+    let mut query = sqlctx::SemanticQuery::new()
+        .with_dimensions(vec![
+            "orders.account_id".into(),
+            "accounts.account_id".into(),
+        ])
+        .with_metrics(vec!["orders.total".into()])
+        .with_limit(1);
+    for (name, order) in [
+        ("orders.account_id", "1"),
+        ("ACCOUNTS.ACCOUNT_ID DESC NULLS LAST", "2 DESC NULLS LAST"),
+        ("orders.total DESC", "3 DESC"),
+    ] {
+        query.order_by = vec![name.into()];
+        let sql = generator.generate(&query).unwrap();
+        assert!(sql.ends_with(&format!("ORDER BY {order} LIMIT 1")), "{sql}");
+    }
+    for (name, code) in [
+        ("account_id", "E_NAME_COLLISION"),
+        ("orders.amount", "E_NAME_NOT_FOUND"),
+    ] {
+        query.order_by = vec![name.into()];
+        assert!(generator
+            .generate(&query)
+            .unwrap_err()
+            .to_string()
+            .contains(code));
+    }
+    query
+        .aliases
+        .insert("accounts.account_id".into(), "Account number".into());
+    query.order_by = vec!["Account number DESC".into()];
+    assert!(generator
+        .generate(&query)
+        .unwrap()
+        .ends_with("ORDER BY 2 DESC LIMIT 1"));
+}
+
+#[test]
 fn converter_fields_bind_only_local_source_columns_and_preserve_rows() {
     let mut doc = draft_document();
     doc["datasets"][0]["source"] = "shop.order_rows".into();
