@@ -1,11 +1,13 @@
 """MetricFlow adapter for importing dbt semantic layer models."""
 
+import re
+from collections.abc import Iterable
 from copy import deepcopy
 from pathlib import Path
 
 import yaml
 
-from sqlctx.adapters.base import BaseAdapter
+from sqlctx.adapters.base import BaseAdapter, filtered_measure_sql
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
@@ -13,6 +15,63 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_note, record_import_note
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
+
+
+def _source_properties(definition: dict, *keys: str) -> dict:
+    """Retain dbt-only properties separately from editable sqlctx fields."""
+    properties = {key: deepcopy(definition[key]) for key in keys if key in definition}
+    if (definition.get("config") or {}).get("meta") is not None:
+        properties["config"] = {"meta": deepcopy(definition["config"]["meta"])}
+    return {"metricflow_properties": properties} if properties else {}
+
+
+def _properties(obj) -> dict:
+    return deepcopy((obj.metadata or {}).get("metricflow_properties", {}))
+
+
+def _bound_input(graph: SemanticGraph, ref: str) -> dict | None:
+    """Only the fields captured by a filtered copy affect its validity."""
+    try:
+        model_name, metric = graph.resolve_metric_reference(ref)
+    except KeyError:
+        return None
+    return {
+        "model": model_name or graph.metric_owners.get(ref),
+        **metric.model_dump(include={"type", "agg", "sql", "sql_is_complete", "filters", "fill_nulls_with"}),
+    }
+
+
+def _boolean_sum(sql: str, metadata: dict) -> str:
+    # SUM(bool) can return NULL for an all-NULL group and is not portable.
+    expression = f"CASE WHEN ({sql}) THEN 1 ELSE 0 END"
+    metadata["metricflow_boolean"] = {"input": sql, "expression": expression}
+    return expression
+
+
+def _percentile_sql(definition: dict, metadata: dict) -> str | None:
+    params = definition.get("agg_params") or {}
+    fraction = params.get("percentile")
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1 or params.get("use_approximate_percentile"):
+        return None
+    column = str(definition["expr"] if definition.get("expr") is not None else definition["name"])
+    function = "PERCENTILE_DISC" if params.get("use_discrete_percentile") else "PERCENTILE_CONT"
+    expression = f"{function}({fraction}) WITHIN GROUP (ORDER BY {column})"
+    metadata["metricflow_percentile"] = {"input": column, "expression": expression, "params": deepcopy(params)}
+    return expression
+
+
+def _restore_aggregation(measure: Metric, definition: dict) -> None:
+    metadata = measure.metadata or {}
+    original = metadata.get("metricflow_boolean")
+    if original and measure.agg == "sum" and measure.sql == original["expression"]:
+        definition.update(agg="sum_boolean", expr=original["input"])
+    percentile = metadata.get("metricflow_percentile")
+    if percentile:
+        if measure.sql != percentile["expression"] or measure.agg or not measure.sql_is_complete:
+            raise ValueError(
+                f"Reconcile edited percentile '{measure.name}' with its MetricFlow parameters before export"
+            )
+        definition.update(agg="percentile", expr=percentile["input"], agg_params=deepcopy(percentile["params"]))
 
 
 class MetricFlowAdapter(BaseAdapter):
@@ -60,9 +119,14 @@ class MetricFlowAdapter(BaseAdapter):
         Returns:
             Semantic graph with imported models and metrics
         """
-        graph = SemanticGraph()
         source_path = Path(source)
+        if source_path.is_dir():
+            return self.parse_files(path for pattern in ("*.yml", "*.yaml") for path in source_path.rglob(pattern))
+        return self.parse_files([source_path])
 
+    def parse_files(self, files: Iterable[Path]) -> SemanticGraph:
+        """Resolve references once across the selected dbt source files."""
+        graph = SemanticGraph()
         # Reset per-parse state so reusing the adapter does not leak saved
         # queries or conversion metrics from a previously parsed source into this
         # graph's metadata.
@@ -70,19 +134,13 @@ class MetricFlowAdapter(BaseAdapter):
         self.saved_query_definitions = {}
         self.conversion_metrics = {}
 
-        if source_path.is_dir():
-            # Parse all YAML files in directory
-            for yaml_file in source_path.rglob("*.yml"):
-                self._parse_file(yaml_file, graph)
-            for yaml_file in source_path.rglob("*.yaml"):
-                self._parse_file(yaml_file, graph)
-        else:
-            # Parse single file
-            self._parse_file(source_path, graph)
+        for file_path in files:
+            self._parse_file(file_path, graph)
 
         # Resolve entity names to actual model names
         # MetricFlow uses singular entity names (e.g., "customer") while models may be plural (e.g., "customers")
         self._resolve_relationship_names(graph)
+        self._bind_metric_inputs(graph)
 
         # Rebuild adjacency graph after resolving relationship names
         graph.build_adjacency()
@@ -128,57 +186,39 @@ class MetricFlowAdapter(BaseAdapter):
                 # ``No models found for query``. Skip them so the graph never
                 # exposes a metric that cannot be queried.
                 continue
+            model._source_file = str(file_path)
             graph.add_model(model)
-            # Inline metrics on a latest-spec model. A ``type: simple`` metric
-            # folds a model measure (``agg`` + ``expr``); its expression refers
-            # to columns on the owning model. Qualify the SQL with the model name
-            # so a query selecting only that metric can infer its model. Without
-            # this the metric carries unqualified SQL (e.g. ``amount``) or no SQL
-            # at all (a bare ``count``), and the planner raises
-            # ``No models found for query``.
+            # Inline aggregates have an explicit model even when the expression
+            # has no columns. Do not turn row counts into counts of a guessed key.
             for metric_def in model_def.get("metrics") or []:
                 metric = self._parse_metric(metric_def)
                 if not metric:
                     continue
-                if metric_def.get("type", "simple") == "simple" and metric.agg is not None:
-                    primary_key_ref = f"{model.name}.{model.primary_key}"
-                    if metric.sql is not None:
-                        qualified = self._qualify_measure_sql(metric.sql, model.name)
-                        # A constant count measure (``agg: count`` with ``expr: 1``
-                        # or ``expr: '*'``) has no column to qualify, so the metric
-                        # would carry no model reference and the planner would raise
-                        # ``No models found for query``. Anchor such counts to the
-                        # model via its primary key, the same as a bare ``count``.
-                        # COUNT over a non-null primary key is equivalent to COUNT(*).
-                        if metric.agg == "count" and not self._has_qualified_column(qualified, model.name):
-                            metric.sql = primary_key_ref
-                        else:
-                            metric.sql = qualified
-                    elif metric.agg == "count":
-                        # Bare ``count`` with no ``expr``: anchor it to the model
-                        # via its primary key so the planner can resolve the model.
-                        # COUNT over a non-null primary key is equivalent to COUNT(*).
-                        metric.sql = primary_key_ref
+                metric._source_file = str(file_path)
+                if metric_def.get("type", "simple") == "simple" and (metric.agg or metric.sql_is_complete):
+                    if metric.agg == "count" and metric.sql in (None, "*"):
+                        metric.sql = "1"
                     else:
-                        # Any other expr-less aggregation (sum/avg/min/max/...): in
-                        # MetricFlow an expr-less measure aggregates the column named
-                        # after the measure, so default the SQL to the metric's own
-                        # column, qualified with the model. Anchoring to the primary
-                        # key here would silently aggregate the wrong column (e.g.
-                        # ``SUM(orders.order_id)`` instead of ``SUM(orders.amount)``).
-                        metric.sql = f"{model.name}.{metric.name}"
-                self._add_metric(graph, metric)
+                        metric.sql = self._qualify_measure_sql(metric.sql or metric.name, model.name)
+                    for key in ("metricflow_boolean", "metricflow_percentile"):
+                        if (metric.metadata or {}).get(key):
+                            metric.metadata[key]["expression"] = metric.sql
+                    self._add_metric(graph, metric, model.name)
+                else:
+                    self._add_metric(graph, metric)
 
         # Legacy spec: top-level ``semantic_models:``.
         for model_def in data.get("semantic_models") or []:
             model = self._parse_semantic_model(model_def)
             if model:
+                model._source_file = str(file_path)
                 graph.add_model(model)
 
         # Parse top-level metrics (shared by both specs)
         for metric_def in data.get("metrics") or []:
             metric = self._parse_metric(metric_def)
             if metric:
+                metric._source_file = str(file_path)
                 self._add_metric(graph, metric)
 
         # Parse saved queries (top-level, both specs). These have no direct
@@ -210,34 +250,239 @@ class MetricFlowAdapter(BaseAdapter):
         return parsed.sql()
 
     @staticmethod
-    def _has_qualified_column(sql: str, model_name: str) -> bool:
-        """Return True if ``sql`` references at least one column on ``model_name``.
-
-        Used to detect folded measures whose ``expr`` is a bare constant (e.g.
-        ``count`` with ``expr: 1`` or ``expr: '*'``). Such expressions contain no
-        column for ``_qualify_measure_sql`` to anchor, so the metric would carry
-        no model reference and could not be queried on its own.
-        """
-        import sqlglot
-        from sqlglot import exp
-        from sqlglot.errors import SqlglotError
-
-        try:
-            parsed = sqlglot.parse_one(sql)
-        except SqlglotError:
-            return False
-
-        for column in parsed.find_all(exp.Column):
-            if column.table == model_name:
-                return True
-        return False
-
-    @staticmethod
-    def _add_metric(graph: SemanticGraph, metric: Metric) -> None:
+    def _add_metric(graph: SemanticGraph, metric: Metric, owner: str | None = None) -> None:
         """Add a metric to the graph, ignoring duplicate names across files."""
         if metric.name in graph.metrics:
             return
-        graph.add_metric(metric)
+        graph.add_metric(metric, model_name=owner)
+
+    @staticmethod
+    def _render_filter(predicate: str, model: Model) -> str:
+        """Resolve only local MetricFlow references. Never evaluate arbitrary Jinja."""
+        metadata = model.metadata or {}
+        entities = {e["name"]: e.get("expr") or e["name"] for e in metadata.get("metricflow_entities", [])}
+        primary = metadata.get("metricflow_primary_entity")
+
+        def replace(match: re.Match) -> str:
+            kind, _, name = match.groups()
+            if kind == "Entity" and name in entities:
+                return f"({entities[name]})"
+            if kind == "Dimension":
+                if "__" in name:
+                    prefix, name = name.split("__", 1)
+                    if prefix != primary:
+                        return match.group()
+                dimension = model.get_dimension(name)
+                if dimension:
+                    return f"({dimension.sql or name})"
+            return match.group()
+
+        return re.sub(r"""\{\{\s*(Dimension|Entity)\(\s*(['"])(\w+)\2\s*\)\s*\}\}""", replace, predicate)
+
+    def _bind_metric_inputs(self, graph: SemanticGraph) -> None:
+        """Bind after all files load, so references can cross file boundaries."""
+        measures: dict[str, list[tuple[Model, Metric]]] = {}
+        unbound = set()
+        for model in graph.models.values():
+            for measure in model.metrics:
+                measures.setdefault(measure.name, []).append((model, measure))
+                measures[f"{model.name}.{measure.name}"] = [(model, measure)]
+
+        def bind_filters(filters: list[str], owner: Model, name: str) -> list[str]:
+            from sqlglot import exp
+
+            from sqlctx.sql.fragment import parse_sql_fragment
+
+            def local_predicate(value: str) -> bool:
+                if "{{" in value or "{%" in value:
+                    return False
+                parsed = parse_sql_fragment(value)
+                return (
+                    parsed is not None
+                    and not parsed.find(exp.Select, exp.Window, exp.AggFunc)
+                    and all(
+                        not column.db and column.table in ("", owner.name) for column in parsed.find_all(exp.Column)
+                    )
+                )
+
+            rendered = [self._render_filter(value, owner) for value in filters]
+            if not all(local_predicate(value) for value in rendered):
+                record_import_note(
+                    "metric_filter",
+                    f"Metric '{name}' uses a filter outside the local dimension/entity subset",
+                    severity="unsupported",
+                    source="MetricFlow",
+                )
+            return rendered
+
+        def local_aggregate(model: Model, measure: Metric) -> str:
+            sql = measure.sql_expr
+            return "1" if sql == "*" else self._qualify_measure_sql(sql, model.name)
+
+        def bindable(measure: Metric) -> bool:
+            return bool(measure.agg or measure.sql_is_complete) and not measure.non_additive_dimension
+
+        for metric in graph.metrics.values():
+            if metric.type is not None:
+                continue
+            metadata = metric.metadata or {}
+            reference = metadata.get("metricflow_measure", {})
+            filters = list(metric.filters or [])
+            if reference.get("filter"):
+                filters.append(reference["filter"])
+            if not filters:
+                if not metric.agg and metric.sql == metric.name and len(measures.get(metric.name, [])) == 1:
+                    # A legacy metric may intentionally share its measure name.
+                    # Without qualification it recursively references itself.
+                    model, _ = measures[metric.name][0]
+                    metric.sql = f"{model.name}.{metric.name}"
+                    metadata["metricflow_self_reference"] = metric.sql
+                    metric.metadata = metadata
+                continue
+            owner = graph.models.get(graph.metric_owners.get(metric.name))
+            if owner is None:
+                candidates = measures.get(metric.sql, [])
+                if len(candidates) != 1 or not bindable(candidates[0][1]):
+                    record_import_note(
+                        "metric_filter",
+                        f"Cannot bind filter on '{metric.name}' to one simple measure",
+                        severity="unsupported",
+                        source="MetricFlow",
+                    )
+                    if graph.models:
+                        unbound.add(metric.name)
+                    continue
+                owner, base = candidates[0]
+                source_ref = f"{owner.name}.{base.name}"
+                metadata["metricflow_bound_operands"] = {source_ref: _bound_input(graph, source_ref)}
+                metadata["metricflow_base_measure"] = metric.sql
+                metric.agg = base.agg
+                metric.sql_is_complete = base.sql_is_complete
+                metric.sql = local_aggregate(owner, base)
+                metadata["metricflow_bound_expression"] = [metric.agg, metric.sql, metric.sql_is_complete]
+                graph.metric_owners[metric.name] = owner.name
+                filters.extend(base.filters or [])
+            rendered = bind_filters(filters, owner, metric.name)
+            metadata["metricflow_source_filters"] = metric.filters
+            metadata["metricflow_bound_filters"] = rendered.copy()
+            metric.metadata = metadata
+            metric.filters = rendered
+
+        # A filter on one operand must not modify the sibling or the original
+        # aggregate. Bind each affected reference to a private, owned aggregate.
+        for metric in list(graph.metrics.values()):
+            if metric.type not in ("ratio", "derived"):
+                continue
+            metadata = metric.metadata or {}
+            if metric.type == "ratio":
+                inputs = metadata["metricflow_ratio_inputs"]
+            else:
+                inputs = {}
+                for descriptor in metadata.get("input_metrics", []):
+                    alias = descriptor.get("alias") or descriptor["name"]
+                    if alias in inputs and inputs[alias] != descriptor:
+                        raise ValueError(
+                            f"Ambiguous MetricFlow input '{alias}' in '{metric.name}'; use distinct aliases"
+                        )
+                    inputs[alias] = descriptor
+                if metric.filters and not inputs:
+                    raise ValueError(f"Filtered derived metric '{metric.name}' requires explicit inputs")
+            scoped = metric.filters or any(d.get("filter") for d in inputs.values())
+            bindings = {}
+            for role, descriptor in inputs.items():
+                ref = descriptor["name"]
+                filters = list(metric.filters or [])
+                if descriptor.get("filter"):
+                    filters.append(descriptor["filter"])
+                if any(descriptor.get(key) for key in ("offset_window", "offset_to_grain", "join_to_timespine")):
+                    record_import_note(
+                        f"{metric.type}_input_modifiers",
+                        f"Metric '{metric.name}' retains input offsets/time-spine modifiers for export only",
+                        severity="unsupported",
+                        source="MetricFlow",
+                    )
+                    # A ratio or unaliased derived operand would resolve directly
+                    # to the current value, ignoring its offset and any filters.
+                    if graph.models and (metric.type == "ratio" or role == ref):
+                        unbound.add(metric.name)
+                    continue
+                base = graph.metrics.get(ref)
+                fill = descriptor.get("fill_nulls_with", base.fill_nulls_with if base else None)
+                if (
+                    not filters
+                    and descriptor.get("fill_nulls_with") is None
+                    and (metric.type == "derived" or not scoped or (base and (bindable(base) or base.type)))
+                ):
+                    bindings[role] = ref
+                    continue
+                owner = graph.models.get(graph.metric_owners.get(ref))
+                source_refs = [ref] if base else []
+                if base is None or not bindable(base):
+                    candidates = measures.get(base.sql if base else ref, []) if not base or not base.type else []
+                    if len(candidates) != 1 or not bindable(candidates[0][1]):
+                        if filters or fill is not None:
+                            record_import_note(
+                                f"{metric.type}_filter",
+                                f"Cannot bind '{role}' of '{metric.name}' to one simple measure",
+                                severity="unsupported",
+                                source="MetricFlow",
+                            )
+                            if graph.models:
+                                unbound.add(metric.name)
+                        continue
+                    owner, base = candidates[0]
+                    if not filters and fill is None:
+                        bindings[role] = f"{owner.name}.{base.name}"
+                        continue
+                    source_refs.append(f"{owner.name}.{base.name}")
+                    sql = local_aggregate(owner, base)
+                else:
+                    sql = base.sql
+                if owner is None:
+                    raise ValueError(f"Missing model for filtered input '{role}' of '{metric.name}'")
+                helper = f"{metric.name}_{role}"
+                while helper in graph.metrics or helper in measures:
+                    helper += "_input"
+                bound = (base.filters or []) + bind_filters(filters, owner, metric.name)
+                graph.add_metric(
+                    Metric(
+                        name=helper,
+                        agg=base.agg,
+                        sql=sql,
+                        sql_is_complete=base.sql_is_complete,
+                        filters=bound or None,
+                        fill_nulls_with=fill,
+                        public=False,
+                        metadata={"metricflow_input_helper": metric.name},
+                    ),
+                    model_name=owner.name,
+                )
+                graph.metrics[helper]._source_file = metric._source_file
+                # The helper copies its source. Editing either side independently
+                # must not produce a different result after export and re-import.
+                snapshots = metadata.setdefault("metricflow_bound_operands", {})
+                for source_ref in [*source_refs, helper]:
+                    snapshots[source_ref] = _bound_input(graph, source_ref)
+                bindings[role] = helper
+            if metric.type == "ratio":
+                for role, ref in bindings.items():
+                    setattr(metric, role, ref)
+                metadata["metricflow_ratio_bindings"] = bindings
+            elif inputs:
+                metric.sql = self._rewrite_input_aliases(metadata["metricflow_source_expression"], bindings)
+                metadata["metricflow_imported_expression"] = metric.sql
+
+        # The planner does not apply a calculation's filters after aggregation.
+        # Publishing a partially bound calculation would return unfiltered data.
+        for name in sorted(unbound):
+            metric = graph.metrics.pop(name)
+            graph.metric_owners.pop(name, None)
+            graph.metadata.setdefault("metricflow_unbound_metrics", {})[name] = self._export_metric(metric, graph)
+            for ref in (metric.metadata or {}).get("metricflow_bound_operands", {}):
+                operand = graph.metrics.get(ref)
+                if operand and (operand.metadata or {}).get("metricflow_input_helper") == name:
+                    graph.metrics.pop(ref)
+                    graph.metric_owners.pop(ref, None)
 
     def _parse_saved_queries(self, saved_queries) -> None:
         """Parse top-level ``saved_queries`` into ``self.saved_queries``.
@@ -321,8 +566,8 @@ class MetricFlowAdapter(BaseAdapter):
         model_sql = model_def.get("sql")
 
         # Parse entities to extract primary key and relationships
-        primary_key = "id"  # default
-        primary_entity_name = name
+        primary_key = None
+        primary_entity_name = model_def.get("primary_entity") or name
         relationships = []
         # Map entity name -> backing SQL column, so semi-additive window_groupings that name an
         # entity (e.g. `user`, backed by `user_id`) resolve to the real column the generator can
@@ -368,10 +613,19 @@ class MetricFlowAdapter(BaseAdapter):
                 # column; a dimension name is kept as-is. This avoids partitioning by a name
                 # that has no projectable column on the model.
                 if measure.non_additive_window_groupings:
+                    original_groupings = measure.non_additive_window_groupings
                     measure.non_additive_window_groupings = [
                         grouping if grouping in dimension_names else entity_column_by_name.get(grouping, grouping)
-                        for grouping in measure.non_additive_window_groupings
+                        for grouping in original_groupings
                     ]
+                    if original_groupings != measure.non_additive_window_groupings:
+                        measure.metadata = {
+                            **(measure.metadata or {}),
+                            "metricflow_groupings": {
+                                "source": original_groupings,
+                                "resolved": measure.non_additive_window_groupings.copy(),
+                            },
+                        }
                 measures.append(measure)
 
         # Parse segments from meta
@@ -413,6 +667,7 @@ class MetricFlowAdapter(BaseAdapter):
             default_time_dimension=default_time_dimension,
             default_grain=default_grain,
             metadata={
+                **_source_properties(model_def, "primary_entity"),
                 "metricflow_primary_entity": primary_entity_name,
                 "metricflow_entities": deepcopy(model_def.get("entities") or []),
             },
@@ -449,8 +704,8 @@ class MetricFlowAdapter(BaseAdapter):
         # The underlying table is the dbt model itself.
         table = model_def.get("name")
 
-        primary_key = "id"
-        primary_entity_name = name
+        primary_key = None
+        primary_entity_name = semantic_model.get("primary_entity") or name
         relationships = []
         dimensions = []
 
@@ -475,6 +730,13 @@ class MetricFlowAdapter(BaseAdapter):
                     primary_entity_name = entity_name or name
                 elif entity_type == "foreign":
                     relationships.append(Relationship(name=entity_name, type="many_to_one", foreign_key=entity_expr))
+                elif entity_type == "natural":
+                    record_import_note(
+                        "natural_entity",
+                        f"Natural entity '{entity_name}' is retained for export; SCD joins are not executed",
+                        severity="unsupported",
+                        source="MetricFlow",
+                    )
 
             dimension_def = column_def.get("dimension")
             if dimension_def is not None:
@@ -489,10 +751,13 @@ class MetricFlowAdapter(BaseAdapter):
                     "description": dimension_def.get("description") or column_def.get("description"),
                     "label": dimension_def.get("label"),
                     "meta": dimension_def.get("meta", {}),
+                    "config": dimension_def.get("config") or column_def.get("config"),
                 }
                 granularity = column_def.get("granularity") or dimension_def.get("granularity")
                 if granularity:
                     legacy_dim["type_params"] = {"time_granularity": granularity}
+                if dimension_def.get("validity_params"):
+                    legacy_dim.setdefault("type_params", {})["validity_params"] = dimension_def["validity_params"]
                 dim = self._parse_dimension(legacy_dim)
                 if dim:
                     dimensions.append(dim)
@@ -514,7 +779,11 @@ class MetricFlowAdapter(BaseAdapter):
             dimensions=dimensions,
             metrics=measures,
             default_time_dimension=default_time_dimension,
-            metadata={"metricflow_primary_entity": primary_entity_name, "metricflow_entities": entity_definitions},
+            metadata={
+                **_source_properties({**model_def, **semantic_model}, "primary_entity"),
+                "metricflow_primary_entity": primary_entity_name,
+                "metricflow_entities": entity_definitions,
+            },
         )
 
     def _parse_dimension(self, dim_def: dict) -> Dimension | None:
@@ -566,6 +835,7 @@ class MetricFlowAdapter(BaseAdapter):
             format=format_str,
             value_format_name=value_format_name,
             parent=parent,
+            metadata=_source_properties(dim_def, "is_partition", "type_params") or None,
         )
 
     @staticmethod
@@ -609,7 +879,16 @@ class MetricFlowAdapter(BaseAdapter):
 
         raw_agg = measure_def.get("agg", "sum")
         sqlctx_agg = self._map_agg(raw_agg)
-        if sqlctx_agg is None:
+        metadata = _source_properties(measure_def, "agg_time_dimension", "create_metric")
+        if measure_def.get("agg_time_dimension"):
+            record_import_note(
+                "metric_time",
+                f"Measure '{name}' retains per-measure time configuration for export only",
+                severity="unsupported",
+                source="MetricFlow",
+            )
+        percentile = _percentile_sql(measure_def, metadata) if raw_agg and raw_agg.lower() == "percentile" else None
+        if sqlctx_agg is None and not percentile:
             # Aggregation sqlctx cannot represent (e.g. ``percentile``). Skip
             # rather than coerce to ``sum``, which would silently return a wrong
             # value for the measure.
@@ -647,11 +926,16 @@ class MetricFlowAdapter(BaseAdapter):
         # Convert expr to string if it's not None (can be int, like 1 for count)
         expr = measure_def.get("expr")
         sql_expr = str(expr) if expr is not None else None
+        if sqlctx_agg == "count" and sql_expr in (None, "*"):
+            sql_expr = "1"
+        if raw_agg and raw_agg.lower() == "sum_boolean":
+            sql_expr = _boolean_sum(sql_expr or name, metadata)
 
         return Metric(
             name=name,
             agg=sqlctx_agg,
-            sql=sql_expr,
+            sql=percentile or sql_expr,
+            sql_is_complete=bool(percentile),
             description=measure_def.get("description"),
             label=measure_def.get("label"),
             filters=filters,
@@ -661,6 +945,7 @@ class MetricFlowAdapter(BaseAdapter):
             non_additive_dimension=non_additive_dimension,
             non_additive_window=non_additive_window,
             non_additive_window_groupings=non_additive_window_groupings,
+            metadata=metadata or None,
         )
 
     @staticmethod
@@ -727,7 +1012,17 @@ class MetricFlowAdapter(BaseAdapter):
         denominator = None
         window = None
         grain_to_date = None
-        metadata: dict = {}
+        metadata = _source_properties(metric_def, "time_granularity", "agg_time_dimension")
+        fill_nulls_with = metric_def.get("fill_nulls_with", type_params.get("fill_nulls_with"))
+        if "time_granularity" in metric_def or "agg_time_dimension" in metric_def:
+            record_import_note(
+                "metric_time",
+                f"Metric '{name}' retains per-metric time configuration for export only",
+                severity="unsupported",
+                source="MetricFlow",
+            )
+        if metric_def.get("join_to_timespine") or type_params.get("join_to_timespine"):
+            metadata["metricflow_join_to_timespine"] = True
 
         if metric_type == "simple":
             # ``measure`` (legacy) or ``agg``/``expr`` (latest). Latest-spec simple
@@ -740,7 +1035,8 @@ class MetricFlowAdapter(BaseAdapter):
             if top_agg is not None:
                 # Latest-spec folded measure: keep the aggregation and column expr.
                 agg = self._map_agg(top_agg)
-                if agg is None:
+                percentile = _percentile_sql(metric_def, metadata) if top_agg.lower() == "percentile" else None
+                if agg is None and not percentile:
                     # Aggregation sqlctx cannot represent (e.g. ``percentile``).
                     # Skip the metric rather than coerce to ``sum``, which would
                     # silently return a wrong value.
@@ -752,9 +1048,16 @@ class MetricFlowAdapter(BaseAdapter):
                     )
                     return None
                 raw_expr = metric_def.get("expr")
-                expr = str(raw_expr) if raw_expr is not None else None
+                expr = percentile or (str(raw_expr) if raw_expr is not None else None)
+                if top_agg.lower() == "sum_boolean":
+                    expr = _boolean_sum(expr or name, metadata)
             elif measure is not None:
                 expr = self._ref_name(measure)
+                if isinstance(measure, dict):
+                    metadata["metricflow_measure"] = deepcopy(measure)
+                    fill_nulls_with = measure.get("fill_nulls_with", fill_nulls_with)
+                    if measure.get("join_to_timespine"):
+                        metadata["metricflow_join_to_timespine"] = True
             elif metric_def.get("expr") is not None:
                 expr = str(metric_def.get("expr"))
             else:
@@ -762,8 +1065,13 @@ class MetricFlowAdapter(BaseAdapter):
                 expr = name
 
         elif metric_type == "ratio":
-            numerator = self._ref_name(type_params.get("numerator", metric_def.get("numerator")))
-            denominator = self._ref_name(type_params.get("denominator", metric_def.get("denominator")))
+            inputs = {}
+            for role in ("numerator", "denominator"):
+                value = type_params.get(role, metric_def.get(role))
+                inputs[role] = deepcopy(value) if isinstance(value, dict) else {"name": value}
+            numerator = inputs["numerator"]["name"]
+            denominator = inputs["denominator"]["name"]
+            metadata["metricflow_ratio_inputs"] = inputs
 
         elif metric_type == "derived":
             expr = type_params.get("expr", metric_def.get("expr"))
@@ -777,31 +1085,7 @@ class MetricFlowAdapter(BaseAdapter):
             input_summary = self._summarize_input_metrics(input_metrics)
             if input_summary:
                 metadata["input_metrics"] = input_summary
-            # Rewrite non-offset aliases back to their real input metric so the
-            # expression references metrics that actually exist in the graph.
-            # MetricFlow lets a derived metric reference an input by ``alias``
-            # (e.g. ``current_total`` for ``order_total``); without rewriting,
-            # ``get_dependencies`` would scan the expression and resolve only the
-            # aliases, so ``_find_required_models`` could not infer a model and a
-            # CLI query like ``--metrics order_total_growth`` would raise
-            # ``No models found for query``. An alias carrying ``offset_window`` /
-            # ``offset_to_grain`` denotes a time-shifted value distinct from the
-            # base metric, which sqlctx cannot yet express, so those aliases
-            # are left intact (the metric stays as round-trip metadata).
-            if expr and input_summary:
                 metadata["metricflow_source_expression"] = expr
-                expr = self._rewrite_input_aliases(expr, input_summary)
-                metadata["metricflow_imported_expression"] = expr
-                if any(
-                    any(item.get(key) is not None for key in ("offset_window", "offset_to_grain", "filter"))
-                    for item in input_summary
-                ):
-                    record_import_note(
-                        "derived_input_modifiers",
-                        f"Metric '{name}' retains input offsets/filters for export; they are not executed",
-                        severity="unsupported",
-                        source="MetricFlow",
-                    )
 
         elif metric_type == "cumulative":
             # Base measure: ``measure`` (legacy) or ``input_metric`` (latest).
@@ -849,6 +1133,13 @@ class MetricFlowAdapter(BaseAdapter):
         # Parse filter (single string in MetricFlow)
         filter_expr = metric_def.get("filter")
         filters = [filter_expr] if filter_expr else None
+        if metadata.get("metricflow_join_to_timespine"):
+            record_import_note(
+                "join_to_timespine",
+                f"Metric '{name}' requires a dbt time spine; missing time buckets are not generated",
+                severity="unsupported",
+                source="MetricFlow",
+            )
 
         # Parse display metadata from meta
         meta = metric_def.get("meta", {})
@@ -864,11 +1155,13 @@ class MetricFlowAdapter(BaseAdapter):
             description=metric_def.get("description"),
             label=metric_def.get("label"),
             sql=expr,
+            sql_is_complete="metricflow_percentile" in metadata,
             numerator=numerator,
             denominator=denominator,
             window=window,
             grain_to_date=grain_to_date,
             filters=filters,
+            fill_nulls_with=fill_nulls_with,
             format=format_str,
             value_format_name=value_format_name,
             drill_fields=drill_fields,
@@ -891,45 +1184,24 @@ class MetricFlowAdapter(BaseAdapter):
         summary = []
         for entry in input_metrics:
             if isinstance(entry, dict):
-                item = {"name": entry.get("name")}
-                for key in ("alias", "offset_window", "offset_to_grain", "filter"):
-                    if entry.get(key) is not None:
-                        item[key] = entry.get(key)
-                summary.append(item)
+                summary.append(deepcopy(entry))
             else:
                 summary.append({"name": entry})
         return summary or None
 
     @staticmethod
-    def _rewrite_input_aliases(expr: str, input_summary: list[dict]) -> str:
-        """Replace plain derived input aliases with their real metric names.
+    def _rewrite_input_aliases(expr: str, bindings: dict[str, str]) -> str:
+        """Replace parsed column spans once, preserving SQL literals, comments and functions."""
+        from sqlctx.sql.fragment import rewrite_sql_column_spans
 
-        Each entry in ``input_summary`` may carry an ``alias`` referenced by the
-        derived expression. An alias is only rewritten when the input has no
-        modifier that makes its value differ from the underlying metric:
-
-        - ``offset_window`` / ``offset_to_grain`` denote a time-shifted value, and
-        - ``filter`` denotes a filtered subset value,
-
-        so aliases carrying either are left intact (the metric stays as round-trip
-        metadata). Identifiers are matched on word boundaries so an alias is not
-        rewritten inside a longer identifier.
-        """
-        import re
-
-        rewritten = expr
-        for item in input_summary:
-            alias = item.get("alias")
-            real_name = item.get("name")
-            if not alias or not real_name or alias == real_name:
-                continue
-            if (
-                item.get("offset_window") is not None
-                or item.get("offset_to_grain") is not None
-                or item.get("filter") is not None
-            ):
-                continue
-            rewritten = re.sub(rf"\b{re.escape(alias)}\b", real_name, rewritten)
+        aliases = {alias: ref for alias, ref in bindings.items() if alias != ref}
+        if not aliases:
+            return expr
+        rewritten = rewrite_sql_column_spans(
+            expr, lambda column, _: aliases.get(column.name) if not column.table else None
+        )
+        if rewritten is None:
+            raise ValueError(f"Cannot resolve MetricFlow input aliases in {expr!r}")
         return rewritten
 
     def _parse_conversion_metric(self, name: str, metric_def: dict, type_params: dict) -> Metric | None:
@@ -1023,25 +1295,46 @@ class MetricFlowAdapter(BaseAdapter):
         for model in resolved_models.values():
             semantic_model = self._export_semantic_model(model)
             semantic_models.append(semantic_model)
+        self._export_relationship_targets(resolved_models, semantic_models)
 
         data = {"semantic_models": semantic_models}
-        folded_measures = {}
+        simple_metrics = {}
 
         # Export metrics if present
         if resolved_metrics:
             data["metrics"] = []
             measure_names = {measure["name"] for model in semantic_models for measure in model.get("measures", [])}
             for metric in resolved_metrics.values():
+                metadata = metric.metadata or {}
+                if metadata.get("metricflow_input_helper"):
+                    continue
+                for ref, original in metadata.get("metricflow_bound_operands", {}).items():
+                    if _bound_input(graph, ref) != original:
+                        raise ValueError(f"Reconcile edited input '{ref}' with its MetricFlow filter before export")
                 exported = self._export_metric(metric, graph)
-                if not metric.type and metric.agg:
+                if (
+                    not metric.type
+                    and (metric.agg or metadata.get("metricflow_percentile"))
+                    and not metadata.get("metricflow_base_measure")
+                ):
                     # This exporter emits the legacy semantic_models schema.
                     # Lower folded latest-spec aggregates into model measures
                     # and a simple reference instead of mixing schema versions.
                     import sqlglot
                     from sqlglot import exp
 
-                    expression = sqlglot.parse_one(metric.sql or "1")
+                    if metric.agg and self._map_agg(metric.agg) is None:
+                        record_export_note(
+                            "metric_aggregation",
+                            f"Metric '{metric.name}' has unsupported aggregation '{metric.agg}'",
+                            severity="unsupported",
+                            source="MetricFlow",
+                        )
+                        continue
+                    expression = sqlglot.parse_one("1" if metric.sql_expr == "*" else metric.sql_expr)
                     owners = {column.table for column in expression.find_all(exp.Column) if column.table}
+                    if metric.name in graph.metric_owners:
+                        owners.add(graph.metric_owners[metric.name])
                     if len(owners) != 1 or not owners.issubset(resolved_models):
                         raise ValueError(f"Cannot determine owning model for MetricFlow metric {metric.name!r}")
                     owner = owners.pop()
@@ -1057,21 +1350,20 @@ class MetricFlowAdapter(BaseAdapter):
                         suffix += 1
                     measure_names.add(measure_name)
                     model_def = next(model for model in semantic_models if model["name"] == owner)
-                    folded_measures[metric.name] = measure_name
                     measure_def = {
                         "name": measure_name,
                         "agg": "average" if metric.agg == "avg" else metric.agg,
                         "expr": expression.sql(),
                     }
-                    if metric.filters:
-                        # Simple-reference metrics are evaluated via their model
-                        # measure on reload. Preserve row filters there as well
-                        # as in the MetricFlow metric's standard filter field.
-                        measure_def["meta"] = {"filters": metric.filters}
+                    _restore_aggregation(metric, measure_def)
+                    if "agg_time_dimension" in exported:
+                        measure_def["agg_time_dimension"] = exported.pop("agg_time_dimension")
                     model_def.setdefault("measures", []).append(measure_def)
                     exported.pop("agg", None)
                     exported.pop("expr", None)
-                    exported["type_params"] = {"measure": {"name": measure_name}}
+                    exported["type_params"] = {"measure": self._measure_reference(metric, measure_name)}
+                if exported["type"] == "simple" and "measure" in exported.get("type_params", {}):
+                    simple_metrics[metric.name] = exported
                 data["metrics"].append(exported)
 
         # Saved queries and conversion metrics have source representations even though
@@ -1085,12 +1377,57 @@ class MetricFlowAdapter(BaseAdapter):
         elif saved_definitions:
             data["saved_queries"] = deepcopy(list(saved_definitions.values()))
         for spec in (graph.metadata.get("metricflow_conversion_metrics") or {}).values():
-            data.setdefault("metrics", []).append(self._export_conversion_metric(spec, graph, folded_measures))
+            data.setdefault("metrics", []).append(self._export_conversion_metric(spec, simple_metrics))
+        for name, source in graph.metadata.get("metricflow_unbound_metrics", {}).items():
+            if name not in graph.metrics:
+                data.setdefault("metrics", []).append(deepcopy(source))
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         with open(output_path, "w") as f:
             yaml.dump(data, f, sort_keys=False, default_flow_style=False)
+
+    @staticmethod
+    def _export_relationship_targets(models: dict[str, Model], definitions: list[dict]) -> None:
+        """Give a native foreign role a matching primary or unique entity on its target."""
+        entities = {definition["name"]: definition["entities"] for definition in definitions}
+        owners: dict[str, set[str]] = {}
+        for name, declarations in entities.items():
+            for entity in declarations:
+                if entity.get("type") in ("primary", "unique"):
+                    owners.setdefault(entity["name"], set()).add(name)
+        for model in models.values():
+            for rel in model.relationships:
+                if rel.type != "many_to_one" or rel.sql or not rel.foreign_key_columns:
+                    continue
+                target = models.get(rel.related_model)
+                if not target:
+                    continue  # A project fragment can refer to entities declared in other files.
+                if owners.get(rel.name, set()) - {target.name, model.name}:
+                    record_export_note(
+                        "ambiguous_entity",
+                        f"Foreign entity '{model.name}.{rel.name}' would resolve to multiple targets",
+                        severity="unsupported",
+                        source="MetricFlow",
+                    )
+                    continue
+                key = rel.related_key or next(iter(target.primary_key_columns), None)
+                matches = [entity for entity in entities[target.name] if entity["name"] == rel.name]
+                if any(
+                    entity.get("type") in ("primary", "unique") and (entity.get("expr") or entity["name"]) == key
+                    for entity in matches
+                ):
+                    continue
+                if not matches and key and target is not model:
+                    entities[target.name].append({"name": rel.name, "type": "unique", "expr": key})
+                    owners.setdefault(rel.name, set()).add(target.name)
+                    continue
+                record_export_note(
+                    "relationship",
+                    f"Foreign entity '{model.name}.{rel.name}' has no matching key on '{target.name}'",
+                    severity="unsupported",
+                    source="MetricFlow",
+                )
 
     @staticmethod
     def _export_saved_query(spec: dict, source: dict | None = None) -> dict:
@@ -1109,7 +1446,7 @@ class MetricFlowAdapter(BaseAdapter):
         return result
 
     @staticmethod
-    def _export_conversion_metric(spec: dict, graph: SemanticGraph, folded_measures: dict[str, str]) -> dict:
+    def _export_conversion_metric(spec: dict, simple_metrics: dict[str, dict]) -> dict:
         source = deepcopy(spec.get("source_definition") or {})
         if source.get("type_params", {}).get("conversion_type_params"):
             params = source["type_params"]["conversion_type_params"]
@@ -1141,23 +1478,26 @@ class MetricFlowAdapter(BaseAdapter):
         }
         for key in ("base_measure", "conversion_measure"):
             reference = spec[key]
+            source_key = "base_metric" if key == "base_measure" else "conversion_metric"
+            original_reference = source.get(source_key)
+            modifiers = deepcopy(original_reference) if isinstance(original_reference, dict) else {}
             if source.get("base_metric") is not None or source.get("conversion_metric") is not None:
-                metric = graph.metrics.get(reference)
-                if reference in folded_measures:
-                    reference = folded_measures[reference]
-                elif metric is not None and metric.type is None and metric.agg is None and metric.sql:
-                    reference = metric.sql
-                else:
+                metric = simple_metrics.get(reference)
+                if metric is None:
                     raise ValueError(
                         f"Cannot lower conversion metric '{spec['name']}' input '{reference}' to a legacy measure"
                     )
-            source_key = "base_metric" if key == "base_measure" else "conversion_metric"
-            original_reference = source.get(source_key)
-            params[key] = (
-                {**deepcopy(original_reference), "name": reference}
-                if isinstance(original_reference, dict)
-                else reference
-            )
+                # A legacy conversion reads the measure directly, bypassing
+                # both the simple metric's filter and its input modifiers.
+                measure = deepcopy(metric["type_params"]["measure"])
+                reference = measure.pop("name")
+                predicates = [p for p in (measure.get("filter"), metric.get("filter"), modifiers.get("filter")) if p]
+                modifiers = {**measure, **modifiers}
+                if predicates:
+                    modifiers["filter"] = (
+                        predicates[0] if len(predicates) == 1 else " AND ".join(f"({p})" for p in predicates)
+                    )
+            params[key] = {**modifiers, "name": reference} if modifiers else reference
         promoted = {"base_metric", "conversion_metric", "entity", "window", "calculation", "constant_properties"}
         result = {key: value for key, value in source.items() if key not in promoted}
         for key in ("name", "description", "label", "filter"):
@@ -1177,7 +1517,7 @@ class MetricFlowAdapter(BaseAdapter):
         Returns:
             Semantic model definition dictionary
         """
-        result = {"name": model.name}
+        result = {"name": model.name, **_properties(model)}
 
         if model.sql:
             result["sql"] = model.sql
@@ -1205,13 +1545,26 @@ class MetricFlowAdapter(BaseAdapter):
 
         # Add primary entity
         source_entities = (model.metadata or {}).get("metricflow_entities")
-        if source_entities is None or any(e.get("type", "primary") == "primary" for e in source_entities):
+        if len(model.primary_key_columns) > 1:
+            raise ValueError(f"MetricFlow cannot represent composite primary key on '{model.name}'")
+        if model.primary_key_columns and (
+            source_entities is None or any(e.get("type", "primary") == "primary" for e in source_entities)
+        ):
+            primary = next((e for e in source_entities or [] if e.get("type", "primary") == "primary"), {})
             result["entities"].append(
                 {
+                    **deepcopy(primary),
                     "name": (model.metadata or {}).get("metricflow_primary_entity", model.name),
                     "type": "primary",
-                    "expr": model.primary_key,
+                    "expr": model.primary_key_columns[0],
                 }
+            )
+        elif model.dimensions and not result.get("primary_entity"):
+            record_export_note(
+                "missing_primary_entity",
+                f"Model '{model.name}' has dimensions without a primary entity",
+                severity="unsupported",
+                source="MetricFlow",
             )
 
         for entity in (model.metadata or {}).get("metricflow_entities", []):
@@ -1228,12 +1581,28 @@ class MetricFlowAdapter(BaseAdapter):
 
         # Add foreign entities from relationships
         for rel in model.relationships:
+            if (rel.metadata or {}).get("metricflow_shared_entity"):
+                continue  # Reconstructed from both models' primary/unique declarations.
             if rel.type == "many_to_one":
+                if len(rel.foreign_key_columns) > 1 or len(rel.primary_key_columns) > 1:
+                    raise ValueError(f"MetricFlow cannot represent composite relationship '{model.name}.{rel.name}'")
+                if not rel.foreign_key_columns or rel.sql:
+                    record_export_note(
+                        "relationship",
+                        f"Relationship '{model.name}.{rel.name}' requires a single foreign key",
+                        severity="unsupported",
+                        source="MetricFlow",
+                    )
+                    continue
+                foreign = next(
+                    (e for e in source_entities or [] if e.get("type") == "foreign" and e.get("name") == rel.name), {}
+                )
                 result["entities"].append(
                     {
+                        **deepcopy(foreign),
                         "name": rel.name,
                         "type": "foreign",
-                        "expr": rel.foreign_key or f"{rel.name}_id",
+                        "expr": rel.foreign_key_columns[0],
                     }
                 )
             else:
@@ -1248,13 +1617,17 @@ class MetricFlowAdapter(BaseAdapter):
         if model.dimensions:
             result["dimensions"] = []
             for dim in model.dimensions:
-                dim_def = {"name": dim.name, "type": "time" if dim.type == "time" else "categorical"}
+                dim_def = {
+                    "name": dim.name,
+                    "type": "time" if dim.type == "time" else "categorical",
+                    **_properties(dim),
+                }
 
                 if dim.sql:
                     dim_def["expr"] = dim.sql
 
                 if dim.type == "time" and dim.granularity:
-                    dim_def["type_params"] = {"time_granularity": dim.granularity}
+                    dim_def.setdefault("type_params", {})["time_granularity"] = dim.granularity
 
                 if dim.description:
                     dim_def["description"] = dim.description
@@ -1280,8 +1653,9 @@ class MetricFlowAdapter(BaseAdapter):
         if model.metrics:
             result["measures"] = []
             for measure in model.metrics:
-                measure_def = {"name": measure.name}
-                if measure.type is not None or measure.agg is None:
+                measure_def = {"name": measure.name, **_properties(measure)}
+                percentile = (measure.metadata or {}).get("metricflow_percentile")
+                if measure.type is not None or (measure.agg is None and not percentile):
                     record_export_note(
                         "model_metric",
                         f"Model metric '{model.name}.{measure.name}' cannot be represented as a legacy aggregate measure",
@@ -1299,10 +1673,23 @@ class MetricFlowAdapter(BaseAdapter):
                     "max": "max",
                     "median": "median",
                 }
-                measure_def["agg"] = agg_mapping.get(measure.agg, "sum")
+                if measure.agg not in agg_mapping and not percentile:
+                    if measure.agg:
+                        record_export_note(
+                            "model_metric",
+                            f"Measure '{model.name}.{measure.name}' has unsupported aggregation '{measure.agg}'",
+                            severity="unsupported",
+                            source="MetricFlow",
+                        )
+                    continue
+                if measure.agg:
+                    measure_def["agg"] = agg_mapping[measure.agg]
 
-                if measure.sql:
+                if measure.agg == "count" and measure.sql in (None, "*"):
+                    measure_def["expr"] = "1"
+                elif measure.sql:
                     measure_def["expr"] = measure.sql
+                _restore_aggregation(measure, measure_def)
 
                 if measure.description:
                     measure_def["description"] = measure.description
@@ -1311,9 +1698,19 @@ class MetricFlowAdapter(BaseAdapter):
 
                 # Add metric-level filters
                 if measure.filters:
-                    # MetricFlow supports filters in create_metric, but we can put in meta for now
-                    measure_def["meta"] = measure_def.get("meta", {})
-                    measure_def["meta"]["filters"] = measure.filters
+                    conditional = filtered_measure_sql(measure, model.name) if measure.agg else None
+                    if conditional is None:
+                        record_export_note(
+                            "measure_filter",
+                            f"Measure '{model.name}.{measure.name}' filters are retained in metadata only",
+                            severity="unsupported",
+                            source="MetricFlow",
+                        )
+                        measure_def.setdefault("meta", {})["filters"] = measure.filters
+                    else:
+                        # dbt measures have no filter property. Filter the
+                        # aggregate input so dbt itself applies the predicate.
+                        measure_def.update(agg=agg_mapping[measure.agg], expr=conditional)
 
                 # Add metadata fields
                 if measure.format:
@@ -1332,7 +1729,11 @@ class MetricFlowAdapter(BaseAdapter):
                     if getattr(measure, "non_additive_window", "max") == "min":
                         non_additive_def["window_choice"] = "min"
                     if getattr(measure, "non_additive_window_groupings", None):
-                        non_additive_def["window_groupings"] = list(measure.non_additive_window_groupings)
+                        groupings = measure.non_additive_window_groupings
+                        original = (measure.metadata or {}).get("metricflow_groupings")
+                        if original and groupings == original["resolved"]:
+                            groupings = original["source"]
+                        non_additive_def["window_groupings"] = list(groupings)
                     measure_def["non_additive_dimension"] = non_additive_def
 
                 result["measures"].append(measure_def)
@@ -1358,6 +1759,19 @@ class MetricFlowAdapter(BaseAdapter):
 
         return result
 
+    @staticmethod
+    def _measure_reference(metric: Metric, name: str) -> dict:
+        metadata = metric.metadata or {}
+        reference = deepcopy(metadata.get("metricflow_measure", {}))
+        reference["name"] = name
+        if metric.fill_nulls_with is not None:
+            reference["fill_nulls_with"] = metric.fill_nulls_with
+        else:
+            reference.pop("fill_nulls_with", None)
+        if metadata.get("metricflow_join_to_timespine"):
+            reference["join_to_timespine"] = True
+        return reference
+
     def _export_metric(self, measure: Metric, graph) -> dict:
         """Export measure to MetricFlow format.
 
@@ -1380,6 +1794,7 @@ class MetricFlowAdapter(BaseAdapter):
         result = {
             "name": measure.name,
             "type": export_type,
+            **_properties(measure),
         }
 
         if measure.description:
@@ -1392,20 +1807,33 @@ class MetricFlowAdapter(BaseAdapter):
 
         # Folded simple metrics carry their aggregation and row expression in
         # the latest spec; they are not references to a legacy model measure.
-        if not measure.type and measure.agg:
+        metadata = measure.metadata or {}
+        if metadata.get("metricflow_base_measure"):
+            if [measure.agg, measure.sql, measure.sql_is_complete] != metadata[
+                "metricflow_bound_expression"
+            ] or measure.filters != metadata["metricflow_bound_filters"]:
+                raise ValueError(
+                    f"Reconcile edited filtered metric '{measure.name}' with its original measure before export"
+                )
+            type_params["measure"] = self._measure_reference(measure, metadata["metricflow_base_measure"])
+        elif not measure.type and measure.agg:
             result["agg"] = measure.agg
             if measure.sql is not None:
                 result["expr"] = measure.sql
 
         # Untyped metrics without an aggregation are legacy measure references.
         elif not measure.type and measure.sql:
-            type_params["measure"] = {"name": measure.sql}
+            reference = measure.name if measure.sql == metadata.get("metricflow_self_reference") else measure.sql
+            type_params["measure"] = self._measure_reference(measure, reference)
 
         elif measure.type == "ratio":
-            if measure.numerator:
-                type_params["numerator"] = {"name": measure.numerator}
-            if measure.denominator:
-                type_params["denominator"] = {"name": measure.denominator}
+            for role in ("numerator", "denominator"):
+                ref = getattr(measure, role)
+                source = metadata.get("metricflow_ratio_inputs", {}).get(role, {})
+                if ref == metadata.get("metricflow_ratio_bindings", {}).get(role, source.get("name")):
+                    type_params[role] = deepcopy(source)
+                else:
+                    type_params[role] = {"name": ref}
 
         elif measure.type == "derived":
             if measure.sql:
@@ -1447,14 +1875,19 @@ class MetricFlowAdapter(BaseAdapter):
             if params:
                 type_params["cumulative_type_params"] = params
 
+        if measure.type and measure.fill_nulls_with is not None:
+            type_params["fill_nulls_with"] = measure.fill_nulls_with
+        if measure.type and metadata.get("metricflow_join_to_timespine"):
+            type_params["join_to_timespine"] = True
         if type_params:
             result["type_params"] = type_params
 
-        if measure.filters:
+        filters = measure.filters
+        if filters == metadata.get("metricflow_bound_filters"):
+            filters = metadata.get("metricflow_source_filters")
+        if filters:
             result["filter"] = (
-                measure.filters[0]
-                if len(measure.filters) == 1
-                else " AND ".join(f"({predicate})" for predicate in measure.filters)
+                filters[0] if len(filters) == 1 else " AND ".join(f"({predicate})" for predicate in filters)
             )
 
         # Add metadata fields for graph-level metrics
@@ -1503,6 +1936,35 @@ class MetricFlowAdapter(BaseAdapter):
                     resolved_name = self._resolve_entity_to_model(rel.related_model, model_names)
                     if resolved_name:
                         rel.target_model = resolved_name if resolved_name != rel.name else None
+
+        # A shared primary/unique entity is also joinable without an explicit
+        # foreign entity. Only add unambiguous pairs, once, in stable order.
+        for entity, entries in owners.items():
+            if len(entries) != 2:
+                continue
+            (left, left_key), (right, right_key) = sorted(entries)
+            if left == right:
+                continue
+            source, target = graph.models[left], graph.models[right]
+            if any(r.related_model == right or r.name == right for r in source.relationships) or any(
+                r.related_model == left for r in target.relationships
+            ):
+                record_import_note(
+                    "ambiguous_entity",
+                    f"Shared entity '{entity}' is an additional join between '{left}' and '{right}'",
+                    severity="unsupported",
+                    source="MetricFlow",
+                )
+                continue
+            source.relationships.append(
+                Relationship(
+                    name=right,
+                    type="one_to_one",
+                    primary_key=left_key,
+                    foreign_key=right_key,
+                    metadata={"metricflow_shared_entity": entity},
+                )
+            )
 
     def _resolve_entity_to_model(self, entity_name: str, model_names: set[str]) -> str | None:
         """Attempt to resolve an entity name to an actual model name.
