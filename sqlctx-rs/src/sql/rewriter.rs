@@ -222,11 +222,7 @@ pub(super) fn parse_sql_with_large_stack(sql: &str) -> Result<Vec<Expression>> {
 
 fn parse_sql_with_dialect(sql: &str, dialect: DialectType) -> Result<Vec<Expression>> {
     let sql = sql.to_owned();
-    run_parser(move || {
-        #[cfg(target_arch = "wasm32")]
-        crate::wasm_sql_guard::check(&sql, dialect)?;
-        polyglot_parse(&sql, dialect)
-    })
+    run_parser(move || polyglot_parse(&sql, dialect))
 }
 
 fn parse_rewrite_input(sql: &str, input_dialect: DialectType) -> Result<Vec<Expression>> {
@@ -236,8 +232,6 @@ fn parse_rewrite_input(sql: &str, input_dialect: DialectType) -> Result<Vec<Expr
         // Keep both stages on the established parser worker; running source
         // normalization on the caller bypassed its stack protection.
         let sql = crate::semantic_input::dialects::query_batch(&sql, input_dialect)?;
-        #[cfg(target_arch = "wasm32")]
-        crate::wasm_sql_guard::check(&sql, DialectType::DuckDB)?;
         polyglot_parse(&sql, DialectType::DuckDB)
     })
 }

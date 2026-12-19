@@ -297,8 +297,6 @@ fn transpile(sql: &str, source: DialectType, target: DialectType) -> Result<Stri
 
 pub(crate) fn parse(sql: &str, source: DialectType) -> Result<Expression> {
     let sql = super::literals::source_sql(sql, source)?;
-    #[cfg(target_arch = "wasm32")]
-    crate::wasm_sql_guard::check(&sql, source)?;
     let mut statements = parse_many(&sql, source)?;
     if statements.len() != 1 {
         return Err(SqlctxError::SqlParse("Expected one SQL statement".into()));
@@ -315,6 +313,8 @@ pub(crate) fn parse_many(sql: &str, dialect: DialectType) -> Result<Vec<Expressi
     use polyglot_sql::expressions::AggregateFunction;
     use polyglot_sql::tokens::TokenType;
 
+    #[cfg(target_arch = "wasm32")]
+    crate::wasm_sql_guard::check(sql, dialect)?;
     let mut replacements: HashMap<String, AggregateFunction> = HashMap::new();
     let mut prepared = Cow::Borrowed(sql);
     let upper = sql.to_ascii_uppercase();
@@ -391,9 +391,21 @@ pub(crate) fn parse_many(sql: &str, dialect: DialectType) -> Result<Vec<Expressi
         rewritten.push_str(&sql[cursor..]);
         prepared = Cow::Owned(rewritten);
     }
-    let statements = configured(dialect)
-        .parse(&prepared)
-        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let parsed = configured(dialect).parse(&prepared);
+    // Polyglot counts even iterative NOT prefixes against parser depth.
+    // Allow our guarded expression budget plus the statement and primary.
+    #[cfg(target_arch = "wasm32")]
+    let parsed = configured(dialect).parse_with_options(
+        &prepared,
+        &polyglot_sql::ParseOptions {
+            complexity_guard: Some(polyglot_sql::ComplexityGuardOptions {
+                max_parser_depth: Some(crate::wasm_sql_guard::MAX_COMBINED_DEPTH + 2),
+                ..Default::default()
+            }),
+        },
+    );
+    let statements = parsed.map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
     let complete_conditionals = dialect == DialectType::DuckDB && upper.contains("IF");
     if replacements.is_empty() && !complete_conditionals {
         return Ok(statements);
