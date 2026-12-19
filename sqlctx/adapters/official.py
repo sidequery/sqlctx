@@ -123,7 +123,65 @@ def _preserve_lightdash_visibility(document: dict) -> None:
                 metric.setdefault("extended_metadata", {})["hidden"] = data["hidden"]
 
 
+def _lightdash_calculated_fields(model: dict) -> dict[str, str]:
+    return {
+        field["name"].casefold(): field["name"]
+        for field in model["dimensions"]
+        if field.get("sql") and field["sql"] not in (field["name"], "${TABLE}." + field["name"])
+    }
+
+
+def _bind_lightdash_metrics(model: dict, *, exported_dataset: dict | None = None) -> bool:
+    """Keep physical and logical column references distinct on both sides of conversion."""
+    from sqlglot import exp
+
+    from sqlctx.sql.fragment import parse_sql_fragment
+
+    calculated = _lightdash_calculated_fields(model)
+    if not calculated:
+        return False
+    changed = False
+    # Dataset metrics use source.x for physical inputs. Only scope metrics
+    # have exclusively logical references. The CLI strips a dataset prefix.
+    prefix = model["name"] + "_"
+    physical = {item["name"].removeprefix(prefix) for item in (exported_dataset or {}).get("metrics", [])}
+    for owner in [model, *model["dimensions"]]:
+        for name, metric in owner.get("metrics", {}).items():
+            sql = metric.get("sql")
+            if not sql or name in physical:
+                continue
+            tree = parse_sql_fragment(sql, mask_kinds={"placeholder"})
+            if tree is None:
+                raise OfficialConverterError(f"Cannot resolve calculated column bindings for {model['name']}.{name}")
+            edits = []
+            for column in tree.find_all(exp.Column):
+                field = calculated.get(column.name.casefold())
+                if not field:
+                    continue
+                start = column.this.meta.get("start")
+                if start is None or sql.startswith("${", start):
+                    continue
+                if exported_dataset is None:
+                    # A bare input in native SQL reads a warehouse column.
+                    if not column.table:
+                        edits.append((start, start, "${TABLE}."))
+                elif column.table:
+                    # The exporter emits ${TABLE}.x even for a logical x
+                    # inside e.g. SUM(orders.x * 2). Restore its native name.
+                    qualifier = column.args["table"].meta.get("start")
+                    if qualifier is not None and sql.startswith("${TABLE}", qualifier):
+                        reference = "${" + model["name"] + "." + field + "}"
+                        edits.append((qualifier, column.this.meta["end"] + 1, reference))
+            for start, end, replacement in sorted(edits, reverse=True):
+                sql = sql[:start] + replacement + sql[end:]
+            if edits:
+                metric["sql"] = sql
+                changed = True
+    return changed
+
+
 def _stage_lightdash_metrics(model: dict) -> None:
+    _bind_lightdash_metrics(model)
     # The converter only disambiguates ${TABLE}.x from a calculated dimension
     # named x for model metrics. Explicit physical SQL overrides a dimension
     # metric's implicit input, so it is safe to move that definition up.
@@ -153,11 +211,7 @@ def _check_lightdash_conversion(models: list[dict], document: dict) -> None:
         if document.get("version") == "0.2.0.dev0":
             # Older CLIs always use the logical namespace for ${TABLE} in
             # metrics. In a model with calculated fields that is ambiguous.
-            calculated = any(
-                field.get("sql") and field["sql"] not in (field["name"], "${TABLE}." + field["name"])
-                for field in model["dimensions"]
-            )
-            if calculated and any(
+            if _lightdash_calculated_fields(model) and any(
                 "${TABLE}" in metric.get("sql", "").upper()
                 for owner in [model, *model["dimensions"]]
                 for metric in owner.get("metrics", {}).values()
@@ -263,6 +317,43 @@ def _check_lightdash(document: Any, location: str) -> None:
 _SIGMA_CARDINALITIES = {"N:1": "ManyToOne", "1:N": "OneToMany", "1:1": "OneToOne"}
 
 
+def _stage_sigma_formula(formula: str, where: str) -> str:
+    """Check native arguments before the converter flattens nested expressions."""
+    # Skip strings and field names, including any commas and parentheses inside.
+    tokens = r'"(?:[^"]|"")*"|\[[^\[\]]+\]|(?:(\w+)\s*)?\(|[),]'
+    calls = []
+    last_ifnull = None
+    edits = []
+    for token in re.finditer(tokens, formula):
+        if token[0].endswith("("):
+            name = (token[1] or "").casefold()
+            if name == "right":
+                # The converter computes LENGTH(text) - n + 1 without
+                # grouping n, and negative starts count from the end in DuckDB.
+                raise OfficialConverterError(f"Sigma Right cannot safely translate to SUBSTRING for {where}")
+            calls.append((name, token.start(), token.end()))
+        elif calls and token[0] == ",":
+            name, _, _ = calls[-1]
+            if name in {"contains", "startswith", "endswith"}:
+                # A concatenated "%" can be mistaken for a converter-added
+                # wildcard once it has been rendered as a SQL LIKE pattern.
+                if not re.match(r'\s*"(?:[^"]|"")*"\s*\)', formula[token.end() :]):
+                    raise OfficialConverterError(f"Sigma substring search for {where} cannot safely use SQL LIKE")
+        elif calls and token[0] == ")":
+            name, call_start, start = calls.pop()
+            if name == "ifnull":
+                last_ifnull = formula[call_start : token.end()]
+            if name in {"isnull", "isnotnull"} and formula[start : token.start()].strip() != last_ifnull:
+                # Give the argument a function boundary, even if a sibling
+                # later expands to a predicate. Otherwise IsNull(a AND b)
+                # becomes a AND (b IS NULL). IfNull(x, Null()) is an identity.
+                # Reuse an existing IfNull boundary on a round trip.
+                edits.extend([(start, "IfNull("), (token.start(), ", Null())")])
+    for index, value in sorted(edits, reverse=True):
+        formula = formula[:index] + value + formula[index:]
+    return formula
+
+
 def _sigma_references(formula: str) -> list[str]:
     # Sigma strings are double quoted with doubled quote escapes. Brackets
     # inside a literal are text, even when they spell a real field name.
@@ -345,7 +436,21 @@ def _sigma_sql_tree(sql: str, where: str):
     return tree
 
 
-def _check_sigma_conversion(native: dict, document: dict) -> None:
+def _guard_sigma_division(tree) -> bool:
+    """Sigma returns NULL for a zero divisor. DuckDB returns infinity or NaN."""
+    from sqlglot import exp
+
+    changed = False
+    for division in tree.find_all(exp.Div):
+        divisor = division.expression
+        if isinstance(divisor, exp.Nullif) and divisor.expression == exp.Literal.number(0):
+            continue
+        division.set("expression", exp.Nullif(this=divisor, expression=exp.Literal.number(0)))
+        changed = True
+    return changed
+
+
+def _check_sigma_conversion(native: dict, document: dict, *, importing: bool = False) -> None:
     """Check physical field bindings, including for older CLIs that did not inline siblings."""
     from sqlglot import exp
 
@@ -363,13 +468,16 @@ def _check_sigma_conversion(native: dict, document: dict) -> None:
         fields = {field["name"]: field["expression"] for field in dataset["fields"]}
         for field, expected in _sigma_field_sources(element, name, legacy=dialects == "dialects").items():
             expression = fields.get(field, {})
-            sql = expression.get("sql") or next(
-                (entry["expression"] for entry in expression.get(dialects, []) if entry["dialect"] == "ANSI_SQL"),
-                None,
-            )
+            ansi = next((entry for entry in expression.get(dialects, []) if entry["dialect"] == "ANSI_SQL"), {})
+            sql = expression.get("sql") or ansi.get("expression")
             if not sql:
                 raise OfficialConverterError(f"No portable or ANSI SQL for Sigma column {name}.{field}")
             tree = _sigma_sql_tree(sql, f"{name}.{field}")
+            if importing and _guard_sigma_division(tree):
+                if expression.get("sql"):
+                    expression["sql"] = tree.sql()
+                else:
+                    ansi["expression"] = tree.sql()
             if tree.find(exp.AggFunc, exp.Window, exp.Query):
                 raise OfficialConverterError(f"Sigma column {name}.{field} requires a row-level expression")
             actual = {column.name for column in tree.find_all(exp.Column)}
@@ -634,6 +742,10 @@ class _OfficialAdapter(BaseAdapter):
                 raise OfficialConverterError("Sigma requires one native JSON file")
             document = self._read(source)
             _check_sigma(document, str(source))
+            for page in document["pages"]:
+                for element in page["elements"]:
+                    for item in [*element["columns"], *element.get("metrics", [])]:
+                        item["formula"] = _stage_sigma_formula(item["formula"], item["id"])
             staged = directory / "source.json"
             staged.write_text(json.dumps(document))
             return staged
@@ -675,14 +787,14 @@ class _OfficialAdapter(BaseAdapter):
             self._reject_runtime(document)
             if self.vendor == "sigma":
                 self._bind_sigma_metric_references(document)
-                output.write_text(yaml.safe_dump(document, sort_keys=False))
             elif self.vendor == "lightdash" and document.get("version") == "0.3.0.dev0":
                 _preserve_lightdash_visibility(document)
                 output.write_text(yaml.safe_dump(document, sort_keys=False))
             self._check_counts(self._native_counts(staged), self._ossie_counts(document))
             self._check_relationships(native_relationships, self._ossie_relationships(document))
             if self.vendor == "sigma":
-                _check_sigma_conversion(self._read(staged), document)
+                _check_sigma_conversion(self._read(staged), document, importing=True)
+                output.write_text(yaml.safe_dump(document, sort_keys=False))
             else:
                 _check_lightdash_conversion([self._read(file) for file in staged.glob("*.yml")], document)
             record_import_note(
@@ -722,6 +834,7 @@ class _OfficialAdapter(BaseAdapter):
                 if entry.get("dialect") != "ANSI_SQL":
                     continue
                 tree = _sigma_sql_tree(entry["expression"], metric["name"])
+                _guard_sigma_division(tree)
                 for column in tree.find_all(exp.Column):
                     if column.table not in datasets:
                         continue
@@ -908,12 +1021,17 @@ class _OfficialAdapter(BaseAdapter):
                 models = sorted((output / "lightdash" / "models").glob("*.yml"))
                 if not models:
                     raise OfficialConverterError("Official converter produced no Lightdash model files")
-                for model in models:
-                    _check_lightdash(self._read(model), str(model))
+                native_models = [self._read(file) for file in models]
+                for file, model in zip(models, native_models):
+                    _check_lightdash(model, str(file))
                 self._read(output / "lightdash.config.yml")
                 self._check_counts(self._ossie_counts(document), self._native_counts(output))
                 self._check_relationships(self._ossie_relationships(document), self._native_relationships(output))
-                _check_lightdash_conversion([self._read(file) for file in models], document)
+                _check_lightdash_conversion(native_models, document)
+                datasets = {item["name"]: item for item in document["datasets"]}
+                for file, model in zip(models, native_models):
+                    if _bind_lightdash_metrics(model, exported_dataset=datasets[model["name"]]):
+                        file.write_text(yaml.safe_dump(model, sort_keys=False))
                 shutil.copytree(output, destination, dirs_exist_ok=True)
             record_export_feature(
                 "official_converter_delivery",

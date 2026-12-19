@@ -9,7 +9,7 @@ import yaml
 from sqlctx.adapters.ossie import OssieAdapter, OssieImportError
 from sqlctx.interchange.ossie import DRAFT_OSSIE_SCHEMA_COMMIT, OSSIE_CORE_0_3_0_DEV0
 from sqlctx.sql.ossie_relational import OssieQueryError, compile_ossie_relational_query
-from sqlctx.sql.ossie_wide import OssieWideQueryError, compile_ossie_wide_query
+from sqlctx.sql.ossie_wide import OssieWideQueryError, compile_ossie_wide_extended, compile_ossie_wide_query
 
 
 def member(name, sql):
@@ -173,6 +173,29 @@ def test_draft_windowed_metric_is_deferred_at_query_time(tmp_path):
         compile_ossie_wide_query(graph, {"metrics": ["running"]})
 
 
+def test_structured_order_by_uses_qualified_reference_with_duplicate_output_names(tmp_path):
+    data = document()
+    data["datasets"].append(
+        {"name": "accounts", "source": "account_rows", "fields": [member("id", "id"), member("account_id", "number")]}
+    )
+    data["relationships"] = [
+        {"name": "account", "from": "orders", "to": "accounts", "from_columns": ["account_id"], "to_columns": ["id"]}
+    ]
+    graph = OssieAdapter().parse(write(tmp_path, data))
+    query = {"dimensions": ["orders.account_id", "accounts.account_id"], "metrics": ["orders.total"], "limit": 1}
+    with duckdb.connect() as db:
+        db.execute("create table order_rows(account_id int, raw int); insert into order_rows values (1, 3), (2, 1)")
+        db.execute("create table account_rows(id int, number int); insert into account_rows values (1, 102), (2, 101)")
+        result = db.execute(compile_ossie_wide_extended(graph, **query, order_by=["accounts.account_id"]))
+        assert [col[0] for col in result.description] == ["account_id", "account_id", "orders.total"]
+        assert result.fetchall() == [(2, 101, 2)]
+        assert db.execute(compile_ossie_wide_extended(graph, **query, order_by=["orders.account_id"])).fetchall() == [
+            (1, 102, 6)
+        ]
+    with pytest.raises(OssieWideQueryError, match="E_NAME_COLLISION"):
+        compile_ossie_wide_extended(graph, **query, order_by=["account_id"])
+
+
 def test_query_aliases_remain_identifiers_even_for_sql_keywords(tmp_path):
     graph = OssieAdapter().parse(write(tmp_path, document()))
     query = {
@@ -311,7 +334,10 @@ def test_current_rejects_invalid_metric_references(tmp_path, sql):
         OssieAdapter().parse(write(tmp_path, data))
 
 
-@pytest.mark.parametrize("sql", ["1", "SUM(amount) + amount", "SUM(SUM(amount))", "SUM(amount) OVER ()"])
+@pytest.mark.parametrize(
+    "sql",
+    ["1", "SUM(amount) + amount", "SUM(SUM(amount))", "SUM(amount) OVER ()", "SUM(amount) FILTER (WHERE COUNT(*) > 0)"],
+)
 def test_agg_cannot_turn_an_invalid_measure_into_a_valid_model_metric(tmp_path, sql):
     data = document()
     data["datasets"][0]["metrics"][0] = member("total", sql)
@@ -323,6 +349,39 @@ def test_agg_cannot_turn_an_invalid_measure_into_a_valid_model_metric(tmp_path, 
         compile_ossie_wide_query(graph, {"metrics": ["orders.total"]})
     with pytest.raises(OssieQueryError, match="valid aggregate measure"):
         compile_ossie_relational_query("select agg(total) from orders", graph)
+
+
+def test_model_aggregate_filter_cannot_contain_another_aggregate(tmp_path):
+    data = document()
+    data["metrics"] = [member("bad", "SUM(orders.amount) FILTER (WHERE COUNT(orders.amount) > 0)")]
+    graph = OssieAdapter().parse(write(tmp_path, data))
+    with pytest.raises(OssieWideQueryError, match="E_INVALID_QUERY"):
+        compile_ossie_wide_query(graph, {"metrics": ["bad"]})
+
+
+@pytest.mark.parametrize("dialect", ["DUCKDB", "OSSIE_SQL_2026"])
+@pytest.mark.parametrize("field", ['"true"', '"false"', '"null"', '"from"', '"amount"', '"source"', "true", "order"])
+def test_dataset_metric_resynthesis_keeps_quoted_field_and_private_column_bindings(tmp_path, dialect, field):
+    data = document()
+    orders = data["datasets"][0]
+    orders["fields"][1]["name"] = field
+    orders["metrics"] = [
+        member("amount", f"SUM({field})" if field.startswith('"') else f'SUM("{field.upper()}")'),
+        member("__ossie_source", "SUM(source.raw)"),
+        member("__ossie_row", "COUNT(*)"),
+    ]
+    data["metrics"] = [member("combined", "AGG(orders.amount) + AGG(orders.__ossie_source) + AGG(orders.__ossie_row)")]
+    adapter = OssieAdapter()
+    graph = adapter.parse(write(tmp_path, data))
+    out = tmp_path / "returned.json"
+    adapter.export(
+        graph, out, scope_name="sales", expression_dialect=dialect, schema_version=data["version"], portable_only=True
+    )
+    query = {"metrics": ["orders.amount", "orders.__ossie_source", "orders.__ossie_row", "combined"]}
+    with duckdb.connect() as db:
+        db.execute("create table order_rows as select 3 raw, 1 account_id")
+        for projected in (graph, adapter.parse(out)):
+            assert db.execute(compile_ossie_wide_query(projected, query)).fetchall() == [(6, 3, 1, 10)]
 
 
 def test_source_measure_preserves_without_assuming_execution(tmp_path):

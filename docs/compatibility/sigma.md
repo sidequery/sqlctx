@@ -74,9 +74,15 @@ For example, `Sum([amount])` aggregates the modeled value. A reference such as
 `Sum([orders/amount])` could bind a raw value to a calculated column.
 The bridge rejects such references.
 
+On import the bridge guards division by zero with SQL `NULLIF` in both
+columns and metrics. It preserves the grouping of compound predicates inside
+`IsNull` and `IsNotNull`, including references to calculated siblings.
+
 The pinned converter implements [substring searches](https://help.sigmacomputing.com/docs/contains)
 using SQL `LIKE`. The bridge rejects dynamic search strings and literals
-containing `%`, `_`, or backslashes, which can change the match. It also
+containing `%`, `_`, or backslashes, which can change the match. It rejects
+`Right` because the converter's computed substring offset can change the
+result for short strings and calculated lengths. It also
 rejects [DateAdd](https://help.sigmacomputing.com/docs/dateadd) and
 [DateDiff](https://help.sigmacomputing.com/docs/datediff) because the
 converter expects a different argument order from Sigma.

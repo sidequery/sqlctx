@@ -77,18 +77,30 @@ def measure_argument(call):
     return argument
 
 
+def aggregate_atom(aggregate):
+    """Include the predicate and ordering that belong to one aggregate."""
+    atom = aggregate
+    while isinstance(atom.parent, (exp.Filter, exp.WithinGroup)) and atom.parent.this is atom:
+        atom = atom.parent
+    return atom
+
+
+def has_nested_aggregate(tree):
+    # FILTER predicates and WITHIN GROUP orderings are siblings of their
+    # aggregate in SQLGlot. A nested aggregate there is just as invalid.
+    return any(
+        aggregate_atom(aggregate).find_ancestor(exp.AggFunc, exp.Filter, exp.WithinGroup) is not None
+        for aggregate in tree.find_all(exp.AggFunc)
+    )
+
+
 def is_dataset_measure(tree):
     """A dataset measure yields one aggregate result at the consuming grain."""
-    if tree.find(exp.Window):
+    if tree.find(exp.Window) or has_nested_aggregate(tree):
         return False
     aggregate_nodes = set()
     for aggregate in tree.find_all(exp.AggFunc):
-        if aggregate.find_ancestor(exp.AggFunc):
-            return False
-        atom = aggregate
-        while isinstance(atom.parent, (exp.Filter, exp.WithinGroup)) and atom.parent.this is atom:
-            atom = atom.parent
-        aggregate_nodes.update(id(node) for node in atom.walk())
+        aggregate_nodes.update(id(node) for node in aggregate_atom(aggregate).walk())
     return bool(aggregate_nodes) and all(id(column) in aggregate_nodes for column in tree.find_all(exp.Column))
 
 

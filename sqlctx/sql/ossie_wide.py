@@ -20,7 +20,12 @@ from sqlctx.interchange.ossie.identifier import (
     is_quoted_identifier,
     normalize_identifier,
 )
-from sqlctx.interchange.ossie.latest_semantics import is_dataset_measure, is_measure_call
+from sqlctx.interchange.ossie.latest_semantics import (
+    aggregate_atom,
+    has_nested_aggregate,
+    is_dataset_measure,
+    is_measure_call,
+)
 from sqlctx.interchange.ossie.portable import lower_ossie_sql, parse_portable_expression
 from sqlctx.interchange.ossie.profiles import DATASET_METRIC_REVISIONS, DRAFT_OSSIE_SCHEMA_COMMIT
 from sqlctx.sql.native_ossie import OssieWideQueryError
@@ -294,10 +299,6 @@ class _Planner:
                 )
             except sqlglot.errors.SqlglotError as exc:
                 _fail("E_INVALID_QUERY", f"Invalid metric expression: {exc}")
-            if not (self.draft and tree.find(exp.Window)) and any(
-                aggregate.find_ancestor(exp.AggFunc) for aggregate in tree.find_all(exp.AggFunc)
-            ):
-                _fail("E_INVALID_QUERY", f"Metric {selection.reference!r} contains nested aggregate calls")
             if dataset_home:
                 if not is_dataset_measure(tree):
                     _fail("E_INVALID_QUERY", f"Dataset metric {selection.reference!r} is not a valid aggregate measure")
@@ -306,14 +307,13 @@ class _Planner:
                 self.metric_formulas.append(exp.column(f"__ow_c{component.index}"))
                 self.metric_homes.append({dataset_home})
                 continue
-            atoms = []
-            for aggregate in tree.find_all(exp.AggFunc):
-                if aggregate.find_ancestor(exp.AggFunc):
-                    continue
-                atom = aggregate
-                while isinstance(atom.parent, (exp.Filter, exp.WithinGroup)) and atom.parent.this is atom:
-                    atom = atom.parent
-                atoms.append((aggregate, atom))
+            if not (self.draft and tree.find(exp.Window)) and has_nested_aggregate(tree):
+                _fail("E_INVALID_QUERY", f"Metric {selection.reference!r} contains nested aggregate calls")
+            atoms = [
+                (aggregate, aggregate_atom(aggregate))
+                for aggregate in tree.find_all(exp.AggFunc)
+                if not aggregate.find_ancestor(exp.AggFunc)
+            ]
             atom_nodes = {id(node) for _, atom in atoms for node in atom.walk()}
             if any(
                 id(column) not in atom_nodes and column.find_ancestor(exp.Window) is None
@@ -665,13 +665,13 @@ def compile_ossie_wide_extended(
         _fail("E_INVALID_QUERY", "This option is not supported by the Ossie wide-table binding")
     aliases = aliases or {}
     query = {"dimensions": [], "metrics": []}
-    output_names = {}
+    outputs = []
     for kind, values in (("dimensions", dimensions or []), ("metrics", metrics or [])):
         for reference in values:
             column = _reference(reference)
             default = reference if kind == "metrics" else column.name
             name = aliases.get(reference, default)
-            output_names[reference] = name
+            outputs.append((_column_key(column), name))
             query[kind].append(
                 {"field" if kind == "dimensions" else "metric": reference, "alias": '"' + name.replace('"', '""') + '"'}
             )
@@ -685,9 +685,9 @@ def compile_ossie_wide_extended(
     sql = compile_ossie_wide_query(graph, query, dialect)
     if not order_by and limit is None and offset is None:
         return sql
-    inner = sqlglot.parse_one(sql, read=dialect)
-    inner.set("settings", None)
-    tree = sqlglot.select("*").from_(inner.subquery("__ow_result"))
+    # A wrapper subquery can rename duplicate outputs, and sorting by their
+    # label alone can select the wrong column. Bind to the final SELECT slot.
+    tree = sqlglot.parse_one(sql, read=dialect)
     orders = []
     for item in order_by or []:
         try:
@@ -697,15 +697,14 @@ def compile_ossie_wide_extended(
         reference = parsed.this
         if not isinstance(reference, exp.Column):
             _fail("E_INVALID_QUERY", "Ordering must name a selected output")
-        match = next(
-            (value for key, value in output_names.items() if _column_key(_reference(key)) == _column_key(reference)),
-            None,
-        )
-        if match is None and reference.name in output_names.values():
-            match = reference.name
-        if match is None:
+        matches = [i for i, (key, _) in enumerate(outputs, 1) if key == _column_key(reference)]
+        if not matches and not reference.table:
+            matches = [i for i, (_, name) in enumerate(outputs, 1) if name == reference.name]
+        if not matches:
             _fail("E_NAME_NOT_FOUND", f"Ordering field {item!r} is not selected")
-        parsed.set("this", exp.column(match, quoted=True))
+        if len({outputs[index - 1][0] for index in matches}) > 1:
+            _fail("E_NAME_COLLISION", f"Ordering field {item!r} is ambiguous")
+        parsed.set("this", exp.Literal.number(matches[0]))
         orders.append(parsed)
     if orders:
         tree.set("order", exp.Order(expressions=orders))

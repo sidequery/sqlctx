@@ -77,11 +77,12 @@ expanding the referenced dimension's SQL. This could return a different value
 when a logical dimension has been renamed or calculated. Use explicit physical
 SQL such as `${TABLE}.raw_amount * 2` instead.
 
-For metrics, `${TABLE}.amount` reads a physical column even when a dimension
-named `amount` reads `${TABLE}.raw_amount`. The bridge stages metrics with
-explicit physical SQL at model level so the converter can distinguish these
-inputs. This also applies to metrics defined under a dimension. Older Ossie
-0.2 converters cannot distinguish these bindings on calculated models, so
+For metrics, `${TABLE}.amount` and bare SQL `amount` read the physical column
+even when a dimension named `amount` reads `${TABLE}.raw_amount`. Use
+`${amount}` to read the modeled dimension. The bridge stages physical SQL at
+model level, including metrics defined under a dimension. On export it
+keeps logical references in expressions such as `${orders.amount} * 2`.
+Older Ossie 0.2 converters cannot distinguish these bindings on calculated models, so
 the bridge rejects that combination. A metric that the converter maps to
 an undeclared logical field also fails import.
 

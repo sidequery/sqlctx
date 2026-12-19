@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 import sqlglot
@@ -245,7 +245,17 @@ def _lower_selected_sql(
     return expression, _sql_expression_error(expression, target_dialect, row_level=row_level)
 
 
-def _runtime_names(names: Sequence[str]) -> dict[str, str]:
+def _bare_field_name(name: str, dialect: str) -> bool:
+    """A synthesized dataset metric must resolve its unqualified field as a column."""
+    try:
+        return exp.column(name).sql(dialect=dialect) == name and isinstance(
+            sqlglot.parse_one(name, read=dialect), exp.Column
+        )
+    except sqlglot.errors.SqlglotError:
+        return False
+
+
+def _runtime_names(names: Sequence[str], *, field_dialect: str | None = None) -> dict[str, str]:
     """Decode quoted declarations without merging distinct source identities.
 
     Runtime planners also target engines with case-insensitive aliases. Keep
@@ -260,6 +270,12 @@ def _runtime_names(names: Sequence[str]) -> dict[str, str]:
     for name in sorted(names):
         candidate = candidates[name]
         safe = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate) is not None
+        if safe and field_dialect:
+            # Dataset metric export drops qualifiers. A decoded "true" would
+            # then become a literal, and "source" would shadow source.column.
+            safe = not (is_quoted_identifier(name) and candidate.upper() == "SOURCE") and all(
+                _bare_field_name(candidate, dialect) for dialect in {"snowflake", field_dialect}
+            )
         if safe and (not is_quoted_identifier(name) or counts[candidate.lower()] == 1):
             result[name] = candidate
             continue
@@ -399,7 +415,13 @@ def _bind_metric_expression(
 
 
 def _bind_dataset_metric(
-    expression: str, model: Model, target_dialect: str, expression_dialect: str, *, draft: bool = False
+    expression: str,
+    model: Model,
+    target_dialect: str,
+    expression_dialect: str,
+    *,
+    draft: bool = False,
+    reserved_names: Collection[str] = (),
 ) -> str:
     """Resolve dataset fields separately from physical source columns and row anchors."""
     dialect = _SQLGLOT_DIALECTS[_normalize_dialect(target_dialect)]
@@ -413,6 +435,7 @@ def _bind_dataset_metric(
             if (dimension.metadata or {}).get("ossie_internal_expression") == sql:
                 return dimension.name
         used = {dimension.name.lower() for dimension in model.dimensions}
+        used.update(normalize_identifier(name).lower() for name in reserved_names)
         index = 0
         name = prefix
         while name.lower() in used:
@@ -644,7 +667,13 @@ def _lower_scope(
             source_kind, source_text, source_qualifier = classified_source
             dimensions: list[Dimension] = []
             fields = _array(dataset.get("fields"))
-            field_names = _runtime_names([name for _, _, name in _unique_named_items(fields)])
+            member_names = [name for _, _, name in _unique_named_items(fields)]
+            if draft:
+                # Fields and measures share the dataset's identifier namespace.
+                member_names.extend(name for _, _, name in _unique_named_items(_array(dataset.get("metrics"))))
+            field_names = _runtime_names(
+                member_names, field_dialect=_SQLGLOT_DIALECTS.get(_normalize_dialect(target_dialect)) if draft else None
+            )
             for field_index, field, field_name in _unique_named_items(fields):
                 field_pointer = f"{pointer}/fields/{field_index}"
                 if unsafe_latest_construct(field_pointer):
@@ -788,7 +817,14 @@ def _lower_scope(
                         expression, error = _lower_selected_sql(selected, target_dialect, draft=draft)
                         if error:
                             raise ValueError(error)
-                        expression = _bind_dataset_metric(expression, model, target_dialect, selected[1], draft=draft)
+                        expression = _bind_dataset_metric(
+                            expression,
+                            model,
+                            target_dialect,
+                            selected[1],
+                            draft=draft,
+                            reserved_names=local_names if draft else (),
+                        )
                         runtime_name = f"{model.name}.{local_names[metric_name]}"
                         metric_object = Metric(
                             name=runtime_name,

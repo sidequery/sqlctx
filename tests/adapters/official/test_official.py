@@ -648,6 +648,27 @@ def test_real_lightdash_raw_metric_stays_distinct_from_renamed_dimension(tmp_pat
         assert layer.query(metrics=["orders_revenue", raw]).fetchall() == [(20, 100)]
 
 
+def test_real_lightdash_logical_and_bare_physical_metric_inputs_roundtrip(tmp_path):
+    adapter = real_adapter("lightdash")
+    source = copy.deepcopy(LIGHTDASH)
+    source["dimensions"][2]["sql"] = "${TABLE}.raw_amount"
+    source["metrics"] = {
+        "logical": {"type": "sum", "sql": "${amount} * 2"},
+        "physical": {"type": "sum", "sql": "amount * 2"},
+    }
+    imported = adapter.parse(write_native(tmp_path, "lightdash", source))
+    destination = tmp_path / "export"
+    adapter.export(imported, destination)
+    for graph in (imported, adapter.parse(destination)):
+        layer = SemanticLayer()
+        layer.add_model(graph.models["orders"])
+        for metric in graph.metrics.values():
+            layer.add_metric(metric)
+        layer.adapter.execute("create table orders as select 1 id, 'west' region, 100 amount, 10 raw_amount")
+        physical = next(name for name in graph.metrics if name.endswith("orders_physical"))
+        assert layer.query(metrics=["orders_logical", physical]).fetchall() == [(20, 200)]
+
+
 def test_lightdash_legacy_metric_shadowing_is_rejected(tmp_path, monkeypatch):
     source = copy.deepcopy(LIGHTDASH)
     source["dimensions"][2]["sql"] = "${TABLE}.raw_amount"
@@ -815,6 +836,66 @@ def test_real_sigma_literal_search_does_not_become_pattern_matching(tmp_path, ki
     element[kind][-1]["formula"] = f"Sum({formula})" if kind == "metrics" else formula
     with pytest.raises(OfficialConverterError, match="SQL LIKE"):
         real_adapter("sigma").parse(write_native(tmp_path, "sigma", native))
+
+
+@pytest.mark.parametrize(
+    "formula,reason",
+    [
+        ('StartsWith([region], "%" & "b")', "SQL LIKE"),
+        ('EndsWith([region], "b" & "%")', "SQL LIKE"),
+        ("Right([region], 1 + 1)", "SUBSTRING"),
+    ],
+)
+def test_sigma_rejects_unsafe_substring_arguments_before_conversion(tmp_path, monkeypatch, formula, reason):
+    native = copy.deepcopy(SIGMA)
+    native["pages"][0]["elements"][0]["columns"][-1]["formula"] = formula
+    calls = mock_cli(monkeypatch)
+    with pytest.raises(OfficialConverterError, match=reason):
+        SigmaAdapter().parse(write_native(tmp_path, "sigma", native))
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "column,metric,expected",
+    [
+        ("[orders/amount] / [id]", "Sum([amount])", None),
+        ("[orders/amount]", "Sum([amount]) / Sum([id])", None),
+        ('If(IsNull([region] = "west" AND [id] = 0), 1, 0)', "Sum([amount])", 1),
+        ('If(IsNotNull([region] = "west" AND [id] = 0), 1, 0)', "Sum([amount])", 0),
+    ],
+)
+def test_real_sigma_null_semantics_roundtrip(tmp_path, column, metric, expected):
+    adapter = real_adapter("sigma")
+    native = copy.deepcopy(SIGMA)
+    element = native["pages"][0]["elements"][0]
+    element["columns"][-1]["formula"] = column
+    element["metrics"][0]["formula"] = metric
+    imported = adapter.parse(write_native(tmp_path, "sigma", native))
+    destination = tmp_path / "export.json"
+    adapter.export(imported, destination)
+    for graph in (imported, adapter.parse(destination)):
+        layer = SemanticLayer()
+        layer.add_model(graph.models["orders"])
+        for measure in graph.metrics.values():
+            layer.add_metric(measure)
+        layer.adapter.execute("create table orders as select 0 id, NULL::varchar region, 10 amount")
+        assert layer.query(metrics=list(graph.metrics)).fetchall() == [(expected,)]
+
+
+def test_sigma_metric_division_preserves_nonzero_rows_and_skips_zero_divisors(tmp_path, monkeypatch):
+    native = copy.deepcopy(SIGMA)
+    element = native["pages"][0]["elements"][0]
+    element["metrics"][0]["formula"] = "Sum([amount] / [id])"
+    document = copy.deepcopy(OSSIE)
+    document["metrics"][0]["expression"]["dialects"][0]["expression"] = "SUM(orders.amount / orders.id)"
+    mock_cli(monkeypatch, document=document)
+    graph = SigmaAdapter().parse(write_native(tmp_path, "sigma", native))
+    layer = SemanticLayer()
+    layer.add_model(graph.models["orders"])
+    for metric in graph.metrics.values():
+        layer.add_metric(metric)
+    layer.adapter.execute("create table orders as select * from (values (0, 10), (2, 9)) t(id, amount)")
+    assert layer.query(metrics=list(graph.metrics)).fetchall() == [(4.5,)]
 
 
 def test_real_sigma_simple_substring_search_executes(tmp_path):
