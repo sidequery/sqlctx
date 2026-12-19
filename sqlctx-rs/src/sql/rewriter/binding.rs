@@ -227,6 +227,102 @@ struct Bindings {
 }
 
 impl Bindings {
+    /// Expand before binding so an excluded dimension cannot affect the grain
+    /// and REPLACE expressions follow ordinary dependency and policy checks.
+    fn expand_stars(&self, select: &mut Select) -> Result<()> {
+        if !has_star_projection(&select.expressions) {
+            return Ok(());
+        }
+        let mut expanded = Vec::new();
+        for projection in std::mem::take(&mut select.expressions) {
+            let Expression::Star(star) = projection else {
+                expanded.push(projection);
+                continue;
+            };
+            let owner = match &star.table {
+                Some(table) => {
+                    resolve_model_ref(&table.name, &self.sources)
+                        .ok_or_else(|| {
+                            SqlctxError::Validation(format!("Unknown star source '{table}'"))
+                        })?
+                        .0
+                }
+                None => self.base.as_deref().ok_or_else(|| {
+                    SqlctxError::Validation("SELECT * is not supported with FROM metrics".into())
+                })?,
+            };
+            if star.ilike.is_some() {
+                return Err(SqlctxError::Validation(
+                    "Semantic stars do not support ILIKE".into(),
+                ));
+            }
+            let model = self.graph.get_model(owner).expect("bound semantic source");
+            let names: Vec<_> = model
+                .dimensions
+                .iter()
+                .map(|d| &d.name)
+                .chain(model.metrics.iter().map(|m| &m.name))
+                .collect();
+            let mut fields: HashMap<_, _> = names
+                .iter()
+                .map(|name| {
+                    (
+                        name.to_ascii_lowercase(),
+                        Expression::qualified_column(owner, name.as_str()),
+                    )
+                })
+                .collect();
+            if fields.len() != names.len() {
+                return Err(SqlctxError::Validation(format!(
+                    "Ambiguous star fields on '{owner}'"
+                )));
+            }
+            let invalid = |name: &str| {
+                SqlctxError::Validation(format!(
+                    "Unknown, excluded or duplicate star field '{name}' on '{owner}'"
+                ))
+            };
+            for name in star.except.iter().flatten() {
+                fields
+                    .remove(&name.name.to_ascii_lowercase())
+                    .ok_or_else(|| invalid(&name.name))?;
+            }
+            let mut replaced = HashSet::new();
+            for replacement in star.replace.iter().flatten() {
+                let key = replacement.alias.name.to_ascii_lowercase();
+                let target = fields.get_mut(&key).ok_or_else(|| invalid(&key))?;
+                if !replaced.insert(key) {
+                    return Err(invalid(&replacement.alias.name));
+                }
+                *target = Expression::Alias(Box::new(replacement.clone()));
+            }
+            let mut renamed = HashSet::new();
+            for (old, new) in star.rename.iter().flatten() {
+                let key = old.name.to_ascii_lowercase();
+                let target = fields.get_mut(&key).ok_or_else(|| invalid(&key))?;
+                if !renamed.insert(key) {
+                    return Err(invalid(&old.name));
+                }
+                *target = Expression::Alias(Box::new(polyglot_sql::expressions::Alias::new(
+                    projection_source(target).clone(),
+                    new.clone(),
+                )));
+            }
+            if fields.is_empty() {
+                return Err(SqlctxError::Validation(
+                    "Star excludes all semantic fields".into(),
+                ));
+            }
+            expanded.extend(
+                names
+                    .into_iter()
+                    .filter_map(|name| fields.remove(&name.to_ascii_lowercase())),
+            );
+        }
+        select.expressions = expanded;
+        Ok(())
+    }
+
     fn unknown_field(&self, reference: &str) -> SqlctxError {
         if self.secured_subquery {
             SqlctxError::Security(format!(
@@ -764,6 +860,7 @@ impl QueryRewriter<'_> {
             strict_fields: self.security_controls,
             secured_subquery: self.security_controls && nested,
         };
+        bindings.expand_stars(&mut select)?;
         let mut projections = Vec::new();
         let mut aliases = HashSet::new();
         let mut projected_references = HashMap::new();
@@ -791,31 +888,6 @@ impl QueryRewriter<'_> {
             }
         }
         for projection in select.expressions.iter().cloned() {
-            if matches!(projection, Expression::Star(_)) {
-                let Some(base) = &bindings.base else {
-                    return Err(SqlctxError::Validation(
-                        "SELECT * is not supported with FROM metrics".into(),
-                    ));
-                };
-                if expression_query {
-                    return Err(SqlctxError::Validation(
-                        "SELECT * is not supported in semantic expression queries".into(),
-                    ));
-                }
-                let model = bindings.graph.get_model(base).expect("semantic source");
-                let fields: Vec<_> = model
-                    .dimensions
-                    .iter()
-                    .map(|field| &field.name)
-                    .chain(model.metrics.iter().map(|field| &field.name))
-                    .map(|name| (format!("{base}.{name}"), name.clone()))
-                    .collect();
-                for (reference, name) in fields {
-                    projections.push(bindings.add_reference(reference)?.alias(name.clone()));
-                    aliases.insert(name);
-                }
-                continue;
-            }
             let (expression, alias) = match projection {
                 Expression::Alias(alias) => (alias.this, Some(alias.alias)),
                 Expression::Column(ref column) => (projection.clone(), Some(column.name.clone())),

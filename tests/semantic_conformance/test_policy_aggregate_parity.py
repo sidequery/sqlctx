@@ -81,6 +81,17 @@ def test_account_invariant_excludes_inactive_denominator_rows(layer):
     )
 
 
+def test_semantic_star_checks_remaining_and_replacement_fields(layer):
+    sql = "select * exclude (cost, secret_cost, id) from purchases"
+    assert layer.sql(sql, user_attributes={"tenant": 1}).fetchall() == [(1980,)]
+    for expression in ("secret_cost", "cost + 1"):
+        with pytest.raises(SecurityError, match="not public"):
+            layer.sql(
+                f"select * exclude (cost, secret_cost, id) replace ({expression} as revenue) from purchases",
+                user_attributes={"tenant": 1},
+            )
+
+
 @pytest.mark.parametrize("attributes", [None, {}])
 def test_derived_dependencies_require_policy_context(layer, attributes):
     with pytest.raises(SecurityError):

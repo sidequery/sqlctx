@@ -518,6 +518,7 @@ class QueryRewriter:
         if isinstance(parsed, exp.SetOperation):
             if not self._expression_tree_references_semantic_model(parsed):
                 return cache_result(sql)
+            self._expand_semantic_stars(parsed)
             self._raise_on_user_cte_name_collision(parsed)
             return cache_result(self._rewrite_set_operation(parsed))
 
@@ -541,6 +542,7 @@ class QueryRewriter:
         if not references_semantic_model:
             return cache_result(sql)
 
+        self._expand_semantic_stars(parsed)
         self._raise_on_user_cte_name_collision(parsed)
 
         # Check if this is a CTE-based query or has subqueries
@@ -690,6 +692,7 @@ class QueryRewriter:
         if isinstance(parsed, exp.SetOperation):
             if not self._expression_tree_references_semantic_model(parsed):
                 return self._passthrough_explanation(sql, reason="no_semantic_model_reference")
+            self._expand_semantic_stars(parsed)
             self._raise_on_user_cte_name_collision(parsed)
             return self._explain_set_operation(sql, parsed)
 
@@ -730,6 +733,7 @@ class QueryRewriter:
         if not references_semantic_model:
             return self._passthrough_explanation(sql, reason="no_semantic_model_reference")
 
+        self._expand_semantic_stars(parsed)
         self._raise_on_user_cte_name_collision(parsed)
 
         has_ctes = parsed.args.get("with_") is not None
@@ -2452,7 +2456,11 @@ class QueryRewriter:
             rejected_rules["wrapper_flattening"] = "outer query has no projections"
             return None
 
-        if len(select.expressions) == 1 and isinstance(select.expressions[0], exp.Star):
+        if (
+            len(select.expressions) == 1
+            and isinstance(select.expressions[0], exp.Star)
+            and not any(select.expressions[0].args.values())
+        ):
             visible_name_to_ref = dict(output_name_to_ref)
             return _ProjectionAnalysis(
                 metrics=list(plan.metrics),
@@ -6446,17 +6454,30 @@ class QueryRewriter:
         if not self._references_semantic_model(select):
             return None, None, rejected_rules
 
-        try:
-            plan = self._plan_simple_query(select.copy())
-        except _EXPECTED_REWRITE_FAILURES as e:
-            rejected_rules["semantic_island_optimization"] = f"semantic island cannot be planned: {e}"
-            return None, None, rejected_rules
+        if select.meta.get("semantic_star") and self._needs_expression_postprocess(select):
+            self.inferred_table = self._extract_from_table(select)
+            self.table_aliases = self._source_aliases(select)
+            join_filters = self._validate_explicit_semantic_joins(select) if select.args.get("joins") else []
+            plan = SemanticQueryPlan(
+                source_sql=source_sql,
+                source_kind=self._source_kind_for_table(self.inferred_table),
+                candidate_kind="semantic_plus_postprocess",
+            )
+            rewritten_sql = self._rewrite_expression_query(select, extra_filters=join_filters, island_plan=plan)
+        else:
+            try:
+                plan = self._plan_simple_query(select.copy())
+            except _EXPECTED_REWRITE_FAILURES as e:
+                rejected_rules["semantic_island_optimization"] = f"semantic island cannot be planned: {e}"
+                return None, None, rejected_rules
 
-        if as_set_branch and not self._set_branch_output_is_compatible(select, plan):
-            rejected_rules["set_operation_branch_optimization"] = "branch output columns would not align after rewrite"
-            return None, None, rejected_rules
+            if as_set_branch and not self._set_branch_output_is_compatible(select, plan):
+                rejected_rules["set_operation_branch_optimization"] = (
+                    "branch output columns would not align after rewrite"
+                )
+                return None, None, rejected_rules
 
-        rewritten_sql = self._generate_from_plan(plan, select)
+            rewritten_sql = self._generate_from_plan(plan, select)
         replacement = self._parse_island_replacement(rewritten_sql, name=name, as_set_branch=as_set_branch)
         return (
             replacement,
@@ -6752,6 +6773,58 @@ class QueryRewriter:
         hop = path[0]
         return set(zip(hop.from_columns, hop.to_columns, strict=False))
 
+    def _expand_semantic_stars(self, query: exp.Expression) -> None:
+        """Bind star modifiers to declared fields before selecting the query grain."""
+        for select in query.find_all(exp.Select):
+            if not any(item.is_star for item in select.expressions) or not self._references_semantic_model(select):
+                continue
+            sources = self._source_aliases(select)
+            expanded = []
+            for item in select.expressions:
+                if not item.is_star or not isinstance(item, (exp.Column, exp.Star)):
+                    expanded.append(item)
+                    continue
+                star = item.this if isinstance(item, exp.Column) else item
+                owner = sources.get(item.table) if isinstance(item, exp.Column) else self._extract_from_table(select)
+                if owner == "metrics":
+                    raise QueryValidationError("SELECT * is not supported with FROM metrics")
+                if owner not in self.graph.models:
+                    raise QueryValidationError(f"Unknown star source '{item.table}'")
+                if star.args.get("ilike"):
+                    raise QueryValidationError("Semantic stars do not support ILIKE")
+                model = self.graph.models[owner]
+                declared = [*model.dimensions, *model.metrics]
+                fields = {field.name.lower(): exp.column(field.name, table=owner) for field in declared}
+                if len(fields) != len(declared):
+                    raise QueryValidationError(f"Ambiguous star fields on '{owner}'")
+                for modifier in ("except_", "replace", "rename"):
+                    seen = set()
+                    for entry in star.args.get(modifier) or []:
+                        target = entry.this if modifier == "rename" else entry
+                        name = target.alias_or_name.lower()
+                        if name not in fields or name in seen or (isinstance(target, exp.Column) and target.table):
+                            raise QueryValidationError(
+                                f"Unknown, excluded or duplicate star field '{name}' on '{owner}'"
+                            )
+                        seen.add(name)
+                        if modifier == "except_":
+                            del fields[name]
+                        elif modifier == "replace":
+                            # Preserve the output position even for a reference
+                            # to another already selected field.
+                            fields[name] = exp.Alias(
+                                this=exp.Paren(this=entry.this.copy()), alias=entry.args["alias"].copy()
+                            )
+                        else:
+                            fields[name] = exp.Alias(
+                                this=self._projection_expression(fields[name]), alias=entry.args["alias"].copy()
+                            )
+                if not fields:
+                    raise QueryValidationError("Star excludes all semantic fields")
+                expanded.extend(fields.values())
+                select.meta["semantic_star"] = True
+            select.set("expressions", expanded)
+
     def _needs_expression_postprocess(self, select: exp.Select) -> bool:
         if having := select.args.get("having"):
             # An identity alias leaves the metric directly addressable by HAVING.
@@ -6874,7 +6947,13 @@ class QueryRewriter:
         normalized.set("group", exp.Group(expressions=resolved))
         return keys, normalized
 
-    def _rewrite_expression_query(self, parsed: exp.Select, extra_filters: list[str] | None = None) -> str:
+    def _rewrite_expression_query(
+        self,
+        parsed: exp.Select,
+        extra_filters: list[str] | None = None,
+        *,
+        island_plan: SemanticQueryPlan | None = None,
+    ) -> str:
         """Compile semantic dependencies, then evaluate SQL expressions over the result."""
         from copy import copy
 
@@ -7060,6 +7139,11 @@ class QueryRewriter:
             _explicit_projection=True,
         )
 
+        if island_plan is not None:
+            island_plan.metrics = metrics
+            island_plan.dimensions = dimensions
+            island_plan.filters = filters
+            island_plan.row_filters, island_plan.aggregate_filters = self._stage_semantic_filters(filters)
         projection_sql = ",\n  ".join(projection.sql(dialect=self.dialect) for projection in outer_projections)
         distinct = " DISTINCT" if parsed.args.get("distinct") else ""
         outer_sql = f"SELECT{distinct}\n  {projection_sql}\nFROM (\n{inner_sql}\n) AS __sdq"

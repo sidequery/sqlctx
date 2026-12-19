@@ -181,6 +181,60 @@ def test_joined_star_projects_only_the_base_semantic_model(layer):
     ) == (["id", "status", "amount", "revenue", "count"], [(1, "done", 1000, 100, 1), (2, "done", 1500, 150, 1)])
 
 
+def test_star_exclude_sets_the_semantic_grain(layer):
+    sql = "select * exclude (id, amount) from orders order by status"
+    assert result(layer, sql) == (["status", "revenue", "count"], [("done", 250, 2), ("pending", 200, 1)])
+    assert result(layer, "select * exclude (id, amount, status, count) from orders") == (["revenue"], [(450,)])
+
+
+@pytest.mark.parametrize("wrapper", ["{}", "with s as ({}) select * from s", "select * from ({}) s"])
+def test_star_replace_binds_metrics_and_keeps_projection_order(layer, wrapper):
+    sql = (
+        wrapper.format(
+            "select o.* exclude (id, amount) replace (upper(o.status) as status, revenue / o.count as revenue) from orders o"
+        )
+        + " order by status"
+    )
+    expected = [("DONE", 125, 2), ("PENDING", 200, 1)]
+    assert result(layer, sql) == (["status", "revenue", "count"], expected)
+    assert layer.adapter.execute(layer.explain_sql(sql).rewritten_sql).fetchall() == expected
+
+
+def test_star_replace_uses_declared_dimensions_and_respects_filters(layer):
+    layer.graph.models["orders"].invariant_filters = ["status = 'done'"]
+    sql = "select * exclude (id, status) replace (amount + 1 as amount, revenue as count) from orders order by amount"
+    assert result(layer, sql) == (["amount", "revenue", "count"], [(1001, 100, 100), (1501, 150, 150)])
+
+
+def test_star_modifiers_on_sql_wrapper_do_not_change_inner_grain(layer):
+    sql = "select * exclude (id) replace (revenue * 2 as revenue) from (select id, revenue from orders) s order by revenue"
+    assert result(layer, sql) == (["revenue"], [(200,), (300,), (400,)])
+
+
+def test_star_rename_and_qualified_join_source(layer):
+    sql = """
+        select c.* exclude (quota) rename (region as area), o.revenue
+        from orders o join customers c on c.id = o.customer_id order by area
+    """
+    assert result(layer, sql) == (["area", "revenue"], [("east", 200), ("west", 250)])
+
+
+@pytest.mark.parametrize(
+    "modifier",
+    [
+        "exclude (typo)",
+        "exclude (id, id)",
+        "exclude (id, status, amount, revenue, count)",
+        "replace (1 as typo)",
+        "replace (1 as amount, 2 as amount)",
+        "exclude id replace (2 as id)",
+    ],
+)
+def test_star_modifiers_reject_invalid_targets(layer, modifier):
+    with pytest.raises(ValueError, match="(?i)star"):
+        layer.sql(f"select * {modifier} from orders")
+
+
 @pytest.mark.parametrize("group", ["2", "all"])
 def test_aggregate_expression_groups_by_original_projection(layer, group):
     sql = f"select count(*) as n, status as label from orders group by {group} order by n desc"
