@@ -1730,7 +1730,12 @@ def convert(
     try:
         import tempfile
 
-        from sqlctx.formats import OutputKind, convert_semantic_source, get_semantic_format
+        from sqlctx.formats import (
+            OutputKind,
+            convert_semantic_source,
+            get_semantic_format,
+            prepare_conversion_destination,
+        )
 
         source_from_stdin = str(source) == "-"
         output_to_stdout = str(output) == "-"
@@ -1739,7 +1744,6 @@ def convert(
         if source_extension and not source_from_stdin:
             raise InvocationError("--source-extension only applies when the conversion source is standard input")
 
-        source = source if source_from_stdin else _models_path(source)
         output = output or (_project().root / f"converted.{target_format}.yml")
         target_spec = get_semantic_format(target_format, operation="export")
         if output_to_stdout:
@@ -1747,9 +1751,12 @@ def convert(
                 raise InvocationError(
                     f"Format '{target_spec.name}' produces multiple or shape-dependent files and cannot use --output -"
                 )
-        if str(output) != "-" and output.exists() and not force:
-            raise ValueError(f"Destination already exists: {output}; pass --force to replace it")
+        else:
+            output_is_directory = prepare_conversion_destination(output, overwrite=force)
 
+        # Recover first. An in-place conversion may have moved the input
+        # along with the rest of the destination tree.
+        source = source if source_from_stdin else _models_path(source)
         with tempfile.TemporaryDirectory(prefix="sqlctx-convert-") as temp_dir:
             temp_root = Path(temp_dir)
             if source_from_stdin:
@@ -1769,7 +1776,7 @@ def convert(
                 # conversion or overwrite a valid --force destination.
                 converted_output = temp_root / output.name
                 # Carry the destination shape through both staging layers.
-                if output.is_dir():
+                if output_is_directory:
                     converted_output.mkdir(exist_ok=True)
             from sqlctx.fidelity import capture_export_report, capture_import_report
 
@@ -1823,7 +1830,7 @@ def convert(
                 if output_to_stdout:
                     write_text_output("-", converted_output.read_text())
                 else:
-                    _promote_converted_output(converted_output, output)
+                    _promote_converted_output(converted_output, output, overwrite=force)
                     emit_diagnostic(f"Preserved Ossie document: {output}")
                 emit_diagnostic(
                     "Document fidelity: exact (canonical data; source bytes reused when serialization matches)"
@@ -1904,7 +1911,7 @@ def convert(
             if output_to_stdout:
                 write_text_output("-", converted_output.read_text())
             else:
-                _promote_converted_output(converted_output, output)
+                _promote_converted_output(converted_output, output, overwrite=force)
                 emit_diagnostic(f"Converted {len(graph.models)} model(s) to {target_format}: {output}")
             if not fidelity_report.has_losses and not output_to_stdout:
                 emit_diagnostic("Import fidelity: all recognized constructs translated")
@@ -1929,10 +1936,10 @@ def convert(
         fail(e)
 
 
-def _promote_converted_output(staged: Path, output: Path) -> None:
+def _promote_converted_output(staged: Path, output: Path, *, overwrite: bool = True) -> None:
     from sqlctx.formats import promote_converted_output
 
-    promote_converted_output(staged, output)
+    promote_converted_output(staged, output, overwrite=overwrite)
 
 
 def _stdin_source_extension(source_spec, content: str, *, requested: str | None) -> str:

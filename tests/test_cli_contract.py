@@ -449,6 +449,8 @@ def test_convert_force_directory_replaces_tree_without_stale_files(tmp_path, mon
 
 
 def test_convert_force_directory_promotion_failure_restores_exact_prior_tree(tmp_path, monkeypatch):
+    from sqlctx import _file_exchange
+
     source = _write_model(tmp_path / "source")
     output = tmp_path / "converted"
     (output / "nested").mkdir(parents=True)
@@ -466,15 +468,16 @@ def test_convert_force_directory_promotion_failure_restores_exact_prior_tree(tmp
         (staged / "new.yml").write_text("new\n")
         return FakeGraph()
 
-    original_replace = Path.replace
+    original_rename = _file_exchange.rename_exclusive
 
     def fail_new_tree_promotion(path, target):
         if path.name == "next" and Path(target) == output:
             raise OSError("injected directory promotion failure")
-        return original_replace(path, target)
+        return original_rename(path, target)
 
     monkeypatch.setattr("sqlctx.formats.convert_semantic_source", fake_convert)
-    monkeypatch.setattr(Path, "replace", fail_new_tree_promotion)
+    monkeypatch.setattr(_file_exchange, "exchange_paths", lambda *_: False)
+    monkeypatch.setattr(_file_exchange, "rename_exclusive", fail_new_tree_promotion)
 
     result = runner.invoke(
         app,
@@ -487,6 +490,40 @@ def test_convert_force_directory_promotion_failure_restores_exact_prior_tree(tmp
     assert after == before
     assert not (output / "new.yml").exists()
     assert not list(tmp_path.glob(".sqlctx-promote-*"))
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_convert_rechecks_force_if_destination_appears_during_export(tmp_path, monkeypatch, directory):
+    source = _write_model(tmp_path / "source")
+    output = tmp_path / "converted"
+
+    def convert(source_path, output_path, **kwargs):
+        from types import SimpleNamespace
+
+        for path, value in ((output_path, "new"), (output, "other")):
+            if directory:
+                path.mkdir()
+                path = path / "data"
+            path.write_text(value)
+        return SimpleNamespace(models={"orders": object()})
+
+    monkeypatch.setattr("sqlctx.formats.convert_semantic_source", convert)
+    result = runner.invoke(
+        app, ["convert", str(source), "--output", str(output), "--to", "rill" if directory else "cube"]
+    )
+    assert result.exit_code == 1 and "--force" in result.stderr
+    assert (output / "data" if directory else output).read_text() == "other"
+
+
+def test_convert_rejects_parent_as_staging_name_before_export(tmp_path, monkeypatch):
+    source = _write_model(tmp_path / "source")
+
+    def fail_export(*args, **kwargs):
+        pytest.fail("a parent path would escape the temporary export directory")
+
+    monkeypatch.setattr("sqlctx.formats.convert_semantic_source", fail_export)
+    result = runner.invoke(app, ["convert", str(source), "--output", str(source.parent / ".."), "--force"])
+    assert result.exit_code == 1 and "must name a file or directory" in result.stderr
 
 
 def test_file_promotion_prepares_on_destination_filesystem_before_atomic_replace(tmp_path, monkeypatch):
