@@ -8,6 +8,7 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 from tests.utils import df_rows
 
 
@@ -102,8 +103,7 @@ def test_retention_sql_generation():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["install_retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["install_retention"], dimensions=[])
 
     # Verify the SQL contains expected CTE structure
     assert "cohorts" in sql.lower()
@@ -168,8 +168,7 @@ def test_retention_day_granularity_results():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["signup_retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["signup_retention"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -215,8 +214,7 @@ def test_retention_default_activity_event():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["retention"], dimensions=[])
 
     # Should use TRUE as the activity filter when activity_event is not set
     assert "TRUE" in sql
@@ -300,8 +298,7 @@ def test_retention_week_granularity():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["weekly_retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["weekly_retention"], dimensions=[])
 
     assert "weeks_since" in sql
 
@@ -349,19 +346,12 @@ def test_retention_model_placeholder_expansion_sql_model():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["retention"], dimensions=[])
 
-    # {model} should be replaced with 't' (SQL subquery alias)
     assert "{model}" not in sql
-    assert "t.event = 'signup'" in sql
-    assert "t.event IS NOT NULL" in sql
-
-    # Should still execute correctly
-    conn = duckdb.connect(":memory:")
-    result = conn.execute(sql)
-    rows = df_rows(result)
-    assert len(rows) > 0
+    with duckdb.connect() as conn:
+        rows = df_rows(conn.execute(sql))
+    assert [r[1:] for r in rows] == [(0, 1, 1, 100.0), (1, 1, 1, 100.0)]
 
 
 def test_retention_model_placeholder_expansion_table_model():
@@ -399,16 +389,14 @@ def test_retention_model_placeholder_expansion_table_model():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["retention"], dimensions=[])
 
     # {model}. should be stripped for table-backed models
     assert "{model}" not in sql
-    assert "event = 'signup'" in sql
 
     result = conn.execute(sql)
     rows = df_rows(result)
-    assert len(rows) > 0
+    assert [r[1:] for r in rows] == [(0, 1, 1, 100.0), (1, 1, 1, 100.0)]
 
 
 def test_retention_periods_zero_raises_validation_error():
@@ -579,21 +567,12 @@ def test_retention_model_placeholder_in_time_dimension():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["retention"], dimensions=[])
 
-    # {model} should be replaced with 't' for SQL-backed models
     assert "{model}" not in sql
-    assert "t.created_at" in sql
-
-    # Should execute correctly
-    conn = duckdb.connect(":memory:")
-    result = conn.execute(sql)
-    rows = df_rows(result)
-    assert len(rows) > 0
-    # Day 0 retention should be 100%
-    day0 = [r for r in rows if r[1] == 0]
-    assert day0[0][4] == 100.0
+    with duckdb.connect() as conn:
+        rows = df_rows(conn.execute(sql))
+    assert [r[1:] for r in rows] == [(0, 1, 1, 100.0), (1, 1, 1, 100.0)]
 
 
 def test_retention_aliased_entity_dimension():
@@ -628,22 +607,13 @@ def test_retention_aliased_entity_dimension():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["retention"], dimensions=[])
 
-    # Should use person_id (sql_expr) in SELECT from raw table, aliased as user_id
-    assert "person_id AS user_id" in sql
-    # Downstream CTEs should reference user_id (alias)
-    assert "c.user_id" in sql
-    assert "a.user_id" in sql
-
-    # Should execute correctly
-    conn = duckdb.connect(":memory:")
-    result = conn.execute(sql)
-    rows = df_rows(result)
-    assert len(rows) > 0
-    day0 = [r for r in rows if r[1] == 0]
-    assert day0[0][4] == 100.0
+    # Only person 1 returns on day 1. Resolve user_id to the physical person_id
+    # throughout the calculation, regardless of intermediate aliases.
+    with duckdb.connect() as conn:
+        rows = df_rows(conn.execute(sql))
+    assert [r[1:] for r in rows] == [(0, 2, 2, 100.0), (1, 1, 2, 50.0)]
 
 
 def test_retention_metric_level_filters():
@@ -684,11 +654,7 @@ def test_retention_metric_level_filters():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["us_retention"], dimensions=[])
-
-    # Metric filter should appear in the SQL
-    assert "country = 'US'" in sql
+    sql = compile_graph(graph, metrics=["us_retention"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -748,8 +714,7 @@ def test_retention_filter_with_model_qualified_sql_expr():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["us_retention"], dimensions=[])
+    sql = compile_graph(graph, metrics=["us_retention"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -798,9 +763,8 @@ def test_retention_multiple_retention_metrics_raises():
     graph.add_metric(ret1)
     graph.add_metric(ret2)
 
-    generator = SQLGenerator(graph)
     with pytest.raises(ValueError, match="Only one retention metric can be queried at a time"):
-        generator.generate(metrics=["retention_a", "retention_b"], dimensions=[])
+        compile_graph(graph, metrics=["retention_a", "retention_b"], dimensions=[])
 
 
 def test_retention_mixed_with_regular_metric_raises():
@@ -831,9 +795,8 @@ def test_retention_mixed_with_regular_metric_raises():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
     with pytest.raises(ValueError, match="Retention metrics cannot be combined with other metrics"):
-        generator.generate(metrics=["retention", "events.total_revenue"], dimensions=[])
+        compile_graph(graph, metrics=["retention", "events.total_revenue"], dimensions=[])
 
 
 def test_retention_offset_in_sql():
@@ -868,14 +831,13 @@ def test_retention_offset_in_sql():
     graph.add_model(events)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["retention"], dimensions=[], limit=5, offset=10)
+    sql = compile_graph(graph, metrics=["retention"], dimensions=[], limit=5, offset=10)
 
     assert "LIMIT 5" in sql
     assert "OFFSET 10" in sql
 
     # Without offset, OFFSET should not appear
-    sql_no_offset = generator.generate(metrics=["retention"], dimensions=[], limit=5)
+    sql_no_offset = compile_graph(graph, metrics=["retention"], dimensions=[], limit=5)
     assert "OFFSET" not in sql_no_offset
 
 
@@ -919,9 +881,8 @@ def test_retention_ambiguous_model_raises():
     graph.add_model(sessions)
     graph.add_metric(retention)
 
-    generator = SQLGenerator(graph)
     with pytest.raises(ValueError, match="Ambiguous model for retention metric") as exc_info:
-        generator.generate(metrics=["retention"], dimensions=[])
+        compile_graph(graph, metrics=["retention"], dimensions=[])
 
     # Verify error mentions both model names
     err_msg = str(exc_info.value)
@@ -999,12 +960,10 @@ def test_retention_graph_metric_does_not_bind_to_same_name_model_metric():
     # Insert graph-level metric directly (retention type is not auto-registered)
     graph.metrics["retention"] = graph_retention
 
-    generator = SQLGenerator(graph)
-
     # The resolved metric object (graph_retention) is NOT in either model's
     # metrics list.  The fallback should proceed to entity-dimension matching,
     # find uid in both models, and raise an ambiguity error.  Before the fix,
     # m.get_metric("retention") would match by name alone, incorrectly binding
     # the graph-level metric to whichever model was iterated first.
     with pytest.raises(ValueError, match="Ambiguous model for retention metric"):
-        generator.generate(metrics=["retention"], dimensions=[])
+        compile_graph(graph, metrics=["retention"], dimensions=[])

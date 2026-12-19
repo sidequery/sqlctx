@@ -5,12 +5,12 @@
 //! give a different answer when a relationship multiplies rows.
 
 use super::*;
-use crate::core::Metric;
+use crate::core::{Dimension, Metric};
 use crate::sql::SqlGenerator;
-use polyglot_sql::expressions::Column;
+use polyglot_sql::expressions::{Column, Literal, Where};
+use polyglot_sql::traversal::ExpressionWalk;
 
-/// Visit the serialized polyglot AST because the pinned public visitor omits
-/// typed function children. This transforms AST nodes, never SQL source text.
+/// Visit the serialized Polyglot AST in preorder, including typed functions.
 /// Returning a replacement stops descent into that node, preserving SQL scopes
 /// and preventing already-bound expressions from being bound a second time.
 pub(crate) fn transform_nodes(
@@ -59,6 +59,11 @@ fn expression_sql(expression: &Expression) -> Result<String> {
 fn aggregate_name(expression: &Expression) -> Option<String> {
     match expression {
         Expression::AggregateFunction(function) => return Some(function.name.to_ascii_lowercase()),
+        // Polyglot represents DuckDB LIST as a scalar function unless it
+        // contains DISTINCT, ORDER BY or FILTER. It always aggregates rows.
+        Expression::Function(function) if function.name.eq_ignore_ascii_case("list") => {
+            return Some("list".into())
+        }
         Expression::WithinGroup(within) => return aggregate_name(&within.this),
         Expression::Filter(filter) => return aggregate_name(&filter.this),
         _ => {}
@@ -114,12 +119,107 @@ fn aggregate_name(expression: &Expression) -> Option<String> {
     .then(|| name.to_string())
 }
 
+// Keep the public column names of unaliased aggregates in sync with the
+// Python rewriter, including synonyms that share a SQLGlot expression type.
+fn aggregate_alias(name: String) -> Identifier {
+    Identifier::new(match name.as_str() {
+        "list" | "array_agg" => "arrayagg".into(),
+        "arg_max" | "max_by" => "argmax".into(),
+        "arg_min" | "min_by" => "argmin".into(),
+        "approx_count_distinct" | "approx_distinct" => "approxdistinct".into(),
+        "bool_and" => "logicaland".into(),
+        "bool_or" => "logicalor".into(),
+        "var_pop" => "variancepop".into(),
+        "var_samp" => "variance".into(),
+        "quantile_cont" => "percentilecont".into(),
+        "quantile_disc" => "percentiledisc".into(),
+        "string_agg" | "list_agg" | "group_concat" => "groupconcat".into(),
+        _ => name.replace('_', ""),
+    })
+}
+
+fn projected_field<'a>(
+    name: &str,
+    references: impl Iterator<Item = &'a String>,
+) -> Result<Option<&'a String>> {
+    let mut matches = references.filter(|reference| {
+        reference
+            .rsplit_once('.')
+            .is_some_and(|(_, field)| field == name)
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(SqlctxError::Validation(format!(
+            "Field '{name}' is ambiguous; use a qualified semantic field"
+        )));
+    }
+    Ok(first)
+}
+
+fn projection_source(projection: &Expression) -> &Expression {
+    match projection {
+        Expression::Alias(alias) => &alias.this,
+        node => node,
+    }
+}
+
+// Simple semantic SELECTs require explicit dimensions. Expression queries
+// also allow keys that repeat the original projection by position or alias.
+fn resolve_group_expression<'a>(
+    expression: &'a Expression,
+    projections: Option<&'a [Expression]>,
+    base: Option<&crate::core::Model>,
+) -> Result<&'a Expression> {
+    if let Some(projections) = projections {
+        if let Some(Literal::Number(number)) = crate::core::literal(expression) {
+            return number
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| projections.get(index))
+                .map(projection_source)
+                .ok_or_else(|| {
+                    SqlctxError::Validation("GROUP BY position is outside the SELECT list".into())
+                });
+        }
+        if let Expression::Column(column) = expression {
+            // Unlike ORDER BY, a GROUP BY name prefers the source
+            // dimension when a SELECT alias has the same name.
+            if column.table.is_none()
+                && !base.is_some_and(|model| model.get_dimension(&column.name.name).is_some())
+            {
+                for projection in projections {
+                    if let Expression::Alias(alias) = projection {
+                        if alias.alias.name == column.name.name {
+                            return Ok(&alias.this);
+                        }
+                    }
+                }
+            }
+        } else {
+            let key = expression_sql(expression)?;
+            for source in projections.iter().map(projection_source) {
+                if expression_sql(source)? == key {
+                    return Ok(source);
+                }
+            }
+        }
+    }
+    if matches!(expression, Expression::Column(_)) {
+        return Ok(expression);
+    }
+    Err(SqlctxError::Validation(
+        "GROUP BY is only supported when it repeats selected semantic dimensions exactly".into(),
+    ))
+}
+
 struct Bindings {
     graph: SemanticGraph,
     query: SemanticQuery,
     sources: Vec<(String, String)>,
     base: Option<String>,
     references: HashMap<String, String>,
+    group_keys: HashMap<String, String>,
     aggregate_inputs: Vec<String>,
     next_metric: usize,
     strict_fields: bool,
@@ -127,6 +227,102 @@ struct Bindings {
 }
 
 impl Bindings {
+    /// Expand before binding so an excluded dimension cannot affect the grain
+    /// and REPLACE expressions follow ordinary dependency and policy checks.
+    fn expand_stars(&self, select: &mut Select) -> Result<()> {
+        if !has_star_projection(&select.expressions) {
+            return Ok(());
+        }
+        let mut expanded = Vec::new();
+        for projection in std::mem::take(&mut select.expressions) {
+            let Expression::Star(star) = projection else {
+                expanded.push(projection);
+                continue;
+            };
+            let owner = match &star.table {
+                Some(table) => {
+                    resolve_model_ref(&table.name, &self.sources)
+                        .ok_or_else(|| {
+                            SqlctxError::Validation(format!("Unknown star source '{table}'"))
+                        })?
+                        .0
+                }
+                None => self.base.as_deref().ok_or_else(|| {
+                    SqlctxError::Validation("SELECT * is not supported with FROM metrics".into())
+                })?,
+            };
+            if star.ilike.is_some() {
+                return Err(SqlctxError::Validation(
+                    "Semantic stars do not support ILIKE".into(),
+                ));
+            }
+            let model = self.graph.get_model(owner).expect("bound semantic source");
+            let names: Vec<_> = model
+                .dimensions
+                .iter()
+                .map(|d| &d.name)
+                .chain(model.metrics.iter().map(|m| &m.name))
+                .collect();
+            let mut fields: HashMap<_, _> = names
+                .iter()
+                .map(|name| {
+                    (
+                        name.to_ascii_lowercase(),
+                        Expression::qualified_column(owner, name.as_str()),
+                    )
+                })
+                .collect();
+            if fields.len() != names.len() {
+                return Err(SqlctxError::Validation(format!(
+                    "Ambiguous star fields on '{owner}'"
+                )));
+            }
+            let invalid = |name: &str| {
+                SqlctxError::Validation(format!(
+                    "Unknown, excluded or duplicate star field '{name}' on '{owner}'"
+                ))
+            };
+            for name in star.except.iter().flatten() {
+                fields
+                    .remove(&name.name.to_ascii_lowercase())
+                    .ok_or_else(|| invalid(&name.name))?;
+            }
+            let mut replaced = HashSet::new();
+            for replacement in star.replace.iter().flatten() {
+                let key = replacement.alias.name.to_ascii_lowercase();
+                let target = fields.get_mut(&key).ok_or_else(|| invalid(&key))?;
+                if !replaced.insert(key) {
+                    return Err(invalid(&replacement.alias.name));
+                }
+                *target = Expression::Alias(Box::new(replacement.clone()));
+            }
+            let mut renamed = HashSet::new();
+            for (old, new) in star.rename.iter().flatten() {
+                let key = old.name.to_ascii_lowercase();
+                let target = fields.get_mut(&key).ok_or_else(|| invalid(&key))?;
+                if !renamed.insert(key) {
+                    return Err(invalid(&old.name));
+                }
+                *target = Expression::Alias(Box::new(polyglot_sql::expressions::Alias::new(
+                    projection_source(target).clone(),
+                    new.clone(),
+                )));
+            }
+            if fields.is_empty() {
+                return Err(SqlctxError::Validation(
+                    "Star excludes all semantic fields".into(),
+                ));
+            }
+            expanded.extend(
+                names
+                    .into_iter()
+                    .filter_map(|name| fields.remove(&name.to_ascii_lowercase())),
+            );
+        }
+        select.expressions = expanded;
+        Ok(())
+    }
+
     fn unknown_field(&self, reference: &str) -> SqlctxError {
         if self.secured_subquery {
             SqlctxError::Security(format!(
@@ -210,7 +406,7 @@ impl Bindings {
         })?;
         let normalized = transform_nodes(expression.clone(), &mut |node| {
             if matches!(node, Expression::Select(_) | Expression::Subquery(_)) {
-                self.validate_subquery_correlations(node.clone(), &HashSet::new())?;
+                self.validate_subquery(node.clone(), &HashSet::new(), None)?;
                 return Ok(Some(node.clone()));
             }
             let Expression::Column(column) = node else {
@@ -255,26 +451,138 @@ impl Bindings {
         self.add_reference(format!("{base}.{name}"))
     }
 
-    fn expression(&mut self, expression: Expression) -> Result<Expression> {
+    /// A GROUP BY on a scalar expression must aggregate at the expression's
+    /// grain. Grouping its raw dependencies first would split e.g. 'x' and
+    /// 'X' into separate rows even when grouping by UPPER(category).
+    fn bind_group_key(&mut self, expression: &Expression, all: bool) -> Result<()> {
+        if matches!(expression, Expression::Column(_)) {
+            return Ok(());
+        }
+        let key = expression_sql(expression)?;
+        if self.group_keys.contains_key(&key) {
+            return Ok(());
+        }
+        let mut owner = None;
+        let mut inputs = Vec::new();
+        let mut replacements = HashMap::new();
+        for node in expression.dfs() {
+            if aggregate_name(node).is_some()
+                || matches!(node, Expression::Select(_) | Expression::Subquery(_))
+            {
+                if all {
+                    return Ok(());
+                }
+                return Err(SqlctxError::Validation(
+                    "GROUP BY requires a scalar dimension expression".into(),
+                ));
+            }
+            let Expression::Column(column) = node else {
+                continue;
+            };
+            let reference = self.resolve(column)?;
+            let dimension = reference.split_once('.').and_then(|(table, field)| {
+                self.graph
+                    .get_model(table)?
+                    .get_dimension(field)
+                    .map(|dim| (table, dim))
+            });
+            let Some((table, dimension)) = dimension else {
+                if all {
+                    return Ok(());
+                }
+                return Err(SqlctxError::Validation(format!(
+                    "GROUP BY requires a dimension, got '{reference}'"
+                )));
+            };
+            if owner.as_deref().is_some_and(|name| name != table) || dimension.window.is_some() {
+                return Err(SqlctxError::Validation(
+                    "GROUP BY expressions require row-level dimensions from one model".into(),
+                ));
+            }
+            owner = Some(table.to_owned());
+            let sql = dimension.sql_with_granularity(None).replace("{model}.", "");
+            replacements.insert(
+                (
+                    column.table.as_ref().map(|t| t.name.clone()),
+                    column.name.name.clone(),
+                ),
+                format!("({sql})"),
+            );
+            inputs.push(reference);
+        }
+        let Some(owner) = owner else { return Ok(()) };
+        let source = crate::core::replace_semantic_columns(expression.clone(), &replacements)?;
+        let mut model = self
+            .graph
+            .get_model(&owner)
+            .expect("resolved dimension")
+            .clone();
+        let mut index = self.group_keys.len();
+        let name = loop {
+            let name = format!("sd_group_key_{index}");
+            if model.get_dimension(&name).is_none() && model.get_metric(&name).is_none() {
+                break name;
+            }
+            index += 1;
+        };
+        model
+            .dimensions
+            .push(Dimension::new(&name).with_sql(expression_sql(&source)?));
+        self.graph.replace_model(model)?;
+        // Check the underlying fields alongside ad hoc aggregate inputs.
+        self.aggregate_inputs.extend(inputs);
+        self.group_keys.insert(key, format!("{owner}.{name}"));
+        Ok(())
+    }
+
+    fn expression(
+        &mut self,
+        expression: Expression,
+        order_aliases: Option<&HashSet<String>>,
+        having_outputs: Option<&[Expression]>,
+    ) -> Result<Expression> {
         transform_nodes(expression, &mut |node| {
             if matches!(node, Expression::Select(_) | Expression::Subquery(_)) {
-                self.validate_subquery_correlations(node.clone(), &HashSet::new())?;
+                self.validate_subquery(node.clone(), &HashSet::new(), None)?;
                 return Ok(Some(node.clone()));
             }
             if aggregate_name(node).is_some() {
                 return self.add_aggregate(node).map(Some);
             }
+            if !self.group_keys.is_empty() {
+                if let Some(reference) = self.group_keys.get(&expression_sql(node)?) {
+                    return self.add_reference(reference.clone()).map(Some);
+                }
+            }
             if let Expression::Column(column) = node {
+                // The outer WHERE is evaluated before projection aliases are
+                // available. Substitute the already-bound output expression.
+                if let Some(outputs) = having_outputs.filter(|_| column.table.is_none()) {
+                    for output in outputs {
+                        if let Expression::Alias(alias) = output {
+                            if alias.alias.name == column.name.name {
+                                return Ok(Some(alias.this.clone()));
+                            }
+                        }
+                    }
+                }
+                // ORDER BY can refer to a projection alias inside a scalar
+                // expression. Do not rebind it as a new model dependency.
+                if column.table.is_none()
+                    && order_aliases.is_some_and(|aliases| aliases.contains(&column.name.name))
+                {
+                    return Ok(Some(node.clone()));
+                }
                 return self.add_reference(self.resolve(column)?).map(Some);
             }
             Ok(None)
         })
     }
 
-    fn filter(&self, expression: Expression) -> Result<String> {
+    fn filter(&self, expression: Expression, ctes: &HashMap<String, Identifier>) -> Result<String> {
         let expression = transform_nodes(expression, &mut |node| {
             if matches!(node, Expression::Select(_) | Expression::Subquery(_)) {
-                self.validate_subquery_correlations(node.clone(), &HashSet::new())?;
+                self.validate_subquery(node.clone(), &HashSet::new(), Some(ctes))?;
                 return Ok(Some(node.clone()));
             }
             let Expression::Column(column) = node else {
@@ -283,6 +591,12 @@ impl Bindings {
             if column.table.is_none() && self.base.is_none() {
                 if self.graph.get_metric(&column.name.name).is_some() {
                     return Ok(None);
+                }
+                if let Some(reference) =
+                    projected_field(&column.name.name, self.query.dimensions.iter())?
+                {
+                    let (owner, field) = reference.split_once('.').expect("projected dimension");
+                    return Ok(Some(Expression::qualified_column(owner, field)));
                 }
                 return Err(SqlctxError::Validation(format!(
                     "Column '{}' must be fully qualified when using FROM metrics",
@@ -309,22 +623,48 @@ impl Bindings {
         expression_sql(&expression)
     }
 
-    fn validate_subquery_correlations(
+    fn validate_subquery(
         &self,
         expression: Expression,
         inherited_sources: &HashSet<String>,
+        filter_ctes: Option<&HashMap<String, Identifier>>,
     ) -> Result<()> {
         // The wrapper removes semantic source aliases. Reject references that
         // would be left dangling, while allowing local aliases to shadow them.
         let mut root = true;
         let mut local_sources = inherited_sources.clone();
+        let mut physical_source = false;
+        // rewrite_ctes already assigned unique, capture-free names to the
+        // references that were in scope, including those local to this SELECT.
+        let mut nested_ctes;
+        let mut filter_ctes = filter_ctes;
         if let Expression::Select(select) = &expression {
+            if let (Some(visible), Some(with)) = (filter_ctes, &select.with) {
+                nested_ctes = visible.clone();
+                for cte in &with.ctes {
+                    nested_ctes.insert(cte.alias.name.clone(), cte.alias.clone());
+                }
+                filter_ctes = Some(&nested_ctes);
+            }
             for source in select
                 .from
                 .iter()
                 .flat_map(|from| &from.expressions)
                 .chain(select.joins.iter().map(|join| &join.this))
             {
+                // The scalar scope walker has already resolved visible CTEs to
+                // unique names. Physical tables never acquire those bindings.
+                if let Some(ctes) = filter_ctes {
+                    physical_source |= match source {
+                        Expression::Table(table) => {
+                            table.schema.is_some()
+                                || table.catalog.is_some()
+                                || !ctes.values().any(|binding| binding.name == table.name.name)
+                        }
+                        Expression::Subquery(_) => false,
+                        _ => true,
+                    };
+                }
                 let name = match source {
                     Expression::Table(table) => {
                         Some(table.alias.as_ref().unwrap_or(&table.name).name.clone())
@@ -346,7 +686,7 @@ impl Bindings {
                 return Ok(None);
             }
             if matches!(node, Expression::Select(_) | Expression::Subquery(_)) {
-                self.validate_subquery_correlations(node.clone(), &local_sources)?;
+                self.validate_subquery(node.clone(), &local_sources, filter_ctes)?;
                 return Ok(Some(node.clone()));
             }
             if let Expression::Column(column) = node {
@@ -363,6 +703,12 @@ impl Bindings {
             }
             Ok(None)
         })?;
+        // Preserve the more specific correlation diagnostic above.
+        if physical_source {
+            return Err(SqlctxError::Validation(
+                "Query expressions cannot introduce physical data sources".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -370,6 +716,7 @@ impl Bindings {
         &self,
         group: &polyglot_sql::expressions::GroupBy,
         projected_references: &HashMap<String, Identifier>,
+        expression_projection: Option<&[Expression]>,
     ) -> Result<()> {
         let dimensions: HashSet<_> = self.query.dimensions.iter().cloned().collect();
         let mut names: HashMap<String, HashSet<String>> = HashMap::new();
@@ -387,14 +734,32 @@ impl Bindings {
             }
         }
         let mut grouped = HashSet::new();
+        if expression_projection.is_some()
+            && group.all == Some(true)
+            && group.expressions.is_empty()
+            && !group.totals
+        {
+            // The structured generator groups the expression dependencies.
+            return Ok(());
+        }
         if group.all.is_some() || group.totals {
             return Err(SqlctxError::Validation(
                 "GROUP BY modifiers are not supported for semantic queries".into(),
             ));
         }
         for expression in &group.expressions {
+            let expression = resolve_group_expression(
+                expression,
+                expression_projection,
+                self.base
+                    .as_ref()
+                    .and_then(|base| self.graph.get_model(base)),
+            )?;
             let Expression::Column(column) = expression else {
-                return Err(SqlctxError::Validation("GROUP BY is only supported when it repeats selected semantic dimensions exactly".into()));
+                if let Some(reference) = self.group_keys.get(&expression_sql(expression)?) {
+                    grouped.insert(reference.clone());
+                }
+                continue;
             };
             let reference = if column.table.is_some() {
                 self.resolve(column)?
@@ -430,6 +795,7 @@ impl QueryRewriter<'_> {
         &self,
         mut select: Select,
         nested: bool,
+        ctes: &HashMap<String, Identifier>,
     ) -> Result<Select> {
         let mut remainder = select.clone();
         remainder.expressions.clear();
@@ -441,6 +807,17 @@ impl QueryRewriter<'_> {
         remainder.order_by = None;
         remainder.limit = None;
         remainder.offset = None;
+        if select.fetch.as_ref().is_some_and(|fetch| {
+            !fetch.percent
+                && !fetch.with_ties
+                && select.limit.is_none()
+                && matches!(
+                    fetch.count.as_ref().and_then(crate::core::literal),
+                    Some(Literal::Number(_))
+                )
+        }) {
+            remainder.fetch = None;
+        }
         remainder.distinct = false;
         remainder.leading_comments.clear();
         remainder.post_select_comments.clear();
@@ -477,52 +854,52 @@ impl QueryRewriter<'_> {
             sources,
             base,
             references: HashMap::new(),
+            group_keys: HashMap::new(),
             aggregate_inputs: Vec::new(),
             next_metric: 0,
             strict_fields: self.security_controls,
             secured_subquery: self.security_controls && nested,
         };
+        bindings.expand_stars(&mut select)?;
         let mut projections = Vec::new();
         let mut aliases = HashSet::new();
         let mut projected_references = HashMap::new();
-        for projection in select.expressions {
-            if matches!(projection, Expression::Star(_)) {
-                let Some(base) = &bindings.base else {
-                    return Err(SqlctxError::Validation(
-                        "SELECT * is not supported with FROM metrics".into(),
-                    ));
-                };
-                if bindings.sources.len() != 1 {
-                    return Err(SqlctxError::Validation(
-                        "SELECT * requires a FROM clause with a single table".into(),
-                    ));
+        let expression_query = select.expressions.iter().any(|projection| {
+            let node = projection_source(projection);
+            !matches!(node, Expression::Column(_) | Expression::Star(_))
+        });
+        if let Some(group) = select.group_by.as_ref().filter(|_| expression_query) {
+            if group.all == Some(true) {
+                for expression in select.expressions.iter().map(projection_source) {
+                    bindings.bind_group_key(expression, true)?;
                 }
-                let model = bindings.graph.get_model(base).expect("semantic source");
-                let fields: Vec<_> = model
-                    .dimensions
-                    .iter()
-                    .map(|field| &field.name)
-                    .chain(model.metrics.iter().map(|field| &field.name))
-                    .map(|name| (format!("{base}.{name}"), name.clone()))
-                    .collect();
-                for (reference, name) in fields {
-                    projections.push(bindings.add_reference(reference)?.alias(name.clone()));
-                    aliases.insert(name);
+            } else {
+                for key in &group.expressions {
+                    let expression = resolve_group_expression(
+                        key,
+                        Some(&select.expressions),
+                        bindings
+                            .base
+                            .as_ref()
+                            .and_then(|base| self.graph.get_model(base)),
+                    )?;
+                    bindings.bind_group_key(expression, false)?;
                 }
-                continue;
             }
+        }
+        for projection in select.expressions.iter().cloned() {
             let (expression, alias) = match projection {
                 Expression::Alias(alias) => (alias.this, Some(alias.alias)),
                 Expression::Column(ref column) => (projection.clone(), Some(column.name.clone())),
                 expression => {
-                    let alias = aggregate_name(&expression).map(Identifier::new);
+                    let alias = aggregate_name(&expression).map(aggregate_alias);
                     (expression, alias)
                 }
             };
             if let (Expression::Column(column), Some(alias)) = (&expression, &alias) {
                 projected_references.insert(bindings.resolve(column)?, alias.clone());
             }
-            let mut expression = bindings.expression(expression)?;
+            let mut expression = bindings.expression(expression, None, None)?;
             if let Some(alias) = alias {
                 aliases.insert(alias.name.clone());
                 expression = expression.alias(alias.name.clone());
@@ -533,8 +910,13 @@ impl QueryRewriter<'_> {
             projections.push(expression);
         }
         if let Some(group) = &select.group_by {
-            bindings.validate_group_by(group, &projected_references)?;
+            bindings.validate_group_by(
+                group,
+                &projected_references,
+                expression_query.then_some(select.expressions.as_slice()),
+            )?;
         }
+        let selected_dimensions = bindings.query.dimensions.len();
         if let Some(order) = &mut select.order_by {
             for item in &mut order.expressions {
                 if matches!(&item.this, Expression::Column(column)
@@ -543,7 +925,13 @@ impl QueryRewriter<'_> {
                     continue;
                 }
                 if let Expression::Column(column) = &item.this {
-                    if let Some(alias) = projected_references.get(&bindings.resolve(column)?) {
+                    let alias = if column.table.is_none() && bindings.base.is_none() {
+                        projected_field(&column.name.name, projected_references.keys())?
+                            .and_then(|reference| projected_references.get(reference))
+                    } else {
+                        projected_references.get(&bindings.resolve(column)?)
+                    };
+                    if let Some(alias) = alias {
                         let mut output = column.clone();
                         output.table = None;
                         output.name = alias.clone();
@@ -551,16 +939,49 @@ impl QueryRewriter<'_> {
                         continue;
                     }
                 }
-                item.this = bindings.expression(item.this.clone())?;
+                item.this = bindings.expression(item.this.clone(), Some(&aliases), None)?;
             }
         }
+        if select.group_by.is_some() && bindings.query.dimensions.len() != selected_dimensions {
+            return Err(SqlctxError::Validation(
+                "ORDER BY cannot introduce dimensions outside GROUP BY".into(),
+            ));
+        }
         if let Some(filter) = select.where_clause {
-            let filter = bindings.filter(filter.this)?;
+            let filter = bindings.filter(filter.this, ctes)?;
             bindings.query.filters.push(filter);
         }
+        let mut outer_filter = None;
         if let Some(filter) = select.having {
-            let filter = bindings.filter(filter.this)?;
-            bindings.query.filters.push(filter);
+            // Aggregate calls and SELECT aliases refer to the grouped result.
+            // Keep ordinary model predicates eligible for the planner's
+            // metric filter and rollup routing.
+            let postprocess = filter.this.dfs().any(|node| {
+                aggregate_name(node).is_some()
+                    || matches!(node, Expression::Column(col)
+                        if col.table.is_none() && aliases.contains(&col.name.name))
+            }) || !bindings.group_keys.is_empty();
+            if postprocess {
+                // Keep the same scope restrictions as ordinary filters.
+                if filter
+                    .this
+                    .dfs()
+                    .any(|node| matches!(node, Expression::Select(_)))
+                {
+                    bindings.filter(filter.this.clone(), ctes)?;
+                }
+                let before = bindings.query.dimensions.len();
+                let predicate = bindings.expression(filter.this, None, Some(&projections))?;
+                if bindings.query.dimensions.len() != before {
+                    return Err(SqlctxError::Validation(
+                        "HAVING cannot introduce dimensions outside GROUP BY".into(),
+                    ));
+                }
+                outer_filter = Some(Where { this: predicate });
+            } else {
+                let filter = bindings.filter(filter.this, ctes)?;
+                bindings.query.filters.push(filter);
+            }
         }
         bindings.query.filters.extend(join_filters);
         if bindings.query.metrics.is_empty() && bindings.query.dimensions.is_empty() {
@@ -568,18 +989,31 @@ impl QueryRewriter<'_> {
                 "Query must select at least one metric or dimension".into(),
             ));
         }
+        if let Some(validate) = self.query_validator {
+            validate(&bindings.query)?;
+        }
         if let Some(prepare) = self.query_preparer {
             // Policy preparation also checks ad hoc aggregate input visibility;
             // these references must not change grouping or output columns.
             bindings.query.order_by = bindings.aggregate_inputs;
             prepare(&bindings.graph, &mut bindings.query)?;
             bindings.query.order_by.clear();
+        } else if crate::semantic_input::policies::active(&bindings.graph) {
+            use crate::semantic_input::policies;
+            bindings.query.prepared_policies = policies::prepare_for_rewrite(
+                &bindings.graph,
+                &policies::native(&bindings.graph),
+                &bindings.query,
+                None,
+                false,
+                self.emitted_dialect.get().unwrap_or(DialectType::DuckDB),
+            )?;
         }
         let mut generator = SqlGenerator::new(&bindings.graph);
         if let Some(dialect) = self.emitted_dialect.get() {
             generator = generator.with_emitted_dialect(dialect);
         }
-        let sql = generator.generate(&bindings.query)?;
+        let sql = generator.generate_prechecked(&bindings.query)?;
         // Preserve routing metadata outside the parsed subquery: trailing SQL
         // comments are discarded by the parser and can consume its closing ')'.
         let sql = if let Some(inner) = sql.strip_suffix("\n-- used_preagg=true") {
@@ -598,9 +1032,11 @@ impl QueryRewriter<'_> {
             ));
         };
         outer.expressions = projections;
+        outer.where_clause = outer_filter;
         outer.order_by = select.order_by;
         outer.limit = select.limit;
         outer.offset = select.offset;
+        outer.fetch = select.fetch;
         outer.distinct = select.distinct;
         Ok(*outer)
     }

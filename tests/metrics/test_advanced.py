@@ -10,6 +10,7 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 from tests.utils import df_rows
 
 
@@ -36,8 +37,7 @@ def test_month_to_date_metric():
     graph.add_model(sales)
     graph.add_metric(mtd_revenue)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["mtd_revenue"], dimensions=["sales.sale_date"], order_by=["sales.sale_date"])
+    sql = compile_graph(graph, metrics=["mtd_revenue"], dimensions=["sales.sale_date"], order_by=["sales.sale_date"])
 
     print("\nMTD SQL:")
     print(sql)
@@ -191,8 +191,7 @@ def test_fill_nulls_with_string():
     graph = SemanticGraph()
     graph.add_model(products)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(dimensions=["products.name", "products.grade"])
+    sql = compile_graph(graph, dimensions=["products.name", "products.grade"])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -264,8 +263,7 @@ def test_offset_ratio_metric():
     graph.add_model(sales)
     graph.add_metric(mom_growth)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["mom_growth"], dimensions=["sales.month"])
+    sql = compile_graph(graph, metrics=["mom_growth"], dimensions=["sales.month"])
 
     print("\nOffset Ratio SQL:")
     print(sql)
@@ -351,8 +349,7 @@ def test_offset_ratio_metric_multi_period():
     graph.add_model(sales)
     graph.add_metric(growth)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["growth"], dimensions=["sales.month"])
+    sql = compile_graph(graph, metrics=["growth"], dimensions=["sales.month"])
 
     # "3 months" on month-grain data maps to a 3-row LAG
     assert "LAG(base.revenue, 3)" in sql
@@ -404,9 +401,8 @@ def test_offset_ratio_metric_uses_base_granularity():
     graph.add_model(sales)
     graph.add_metric(growth)
 
-    generator = SQLGenerator(graph)
     # Query the base time dimension WITHOUT an explicit __day suffix.
-    sql = generator.generate(metrics=["growth"], dimensions=["sales.day"])
+    sql = compile_graph(graph, metrics=["growth"], dimensions=["sales.day"])
 
     assert "RANGE BETWEEN INTERVAL '7 day' PRECEDING AND INTERVAL '7 day' PRECEDING" in sql
 
@@ -445,8 +441,7 @@ def test_offset_ratio_metric_year_offset():
     graph.add_model(sales)
     graph.add_metric(yoy)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["yoy"], dimensions=["sales.month"])
+    sql = compile_graph(graph, metrics=["yoy"], dimensions=["sales.month"])
 
     # "1 year" on month-grain data maps to a 12-row LAG
     assert "LAG(base.revenue, 12)" in sql
@@ -495,8 +490,7 @@ def test_conversion_metric():
     graph.add_model(events)
     graph.add_metric(signup_conversion)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["signup_conversion"], dimensions=[])
+    sql = compile_graph(graph, metrics=["signup_conversion"], dimensions=[])
 
     print("\nConversion SQL:")
     print(sql)
@@ -559,8 +553,8 @@ def test_yoy_percent_change():
     graph.add_model(sales)
     graph.add_metric(revenue_yoy)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["revenue_yoy"],
         dimensions=["sales.sale_date__month"],  # Use explicit month granularity
     )
@@ -742,8 +736,8 @@ def test_dotted_metric_name_alias():
     graph.add_model(sales)
     graph.add_metric(revenue_wow)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["auctions.bid_request_cnt_wow"],  # Reference by full name
         dimensions=["sales.sale_date__week"],
     )
@@ -794,8 +788,7 @@ def test_wow_ratio():
     graph.add_model(sales)
     graph.add_metric(revenue_wow)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["revenue_wow_ratio"], dimensions=["sales.sale_date__week"])
+    sql = compile_graph(graph, metrics=["revenue_wow_ratio"], dimensions=["sales.sale_date__week"])
 
     print("\nWoW Ratio SQL:")
     print(sql)
@@ -848,8 +841,8 @@ def test_wow_percent_change_partitions_by_dimension():
     graph.add_model(sales)
     graph.add_metric(revenue_wow_pct)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["revenue_wow_pct"],
         dimensions=["sales.campaign", "sales.sale_date__week"],
         order_by=["sales.campaign", "sales.sale_date__week"],
@@ -913,8 +906,7 @@ def test_multistep_conversion_funnel():
     graph.add_model(events)
     graph.add_metric(activation_funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["activation_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["activation_funnel"], dimensions=[])
 
     print("\nMulti-step Conversion SQL:")
     print(sql)
@@ -969,8 +961,7 @@ def test_multistep_conversion_2_steps_via_steps_list():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["signup_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["signup_funnel"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1018,8 +1009,7 @@ def test_conversion_metric_backwards_compatible():
     graph.add_model(events)
     graph.add_metric(signup_conversion)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["signup_conversion"], dimensions=[])
+    sql = compile_graph(graph, metrics=["signup_conversion"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1076,8 +1066,7 @@ def test_conversion_metric_steps_and_base_event():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["test_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["test_funnel"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1156,8 +1145,7 @@ def test_multistep_funnel_monotonic_counts():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["mono_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["mono_funnel"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1210,8 +1198,7 @@ def test_multistep_funnel_total_excludes_non_entrants():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["entry_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["entry_funnel"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1260,8 +1247,7 @@ def test_multistep_funnel_chronological_order_enforced():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["ordered_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["ordered_funnel"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1316,9 +1302,9 @@ def test_multistep_funnel_qualified_filters():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
     # Use model-qualified filter: events.region = 'US'
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["regional_funnel"],
         dimensions=[],
         filters=["events.region = 'US'"],
@@ -1375,8 +1361,8 @@ def test_filter_dimension_with_model_qualified_sql_expr():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["regional_funnel"],
         dimensions=[],
         filters=["region = 'US'"],
@@ -1433,8 +1419,7 @@ def test_multistep_funnel_repeated_actions_valid_path():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["repeated_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["repeated_funnel"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1484,8 +1469,7 @@ def test_multistep_funnel_only_prior_step2_not_counted():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["nopath_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["nopath_funnel"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     result = conn.execute(sql)
@@ -1537,8 +1521,7 @@ def test_multistep_funnel_expression_timestamp():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["expr_ts_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["expr_ts_funnel"], dimensions=[])
 
     print("\nExpression timestamp funnel SQL:")
     print(sql)
@@ -1597,9 +1580,9 @@ def test_multistep_funnel_or_step_with_filter():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
     # Filter to US only
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["or_step_funnel"],
         dimensions=[],
         filters=["region = 'US'"],
@@ -1665,8 +1648,7 @@ def test_multistep_funnel_model_placeholder_timestamp():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["placeholder_ts_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["placeholder_ts_funnel"], dimensions=[])
 
     print("\n{model} placeholder timestamp funnel SQL:")
     print(sql)
@@ -1722,8 +1704,7 @@ def test_multistep_funnel_model_placeholder_step_predicates():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["qualified_step_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["qualified_step_funnel"], dimensions=[])
 
     print("\n{model} placeholder step predicates SQL:")
     print(sql)
@@ -1780,8 +1761,7 @@ def test_multistep_funnel_model_name_prefix_step_predicates():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["model_prefix_funnel"], dimensions=[])
+    sql = compile_graph(graph, metrics=["model_prefix_funnel"], dimensions=[])
 
     print("\nModel-name prefix step predicates SQL:")
     print(sql)
@@ -1838,9 +1818,9 @@ def test_multistep_funnel_model_placeholder_filter():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
     # Use {model}.region filter: should be resolved to events.region then stripped
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["placeholder_filter_funnel"],
         dimensions=[],
         filters=["{model}.region = 'US'"],
@@ -1898,9 +1878,9 @@ def test_multistep_funnel_order_by_metric_name():
     graph.add_model(events)
     graph.add_metric(funnel)
 
-    generator = SQLGenerator(graph)
     # Group by region and order by metric name
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["activation_funnel"],
         dimensions=["events.region"],
         order_by=["activation_funnel DESC"],

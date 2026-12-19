@@ -330,6 +330,18 @@ def test_mandatory_policy_bypasses_join_rollup(layer, restriction):
 
 
 @pytest.mark.parametrize("rust_build", [False, True], ids=["python-build", "rust-build"])
+@pytest.mark.parametrize("kind", ["rollup", "rollup_join", "lambda"])
+def test_declared_build_range_is_metadata_for_full_batch(layer, rust_build, kind):
+    rollup = layer.graph.models["orders"].pre_aggregations[0]
+    rollup.type = kind
+    rollup.build_range_start = "'2026-01-02'"
+    rollup.build_range_end = "'2026-02-01'"
+    rollup.union_with_source_data = False
+    build(layer, rust=rust_build)
+    assert execute(layer, {"metrics": ["orders.revenue", "orders.rows"]}) == (["revenue", "rows"], [(210, 6)])
+
+
+@pytest.mark.parametrize("rust_build", [False, True], ids=["python-build", "rust-build"])
 def test_lambda_rebuilds_entire_boundary_bucket_from_fresh_source(layer, rust_build):
     rollup = layer.graph.models["orders"].pre_aggregations[0]
     rollup.type = "lambda"
@@ -347,6 +359,27 @@ def test_lambda_rebuilds_entire_boundary_bucket_from_fresh_source(layer, rust_bu
     ) == (["revenue", "avg_amount", "rows", "net", "per_order"], [(222, 37.0, 7, 196, pytest.approx(222 / 7))])
 
 
+@pytest.mark.parametrize("rust_build", [False, True], ids=["python-build", "rust-build"])
+def test_lambda_rebuilds_null_time_group_once(layer, rust_build):
+    model = layer.graph.models["orders"]
+    model.metrics.append(Metric(name="people", agg="count_distinct", sql="customer_id"))
+    rollup = model.pre_aggregations[0]
+    rollup.type = "lambda"
+    rollup.dimensions = ["status"]
+    rollup.measures = ["people", "revenue"]
+    rollup.union_with_source_data = True
+    rollup.build_range_end = "'2026-01-02 12:00:00'"
+    layer.adapter.execute("update rollup_orders set created = null where id = 6")
+    build(layer, rust=rust_build)
+    layer.adapter.execute("insert into rollup_orders values (7,4,'paid',7,0,null,1)")
+    query = {
+        "metrics": ["orders.people", "orders.revenue"],
+        "dimensions": ["orders.status", "orders.created__day"],
+        "filters": ["orders.created IS NULL"],
+    }
+    assert execute(layer, query)[1] == [("paid", None, 2, 57)]
+
+
 def test_lambda_without_boundary_reads_only_materialized_state(layer):
     rollup = layer.graph.models["orders"].pre_aggregations[0]
     rollup.type = "lambda"
@@ -357,6 +390,23 @@ def test_lambda_without_boundary_reads_only_materialized_state(layer):
         ["revenue", "avg_amount"],
         [(210, 42.0)],
     )
+
+
+@pytest.mark.parametrize(
+    "predicate,expected,routed",
+    [
+        ("orders.created >= '2026-01-02' AND orders.created < '2026-02-01'", 130, True),
+        ("DATE '2026-01-02' <= orders.created", 180, True),
+        ("orders.created < TIMESTAMP '2026-01-02 00:00:00'", 30, True),
+        ("orders.created >= '2026-01-02 12:00:00'", 140, False),
+        ("orders.created > '2026-01-02'", 180, False),
+        ("orders.created <= '2026-01-02'", 30, False),
+    ],
+)
+def test_time_predicate_requires_whole_buckets(layer, predicate, expected, routed):
+    build(layer)
+    query = {"metrics": ["orders.revenue"], "filters": [predicate]}
+    assert execute(layer, query, routed=routed) == (["revenue"], [(expected,)])
 
 
 def test_missing_rollup_table_query_retries_raw_source(layer):
@@ -624,13 +674,18 @@ def test_distinct_rollup_preserves_exact_grain_only(layer, mode, rust_build):
     rollup.measures = ["people"]
     layer.adapter.execute("update rollup_orders set customer_id = null where id = 6")
     if mode == "lambda":
-        # Build ordinary batch state first; routing must still decline the lambda declaration.
-        build(layer, rust=rust_build)
         rollup.type = "lambda"
         rollup.build_range_end = "'2026-01-02 12:00:00'"
         rollup.union_with_source_data = True
-    else:
-        build(layer, rust=rust_build)
+    build(layer, rust=rust_build)
+    if mode == "lambda":
+        # The boundary day must come entirely from the fresh leg. Customer 2
+        # spans the split, and customer 3 arrived after the batch was built.
+        layer.adapter.execute("""
+            insert into rollup_orders values
+            (7,2,'paid',1,0,'2026-01-02 09:00:00',1),
+            (8,3,'paid',1,0,'2026-01-02 10:00:00',1)
+        """)
     dimensions = ["orders.status", "orders.created__day"]
     if mode == "coarser-time":
         dimensions = ["orders.status", "orders.created__month"]
@@ -639,12 +694,59 @@ def test_distinct_rollup_preserves_exact_grain_only(layer, mode, rust_build):
     query = {"metrics": ["orders.people"], "dimensions": dimensions, "order_by": dimensions}
     raw = layer.adapter.execute(layer.compile(**query, use_preaggregations=False))
     expected = ([column[0] for column in raw.description], raw.fetchall())
-    routed = mode == "exact" or (mode == "lambda" and layer.engine == "python")
+    routed = mode in {"exact", "lambda"}
     assert execute(layer, query, routed=routed) == expected
     if mode == "exact":
         assert [row[-1] for row in expected[1]] == [1, 2, 1, 0]
+    elif mode == "lambda":
+        assert [row[-1] for row in expected[1]] == [1, 2, 2, 0]
     elif mode == "coarser-time":
         assert [row[-1] for row in expected[1]] == [1, 2, 0]
+
+
+@pytest.mark.parametrize("rust_build", [False, True], ids=["python-build", "rust-build"])
+def test_finalized_rollup_states_only_serve_exact_grain(layer, rust_build):
+    model = layer.graph.models["orders"]
+    aggregations = ["median", "stddev", "stddev_pop", "variance", "variance_pop", "approx_count_distinct"]
+    for agg in aggregations:
+        model.metrics.append(Metric(name=f"m_{agg}", agg=agg, sql="amount", filters=["tenant = 1"]))
+    names = [f"m_{agg}" for agg in aggregations]
+    model.pre_aggregations = [PreAggregation(name="daily", dimensions=["status"], measures=names)]
+    build(layer, rust=rust_build)
+    metrics = [f"orders.{name}" for name in names]
+    columns, rows = execute(layer, {"metrics": metrics, "dimensions": ["orders.status"], "order_by": ["orders.status"]})
+    assert columns == ["status", *names]
+    assert rows == [
+        ("open", 40, None, 0, None, 0, 1),
+        (
+            "paid",
+            20,
+            pytest.approx(20.8166599947),
+            pytest.approx(16.996731712),
+            pytest.approx(433.3333333),
+            pytest.approx(288.8888889),
+            3,
+        ),
+    ]
+    # Combining finalized group values cannot recover a global distribution.
+    _, totals = execute(layer, {"metrics": metrics}, routed=False)
+    assert totals[0][0] == 30
+
+
+@pytest.mark.parametrize(
+    "order,first", [("", None), (" DESC", "paid"), (" ASC NULLS LAST", "open"), (" DESC NULLS FIRST", None)]
+)
+def test_rollup_preserves_null_order_before_limit(layer, order, first):
+    layer.adapter.execute("update rollup_orders set status = null where id = 1")
+    build(layer)
+    query = {
+        "metrics": ["orders.rows"],
+        "dimensions": ["orders.status"],
+        "order_by": [f"orders.status{order}"],
+        "limit": 1,
+    }
+    _, rows = execute(layer, query)
+    assert rows[0][0] == first
 
 
 @pytest.mark.parametrize("empty", [False, True])

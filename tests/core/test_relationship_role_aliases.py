@@ -11,6 +11,7 @@ from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.core.semantic_layer import SemanticLayer
 from sqlctx.semantic_handoff import UnsupportedSemanticFeaturesError
 from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 
 def _flight_graph() -> SemanticGraph:
@@ -51,7 +52,9 @@ def _flight_graph() -> SemanticGraph:
 
 def test_two_roles_to_same_target_use_distinct_join_instances():
     graph = _flight_graph()
-    sql = SQLGenerator(graph, base_model="flights").generate(
+    sql = compile_graph(
+        graph,
+        base_model="flights",
         metrics=["flights.flight_count"],
         dimensions=["origin.city", "destination.city"],
         use_preaggregations=False,
@@ -189,7 +192,9 @@ def test_role_alias_one_to_many_keeps_base_measure_fanout_safe():
             dimensions=[Dimension(name="sku", type="categorical", sql="sku")],
         )
     )
-    sql = SQLGenerator(graph, base_model="orders").generate(
+    sql = compile_graph(
+        graph,
+        base_model="orders",
         metrics=["orders.revenue"],
         dimensions=["line_items.sku"],
         use_preaggregations=False,

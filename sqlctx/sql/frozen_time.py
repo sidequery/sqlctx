@@ -40,11 +40,7 @@ from sqlglot.dialects import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Token, TokenType
 
-# Cheap pre-check so queries without time functions skip tokenization.
-_CANDIDATE_PATTERN = re.compile(
-    r"\b(?:current_date|current_timestamp|now|today|get_current_timestamp|transaction_timestamp)\b",
-    re.IGNORECASE,
-)
+from sqlctx.sql.time_patterns import uses_current_time
 
 _DATE_CANDIDATE_PATTERN = re.compile(r"\b(?:current_date|today)\b", re.IGNORECASE)
 
@@ -154,7 +150,7 @@ def freeze_current_time(
         The rewritten SQL, or the original SQL when nothing can be replaced or
         the query cannot be tokenized.
     """
-    if not _CANDIDATE_PATTERN.search(sql):
+    if not uses_current_time(sql):
         return sql
     try:
         tokens = Dialect.get_or_raise(dialect).tokenize(sql)

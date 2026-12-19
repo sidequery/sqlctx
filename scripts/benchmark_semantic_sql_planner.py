@@ -20,7 +20,6 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from sqlctx import Dimension, Metric, Model, PreAggregation, Relationship, SemanticLayer
-from sqlctx.sql.query_rewriter import QueryRewriter
 
 
 @dataclass(frozen=True)
@@ -60,6 +59,8 @@ def _median_ms(layer: SemanticLayer, sql: str, iterations: int) -> float:
 
 
 def _inner_sql(layer: SemanticLayer, sql: str, use_preaggregations: bool = False) -> str:
+    from sqlctx.sql.query_rewriter import QueryRewriter
+
     return QueryRewriter(
         layer.graph,
         dialect=layer.dialect,
@@ -79,8 +80,8 @@ def _fragments(value: str | tuple[str, ...] | None) -> tuple[str, ...]:
     return value
 
 
-def _build_layer(row_count: int) -> SemanticLayer:
-    layer = SemanticLayer(auto_register=False, use_preaggregations=True)
+def _build_layer(row_count: int | None, *, engine: str | None = None) -> SemanticLayer:
+    layer = SemanticLayer(auto_register=False, use_preaggregations=True, engine=engine)
     orders = Model(
         name="orders",
         table="orders",
@@ -153,6 +154,12 @@ def _build_layer(row_count: int) -> SemanticLayer:
     layer.add_model(customers)
     layer.add_metric(Metric(name="running_total_revenue", type="cumulative", sql="orders.revenue"))
 
+    if row_count is not None:
+        _load_tables(layer, row_count)
+    return layer
+
+
+def _load_tables(layer: SemanticLayer, row_count: int) -> None:
     layer.conn.execute("""
         CREATE TABLE customers AS
         SELECT
@@ -229,7 +236,6 @@ def _build_layer(row_count: int) -> SemanticLayer:
             COUNT(*) AS count_raw
         FROM customers
     """)
-    return layer
 
 
 def _cases(layer: SemanticLayer) -> list[BenchmarkCase]:
@@ -813,6 +819,8 @@ def _cases(layer: SemanticLayer) -> list[BenchmarkCase]:
 
 
 def run_benchmarks(row_count: int, iterations: int) -> list[dict[str, Any]]:
+    from sqlctx.sql.query_rewriter import QueryRewriter
+
     layer = _build_layer(row_count)
     results = []
     for case in _cases(layer):

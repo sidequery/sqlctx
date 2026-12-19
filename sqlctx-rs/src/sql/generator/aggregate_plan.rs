@@ -37,6 +37,7 @@ struct Plan<'a, 'g> {
     active: HashSet<String>,
     cross_source_calculation: bool,
     inline_aggregates: bool,
+    fill_complete_inputs: bool,
 }
 
 pub(super) fn is_osi_model_calculation(metric: &Metric) -> bool {
@@ -74,8 +75,51 @@ fn count_aggregate(expression: &Expression) -> bool {
 }
 
 impl<'a, 'g> Plan<'a, 'g> {
+    fn new(generator: &'a SqlGenerator<'g>) -> Self {
+        Self {
+            generator,
+            leaves: Vec::new(),
+            models: Vec::new(),
+            populations: Vec::new(),
+            expressions: HashMap::new(),
+            active: HashSet::new(),
+            cross_source_calculation: false,
+            inline_aggregates: false,
+            fill_complete_inputs: false,
+        }
+    }
+
+    fn needs_complete_input_defaults(&self) -> bool {
+        if self.populations.len() < 2
+            || !self
+                .leaves
+                .iter()
+                .any(|leaf| leaf.metric.sql_is_complete && leaf.metric.fill_nulls_with.is_some())
+        {
+            return false;
+        }
+        for source in &self.models {
+            for target in &self.models {
+                if source == target {
+                    continue;
+                }
+                let Ok(path) = self.generator.graph.find_join_path(source, target) else {
+                    continue;
+                };
+                if path.steps.iter().any(|step| {
+                    matches!(
+                        step.relationship_type,
+                        RelationshipType::ManyToOne | RelationshipType::OneToMany
+                    )
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn population(&mut self, mut sources: Vec<String>) -> String {
-        sources.sort();
         // Start joined rows at the finest declared grain. A many-to-one
         // lookup must not discard unmatched fact rows by starting at its target.
         if let Some(index) = sources.iter().position(|source| {
@@ -373,10 +417,7 @@ impl<'a, 'g> Plan<'a, 'g> {
         };
         let expression = match leaf_type {
             MetricType::Simple => {
-                let model = resolved
-                    .context
-                    .clone()
-                    .ok_or_else(|| unsupported("unscoped_leaf"))?;
+                let model = resolved.context.as_deref();
                 if !metric.sql_is_complete
                     && (metric.agg.is_none() || metric.agg == Some(Aggregation::Expression))
                 {
@@ -385,31 +426,56 @@ impl<'a, 'g> Plan<'a, 'g> {
                 // Complete expressions may own a joined tuple of physical rows.
                 // Resolve actual model names before generated CTE aliases so a
                 // real `facts_cte` source cannot collapse into `facts`.
-                let mut sources = HashSet::from([model.clone()]);
+                let mut sources: HashSet<String> = resolved.context.iter().cloned().collect();
                 if let Some(sql) = metric.sql.as_deref().filter(|sql| *sql != "*") {
-                    let sql = crate::core::replace_model_placeholder(sql, Some(&model))?;
+                    let sql = crate::core::replace_model_placeholder(sql, model)?;
                     for column in semantic_column_references(&sql)? {
                         let Some(owner) = column.model.as_deref() else {
+                            if model.is_none() {
+                                return Err(unsupported("unscoped_leaf"));
+                            }
                             continue;
                         };
                         let owner = if self.generator.graph.get_model(owner).is_some() {
                             owner
-                        } else if metric.sql_is_complete && owner == format!("{model}_cte") {
-                            &model
+                        } else if let Some(source) = model.filter(|source| {
+                            metric.sql_is_complete && owner.strip_suffix("_cte") == Some(*source)
+                        }) {
+                            source
                         } else {
                             return Err(unsupported("cross_source_raw_input"));
                         };
-                        if owner != model && !metric.sql_is_complete {
+                        if model.is_some_and(|source| owner != source) && !metric.sql_is_complete {
                             return Err(unsupported("cross_source_raw_input"));
                         }
                         sources.insert(owner.to_string());
                     }
+                }
+                if sources.is_empty() {
+                    return Err(unsupported("unscoped_leaf"));
                 }
                 if sources.len() > 1 && !metric.filters.is_empty() {
                     return Err(unsupported("cross_source_raw_input"));
                 }
                 let mut sources: Vec<_> = sources.into_iter().collect();
                 sources.sort();
+                if model.is_none() && sources.len() > 1 {
+                    // A graph aggregate over a joined row has no declared owner.
+                    // Break one-to-one ties by the first qualified input, never
+                    // by HashSet or AST traversal order. Ignore string literals.
+                    let tokens = crate::semantic_input::dialects::tokenize(
+                        metric.sql_expr(),
+                        SOURCE_DIALECT,
+                    )
+                    .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+                    if let Some(index) = tokens.windows(2).find_map(|pair| {
+                        (pair[1].token_type == polyglot_sql::TokenType::Dot)
+                            .then(|| sources.iter().position(|source| source == &pair[0].text))
+                            .flatten()
+                    }) {
+                        sources.swap(0, index);
+                    }
+                }
                 let population = self.population(sources);
                 let alias = format!("__sqlctx_metric_{}", self.leaves.len());
                 self.leaves.push(Leaf {
@@ -489,9 +555,9 @@ impl<'a, 'g> Plan<'a, 'g> {
             }
             _ => return Err(unsupported("calculation_shape")),
         };
-        // Complete SQL is opaque inside another formula. Python applies its
-        // default only when that metric itself is selected, not at each use.
-        let expression = if metric.sql_is_complete {
+        // A complete aggregate is opaque inside a source-local formula. Once
+        // sources aggregate independently the formula reads the filled result.
+        let expression = if metric.sql_is_complete && !self.fill_complete_inputs {
             expression
         } else {
             self.generator.fill_metric_expression(metric, expression)?
@@ -511,7 +577,7 @@ impl<'a, 'g> Plan<'a, 'g> {
     }
 }
 
-fn conjuncts(expression: Expression, output: &mut Vec<Expression>) {
+pub(super) fn conjuncts(expression: Expression, output: &mut Vec<Expression>) {
     match expression {
         Expression::And(binary) => {
             conjuncts(binary.left, output);
@@ -534,6 +600,20 @@ fn independent_source_path(
 ) -> Result<Option<JoinPath>> {
     match graph.find_join_path(from, to) {
         Ok(path) => Ok(Some(path)),
+        Err(SqlctxError::NoJoinPath { .. }) if graph.has_directed_edges() => {
+            match graph.find_join_path(to, from) {
+                Err(SqlctxError::NoJoinPath { .. })
+                    if dimensions.iter().any(|dimension| {
+                        [from, to]
+                            .iter()
+                            .all(|model| graph.find_join_path(&dimension.model, model).is_ok())
+                    }) =>
+                {
+                    Ok(None)
+                }
+                path => path.map(Some),
+            }
+        }
         Err(SqlctxError::AmbiguousJoinPath { .. })
             if dimensions.iter().any(|dimension| {
                 [from, to].into_iter().all(|source| {
@@ -562,7 +642,7 @@ fn child_projection(
     generator: &SqlGenerator<'_>,
     dimensions: &[DimensionRef],
     leaves: &[&Leaf],
-) -> Result<Vec<String>> {
+) -> Result<Option<Vec<String>>> {
     let references: Vec<_> = leaves.iter().map(|leaf| leaf.reference.clone()).collect();
     let metrics = generator.parse_metric_refs(&references)?;
     let mut collisions = HashMap::new();
@@ -589,7 +669,15 @@ fn child_projection(
     for (metric, leaf) in metrics.iter().zip(leaves) {
         let source = generator.output_alias(&metric.model, &metric.alias, &collisions);
         if !names.insert(source.clone()) {
-            return Err(unsupported("child_output_alias_collision"));
+            if dimensions
+                .iter()
+                .any(|dimension| dimension.model == metric.model && dimension.alias == metric.alias)
+            {
+                return Err(unsupported("child_output_alias_collision"));
+            }
+            // A generated owner prefix can itself be a selected dimension
+            // name. Project private row inputs before aggregating instead.
+            return Ok(None);
         }
         projection.push(format!(
             "__sqlctx_source.{} AS {}",
@@ -597,7 +685,7 @@ fn child_projection(
             leaf.alias
         ));
     }
-    Ok(projection)
+    Ok(Some(projection))
 }
 
 /// Resolve scalar dependencies without assigning the calculation a source grain.
@@ -606,16 +694,7 @@ pub(super) fn window_scalar_leaves(
     generator: &SqlGenerator<'_>,
     reference: &str,
 ) -> Result<Vec<String>> {
-    let mut plan = Plan {
-        generator,
-        leaves: Vec::new(),
-        models: Vec::new(),
-        populations: Vec::new(),
-        expressions: HashMap::new(),
-        active: HashSet::new(),
-        cross_source_calculation: false,
-        inline_aggregates: false,
-    };
+    let mut plan = Plan::new(generator);
     plan.expand(reference, None)?;
     // Synthetic inline aggregates are not public metric references that the
     // grouped inner query can request independently.
@@ -626,6 +705,59 @@ pub(super) fn window_scalar_leaves(
     references.sort();
     references.dedup();
     Ok(references)
+}
+
+/// Ordinary aggregates over one model's own columns cannot need independent
+/// populations when no other clause introduces another source. Keep graph
+/// identities, authored expressions and implicit join participants on the
+/// full path, which owns their resolution and diagnostics.
+fn local_aggregates(graph: &SemanticGraph, query: &SemanticQuery) -> bool {
+    let Some((owner, _)) = query.metrics.first().and_then(|name| name.split_once('.')) else {
+        return false;
+    };
+    let Some(model) = graph.get_model(owner).filter(|model| model.name == owner) else {
+        return false;
+    };
+    if !query.filters.is_empty()
+        || !query.segments.is_empty()
+        || !query.required_population_models.is_empty()
+        || query
+            .consumption_base_model
+            .as_deref()
+            .is_some_and(|base| base != owner)
+        || query
+            .prepared_policies
+            .model_names()
+            .any(|name| name != owner)
+        || !query.dimensions.iter().all(|name| {
+            name.split_once('.')
+                .is_some_and(|(source, _)| source == owner)
+        })
+    {
+        return false;
+    }
+    query.metrics.iter().all(|name| {
+        let Some((source, field)) = name.split_once('.') else {
+            return false;
+        };
+        if source != owner || graph.get_metric(name).is_some() {
+            return false;
+        }
+        model.get_metric(field).is_some_and(|metric| {
+            metric.r#type == MetricType::Simple
+                && metric.agg.is_some()
+                && !metric.sql_is_complete
+                && metric.filters.is_empty()
+                && metric.fill_nulls_with.is_none()
+                && metric.sql.as_deref().is_none_or(|sql| {
+                    sql == "*"
+                        || matches!(
+                            parse_semantic_expression(sql),
+                            Ok(Expression::Column(column)) if column.table.is_none()
+                        )
+                })
+        })
+    })
 }
 
 /// Return None for the existing single-source/special-metric paths. Only this
@@ -642,19 +774,20 @@ pub(super) fn try_generate(
     });
     if query.metrics.is_empty()
         || (!generator.graph.has_strict_metric_scope() && !has_osi_calculation)
+        || local_aggregates(generator.graph, query)
     {
         return Ok(None);
     }
-    let mut plan = Plan {
-        generator,
-        leaves: Vec::new(),
-        models: Vec::new(),
-        populations: Vec::new(),
-        expressions: HashMap::new(),
-        active: HashSet::new(),
-        cross_source_calculation: false,
-        inline_aggregates: false,
-    };
+    generate_populations(generator, query, false)
+}
+
+fn generate_populations(
+    generator: &SqlGenerator<'_>,
+    query: &SemanticQuery,
+    fill_complete_inputs: bool,
+) -> Result<Option<String>> {
+    let mut plan = Plan::new(generator);
+    plan.fill_complete_inputs = fill_complete_inputs;
     let mut outputs = Vec::new();
     for reference in &query.metrics {
         let expression = match plan.expand(reference, None) {
@@ -664,12 +797,18 @@ pub(super) fn try_generate(
             Err(error) => return Err(error),
         };
         let metric = plan.resolve(reference, None)?.unwrap();
-        let expression = if metric.metric.sql_is_complete {
+        let expression = if metric.metric.sql_is_complete && !fill_complete_inputs {
             generator.fill_metric_expression(&metric.metric, expression)?
         } else {
             expression
         };
         outputs.push((reference.clone(), metric, expression));
+    }
+    // Only expansion tells us which metric populations participate. Rebind
+    // this uncommon case before compiling children, so selection order cannot
+    // change the default used by a formula or a predicate.
+    if !fill_complete_inputs && plan.needs_complete_input_defaults() {
+        return generate_populations(generator, query, true);
     }
     let all_filters: Vec<_> = query
         .filters
@@ -677,12 +816,41 @@ pub(super) fn try_generate(
         .cloned()
         .chain(generator.resolve_segments(&query.segments, query.parameter_values.as_ref())?)
         .collect();
+    // A bare row column must not introduce a join to an unrelated model
+    // merely because that model declares a metric of the same name. Freeze
+    // the scope before expanding filters so predicate order cannot change it.
+    let mut filter_models = generator.find_filter_models(&all_filters);
+    filter_models.extend(plan.models.iter().cloned());
+    filter_models.extend(
+        query
+            .dimensions
+            .iter()
+            .filter_map(|field| field.split_once('.').map(|(owner, _)| owner.to_owned())),
+    );
+    let filter_metric = |plan: &Plan<'_, '_>, reference: &str| {
+        if reference.contains('.') || generator.graph.get_metric(reference).is_some() {
+            return plan.resolve(reference, None);
+        }
+        let mut owners = filter_models.iter().filter(|owner| {
+            generator
+                .graph
+                .get_model(owner)
+                .is_some_and(|model| model.get_metric(reference).is_some())
+        });
+        let Some(owner) = owners.next() else {
+            return Ok(None);
+        };
+        if owners.next().is_some() {
+            return plan.resolve(reference, None); // report the ambiguous reference
+        }
+        plan.resolve(reference, Some(owner))
+    };
     let mut filters = Vec::new();
     for filter in &all_filters {
         conjuncts(parse_semantic_expression(filter)?, &mut filters);
         for column in crate::core::outer_semantic_column_references(filter)? {
-            if plan.resolve(&column.name(), None)?.is_some() {
-                plan.expand(&column.name(), None)?;
+            if let Some(metric) = filter_metric(&plan, &column.name())? {
+                plan.expand(&metric.reference, None)?;
             }
         }
     }
@@ -745,7 +913,10 @@ pub(super) fn try_generate(
         required.extend(generator.find_filter_models(&all_filters));
         required.extend(query.consumption_base_model.iter().cloned());
         required.extend(population_models.iter().cloned());
-        let anchor = query.consumption_base_model.as_deref().unwrap_or(model);
+        let anchor =
+            generator
+                .graph
+                .join_anchor(query.consumption_base_model.as_deref(), model, &required);
         let paths = generator.build_join_paths(anchor, &required)?;
         if !query.ungrouped
             && generator
@@ -769,36 +940,40 @@ pub(super) fn try_generate(
         for (index, source) in plan.models.iter().enumerate() {
             for target in plan.models.iter().skip(index + 1) {
                 for (from, to) in [(source, target), (target, source)] {
-                    if generator
-                        .graph
-                        .find_join_path(from, to)?
-                        .steps
-                        .iter()
-                        .any(|step| step.relationship_type == RelationshipType::ManyToOne)
-                    {
+                    if independent_source_path(generator.graph, from, to, &dimensions)?.is_some_and(
+                        |path| {
+                            path.steps
+                                .iter()
+                                .any(|step| step.relationship_type == RelationshipType::ManyToOne)
+                        },
+                    ) {
                         generator.reject_totals_route(query, "preaggregation")?;
                     }
                 }
             }
         }
     }
-    if query.ungrouped || !query.table_calculations.is_empty() {
+    // A complete scalar expression (for example, a Cube string or time
+    // measure) can be projected at its own row grain. Do not aggregate or
+    // deduplicate those source rows, even when dimensions are also selected.
+    let row_projection = plan.models.len() == 1
+        && plan.leaves.iter().all(|leaf| {
+            leaf.metric.sql_is_complete
+                && leaf
+                    .metric
+                    .sql
+                    .as_deref()
+                    .is_some_and(|sql| !SqlGenerator::is_inline_aggregate_expression(sql))
+        });
+    if (query.ungrouped && !row_projection) || !query.table_calculations.is_empty() {
         return Err(unsupported("cross_grain_query_shape"));
     }
     // Independent populations still require a declared, supported model graph.
     for model in plan.models.iter().skip(1) {
         independent_source_path(generator.graph, &plan.models[0], model, &dimensions)?;
     }
-    for dimension in &dimensions {
-        if generator
-            .graph
-            .get_model(&dimension.model)
-            .and_then(|model| model.get_dimension(&dimension.name))
-            .is_some_and(|dimension| dimension.window.is_some())
-        {
-            return Err(unsupported("window_dimension"));
-        }
-    }
+    // Both ordinary and entity-row children project window dimensions in
+    // their source CTE, before joins can change the window population.
     let dimension_expressions: HashMap<_, _> = query
         .dimensions
         .iter()
@@ -849,7 +1024,7 @@ pub(super) fn try_generate(
             // predicate therefore refer to their row inputs, not outer totals.
             let mut replacements = HashMap::new();
             for column in &columns {
-                if let Some(metric) = plan.resolve(&column.name(), None)? {
+                if let Some(metric) = filter_metric(&plan, &column.name())? {
                     let owner = metric
                         .context
                         .as_deref()
@@ -916,7 +1091,7 @@ pub(super) fn try_generate(
         let mut has_raw = false;
         for column in columns {
             let reference = column.name();
-            if let Some(metric) = plan.resolve(&reference, None)? {
+            if let Some(metric) = filter_metric(&plan, &reference)? {
                 has_metric = true;
                 let expression = outputs
                     .iter()
@@ -931,7 +1106,9 @@ pub(super) fn try_generate(
             }
         }
         if has_metric && has_raw {
-            return Err(unsupported("mixed_row_aggregate_filter"));
+            return Err(SqlctxError::Validation(
+                "Cannot combine row-level fields and calculated aggregate metrics in one filter expression across aggregate grains; use separate AND filters".into(),
+            ));
         }
         if has_metric {
             aggregate_filters.push(generator.emit_expression(
@@ -977,24 +1154,15 @@ pub(super) fn try_generate(
         // Materialized routing is qualified for whole single-source queries.
         // Cross-source child populations need separate grain/domain acceptance.
         child.use_preaggregations = false;
-        let entity_rows =
-            fanout_models.contains(model) || leaves.iter().any(|leaf| leaf.metric.sql_is_complete);
-        let child_sql = if entity_rows {
-            let metrics: Vec<_> = leaves
-                .iter()
-                .map(|leaf| (&leaf.metric, leaf.alias.as_str()))
-                .collect();
-            super::fanout_complete::generate_entity_aggregates(
-                generator,
-                &child,
-                &dimensions,
-                &metrics,
-                fanout_models.contains(model),
-                plan.models.len() > 1,
-                &population.sources,
-            )?
+        let projection = if population.sources.len() > 1
+            || fanout_models.contains(model)
+            || leaves.iter().any(|leaf| leaf.metric.sql_is_complete)
+        {
+            None
         } else {
-            let mut projection = child_projection(generator, &dimensions, &leaves)?;
+            child_projection(generator, &dimensions, &leaves)?
+        };
+        let child_sql = if let Some(mut projection) = projection {
             if query.with_totals && !dimensions.is_empty() {
                 projection.push("__sqlctx_source._is_total AS _is_total".into());
             }
@@ -1011,6 +1179,20 @@ pub(super) fn try_generate(
                 "SELECT {}\nFROM (\n{sql}\n) AS __sqlctx_source",
                 projection.join(", ")
             )
+        } else {
+            let metrics: Vec<_> = leaves
+                .iter()
+                .map(|leaf| (&leaf.metric, leaf.alias.as_str()))
+                .collect();
+            super::fanout_complete::generate_entity_aggregates(
+                generator,
+                &child,
+                &dimensions,
+                &metrics,
+                fanout_models.contains(model),
+                plan.models.len() > 1,
+                &population.sources,
+            )?
         };
         ctes.push(format!(
             "{} AS (\n{child_sql}\n)",
@@ -1034,9 +1216,9 @@ pub(super) fn try_generate(
             return Err(unsupported("ambiguous_output_alias"));
         }
         order_names.insert(reference.clone(), alias.clone());
-        if names[&dimension.alias] == 1 {
-            order_names.insert(dimension.alias.clone(), alias.clone());
-        }
+        order_names.insert(dimension.name.clone(), alias.clone());
+        order_names.insert(dimension.alias.clone(), alias.clone());
+        order_names.insert(alias.clone(), alias.clone());
         selections.push(format!(
             "{} AS {}",
             dimension_expressions[reference],
@@ -1046,22 +1228,17 @@ pub(super) fn try_generate(
     }
     for (reference, resolved, expression) in outputs {
         let name = &resolved.metric.name;
-        let alias = if names[name] > 1 {
-            let owner = resolved
-                .context
-                .as_deref()
-                .ok_or_else(|| unsupported("ambiguous_output_alias"))?;
-            generator.output_alias(owner, name, &names)
-        } else {
-            name.clone()
-        };
+        let alias = generator.output_alias(
+            resolved.context.as_deref().unwrap_or_default(),
+            name,
+            &names,
+        );
         if !public_names.insert(alias.clone()) {
             return Err(unsupported("ambiguous_output_alias"));
         }
         order_names.insert(reference, alias.clone());
-        if names[name] == 1 {
-            order_names.insert(name.clone(), alias.clone());
-        }
+        order_names.insert(name.clone(), alias.clone());
+        order_names.insert(alias.clone(), alias.clone());
         selections.push(format!(
             "{expression} AS {}",
             generator.quote_identifier(&alias)
@@ -1309,6 +1486,40 @@ mod tests {
     }
 
     #[test]
+    fn joined_graph_measures_keep_distinct_one_to_one_anchors() {
+        let mut graph = SemanticGraph::new();
+        let mut lookup = Relationship::new("accounts");
+        lookup.r#type = RelationshipType::OneToOne;
+        lookup.foreign_key = Some("id".into());
+        graph
+            .add_model(
+                Model::new("users", "id")
+                    .with_table("users")
+                    .with_relationship(lookup),
+            )
+            .unwrap();
+        graph
+            .add_model(Model::new("accounts", "id").with_table("accounts"))
+            .unwrap();
+        graph.set_metric_scopes(HashMap::new()).unwrap();
+        for (name, sql) in [
+            ("users_first", "coalesce(users.balance, accounts.balance)"),
+            (
+                "accounts_first",
+                "coalesce(accounts.balance, users.balance)",
+            ),
+        ] {
+            graph
+                .add_metric_unvalidated(Metric::sum(name, sql))
+                .unwrap();
+        }
+        let sql = compile(&graph, &["users_first", "accounts_first"], &[]).unwrap();
+        assert!(sql.contains("LEFT JOIN accounts_cte"), "{sql}");
+        assert!(sql.contains("LEFT JOIN users_cte"), "{sql}");
+        assert_valid_sql(&sql);
+    }
+
+    #[test]
     fn graph_ratio_has_independent_source_aggregates() {
         let sql = compile(&graph(), &["ratio"], &[]).unwrap();
         assert!(sql.contains("orders_preagg AS"));
@@ -1438,16 +1649,7 @@ mod tests {
         metric.filters.push("orders.amount > 10".into());
         graph.add_metric_unvalidated(metric).unwrap();
         let generator = SqlGenerator::new(&graph);
-        let mut plan = Plan {
-            generator: &generator,
-            leaves: Vec::new(),
-            models: Vec::new(),
-            populations: Vec::new(),
-            expressions: HashMap::new(),
-            active: HashSet::new(),
-            cross_source_calculation: false,
-            inline_aggregates: false,
-        };
+        let mut plan = Plan::new(&generator);
         assert!(matches!(plan.expand("filtered_inline", None),
             Err(SqlctxError::UnsupportedSemanticFeatures { capabilities })
             if capabilities == vec!["aggregation.calculation_filters"]));
@@ -1633,11 +1835,11 @@ mod tests {
     }
 
     #[test]
-    fn mixed_raw_and_aggregate_or_is_typed_unsupported() {
+    fn mixed_raw_and_aggregate_or_is_invalid() {
         assert!(
             matches!(compile(&graph(), &["ratio"], &["ratio > 90 OR orders.amount > 60"]),
-            Err(SqlctxError::UnsupportedSemanticFeatures { capabilities })
-                if capabilities == vec!["aggregation.mixed_row_aggregate_filter"])
+            Err(SqlctxError::Validation(message))
+                if message.contains("use separate AND filters"))
         );
     }
 

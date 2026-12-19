@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum SqlctxError {
     #[error("Unsupported semantic features: {capabilities:?}")]
     UnsupportedSemanticFeatures { capabilities: Vec<String> },

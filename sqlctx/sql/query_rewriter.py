@@ -3,18 +3,15 @@
 Parses user SQL and rewrites it to use the semantic layer.
 """
 
+from __future__ import annotations
+
 import os
 import re
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Any
-
-import sqlglot
-from sqlglot import exp
-from sqlglot.errors import SqlglotError
-from sqlglot.tokens import TokenType
+from typing import TYPE_CHECKING, Any
 
 from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
@@ -23,31 +20,39 @@ from sqlctx.semantic_handoff import (
     RustBackendUnavailableError,
     UnsupportedSemanticFeaturesError,
 )
-from sqlctx.sql.aggregation_detection import sql_has_aggregate
-from sqlctx.sql.generator import DATE_GRANULARITIES, SQLGenerator
-from sqlctx.sql.parsing import parse_fragment
+from sqlctx.sql.aggregation_detection import expression_has_aggregate, sql_has_aggregate
+from sqlctx.sql.native_rewrite import YardstickBindingError, YardstickWarning, yardstick_warnings_may_apply
 from sqlctx.sql.planner import CandidatePlan, RewriteExplanation, SemanticQueryPlan
+from sqlctx.validation import QueryValidationError
 
 _YARDSTICK_SYNTAX_HINT_RE = re.compile(r"\b(?:SEMANTIC|AGGREGATE|AT)\b|\{", re.IGNORECASE)
 
-# Expected failures for speculative optimizer paths. These paths may reject a
-# query shape, but must not hide programming errors such as AttributeError.
-_EXPECTED_REWRITE_FAILURES = (KeyError, ValueError, SqlglotError)
+if TYPE_CHECKING:
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import SqlglotError
+    from sqlglot.tokens import TokenType
+
+    from sqlctx.sql.generator import DATE_GRANULARITIES, SQLGenerator
+    from sqlctx.sql.parsing import parse_fragment
 
 
-class YardstickWarning(UserWarning):
-    """A Yardstick context modifier drops a potentially unintended filter."""
+@cache
+def _load_python_planner() -> None:
+    """Keep the Python optimizer's dependencies out of native-only processes."""
+    global sqlglot, exp, SqlglotError, TokenType, DATE_GRANULARITIES, SQLGenerator, parse_fragment
+    global _EXPECTED_REWRITE_FAILURES
 
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import SqlglotError
+    from sqlglot.tokens import TokenType
 
-class YardstickBindingError(ValueError):
-    """A Yardstick measure reference cannot be bound in the query scope."""
+    from sqlctx.sql.generator import DATE_GRANULARITIES, SQLGenerator
+    from sqlctx.sql.parsing import parse_fragment
 
-
-def yardstick_warnings_may_apply(graph: SemanticGraph, sql: str) -> bool:
-    """Conservatively keep warning-producing compilations out of SQL caches."""
-    return bool(_YARDSTICK_SYNTAX_HINT_RE.search(sql) or re.search(r"\byardstick\s*\(", sql, re.IGNORECASE)) or any(
-        isinstance(model.metadata, dict) and "yardstick" in model.metadata for model in graph.models.values()
-    )
+    # Speculative plans may reject a query shape. Programming errors propagate.
+    _EXPECTED_REWRITE_FAILURES = (KeyError, ValueError, SqlglotError)
 
 
 @dataclass
@@ -179,14 +184,7 @@ class QueryRewriter:
         self.dialect = dialect
         self.use_preaggregations = use_preaggregations
         self.allow_non_additive_unsafe = allow_non_additive_unsafe
-        self.generator = SQLGenerator(
-            graph,
-            dialect=dialect,
-            enforce_visibility=enforce_visibility,
-            allow_non_additive_unsafe=allow_non_additive_unsafe,
-        )
         self.enforce_visibility = enforce_visibility
-        self._dialect_instance = self.generator._dialect_instance
         self._rewrite_cache: dict[tuple[object, ...], str] = {}
         self._rewrite_cache_limit = 256
         self._use_rust_rewriter = (
@@ -197,6 +195,29 @@ class QueryRewriter:
         )
         self.rust_fallback_reason: str | None = None
         self.last_engine_selection: dict[str, str | None] | None = None
+        self._rust_module = None
+        if self._use_rust_rewriter and self._rust_no_fallback:
+            from sqlctx.rust_bridge import get_rust_module
+
+            try:
+                module = get_rust_module()
+            except RustBackendUnavailableError:
+                # Legacy dispatch validates framing before requesting the backend.
+                module = None
+            if callable(getattr(module, "inspect_transport_sql", None)):
+                self._rust_module = module
+                return
+        _load_python_planner()
+        self.generator = SQLGenerator(
+            graph,
+            dialect=dialect,
+            enforce_visibility=enforce_visibility,
+            allow_non_additive_unsafe=allow_non_additive_unsafe,
+        )
+        self._dialect_instance = self.generator._dialect_instance
+
+    def _get_model_columns(self, model: Model) -> list[dict]:
+        return self._model_columns(model) if self._model_columns else []
 
     def _route_rust(self, sql: str, user_attributes: dict | None, strict: bool) -> str | None:
         """Attempt the complete Rust rewrite before any Python semantic expansion."""
@@ -290,6 +311,7 @@ class QueryRewriter:
             rewritten = rewrite_semantic_input(
                 self.graph,
                 sql,
+                **({"model_columns": self._model_columns} if uses_yardstick and self._model_columns else {}),
                 input_dialect="duckdb" if self.dialect == "postgres" else self.dialect,
                 user_attributes=user_attributes,
                 enforce_visibility=self.enforce_visibility,
@@ -313,6 +335,8 @@ class QueryRewriter:
 
     def rewrite(self, sql: str, strict: bool = True, user_attributes: dict | None = None) -> str:
         """Rewrite with the requested engine, falling back only for typed capability failures."""
+        if self._rust_module is not None:
+            return self.explain(sql, strict=strict, user_attributes=user_attributes).rewritten_sql
         rewritten = self._route_rust(sql, user_attributes, strict)
         if rewritten is not None:
             return rewritten
@@ -335,6 +359,12 @@ class QueryRewriter:
 
     def explain(self, sql: str, strict: bool = True, user_attributes: dict | None = None) -> RewriteExplanation:
         """Explain the engine that actually compiles the semantic query."""
+        if self._rust_module is not None:
+            from sqlctx.sql.native_rewrite import explain_native_sql
+
+            return explain_native_sql(
+                self, sql, strict=strict, user_attributes=user_attributes, transport="QueryRewriter"
+            )
         rewritten = self._route_rust(sql, user_attributes, strict)
         if rewritten is not None:
             if self.last_engine_selection["engine"] == "passthrough":
@@ -488,6 +518,7 @@ class QueryRewriter:
         if isinstance(parsed, exp.SetOperation):
             if not self._expression_tree_references_semantic_model(parsed):
                 return cache_result(sql)
+            self._expand_semantic_stars(parsed)
             self._raise_on_user_cte_name_collision(parsed)
             return cache_result(self._rewrite_set_operation(parsed))
 
@@ -511,6 +542,7 @@ class QueryRewriter:
         if not references_semantic_model:
             return cache_result(sql)
 
+        self._expand_semantic_stars(parsed)
         self._raise_on_user_cte_name_collision(parsed)
 
         # Check if this is a CTE-based query or has subqueries
@@ -660,6 +692,7 @@ class QueryRewriter:
         if isinstance(parsed, exp.SetOperation):
             if not self._expression_tree_references_semantic_model(parsed):
                 return self._passthrough_explanation(sql, reason="no_semantic_model_reference")
+            self._expand_semantic_stars(parsed)
             self._raise_on_user_cte_name_collision(parsed)
             return self._explain_set_operation(sql, parsed)
 
@@ -700,6 +733,7 @@ class QueryRewriter:
         if not references_semantic_model:
             return self._passthrough_explanation(sql, reason="no_semantic_model_reference")
 
+        self._expand_semantic_stars(parsed)
         self._raise_on_user_cte_name_collision(parsed)
 
         has_ctes = parsed.args.get("with_") is not None
@@ -871,6 +905,10 @@ class QueryRewriter:
         self, parsed: exp.Select
     ) -> tuple[_WrappedOptimization | None, dict[str, str]]:
         rejected_rules: dict[str, str] = {}
+
+        if any(self._has_expression_pagination(scope) for scope in parsed.find_all(exp.Select)):
+            rejected_rules["safe_limit_pushdown"] = "pagination expression must stay in its original scope"
+            return None, rejected_rules
 
         qualify_topn_optimization = self._optimize_qualify_row_number_topn(parsed, rejected_rules)
         if qualify_topn_optimization is not None:
@@ -2418,7 +2456,11 @@ class QueryRewriter:
             rejected_rules["wrapper_flattening"] = "outer query has no projections"
             return None
 
-        if len(select.expressions) == 1 and isinstance(select.expressions[0], exp.Star):
+        if (
+            len(select.expressions) == 1
+            and isinstance(select.expressions[0], exp.Star)
+            and not any(select.expressions[0].args.values())
+        ):
             visible_name_to_ref = dict(output_name_to_ref)
             return _ProjectionAnalysis(
                 metrics=list(plan.metrics),
@@ -3279,6 +3321,8 @@ class QueryRewriter:
             # dimension must not become a grouping key the result never shows.
             _explicit_projection=True,
         )
+        if query is not None and self._has_expression_pagination(query):
+            generated_sql = self._restore_pagination(generated_sql, query)
         generated_sql = self._preserve_outer_trunc_types(generated_sql, plan)
         # Structured queries emit dimensions first and some temporal generators
         # expose extra base measures. SQL SELECT owns its output order and fields,
@@ -3461,6 +3505,10 @@ class QueryRewriter:
             ):
                 raise ValueError("yardstick() is not supported while semantic security controls are active")
             args = function.expressions
+            # An empty warnings argument has the same semantics as the
+            # one-argument overload, including its read-only requirement.
+            if len(args) == 2 and args[1].is_string and args[1].this == "":
+                args = args[:1]
             if len(args) != 1 or not (
                 isinstance(args[0], exp.RawString) or (isinstance(args[0], exp.Literal) and args[0].is_string)
             ):
@@ -3483,6 +3531,10 @@ class QueryRewriter:
 
     def would_use_yardstick_rewrite(self, sql: str) -> bool:
         """Return whether SQL would take an explicit or implicit Yardstick rewrite path."""
+        if self._rust_module is not None:
+            from sqlctx.sql.native_rewrite import uses_yardstick
+
+            return uses_yardstick(self, sql)
         if self._looks_like_yardstick_query(sql):
             return True
         if not self._graph_has_yardstick_models():
@@ -3784,37 +3836,22 @@ class QueryRewriter:
         )
 
         has_metric_projection = False
-        projection_is_metric: list[bool] = []
-        projection_is_literal: list[bool] = []
+        group_candidates = []
         for projection in select_scope.expressions:
             expr_obj = projection.this if isinstance(projection, exp.Alias) else projection
             is_metric = self._expression_contains_yardstick_placeholder(expr_obj, scope_placeholders)
-            is_literal = isinstance(expr_obj, (exp.Literal, exp.Null, exp.Boolean))
-            projection_is_metric.append(is_metric)
-            projection_is_literal.append(is_literal)
             has_metric_projection = has_metric_projection or is_metric
+            if is_metric or isinstance(expr_obj, (exp.Literal, exp.Null, exp.Boolean)):
+                continue
+            if not expression_has_aggregate(expr_obj) and not expr_obj.find(exp.Window):
+                group_candidates.append(expr_obj)
 
         # Yardstick semantics: when AGGREGATE appears and GROUP BY is omitted, group by non-aggregate expressions.
         scalar_aggregate = False
         if has_metric_projection and select_scope.args.get("group") is None:
-            group_exprs = []
-            for projection, is_metric, is_literal in zip(
-                select_scope.expressions,
-                projection_is_metric,
-                projection_is_literal,
-                strict=False,
-            ):
-                if is_metric:
-                    continue
-                expr_obj = projection.this if isinstance(projection, exp.Alias) else projection
-                if is_literal:
-                    continue
-                group_exprs.append(expr_obj.copy())
-            if group_exprs:
-                select_scope.set("group", exp.Group(expressions=group_exprs))
-            elif all(
-                is_metric or is_literal for is_metric, is_literal in zip(projection_is_metric, projection_is_literal)
-            ):
+            if group_candidates:
+                select_scope.set("group", exp.Group(expressions=[expr.copy() for expr in group_candidates]))
+            else:
                 scalar_aggregate = True
 
         group_clause = select_scope.args.get("group")
@@ -3825,18 +3862,8 @@ class QueryRewriter:
         ):
             # Resolve the implicit grain before lowering measures to scalar subqueries.
             # Otherwise a HAVING-only measure sees a grand total instead of its group.
-            group_expressions = []
-            for projection, is_metric, is_literal in zip(
-                select_scope.expressions,
-                projection_is_metric,
-                projection_is_literal,
-                strict=True,
-            ):
-                expression = projection.this if isinstance(projection, exp.Alias) else projection
-                if not is_metric and not is_literal and not expression.find(exp.AggFunc, exp.Window):
-                    group_expressions.append(expression.copy())
-            if group_expressions:
-                group_clause = exp.Group(expressions=group_expressions)
+            if group_candidates:
+                group_clause = exp.Group(expressions=[expr.copy() for expr in group_candidates])
                 select_scope.set("group", group_clause)
         if group_clause:
             self._resolve_yardstick_group_ordinals(group_clause, select_scope.expressions)
@@ -3933,6 +3960,23 @@ class QueryRewriter:
         if scalar_aggregate:
             from sqlglot.optimizer.scope import build_scope
 
+            visible_rows = None
+            if default_alias and outer_where is None and self.dialect == "duckdb":
+                model = self.graph.get_model(source_models[default_alias])
+                view_sql = (model.metadata or {}).get("yardstick", {}).get("view_sql")
+                if view_sql:
+                    # A scalar measure is evaluated against the base population,
+                    # but a grouped view must still produce a row to expose it.
+                    view = parse_fragment(view_sql, self.dialect)
+                    source = select_scope.args["from_"].this
+                    if view.args.get("having"):
+                        visible_rows = exp.Exists(this=view)
+                    elif model.dimensions:
+                        if isinstance(source, exp.Table) and source.db and model.table and "." not in model.table:
+                            table = exp.table_(model.table, db=source.db, catalog=source.catalog or None, quoted=True)
+                            visible_rows = exp.Exists(this=exp.select("1").from_(table))
+                        else:
+                            visible_rows = exp.Count(this=exp.Star()) > 0
             for placeholder, expression in replacement_expr_cache.items():
                 scope = build_scope(exp.select(expression.copy()))
                 if scope and scope.external_columns:
@@ -3944,6 +3988,8 @@ class QueryRewriter:
                         if self.dialect == "duckdb"
                         else exp.Max(this=expression)
                     )
+                elif visible_rows is not None and not call_map[placeholder].modifiers:
+                    replacement_expr_cache[placeholder] = exp.Case().when(visible_rows.copy(), expression)
 
         def replace_placeholder(node: exp.Expression) -> exp.Expression:
             if isinstance(node, exp.Column) and not node.table and node.name in replacement_expr_cache:
@@ -4499,7 +4545,8 @@ class QueryRewriter:
                 return table_expr
 
             model = self.graph.get_model(model_name)
-            alias = table_expr.alias_or_name
+            table_alias = table_expr.args.get("alias")
+            alias = (table_alias.this if table_alias else table_expr.this).sql(dialect=self.dialect)
             if getattr(model, "has_untranslated_dax", False):
                 raise ValueError(
                     f"Model '{model_name}' contains DAX table expression but has no SQL/table translation. "
@@ -6407,17 +6454,30 @@ class QueryRewriter:
         if not self._references_semantic_model(select):
             return None, None, rejected_rules
 
-        try:
-            plan = self._plan_simple_query(select.copy())
-        except _EXPECTED_REWRITE_FAILURES as e:
-            rejected_rules["semantic_island_optimization"] = f"semantic island cannot be planned: {e}"
-            return None, None, rejected_rules
+        if select.meta.get("semantic_star") and self._needs_expression_postprocess(select):
+            self.inferred_table = self._extract_from_table(select)
+            self.table_aliases = self._source_aliases(select)
+            join_filters = self._validate_explicit_semantic_joins(select) if select.args.get("joins") else []
+            plan = SemanticQueryPlan(
+                source_sql=source_sql,
+                source_kind=self._source_kind_for_table(self.inferred_table),
+                candidate_kind="semantic_plus_postprocess",
+            )
+            rewritten_sql = self._rewrite_expression_query(select, extra_filters=join_filters, island_plan=plan)
+        else:
+            try:
+                plan = self._plan_simple_query(select.copy())
+            except _EXPECTED_REWRITE_FAILURES as e:
+                rejected_rules["semantic_island_optimization"] = f"semantic island cannot be planned: {e}"
+                return None, None, rejected_rules
 
-        if as_set_branch and not self._set_branch_output_is_compatible(select, plan):
-            rejected_rules["set_operation_branch_optimization"] = "branch output columns would not align after rewrite"
-            return None, None, rejected_rules
+            if as_set_branch and not self._set_branch_output_is_compatible(select, plan):
+                rejected_rules["set_operation_branch_optimization"] = (
+                    "branch output columns would not align after rewrite"
+                )
+                return None, None, rejected_rules
 
-        rewritten_sql = self._generate_from_plan(plan, select)
+            rewritten_sql = self._generate_from_plan(plan, select)
         replacement = self._parse_island_replacement(rewritten_sql, name=name, as_set_branch=as_set_branch)
         return (
             replacement,
@@ -6713,24 +6773,202 @@ class QueryRewriter:
         hop = path[0]
         return set(zip(hop.from_columns, hop.to_columns, strict=False))
 
+    def _expand_semantic_stars(self, query: exp.Expression) -> None:
+        """Bind star modifiers to declared fields before selecting the query grain."""
+        for select in query.find_all(exp.Select):
+            if not any(item.is_star for item in select.expressions) or not self._references_semantic_model(select):
+                continue
+            sources = self._source_aliases(select)
+            expanded = []
+            for item in select.expressions:
+                if not item.is_star or not isinstance(item, (exp.Column, exp.Star)):
+                    expanded.append(item)
+                    continue
+                star = item.this if isinstance(item, exp.Column) else item
+                owner = sources.get(item.table) if isinstance(item, exp.Column) else self._extract_from_table(select)
+                if owner == "metrics":
+                    raise QueryValidationError("SELECT * is not supported with FROM metrics")
+                if owner not in self.graph.models:
+                    raise QueryValidationError(f"Unknown star source '{item.table}'")
+                if star.args.get("ilike"):
+                    raise QueryValidationError("Semantic stars do not support ILIKE")
+                model = self.graph.models[owner]
+                declared = [*model.dimensions, *model.metrics]
+                fields = {field.name.lower(): exp.column(field.name, table=owner) for field in declared}
+                if len(fields) != len(declared):
+                    raise QueryValidationError(f"Ambiguous star fields on '{owner}'")
+                for modifier in ("except_", "replace", "rename"):
+                    seen = set()
+                    for entry in star.args.get(modifier) or []:
+                        target = entry.this if modifier == "rename" else entry
+                        name = target.alias_or_name.lower()
+                        if name not in fields or name in seen or (isinstance(target, exp.Column) and target.table):
+                            raise QueryValidationError(
+                                f"Unknown, excluded or duplicate star field '{name}' on '{owner}'"
+                            )
+                        seen.add(name)
+                        if modifier == "except_":
+                            del fields[name]
+                        elif modifier == "replace":
+                            # Preserve the output position even for a reference
+                            # to another already selected field.
+                            fields[name] = exp.Alias(
+                                this=exp.Paren(this=entry.this.copy()), alias=entry.args["alias"].copy()
+                            )
+                        else:
+                            fields[name] = exp.Alias(
+                                this=self._projection_expression(fields[name]), alias=entry.args["alias"].copy()
+                            )
+                if not fields:
+                    raise QueryValidationError("Star excludes all semantic fields")
+                expanded.extend(fields.values())
+                select.meta["semantic_star"] = True
+            select.set("expressions", expanded)
+
     def _needs_expression_postprocess(self, select: exp.Select) -> bool:
+        if having := select.args.get("having"):
+            # An identity alias leaves the metric directly addressable by HAVING.
+            # Keep that SELECT eligible for the semantic CTE planner.
+            aliases = {
+                item.alias
+                for item in select.expressions
+                if isinstance(item, exp.Alias)
+                and not (isinstance(item.this, exp.Column) and not item.this.table and item.this.name == item.alias)
+            }
+            if having.find(exp.AggFunc) or any(
+                not column.table and column.name in aliases for column in self._columns_without_nested_scopes(having)
+            ):
+                return True
         for projection in select.expressions:
             node = projection.this if isinstance(projection, exp.Alias) else projection
             if isinstance(node, (exp.Column, exp.Star)):
                 continue
             return True
+        # Sorting on an unprojected semantic field needs an inner dependency
+        # and an outer projection, just like a computed SELECT expression.
+        if order := select.args.get("order"):
+            for item in order.expressions:
+                key = item.this if isinstance(item, exp.Ordered) else item
+                if isinstance(key, exp.Literal):
+                    continue
+                if isinstance(key, exp.Column) and self._projected_order_key(select, key) is not None:
+                    continue
+                return True
         return False
 
-    def _rewrite_expression_query(self, parsed: exp.Select, extra_filters: list[str] | None = None) -> str:
+    def _projected_order_key(self, select: exp.Select, key: exp.Column) -> str | None:
+        """Resolve aliases and original names without dropping a mismatched qualifier."""
+        if not key.table and key.name in select.named_selects:
+            return key.name
+        matches = {}
+        for projection in select.expressions:
+            source = projection.this if isinstance(projection, exp.Alias) else projection
+            if isinstance(source, exp.Star):
+                if not key.table or self.table_aliases.get(key.table, key.table) == self.inferred_table:
+                    return key.name
+            if not isinstance(source, exp.Column) or source.name != key.name:
+                continue
+            if key.table or self.inferred_table != "metrics":
+                if self._resolve_column(source) != self._resolve_column(key):
+                    continue
+            matches[self._resolve_column(source)] = projection.alias_or_name
+        if len(matches) > 1:
+            raise QueryValidationError(f"Field '{key.name}' is ambiguous; use a qualified semantic field")
+        return next(iter(matches.values()), None)
+
+    def _expression_group_keys(
+        self, parsed: exp.Select, graph: SemanticGraph
+    ) -> tuple[dict[exp.Expression, str], exp.Select | None]:
+        """Bind scalar GROUP BY keys as query-local dimensions before computing aggregates."""
+        from sqlctx.core.dimension import Dimension
+
+        group = parsed.args.get("group")
+        if not group:
+            return {}, None
+        projections = [self._projection_expression(item) for item in parsed.expressions]
+        expression_query = any(not isinstance(item, (exp.Star, exp.Column)) for item in projections)
+        base = graph.models.get(self.inferred_table)
+        group_all = group.args.get("all") is True
+        if group_all and not expression_query:
+            raise QueryValidationError("GROUP BY modifiers are not supported for semantic queries")
+        output_aliases = {item.alias: item.this for item in parsed.expressions if isinstance(item, exp.Alias)}
+        keys: dict[exp.Expression, str] = {}
+        resolved = []
+        for key in projections if group_all else group.expressions:
+            expression = self._resolve_group_expression_position(parsed, key) if expression_query else key
+            if expression is None:
+                raise QueryValidationError("GROUP BY position is outside the SELECT list")
+            # GROUP BY prefers an input column over a projection alias.
+            if isinstance(key, exp.Column) and not key.table and not (base and base.get_dimension(key.name)):
+                expression = output_aliases.get(expression.name, expression)
+            if isinstance(expression, exp.Column):
+                resolved.append(self._normalize_source_aliases(expression))
+                continue
+            if expression not in projections or expression.find(exp.AggFunc, exp.Select, exp.Subquery):
+                if group_all:
+                    continue
+                raise QueryValidationError("GROUP BY requires a selected scalar dimension expression")
+            replacements = {}
+            refs = []
+            for column in expression.find_all(exp.Column):
+                ref = self._resolve_column(column)
+                if not ref or self._projection_is_metric(ref):
+                    if group_all:
+                        replacements.clear()
+                        break
+                    raise QueryValidationError("GROUP BY requires a dimension")
+                owner, field = ref.split(".", 1)
+                dimension = graph.get_model(owner).get_dimension(field)
+                if not dimension or dimension.window or (refs and owner != refs[0].split(".", 1)[0]):
+                    raise QueryValidationError("GROUP BY expressions require row-level dimensions from one model")
+                sql = dimension.with_granularity(dimension.granularity) if dimension.granularity else dimension.sql_expr
+                replacements[column] = parse_fragment(f"({sql.replace('{model}.', '')})", self.dialect)
+                refs.append(ref)
+            if not replacements:
+                continue
+            if self.enforce_visibility:
+                from sqlctx.core.security import enforce_field_visibility
+
+                enforce_field_visibility(graph, refs, None)
+            if expression not in keys:
+                source = expression.transform(lambda node: replacements[node].copy() if node in replacements else node)
+                owner = refs[0].split(".", 1)[0]
+                model = graph.get_model(owner)
+                index = len(keys)
+                while model.get_dimension(name := f"sd_group_key_{index}") or model.get_metric(name):
+                    index += 1
+                dimension = Dimension(name=name, type="categorical", sql=source.sql(dialect=self.dialect))
+                graph.models[model.name] = model.model_copy(update={"dimensions": [*model.dimensions, dimension]})
+                keys[expression] = f"{owner}.{name}"
+            resolved.append(self._column_expression_for_ref(keys[expression]))
+        if group_all:
+            return keys, None
+        normalized = parsed.copy()
+        normalized.set("group", exp.Group(expressions=resolved))
+        return keys, normalized
+
+    def _rewrite_expression_query(
+        self,
+        parsed: exp.Select,
+        extra_filters: list[str] | None = None,
+        *,
+        island_plan: SemanticQueryPlan | None = None,
+    ) -> str:
         """Compile semantic dependencies, then evaluate SQL expressions over the result."""
+        from copy import copy
+
         from sqlctx.core.metric import Metric
+
+        # Never publish temporary dimensions or metrics on the shared graph.
+        graph = copy(self.graph)
+        graph.models = self.graph.models.copy()
+        group_keys, normalized_group = self._expression_group_keys(parsed, graph)
 
         metrics: list[str] = []
         dimensions: list[str] = []
         aliases: dict[str, str] = {}
         ref_aliases: dict[str, str] = {}
-        projection_aliases: set[str] = set()
-        adhoc_metrics: list[tuple[str, Metric]] = []
+        projection_aliases: dict[str, exp.Expression] = {}
         alias_index = 0
         adhoc_index = 0
 
@@ -6744,22 +6982,10 @@ class QueryRewriter:
             if ref not in ref_aliases:
                 ref_aliases[ref] = next_alias("__sd_field")
                 aliases[ref] = ref_aliases[ref]
-                if "." not in ref:
+                if ref not in group_keys.values() and self._projection_is_metric(ref):
                     metrics.append(ref)
-                    return ref_aliases[ref]
-
-                model_name, field_name = ref.split(".", 1)
-                base_field_name = field_name.rsplit("__", 1)[0] if "__" in field_name else field_name
-                model = self.graph.get_model(model_name)
-                if model.get_metric(base_field_name) or f"{model_name}.{base_field_name}" in self.graph.metrics:
-                    metrics.append(ref)
-                elif model.get_dimension(base_field_name):
-                    dimensions.append(ref)
                 else:
-                    raise ValueError(
-                        f"Field '{model_name}.{base_field_name}' not found. "
-                        f"Must be a metric, measure, or dimension in model '{model_name}'"
-                    )
+                    dimensions.append(ref)
             return ref_aliases[ref]
 
         def normalize_adhoc_metric_sql(node: exp.AggFunc, model_name: str) -> str:
@@ -6816,16 +7042,22 @@ class QueryRewriter:
             metric_name = f"__adhoc_metric_{adhoc_index}"
             adhoc_index += 1
             metric = Metric(name=metric_name, sql=normalize_adhoc_metric_sql(node, model_name))
-            model = self.graph.get_model(model_name)
-            model.metrics.append(metric)
-            adhoc_metrics.append((model_name, metric))
+            if not metric.agg:
+                # Aggregates without a shorthand (e.g. COVAR_POP) still
+                # consume physical columns, even when a computed dimension
+                # has the same name. Keep the whole aggregate on that path.
+                metric.sql_is_complete = True
+            model = graph.get_model(model_name)
+            graph.models[model.name] = model.model_copy(update={"metrics": [*model.metrics, metric]})
             ref = f"{model_name}.{metric_name}"
             metrics.append(ref)
             alias = next_alias("__sd_metric")
             aliases[ref] = alias
             return alias
 
-        def transform_for_outer(expression: exp.Expression) -> exp.Expression:
+        def transform_for_outer(
+            expression: exp.Expression, *, ordering: bool = False, having: bool = False
+        ) -> exp.Expression:
             rewritten = expression.copy()
 
             def replace_node(node: exp.Expression) -> exp.Expression:
@@ -6835,7 +7067,13 @@ class QueryRewriter:
                     return node.copy()
                 if isinstance(node, exp.AggFunc):
                     return exp.column(add_adhoc_metric(node))
+                if group_keys and node in group_keys:
+                    return exp.column(add_ref(group_keys[node]))
                 if isinstance(node, exp.Column):
+                    if having and not node.table and node.name in projection_aliases:
+                        return exp.Paren(this=projection_aliases[node.name].copy())
+                    if ordering and not node.table and node.name in projection_aliases:
+                        return node
                     ref = self._resolve_column(node)
                     if not ref:
                         raise ValueError(f"Cannot resolve column: {node.sql(dialect=self.dialect)}")
@@ -6845,69 +7083,99 @@ class QueryRewriter:
             return rewritten.transform(replace_node)
 
         outer_projections: list[exp.Expression] = []
+        for projection in parsed.expressions:
+            node = self._projection_expression(projection)
+            if isinstance(node, exp.Star):
+                raise ValueError("SELECT * is not supported in semantic expression queries")
+            outer_expr = transform_for_outer(node)
+            alias = projection.alias
+            if not alias and isinstance(node, exp.Column):
+                alias = node.name
+            if not alias and isinstance(node, exp.AggFunc):
+                alias = node.key.lower()
+            if alias:
+                projection_aliases[alias] = outer_expr
+                outer_expr = exp.alias_(outer_expr, alias)
+            outer_projections.append(outer_expr)
+
+        if normalized_group is not None:
+            self._validate_root_group_by(normalized_group, dimensions, {})
+        selected_dimensions = len(dimensions)
+        order = parsed.args.get("order")
+        outer_order = transform_for_outer(order, ordering=True) if order else None
+        if parsed.args.get("group") and len(dimensions) != selected_dimensions:
+            raise QueryValidationError("ORDER BY cannot introduce dimensions outside GROUP BY")
+
+        filters = [*self._extract_filters(parsed), *(extra_filters or [])]
+        outer_filter = None
+        if having := parsed.args.get("having"):
+            if (
+                group_keys
+                or having.find(exp.AggFunc)
+                or any(
+                    not column.table and column.name in projection_aliases
+                    for column in self._columns_without_nested_scopes(having)
+                )
+            ):
+                before = len(dimensions)
+                outer_filter = transform_for_outer(having.this, having=True)
+                if len(dimensions) != before:
+                    raise QueryValidationError("HAVING cannot introduce dimensions outside GROUP BY")
+            else:
+                filters.extend(self._filters_from_expression(self._qualify_root_filter_expression(having.this.copy())))
+        generator = SQLGenerator(
+            graph,
+            dialect=self.dialect,
+            enforce_visibility=self.enforce_visibility,
+            allow_non_additive_unsafe=self.allow_non_additive_unsafe,
+        )
+        inner_sql = generator.generate(
+            metrics=metrics,
+            dimensions=dimensions,
+            filters=filters,
+            aliases=aliases,
+            user_attributes=getattr(self, "_rewrite_user_attributes", None),
+            _query_ctes=self._query_ctes_in_scope(parsed),
+            _explicit_projection=True,
+        )
+
+        if island_plan is not None:
+            island_plan.metrics = metrics
+            island_plan.dimensions = dimensions
+            island_plan.filters = filters
+            island_plan.row_filters, island_plan.aggregate_filters = self._stage_semantic_filters(filters)
+        projection_sql = ",\n  ".join(projection.sql(dialect=self.dialect) for projection in outer_projections)
+        distinct = " DISTINCT" if parsed.args.get("distinct") else ""
+        outer_sql = f"SELECT{distinct}\n  {projection_sql}\nFROM (\n{inner_sql}\n) AS __sdq"
+        if outer_filter is not None:
+            outer_sql += "\nWHERE " + outer_filter.sql(dialect=self.dialect)
+        if outer_order:
+            outer_sql += "\n" + outer_order.sql(dialect=self.dialect)
+        if parsed.args.get("limit") or parsed.args.get("offset"):
+            return self._restore_pagination(outer_sql, parsed)
+        return outer_sql
+
+    def _projection_is_metric(self, ref: str) -> bool:
+        """Bind a SELECT or ORDER BY field. Only dimensions can have a time grain."""
+        if ref in self.graph.metrics:
+            return True
+        if "." not in ref:
+            raise QueryValidationError(f"Field '{ref}' not found as a graph-level metric")
+        name, field = ref.split(".", 1)
         try:
-            for projection in parsed.expressions:
-                custom_alias = projection.alias if isinstance(projection, exp.Alias) else None
-                node = projection.this if isinstance(projection, exp.Alias) else projection
-
-                if isinstance(node, exp.Star):
-                    raise ValueError("SELECT * is not supported in semantic expression queries")
-
-                outer_expr = transform_for_outer(node)
-                if custom_alias:
-                    projection_aliases.add(custom_alias)
-                    outer_projections.append(exp.alias_(outer_expr, custom_alias, quoted=False))
-                elif isinstance(node, exp.Column):
-                    projection_aliases.add(node.name)
-                    outer_projections.append(exp.alias_(outer_expr, node.name, quoted=False))
-                elif isinstance(node, exp.AggFunc):
-                    projection_aliases.add(node.key.lower())
-                    outer_projections.append(exp.alias_(outer_expr, node.key.lower(), quoted=False))
-                else:
-                    outer_projections.append(outer_expr)
-
-            filters = [*self._extract_filters(parsed), *(extra_filters or [])]
-            inner_sql = self.generator.generate(
-                metrics=metrics,
-                dimensions=dimensions,
-                filters=filters,
-                aliases=aliases,
-                user_attributes=getattr(self, "_rewrite_user_attributes", None),
-                _query_ctes=self._query_ctes_in_scope(parsed),
-                _explicit_projection=True,
-            )
-
-            projection_sql = ",\n  ".join(projection.sql(dialect=self.dialect) for projection in outer_projections)
-            outer_sql = f"SELECT\n  {projection_sql}\nFROM (\n{inner_sql}\n) AS __sdq"
-
-            order_clause = parsed.args.get("order")
-            if order_clause:
-                outer_order = []
-                for order_expr in order_clause.expressions:
-                    transformed = order_expr.copy()
-                    if (
-                        isinstance(order_expr.this, exp.Column)
-                        and not order_expr.this.table
-                        and order_expr.this.name in projection_aliases
-                    ):
-                        transformed.set("this", order_expr.this.copy())
-                    else:
-                        transformed.set("this", transform_for_outer(order_expr.this))
-                    outer_order.append(transformed)
-                outer_sql += "\nORDER BY " + ", ".join(expr.sql(dialect=self.dialect) for expr in outer_order)
-
-            limit = self._extract_limit(parsed)
-            offset = self._extract_offset(parsed)
-            if limit is not None:
-                outer_sql += f"\nLIMIT {limit}"
-            if offset is not None:
-                outer_sql += f"\nOFFSET {offset}"
-
-            return outer_sql
-        finally:
-            for model_name, metric in adhoc_metrics:
-                model = self.graph.get_model(model_name)
-                model.metrics = [existing for existing in model.metrics if existing is not metric]
+            model = self.graph.get_model(name)
+        except KeyError as error:
+            raise QueryValidationError(f"Model '{name}' not found") from error
+        if model.get_metric(field):
+            return True
+        base, _, grain = field.rpartition("__")
+        if base and grain in DATE_GRANULARITIES | {"second", "minute", "hour"}:
+            field = base
+        if model.get_dimension(field):
+            return False
+        raise QueryValidationError(
+            f"Field '{ref}' not found. Must be a metric, measure, or dimension in model '{name}'"
+        )
 
     def _extract_metrics_and_dimensions(self, select: exp.Select) -> tuple[list[str], list[str], dict[str, str]]:
         """Extract metrics and dimensions from SELECT clause.
@@ -6974,49 +7242,10 @@ class QueryRewriter:
             if custom_alias:
                 aliases[ref] = custom_alias
 
-            # Handle graph-level metrics (no model prefix)
-            if "." not in ref:
-                # This is a graph-level metric
-                if ref in self.graph.metrics:
-                    metrics.append(ref)
-                    continue
-                else:
-                    raise ValueError(f"Field '{ref}' not found as a graph-level metric")
-
-            model_name, field_name = ref.split(".", 1)
-
-            # Check if field_name includes time granularity suffix (e.g., order_date__day)
-            base_field_name = field_name
-            if "__" in field_name:
-                parts = field_name.rsplit("__", 1)
-                potential_gran = parts[1]
-                # Validate granularity
-                valid_grans = ["year", "quarter", "month", "week", "day", "hour", "minute", "second"]
-                if potential_gran in valid_grans:
-                    base_field_name = parts[0]
-
-            # Check if it's a metric (using base name without granularity)
-            metric_ref = f"{model_name}.{base_field_name}"
-            if metric_ref in self.graph.metrics:
-                metrics.append(f"{model_name}.{field_name}")  # Keep original field_name with granularity
-                continue
-
-            # Check if it's a measure (should be accessed as metric)
-            model = self.graph.get_model(model_name)
-            if any(m.name == base_field_name for m in model.metrics):
-                # Measure referenced directly - treat as implicit metric
-                metrics.append(f"{model_name}.{field_name}")  # Keep original field_name
-                continue
-
-            # Check if it's a dimension
-            if any(d.name == base_field_name for d in model.dimensions):
-                # Keep the full ref including __granularity if present
+            if self._projection_is_metric(ref):
+                metrics.append(ref)
+            else:
                 dimensions.append(ref)
-                continue
-
-            raise ValueError(
-                f"Field '{model_name}.{base_field_name}' not found. Must be a metric, measure, or dimension in model '{model_name}'"
-            )
 
         return metrics, dimensions, aliases
 
@@ -7158,73 +7387,56 @@ class QueryRewriter:
         return f"{name} {suffix}"
 
     def _extract_order_by(self, select: exp.Select) -> list[str] | None:
-        """Extract ORDER BY clause.
-
-        Args:
-            select: Parsed SELECT statement
-
-        Returns:
-            List of order by expressions or None
-        """
+        """Bind projected sort keys without losing qualifiers on other fields."""
         if not select.args.get("order"):
             return None
 
         order_expressions = []
         for order_expr in select.args["order"].expressions:
-            # Get column (might have ASC/DESC)
-            if isinstance(order_expr, exp.Ordered):
-                column = self._normalize_source_aliases(order_expr.this)
-                col_name = self._get_column_name(column)
-                order_expressions.append(self._semantic_order_field(col_name, order_expr))
+            expression = order_expr.this if isinstance(order_expr, exp.Ordered) else order_expr
+            if isinstance(expression, exp.Column):
+                col_name = self._projected_order_key(select, expression)
+                if col_name is None:
+                    raise QueryValidationError(f"Unbound ORDER BY field '{expression.name}'")
             else:
-                col_name = self._get_column_name(self._normalize_source_aliases(order_expr))
-                order_expressions.append(col_name)
+                col_name = self._normalize_source_aliases(expression).sql(dialect=self.dialect)
+            if isinstance(order_expr, exp.Ordered):
+                col_name = self._semantic_order_field(col_name, order_expr)
+            order_expressions.append(col_name)
 
         return order_expressions if order_expressions else None
 
-    def _extract_limit(self, select: exp.Select) -> int | None:
-        """Extract LIMIT clause.
-
-        Args:
-            select: Parsed SELECT statement
-
-        Returns:
-            Limit value or None
-        """
-        if not select.args.get("limit"):
+    @staticmethod
+    def _pagination_integer(clause: exp.Expression | None) -> int | None:
+        """Only simple integer bounds can be pushed to the structured planner."""
+        if clause is None:
             return None
+        options = clause.args.get("limit_options")
+        if options and (options.args.get("percent") or options.args.get("with_ties")):
+            return None
+        value = clause.args.get("count") if isinstance(clause, exp.Fetch) else clause.expression
+        return int(value.this) if isinstance(value, exp.Literal) and value.is_int else None
 
-        limit = select.args["limit"]
-        if hasattr(limit, "expression"):
-            limit_expr = limit.expression
-            if isinstance(limit_expr, exp.Literal):
-                return int(limit_expr.this)
-        if isinstance(limit, exp.Fetch):
-            count_expr = limit.args.get("count")
-            if isinstance(count_expr, exp.Literal):
-                return int(count_expr.this)
-
-        return None
+    def _extract_limit(self, select: exp.Select) -> int | None:
+        return self._pagination_integer(select.args.get("limit"))
 
     def _extract_offset(self, select: exp.Select) -> int | None:
-        """Extract OFFSET clause.
+        return self._pagination_integer(select.args.get("offset"))
 
-        Args:
-            select: Parsed SELECT statement
+    def _has_expression_pagination(self, select: exp.Select) -> bool:
+        return any(
+            clause is not None and self._pagination_integer(clause) is None
+            for clause in (select.args.get("limit"), select.args.get("offset"))
+        )
 
-        Returns:
-            Offset value or None
-        """
-        if not select.args.get("offset"):
-            return None
-
-        offset = select.args["offset"]
-        if hasattr(offset, "expression"):
-            offset_expr = offset.expression
-            if isinstance(offset_expr, exp.Literal):
-                return int(offset_expr.this)
-
-        return None
+    def _restore_pagination(self, sql: str, select: exp.Select) -> str:
+        # SQL bounds can be expressions, including invalid values that the
+        # database must reject. Never turn such queries into unbounded reads.
+        generated = parse_fragment(sql, self.dialect)
+        for key in ("limit", "offset"):
+            if clause := select.args.get(key):
+                generated.set(key, clause.copy())
+        return generated.sql(dialect=self.dialect)
 
     def _extract_from_table(self, select: exp.Select) -> str | None:
         """Extract table name from FROM clause if there's only one table.
@@ -7318,16 +7530,3 @@ class QueryRewriter:
             )
 
         return None
-
-    def _get_column_name(self, column: exp.Expression) -> str:
-        """Get simple column name from expression.
-
-        Args:
-            column: Column expression
-
-        Returns:
-            Column name
-        """
-        if isinstance(column, exp.Column):
-            return column.name
-        return column.sql(dialect=self.dialect)

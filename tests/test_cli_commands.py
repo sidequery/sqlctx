@@ -482,7 +482,7 @@ def test_workbench_missing_extra_prints_install_hint(monkeypatch, tmp_path):
     )
 
 
-def test_validate_python_runs_without_workbench_extra(monkeypatch, tmp_path):
+def test_validate_runs_without_workbench_extra(monkeypatch, tmp_path):
     for module_name in list(sys.modules):
         if module_name == "sqlctx.workbench" or module_name.startswith("sqlctx.workbench."):
             monkeypatch.delitem(sys.modules, module_name, raising=False)
@@ -497,7 +497,7 @@ def test_validate_python_runs_without_workbench_extra(monkeypatch, tmp_path):
     monkeypatch.setattr(builtins, "__import__", blocked_workbench_import)
 
     _write_min_model(tmp_path)
-    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", "python", "--verbose"])
+    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", os.environ["SQLCTX_ENGINE"], "--verbose"])
 
     assert result.exit_code == 0
     assert "Validation Results:" in result.output
@@ -505,7 +505,7 @@ def test_validate_python_runs_without_workbench_extra(monkeypatch, tmp_path):
     assert "Validation Passed" in result.output
 
 
-def test_validate_python_fails_on_validation_errors(tmp_path):
+def test_validate_fails_on_validation_errors(tmp_path):
     (tmp_path / "models.yml").write_text(
         """
 models:
@@ -526,7 +526,7 @@ models:
 """
     )
 
-    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", "python"])
+    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", os.environ["SQLCTX_ENGINE"]])
 
     assert result.exit_code == 1
     assert "relationship to 'customers' which doesn't exist" in result.output
@@ -585,7 +585,7 @@ def test_validate_routes_fidelity_features_and_unknown_legacy_notes_fail_closed(
 
     monkeypatch.setattr("sqlctx.validation_runner.validate_directory", fake_validate_directory)
 
-    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", "python", "--json"])
+    result = runner.invoke(app, ["validate", str(tmp_path), "--engine", os.environ["SQLCTX_ENGINE"], "--json"])
 
     assert result.exit_code == 1, result.output
     payload = json.loads(result.stdout)

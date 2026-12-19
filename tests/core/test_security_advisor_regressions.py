@@ -313,7 +313,7 @@ def test_row_filter_subquery_scopes_correctly():
 
 def test_rewriter_threads_user_attributes():
     """PR review P2: SQL-first rewrite evaluates the access gate against the caller's attributes."""
-    from sqlctx.sql.query_rewriter import QueryRewriter
+    from tests.engine_helpers import query_rewriter
 
     layer = SemanticLayer()
     con = layer.adapter.conn
@@ -330,14 +330,14 @@ def test_rewriter_threads_user_attributes():
     )
     # No attributes -> deny-by-default even on the SQL-first path.
     with pytest.raises(SecurityError):
-        QueryRewriter(layer.graph, dialect=layer.dialect).rewrite("SELECT total FROM orders", strict=False)
+        query_rewriter(layer.graph, dialect=layer.dialect).rewrite("SELECT total FROM orders", strict=False)
     # Authorized attributes -> access-only model rewrites fine.
-    sql = QueryRewriter(layer.graph, dialect=layer.dialect).rewrite(
+    sql = query_rewriter(layer.graph, dialect=layer.dialect).rewrite(
         "SELECT total FROM orders", strict=False, user_attributes={"role": "analyst"}
     )
     assert "orders" in sql
     # Unauthorized -> denied by the access gate.
     with pytest.raises(SecurityError):
-        QueryRewriter(layer.graph, dialect=layer.dialect).rewrite(
+        query_rewriter(layer.graph, dialect=layer.dialect).rewrite(
             "SELECT total FROM orders", strict=False, user_attributes={"role": "guest"}
         )

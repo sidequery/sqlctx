@@ -17,13 +17,8 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.schema_exposure import SchemaExposure
 from sqlctx.core.segment import Segment
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.core.sql_definitions import (
-    parse_sql_definitions,
-    parse_sql_file_with_frontmatter_extended,
-    parse_sql_graph_definitions,
-    parse_sql_models,
-)
 from sqlctx.core.table_calculation import TableCalculation
+from sqlctx.runtime import native_authoring
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
 NATIVE_FORMAT_VERSION = 1
@@ -373,9 +368,24 @@ class SqlctxAdapter(BaseAdapter):
             with open(source_path) as f:
                 content = f.read()
 
-            # Pure SQL model files can use either MODEL(...) or model name from table (...).
-            models = parse_sql_models(content)
+            # Keep YAML frontmatter on the same validation and inheritance
+            # path as standalone YAML. Only SQL parsing depends on the engine.
+            native = native_authoring()
+            if native:
+                if not content.lstrip().startswith("---"):
+                    from sqlctx.rust_bridge import parse_sql_file_with_rust
+
+                    graph = parse_sql_file_with_rust(content)
+                    self._resolve_inheritance(graph)
+                    return graph
+                models = []
+            else:
+                from sqlctx.core.sql_definitions import parse_sql_models
+
+                models = parse_sql_models(content)
             if models:
+                from sqlctx.core.sql_definitions import parse_sql_graph_definitions
+
                 for model in models:
                     graph.add_model(model)
                 try:
@@ -391,9 +401,20 @@ class SqlctxAdapter(BaseAdapter):
             else:
                 # YAML frontmatter + SQL metrics/segments
                 try:
-                    frontmatter, sql_metrics, sql_segments, sql_parameters, sql_preaggs = (
-                        parse_sql_file_with_frontmatter_extended(source_path)
-                    )
+                    if native:
+                        from sqlctx.rust_bridge import parse_sql_graph_definitions_extended_with_rust
+
+                        _, header, body = content.split("---", 2)
+                        frontmatter = _yaml_safe_load(header) or {}
+                        sql_metrics, sql_segments, sql_parameters, sql_preaggs = (
+                            parse_sql_graph_definitions_extended_with_rust(body)
+                        )
+                    else:
+                        from sqlctx.core.sql_definitions import parse_sql_file_with_frontmatter_extended
+
+                        frontmatter, sql_metrics, sql_segments, sql_parameters, sql_preaggs = (
+                            parse_sql_file_with_frontmatter_extended(source_path)
+                        )
                 except Exception as exc:
                     raise ValueError(f"{source_path}: invalid SQL definitions: {exc}") from exc
 
@@ -428,6 +449,7 @@ class SqlctxAdapter(BaseAdapter):
                         graph.add_parameter(param)
                     # Segments need to be attached to models, skip if no model
 
+            self._resolve_inheritance(graph)
             return graph
 
         # Handle YAML files
@@ -520,6 +542,13 @@ class SqlctxAdapter(BaseAdapter):
         model_name: str | None = None,
     ) -> tuple[list[Metric], list[Segment]]:
         try:
+            if native_authoring():
+                from sqlctx.rust_bridge import parse_sql_graph_definitions_extended_with_rust
+
+                metrics, segments, _, _ = parse_sql_graph_definitions_extended_with_rust(sql)
+                return metrics, segments
+            from sqlctx.core.sql_definitions import parse_sql_definitions
+
             return parse_sql_definitions(sql)
         except Exception as exc:
             scope = f"model '{model_name}' {block_name}" if model_name else block_name

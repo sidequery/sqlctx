@@ -662,6 +662,32 @@ class SemanticGraph:
             )
         )
 
+    def directed_join_anchor(self, models: list[str]) -> str | None:
+        """Return a selected root for a directed query, or None for ordinary graphs."""
+        if len(models) < 2 or not any(
+            (relationship.metadata or {}).get("reversible") is False
+            for model in self.models.values()
+            for relationship in model.relationships
+        ):
+            return None
+        if self._adjacency_dirty:
+            self.build_adjacency()
+        required = set(models)
+        for candidate in models:
+            reachable = {candidate}
+            pending = [candidate]
+            while pending:
+                for edge in self._adjacency.get(pending.pop(), []):
+                    target = edge[0]
+                    if target not in reachable:
+                        reachable.add(target)
+                        pending.append(target)
+            if required <= reachable:
+                return candidate
+        # Preserve the preferred source so path validation identifies the
+        # first unreachable target even when no valid anchor exists.
+        return models[0]
+
     def find_relationship_path(
         self, from_model: str, to_model: str, query_models: set[str] | frozenset[str] | None = None
     ) -> list[JoinPath]:

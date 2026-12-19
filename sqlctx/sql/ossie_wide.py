@@ -21,16 +21,8 @@ from sqlctx.interchange.ossie.identifier import (
 )
 from sqlctx.interchange.ossie.portable import lower_ossie_sql, parse_portable_expression
 from sqlctx.interchange.ossie.profiles import LATEST_OSSIE_SCHEMA_COMMIT
+from sqlctx.sql.native_ossie import OssieWideQueryError
 from sqlctx.sql.rendering import render_ossie_sql as render_sql
-
-
-class OssieWideQueryError(ValueError):
-    """A normative Layer 3 error, with a machine-readable stable code."""
-
-    def __init__(self, code: str, message: str, **details):
-        self.code = code
-        self.details = details
-        super().__init__(f"{code}: {message}")
 
 
 def is_latest_ossie_graph(graph) -> bool:

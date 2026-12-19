@@ -4,25 +4,24 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
+from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.semantic_handoff import (
     RustBackendUnavailableError,
     UnsupportedSemanticFeaturesError,
-    graph_to_semantic_input,
+    graph_to_semantic_json,
 )
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
 # Python-managed fields absent from the legacy sqlctx-rs YAML schema
-# (which uses deny_unknown_fields). Query entrypoints enforce caller obligations
-# before dispatch; public authoring exports retain the policy declarations.
+# (which uses deny_unknown_fields).
 _RUST_MODEL_DUMP_EXCLUDE = {
-    "required_filters": True,
-    "required_filters_or_groups": True,
-    "invariant_filters": True,
     "schema_exposure": True,
     "pre_aggregations": {"__all__": {"rollups", "union_with_source_data"}},
 }
@@ -31,19 +30,6 @@ _RUST_MODEL_DUMP_EXCLUDE = {
 def _model_dump_for_rust(model_obj) -> dict:
     """Dump a Model for the Rust bridge, dropping fields the Rust schema rejects."""
     return model_obj.model_dump(exclude_none=True, exclude=_RUST_MODEL_DUMP_EXCLUDE)
-
-
-def _compiler_graph_json(graph, *, input_dialect):
-    """Omit caller obligations already checked by the Python query boundary.
-
-    Keep them in public semantic snapshots; standalone native consumers must
-    reject unsupported policies rather than silently forgetting them.
-    """
-    data = graph_to_semantic_input(graph, input_dialect=input_dialect)
-    for model in data["models"]:
-        model.pop("required_filters", None)
-        model.pop("required_filters_or_groups", None)
-    return json.dumps(data, allow_nan=False)
 
 
 def get_rust_module() -> object:
@@ -61,43 +47,33 @@ def get_rust_module() -> object:
     return sqlctx_rs
 
 
+def _extension_error(module, name: str):
+    """Resolve optional extension exceptions only when a call actually fails."""
+    error = getattr(module, name, None)
+    return error if isinstance(error, type) and issubclass(error, Exception) else ()
+
+
 def _call_semantic_entrypoint(rust_module, name: str, *args):
     entrypoint = getattr(rust_module, name, None)
     if not callable(entrypoint):
         raise RustBackendUnavailableError(
             f"Installed Rust backend does not provide {name}; rebuild the extension for semantic input version 1"
         )
-    unsupported_type = getattr(rust_module, "UnsupportedSemanticFeaturesError", None)
-    unsupported_errors = (
-        (unsupported_type,) if isinstance(unsupported_type, type) and issubclass(unsupported_type, Exception) else ()
-    )
-    security_type = getattr(rust_module, "SecurityError", None)
-    security_errors = (
-        (security_type,) if isinstance(security_type, type) and issubclass(security_type, Exception) else ()
-    )
-    validation_type = getattr(rust_module, "QueryValidationError", None)
-    validation_errors = (
-        (validation_type,) if isinstance(validation_type, type) and issubclass(validation_type, Exception) else ()
-    )
-    yardstick_type = getattr(rust_module, "YardstickBindingError", None)
-    yardstick_errors = (
-        (yardstick_type,) if isinstance(yardstick_type, type) and issubclass(yardstick_type, Exception) else ()
-    )
     try:
         return entrypoint(*args)
-    except security_errors as error:
+    except _extension_error(rust_module, "SecurityError") as error:
         from sqlctx.core.semantic_layer import SecurityError
 
         raise SecurityError(str(error)) from error
-    except yardstick_errors as error:
-        from sqlctx.sql.query_rewriter import YardstickBindingError
+    except _extension_error(rust_module, "YardstickBindingError") as error:
+        from sqlctx.sql.native_rewrite import YardstickBindingError
 
         raise YardstickBindingError(str(error)) from error
-    except validation_errors as error:
+    except _extension_error(rust_module, "QueryValidationError") as error:
         from sqlctx.validation import QueryValidationError
 
         raise QueryValidationError(str(error)) from error
-    except unsupported_errors as error:
+    except _extension_error(rust_module, "UnsupportedSemanticFeaturesError") as error:
         capabilities = error.capabilities
         if (
             not isinstance(capabilities, list)
@@ -157,6 +133,44 @@ def _postgres_query_sql(sql: str, *, clause: str | None = None) -> str:
     return result.removeprefix("ORDER BY ") if clause == "ORDER BY" else result
 
 
+@dataclass
+class PreparedGraph:
+    module: object
+    dialect: str
+    native: object
+
+
+def prepare_semantic_input(graph: SemanticGraph, module, dialect: str, previous: PreparedGraph | None):
+    """Reuse one decoded declaration snapshot per layer, including across different queries."""
+    if not callable(getattr(module, "prepare_semantic_input", None)):
+        return None
+    roots = (
+        graph.models,
+        graph.metrics,
+        graph.metric_owners,
+        graph.parameters,
+        graph.table_calculations,
+        graph.explores,
+        graph.saved_queries,
+        graph.metadata,
+        graph.import_warnings,
+    )
+    if (
+        previous is not None
+        and previous.module is module
+        and previous.dialect == dialect
+        and previous.native.matches(roots)
+    ):
+        return previous
+    prepared = _call_semantic_entrypoint(
+        module, "prepare_semantic_input", roots, lambda: graph_to_semantic_json(graph, input_dialect=dialect)
+    )
+    return PreparedGraph(module, dialect, prepared)
+
+
+_query_encoder = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
+
+
 def compile_semantic_input(
     graph: SemanticGraph,
     query: dict,
@@ -164,22 +178,26 @@ def compile_semantic_input(
     input_dialect: str = "duckdb",
     query_dialect: str | None = None,
     rust_module=None,
+    prepared=None,
 ) -> str:
     """Compile through the versioned graph contract; Rust owns SQL generation."""
-    from sqlctx.core.required_filters import validate_required_filters
+    module = rust_module if rust_module is not None else get_rust_module()
+    native = callable(getattr(module, "inspect_transport_sql", None))
+    if not native:
+        from sqlctx.core.required_filters import validate_required_filters
 
-    validate_required_filters(
-        graph,
-        metrics=query.get("metrics"),
-        dimensions=query.get("dimensions"),
-        filters=query.get("filters"),
-        segments=query.get("segments"),
-        parameters=query.get("parameter_values"),
-        ungrouped=query.get("ungrouped", False),
-        base_model=query.get("consumption_base_model"),
-        dialect=query_dialect or input_dialect,
-    )
-    if query_dialect == "postgres":
+        validate_required_filters(
+            graph,
+            metrics=query.get("metrics"),
+            dimensions=query.get("dimensions"),
+            filters=query.get("filters"),
+            segments=query.get("segments"),
+            parameters=query.get("parameter_values"),
+            ungrouped=query.get("ungrouped", False),
+            base_model=query.get("consumption_base_model"),
+            dialect=query_dialect or input_dialect,
+        )
+    if query_dialect == "postgres" and not native:
         query = dict(query)
         query["filters"] = [_postgres_query_sql(filter_sql, clause="WHERE") for filter_sql in query.get("filters", [])]
         query["order_by"] = [
@@ -188,12 +206,11 @@ def compile_semantic_input(
         query["query_dialect"] = "duckdb"
     elif query_dialect is not None:
         query = {**query, "query_dialect": query_dialect}
-    module = rust_module if rust_module is not None else get_rust_module()
     sql = _call_semantic_entrypoint(
         module,
         "compile_with_semantic_input",
-        _compiler_graph_json(graph, input_dialect=input_dialect),
-        json.dumps(query, allow_nan=False),
+        prepared.native if prepared is not None else graph_to_semantic_json(graph, input_dialect=input_dialect),
+        _query_encoder.encode(query),
     )
     if not isinstance(sql, str):
         raise TypeError("Rust compiler returned a non-string SQL result")
@@ -209,14 +226,14 @@ def compile_ossie_wide_semantic_input(
     rust_module=None,
 ) -> str:
     """Compile the strict Ossie Layer 3 request through the native planner."""
-    from sqlctx.sql.ossie_wide import OssieWideQueryError
+    from sqlctx.sql.native_ossie import OssieWideQueryError
 
     module = rust_module if rust_module is not None else get_rust_module()
     try:
         sql = _call_semantic_entrypoint(
             module,
             "compile_ossie_wide_with_semantic_input",
-            json.dumps(graph_to_semantic_input(graph, input_dialect=input_dialect), allow_nan=False),
+            graph_to_semantic_json(graph, input_dialect=input_dialect),
             json.dumps(query, allow_nan=False),
             dialect,
         )
@@ -243,7 +260,7 @@ def compile_ossie_view_definition(
     result = _call_semantic_entrypoint(
         module,
         "compile_ossie_view_definition",
-        json.dumps(graph_to_semantic_input(graph, input_dialect=input_dialect), allow_nan=False),
+        graph_to_semantic_json(graph, input_dialect=input_dialect),
         sql,
         dialect,
     )
@@ -272,17 +289,24 @@ def validate_semantic_input(
     dimensions: list[str],
     *,
     input_dialect: str = "duckdb",
+    filter_context: dict | None = None,
     allow_non_additive_unsafe: bool = False,
     rust_module=None,
+    prepared=None,
 ) -> list[str]:
     """Validate references through the same input contract used by compilation."""
     module = rust_module if rust_module is not None else get_rust_module()
+    if prepared is not None and not filter_context:
+        errors = prepared.native.reference_errors(metrics, dimensions)
+        if errors is not None:
+            return errors
     errors = _call_semantic_entrypoint(
         module,
         "validate_with_semantic_input",
-        _compiler_graph_json(graph, input_dialect=input_dialect),
+        prepared.native if prepared is not None else graph_to_semantic_json(graph, input_dialect=input_dialect),
         json.dumps(
             {
+                **(filter_context or {}),
                 "metrics": metrics,
                 "dimensions": dimensions,
                 **({"allow_non_additive_unsafe": True} if allow_non_additive_unsafe else {}),
@@ -306,16 +330,19 @@ def rewrite_semantic_input(
     enforce_visibility: bool = False,
     use_preaggregations: bool = False,
     allow_non_additive_unsafe: bool = False,
+    model_columns: Callable[[Model], list[dict]] | None = None,
     rust_module=None,
 ) -> str:
     """Rewrite SQL with caller context through the versioned graph contract."""
-    from sqlctx.core.required_filters import validate_required_filters_sql
+    module = rust_module if rust_module is not None else get_rust_module()
+    native = callable(getattr(module, "inspect_transport_sql", None))
+    if not native:
+        from sqlctx.core.required_filters import validate_required_filters_sql
 
-    validate_required_filters_sql(graph, sql, dialect=sql_dialect or input_dialect)
-    if sql_dialect == "postgres":
+        validate_required_filters_sql(graph, sql, dialect=sql_dialect or input_dialect)
+    if sql_dialect == "postgres" and not native:
         sql = _postgres_query_sql(sql)
         sql_dialect = "duckdb"
-    module = rust_module if rust_module is not None else get_rust_module()
     has_diagnostics = callable(getattr(module, "rewrite_with_semantic_input_context_diagnostics", None))
     context_required = (
         has_diagnostics
@@ -327,7 +354,7 @@ def rewrite_semantic_input(
         or allow_non_additive_unsafe
         or any(model.security is not None or model.invariant_filters for model in graph.models.values())
     )
-    args = [_compiler_graph_json(graph, input_dialect=input_dialect), sql]
+    args = [graph_to_semantic_json(graph, input_dialect=input_dialect), sql]
     entrypoint = "rewrite_with_semantic_input"
     if context_required:
         entrypoint = (
@@ -348,14 +375,13 @@ def rewrite_semantic_input(
                 allow_nan=False,
             )
         )
-    rewritten = _call_semantic_entrypoint(module, entrypoint, *args)
-    if not isinstance(rewritten, str):
-        raise TypeError("Rust rewriter returned a non-string SQL result")
-    if has_diagnostics:
-        import warnings
 
-        from sqlctx.sql.query_rewriter import YardstickWarning
-
+    def rewrite():
+        rewritten = _call_semantic_entrypoint(module, entrypoint, *args)
+        if not isinstance(rewritten, str):
+            raise TypeError("Rust rewriter returned a non-string SQL result")
+        if not has_diagnostics:
+            return {"sql": rewritten, "warnings": []}
         try:
             report = json.loads(rewritten)
         except json.JSONDecodeError as error:
@@ -367,10 +393,27 @@ def rewrite_semantic_input(
             or not all(isinstance(message, str) for message in report["warnings"])
         ):
             raise TypeError("Rust rewriter returned invalid diagnostics")
+        return report
+
+    report = rewrite()
+    if model_columns and report.get("requested_columns"):
+        # Only the native binder knows which wildcard inputs might shadow
+        # aliases. Resolve those schemas once per request, never across DDL.
+        columns = {}
+        for name in report["requested_columns"]:
+            if fields := model_columns(graph.get_model(name)):
+                columns[name] = [field["column_name"] for field in fields]
+        if columns:
+            args[-1] = json.dumps({**json.loads(args[-1]), "wildcard_columns": columns}, allow_nan=False)
+            report = rewrite()
+    if report["warnings"]:
+        import warnings
+
+        from sqlctx.sql.native_rewrite import YardstickWarning
+
         for message in report["warnings"]:
             warnings.warn(message, YardstickWarning, stacklevel=2)
-        return report["sql"]
-    return rewritten
+    return report["sql"]
 
 
 def graph_to_rust_yaml(graph: SemanticGraph) -> str:
@@ -555,6 +598,12 @@ def load_graph_from_sql_with_rust(sql_content: str) -> SemanticGraph:
     return _graph_from_loaded_payload(payload)
 
 
+def parse_sql_file_with_rust(sql_content: str) -> SemanticGraph:
+    """Parse a project fragment without binding references to its sibling files."""
+    payload = json.loads(get_rust_module().parse_sql_file_payload(sql_content))
+    return _graph_from_loaded_payload(payload, empty_filters_to_none=True)
+
+
 def load_graph_from_directory_with_rust(directory: str | Path) -> SemanticGraph:
     """Parse supported directory definitions via sqlctx-rs and build a Python SemanticGraph."""
     rust_module = get_rust_module()
@@ -594,12 +643,14 @@ def _restore_composite_keys(model_data: dict) -> None:
         model_data["relationships"] = restored
 
 
-def _graph_from_loaded_payload(payload: dict) -> SemanticGraph:
+def _graph_from_loaded_payload(payload: dict, *, empty_filters_to_none: bool = False) -> SemanticGraph:
     """Build a Python graph from sqlctx-rs loaded graph payload JSON."""
 
+    from sqlctx.core.consumption import Explore, SavedQuery
     from sqlctx.core.metric import Metric
     from sqlctx.core.model import Model
     from sqlctx.core.parameter import Parameter
+    from sqlctx.core.table_calculation import TableCalculation
 
     graph = SemanticGraph()
     top_level_metric_names = {metric["name"] for metric in payload.get("top_level_metrics") or []}
@@ -612,7 +663,7 @@ def _graph_from_loaded_payload(payload: dict) -> SemanticGraph:
         original_metric_names = set(original_model_metrics.get(normalized_model.get("name"), []))
         normalized_metrics = []
         for metric_data in normalized_model.get("metrics") or []:
-            normalized_metric = _normalize_metric_type(metric_data)
+            normalized_metric = _normalize_metric_type(metric_data, empty_filters_to_none=empty_filters_to_none)
             metric_name = normalized_metric.get("name")
             if metric_name in top_level_metric_names and metric_name not in original_metric_names:
                 continue
@@ -629,12 +680,20 @@ def _graph_from_loaded_payload(payload: dict) -> SemanticGraph:
         graph.add_model(model)
 
     for metric_data in payload.get("top_level_metrics") or []:
-        metric = Metric(**_normalize_metric_type(metric_data))
+        metric = Metric(**_normalize_metric_type(metric_data, empty_filters_to_none=empty_filters_to_none))
         graph.add_metric(metric)
 
     for parameter_data in payload.get("parameters") or []:
         parameter = Parameter(**parameter_data)
         graph.add_parameter(parameter)
+
+    for calculation in payload.get("table_calculations") or []:
+        graph.add_table_calculation(TableCalculation(**calculation))
+
+    for explore in payload.get("explores") or []:
+        graph.add_explore(Explore(**explore))
+    for saved_query in payload.get("saved_queries") or []:
+        graph.add_saved_query(SavedQuery(**saved_query))
 
     metadata = payload.get("metadata")
     if metadata:
@@ -723,9 +782,8 @@ def parse_sql_graph_definitions_with_rust(sql: str) -> tuple[list, list, list]:
 
 
 def parse_sql_graph_definitions_extended_with_rust(sql: str) -> tuple[list, list, list, list]:
-    """Parse SQL graph definitions including pre-aggregations via sqlctx-rs."""
-    rust_module = get_rust_module()
-    payload = json.loads(rust_module.parse_sql_graph_definitions_payload(sql))
+    """Parse embedded SQL with the same sparse declarations as project files."""
+    payload = json.loads(_call_semantic_entrypoint(get_rust_module(), "parse_sql_file_payload", sql))
 
     from sqlctx.core.metric import Metric
     from sqlctx.core.parameter import Parameter
@@ -734,7 +792,7 @@ def parse_sql_graph_definitions_extended_with_rust(sql: str) -> tuple[list, list
 
     metrics = [
         Metric(**_normalize_metric_type(metric_payload, empty_filters_to_none=True))
-        for metric_payload in payload.get("metrics") or []
+        for metric_payload in payload.get("top_level_metrics") or []
     ]
     segments = [Segment(**segment_payload) for segment_payload in payload.get("segments") or []]
     parameters = [Parameter(**parameter_payload) for parameter_payload in payload.get("parameters") or []]
@@ -805,6 +863,17 @@ def models_to_rust_yaml(
             "segments": [],
             "pre_aggregations": [],
         }
+
+        if model.invariant_filters:
+            model_data["invariant_filters"] = model.invariant_filters
+        if model.security is not None:
+            model_data["security"] = model.security.model_dump(exclude_none=True)
+        if model.required_filters:
+            model_data["required_filters"] = model.required_filters
+        if model.required_filters_or_groups:
+            model_data["required_filters_or_groups"] = model.required_filters_or_groups
+        if model.visibility != "public":
+            model_data["visibility"] = model.visibility
 
         for dimension in model.dimensions:
             dimension_payload = {
@@ -1767,10 +1836,10 @@ def match_preaggregation_with_rust(
     return None
 
 
-def generate_preaggregation_materialization_sql_with_rust(model, pre_aggregation) -> str:
+def generate_preaggregation_materialization_sql_with_rust(
+    model, pre_aggregation, partition_filter: str | None = None
+) -> str:
     """Generate pre-aggregation materialization SQL using sqlctx-rs."""
-    if model.invariant_filters:
-        raise UnsupportedSemanticFeaturesError(["preaggregation.invariant_filters"])
     rust_module = get_rust_module()
     model_for_materialization = model.model_copy(deep=True) if hasattr(model, "model_copy") else model.copy(deep=True)
     preagg_name = pre_aggregation.name
@@ -1779,10 +1848,11 @@ def generate_preaggregation_materialization_sql_with_rust(model, pre_aggregation
     model_for_materialization.pre_aggregations = retained
 
     models_yaml = models_to_rust_yaml([model_for_materialization])
+    options = {}
+    if partition_filter:
+        options["partition_filter"] = partition_filter
     return rust_module.generate_preaggregation_materialization_sql(
-        models_yaml,
-        model_for_materialization.name,
-        preagg_name,
+        models_yaml, model_for_materialization.name, preagg_name, **options
     )
 
 

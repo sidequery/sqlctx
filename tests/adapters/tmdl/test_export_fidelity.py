@@ -8,7 +8,7 @@ from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 
 def graph_with_metrics(metrics):
@@ -41,7 +41,7 @@ def test_exported_counts_preserve_boolean_null_and_empty_semantics(tmp_path, val
     # semantics against NULL, Boolean and empty populations (no live engine).
     imported = adapter.parse(destination)
     assert imported.import_warnings == []
-    sql = SQLGenerator(imported).generate(metrics=["Sales.NonNull", "Sales.Unique", "Sales.Rows"])
+    sql = compile_graph(imported, metrics=["Sales.NonNull", "Sales.Unique", "Sales.Rows"])
     with duckdb.connect() as conn:
         conn.execute("CREATE TABLE Sales(flag BOOLEAN)")
         if values:
@@ -103,7 +103,7 @@ def test_sql_column_resolves_to_dax_display_name(tmp_path):
     adapter.export(graph, destination)
     assert "SUM(Sales[Revenue])" in destination.read_text()
     imported = adapter.parse(destination)
-    sql = SQLGenerator(imported).generate(metrics=["Sales.Total"])
+    sql = compile_graph(imported, metrics=["Sales.Total"])
     with duckdb.connect() as conn:
         conn.execute("CREATE TABLE Sales AS SELECT * FROM (VALUES (3), (5), (NULL)) t(amount)")
         assert conn.execute(sql).fetchone() == (8,)

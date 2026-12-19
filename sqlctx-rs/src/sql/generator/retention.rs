@@ -113,7 +113,7 @@ impl SqlGenerator<'_> {
     ) -> Result<String> {
         // Graph-level retention references have the same uniquely resolved
         // entity source as model-local references by this point.
-        if !query.dimensions.is_empty() || query.ungrouped || !query.table_calculations.is_empty() {
+        if !query.dimensions.is_empty() || !query.table_calculations.is_empty() {
             return Err(unsupported("query_shape"));
         }
         let model = self.graph.get_model(&reference.model).ok_or_else(|| {
@@ -264,18 +264,11 @@ JOIN cohort_sizes c USING (cohort_date)"#
             "cohort_size",
             "retention_pct",
         ];
-        let mut ordering = Vec::new();
-        for item in &query.order_by {
-            let (field, direction) = crate::sql::split_order_field(item, &outputs);
-            if !outputs.contains(&field) {
-                return Err(unsupported("order_by"));
-            }
-            ordering.push(format!("{} {direction}", self.quote_identifier(field)));
-        }
+        let ordering = self.population_order(&query.order_by, &outputs, "retention")?;
         if ordering.is_empty() {
             sql.push_str("\nORDER BY r.cohort_date, r.periods_since");
         } else {
-            sql.push_str(&format!("\nORDER BY {}", ordering.join(", ")));
+            sql.push_str(&format!("\nORDER BY {ordering}"));
         }
         if let Some(limit) = query.limit {
             sql.push_str(&format!("\nLIMIT {limit}"));
@@ -354,7 +347,6 @@ mod tests {
         for (field, value) in [
             ("dimensions", json!(["events.person"])),
             ("filters", json!(["COUNT(*) > 1"])),
-            ("filters", json!(["other.id = 1"])),
         ] {
             let mut query = query();
             query[field] = value;
@@ -363,6 +355,14 @@ mod tests {
                 Err(SqlctxError::UnsupportedSemanticFeatures { .. })
             ));
         }
+        let mut unknown = query();
+        unknown["filters"] = json!(["other.id = 1"]);
+        let error =
+            compile_with_semantic_input(&input().to_string(), &unknown.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("Model 'other' not found"),
+            "{error}"
+        );
     }
 
     #[test]

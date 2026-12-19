@@ -103,6 +103,7 @@ def assert_result(layer, query, rows, *, routed):
             [(date(2026, 1, 1), 970), (date(2026, 2, 1), None)],
         ),
         ({"metrics": ["orders.revenue"], "filters": ["orders.status in ('paid')"]}, [(930,)]),
+        ({"metrics": ["orders.revenue"], "filters": ["orders.created >= '2026-01-02'"]}, [(940,)]),
     ],
 )
 def test_compatible_rollup_executes(layer, rust_build, query, rows):
@@ -120,7 +121,7 @@ def test_compatible_rollup_executes(layer, rust_build, query, rows):
         ({"metrics": ["orders.revenue"], "filters": ["orders.tenant in (1)"]}, [(70,)]),
         ({"metrics": ["orders.revenue"], "filters": ["orders.tenant between 1 and 1"]}, [(70,)]),
         ({"metrics": ["orders.revenue"], "filters": ["orders.tenant is null"]}, [(None,)]),
-        ({"metrics": ["orders.revenue"], "filters": ["orders.created >= '2026-01-02'"]}, [(940,)]),
+        ({"metrics": ["orders.revenue"], "filters": ["orders.created >= '2026-01-02 01:30:00'"]}, [(None,)]),
     ],
 )
 def test_incompatible_rollup_uses_raw_source(layer, query, rows):
@@ -167,11 +168,49 @@ def test_mandatory_restrictions_bypass_unscoped_rollup(layer, restriction):
     assert_result(layer, query, [(70,)], routed=False)
 
 
-def test_invariant_materialization_keeps_restricted_population(layer):
+@pytest.mark.parametrize("rust_build", [False, True])
+def test_invariant_materialization_keeps_restricted_population(layer, rust_build):
     layer.graph.models["orders"].invariant_filters = ["tenant = 1"]
-    materialize(layer)
+    materialize(layer, rust=rust_build)
     assert layer.adapter.execute("select sum(revenue_raw) from orders_preagg_daily").fetchall() == [(70,)]
     assert_result(layer, {"metrics": ["orders.revenue"]}, [(70,)], routed=False)
+
+
+@pytest.mark.parametrize("rust_build", [False, True])
+@pytest.mark.parametrize("custom", [None, "SELECT amount FROM {model} WHERE amount IS NOT NULL"])
+def test_original_sql_build_applies_invariants_before_custom_projection(layer, rust_build, custom):
+    model = layer.graph.models["orders"]
+    model.invariant_filters = ["{model}.tenant = 1", "status = 'paid' OR status = 'open'"]
+    model.pre_aggregations = [PreAggregation(name="daily", type="original_sql", sql=custom)]
+    materialize(layer, rust=rust_build)
+    assert layer.adapter.execute("select sum(amount) from orders_preagg_daily").fetchone() == (70,)
+
+
+def test_original_sql_build_does_not_accept_placeholder_inside_literal_as_source(layer):
+    import sqlctx_rs
+
+    model = layer.graph.models["orders"]
+    model.invariant_filters = ["tenant = 1"]
+    model.pre_aggregations = [PreAggregation(name="daily", type="original_sql", sql="SELECT '{model}' FROM orders")]
+    with pytest.raises(sqlctx_rs.UnsupportedSemanticFeaturesError, match="unscoped_original_sql"):
+        materialize(layer, rust=True)
+
+
+def test_native_partition_build_applies_bucket_and_invariants_together(layer):
+    import sqlctx_rs
+
+    model = layer.graph.models["orders"]
+    model.invariant_filters = ["{model}.tenant = 1"]
+    rollup = model.pre_aggregations[0]
+    rollup.partition_granularity = "day"
+    with pytest.raises(sqlctx_rs.UnsupportedSemanticFeaturesError, match="partition_or_build_range"):
+        generate_preaggregation_materialization_sql_with_rust(model, rollup)
+    bucket = "CAST(DATE_TRUNC('day', {model}.created) AS TIMESTAMP) = TIMESTAMP '2026-01-02'"
+    for sql in [
+        rollup.generate_materialization_sql(model, partition_filter=bucket),
+        generate_preaggregation_materialization_sql_with_rust(model, rollup, partition_filter=bucket),
+    ]:
+        assert layer.adapter.execute(sql).fetchall() == [(datetime(2026, 1, 2), "open", 40, 1, 40, 40)]
 
 
 @pytest.mark.parametrize("policy,attributes", [(SecurityPolicy(access=False), {}), (SecurityPolicy(), None)])

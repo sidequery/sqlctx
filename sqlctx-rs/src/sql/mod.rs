@@ -3,7 +3,7 @@
 pub(crate) mod explain;
 mod generator;
 mod order_by;
-mod rewriter;
+pub(crate) mod rewriter;
 mod validation;
 
 pub use generator::{SemanticQuery, SqlGenerator};

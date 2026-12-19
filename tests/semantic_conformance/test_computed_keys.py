@@ -168,8 +168,11 @@ def test_unsafe_key_expressions_are_rejected(layer, expression):
         layer.compile(metrics=["accounts.budget"])
 
 
-def test_imported_raw_string_identity_is_validated_and_rendered_in_query_dialect():
-    layer = SemanticLayer(engine="python", fallback=False, auto_register=False)
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_imported_raw_string_identity_is_validated_and_rendered_in_query_dialect(engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    layer = SemanticLayer(engine=engine, fallback=False, auto_register=False)
     model = Model(
         name="events",
         table="imported_key_events",
@@ -190,6 +193,61 @@ def test_imported_raw_string_identity_is_validated_and_rendered_in_query_dialect
             layer.compile(metrics=["events.count"])
     finally:
         layer.adapter.close()
+
+
+@pytest.mark.parametrize("name", ["date", "time", "timestamp"])
+def test_type_named_identity_keeps_distinct_values_under_its_display_grain(layer, name):
+    layer.add_model(
+        Model(
+            name="sessions",
+            table="imported_sessions",
+            primary_key=name,
+            dimensions=[Dimension(name=name, type="time", granularity="day", sql=name)],
+            metrics=[Metric(name="visits", agg="count_distinct")],
+        )
+    )
+    layer.adapter.execute(f"""
+        create table imported_sessions as
+        select timestamp '2024-02-28 09:00:00' as {name} union all select timestamp '2024-02-28 15:00:00';
+    """)
+    result(
+        layer,
+        {"metrics": ["sessions.visits"], "dimensions": [f"sessions.{name}"]},
+        [name, "visits"],
+        [(date(2024, 2, 28), 2)],
+    )
+
+
+def test_imported_session_id_display_and_distinct_share_the_bound_key(layer):
+    model = Model(
+        name="sessions",
+        table="imported_sessions",
+        primary_key="id",
+        dimensions=[
+            Dimension(
+                name="id",
+                type="categorical",
+                sql=(
+                    "CONCAT(CAST({model}.visitor_id AS STRING), '|', COALESCE(CAST({model}.visit_id AS STRING), ''), "
+                    r"CAST(PARSE_DATE('%Y%m%d', REGEXP_EXTRACT(_TABLE_SUFFIX, r'^\d{8}')) AS STRING))"
+                ),
+            )
+        ],
+        metrics=[Metric(name="visits", agg="count_distinct")],
+    )
+    layer.add_model(model)
+    layer.adapter.execute("""
+        create table imported_sessions(visitor_id integer, visit_id integer, _TABLE_SUFFIX varchar);
+        insert into imported_sessions values
+            (1, 3, '20240229a'), (1, 3, '20240229b'), (1, null, '20240301a');
+    """)
+    result(layer, {"metrics": ["sessions.visits"]}, ["visits"], [(2,)])
+    result(
+        layer,
+        {"metrics": ["sessions.visits"], "dimensions": ["sessions.id"], "order_by": ["sessions.id"]},
+        ["id", "visits"],
+        [("1|2024-03-01", 1), ("1|32024-02-29", 1)],
+    )
 
 
 def test_disconnected_computed_model_does_not_block_temporal_query(layer):

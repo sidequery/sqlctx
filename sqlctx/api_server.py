@@ -32,6 +32,7 @@ from sqlctx.server.common import (
     ServerLimits,
     check_response_size,
     execute_bounded,
+    native_server_module,
     request_limits,
     run_query_in_worker,
     table_to_arrow_bytes,
@@ -624,7 +625,7 @@ def create_app(
         user_attributes = resolve_user_attributes(request)
         filters = payload.resolved_filters()
         for filter_str in filters:
-            validate_filter_expression(filter_str, dialect=current_layer.dialect)
+            validate_filter_expression(filter_str, dialect=current_layer.dialect, layer=current_layer)
         sql = current_layer.compile(
             dimensions=payload.dimensions,
             metrics=payload.metrics,
@@ -656,7 +657,7 @@ def create_app(
         user_attributes = resolve_user_attributes(request)
         filters = payload.resolved_filters()
         for filter_str in filters:
-            validate_filter_expression(filter_str, dialect=current_layer.dialect)
+            validate_filter_expression(filter_str, dialect=current_layer.dialect, layer=current_layer)
 
         def compile_query(use_preaggregations: bool | None) -> str:
             return current_layer.compile(
@@ -700,7 +701,7 @@ def create_app(
 
         current_layer = app.state.layer
         user_attributes = resolve_user_attributes(request)
-        query = _normalize_sql_query(payload.query, current_layer.dialect)
+        query = _normalize_sql_query(payload.query, current_layer.dialect, native=native_server_module(current_layer))
         rewritten_sql = rewrite_transport_sql(
             current_layer,
             query,
@@ -723,7 +724,7 @@ def create_app(
         current_layer = app.state.layer
         generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
-        query = _normalize_sql_query(payload.query, current_layer.dialect)
+        query = _normalize_sql_query(payload.query, current_layer.dialect, native=native_server_module(current_layer))
         rewritten_sql = rewrite_transport_sql(
             current_layer,
             query,
@@ -772,8 +773,9 @@ def create_app(
         generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
         deny_raw_sql(current_layer, transport="HTTP /raw")
-        query = _normalize_sql_query(payload.query, current_layer.dialect)
-        _require_select_statement(query, current_layer.dialect)
+        query = _normalize_sql_query(
+            payload.query, current_layer.dialect, native=native_server_module(current_layer), raw=True
+        )
         table = _query_table(app, current_layer, query, user_attributes=user_attributes, generation=generation)
         return _build_query_response(
             request,
@@ -908,10 +910,12 @@ def _build_query_response(
     return response
 
 
-def _normalize_sql_query(query: str, dialect: str | None = None) -> str:
+def _normalize_sql_query(query: str, dialect: str | None = None, *, native=None, raw: bool = False) -> str:
     normalized = query.strip()
     if not normalized:
         raise ValueError("Query cannot be empty")
+    if native is not None:
+        return native.server_query_sql(normalized, dialect or "duckdb", raw)
     if normalized.endswith(";"):
         normalized = normalized[:-1].strip()
     # Use sqlglot to detect multiple statements so semicolons inside string
@@ -925,6 +929,8 @@ def _normalize_sql_query(query: str, dialect: str | None = None) -> str:
         raise ValueError(f"Failed to parse SQL: {exc}") from exc
     if len(statements) > 1:
         raise ValueError("Multiple SQL statements are not supported")
+    if raw:
+        _require_select_statement(normalized, dialect)
     return normalized
 
 

@@ -10,8 +10,19 @@ def render_parameter_template(sql: str, context: dict, parameters: dict, dialect
     conditionals and loops run, without letting parameter content affect it.
     The generic trusted SQL renderer below intentionally retains its raw API.
     """
+    import json
     import math
     import uuid
+
+    from sqlctx.runtime import native_authoring
+
+    if native_authoring():
+        from sqlctx.rust_bridge import get_rust_module
+
+        definitions = [param.model_dump(mode="json") for param in parameters.values()]
+        return get_rust_module().render_catalog_template(
+            sql, json.dumps(definitions), json.dumps(context, allow_nan=False), dialect or "duckdb"
+        )
 
     from jinja2 import nodes
     from jinja2.visitor import NodeTransformer

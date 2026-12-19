@@ -5,8 +5,106 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::core::model::Model;
+use crate::core::model::{Metric, Model};
 use crate::error::{Result, SqlctxError};
+use serde_json::Value;
+
+/// Resolve a single metric namespace in declaration order. Work on sparse
+/// definitions so an omitted field inherits and an explicit null clears it.
+pub(crate) fn resolve_metric_declarations(metrics: &mut [Value]) -> Result<()> {
+    let mut indices = HashMap::new();
+    for (index, metric) in metrics.iter().enumerate() {
+        let name = metric["name"]
+            .as_str()
+            .ok_or_else(|| SqlctxError::Validation("metric payload item missing 'name'".into()))?;
+        if indices.insert(name.to_owned(), index).is_some() {
+            return Err(SqlctxError::Validation(format!(
+                "Duplicate metric '{name}' in inheritance payload"
+            )));
+        }
+    }
+    for index in 0..metrics.len() {
+        let mut current = index;
+        let mut chain = Vec::new();
+        let mut pending = HashSet::new();
+        while !metrics[current]["extends"].is_null() {
+            let name = metrics[current]["name"].as_str().unwrap();
+            if !pending.insert(current) {
+                return Err(SqlctxError::Validation(format!(
+                    "Circular inheritance detected for metric '{name}'"
+                )));
+            }
+            let parent = metrics[current]["extends"].as_str().ok_or_else(|| {
+                SqlctxError::Validation(format!("Metric '{name}' requires a parent metric name"))
+            })?;
+            chain.push(current);
+            current = *indices.get(parent).ok_or_else(|| {
+                SqlctxError::Validation(format!(
+                    "Native metric '{name}' extends unknown metric '{parent}'"
+                ))
+            })?;
+        }
+        for child in chain.into_iter().rev() {
+            let mut merged = metrics[current].as_object().unwrap().clone();
+            let overrides = metrics[child].as_object_mut().unwrap();
+            overrides.remove("extends");
+            merged.remove("extends");
+            for field in ["filters", "drill_fields"] {
+                if let Some(values) = overrides.remove(field).filter(|v| !v.is_null()) {
+                    let extra = values.as_array().ok_or_else(|| {
+                        SqlctxError::Validation(format!("Metric {field} must be an array"))
+                    })?;
+                    if let Some(items) = merged.get_mut(field).and_then(Value::as_array_mut) {
+                        items.extend_from_slice(extra);
+                    } else {
+                        merged.insert(field.into(), values);
+                    }
+                }
+            }
+            merged.append(overrides);
+            metrics[child] = Value::Object(merged);
+            current = child;
+        }
+    }
+    Ok(())
+}
+
+/// Native SQL/YAML parsers have already normalized aggregate shorthand. Only
+/// merge after files and parent models have supplied all sibling definitions.
+pub(crate) fn resolve_native_metrics(metrics: &mut [Metric]) -> Result<()> {
+    if !metrics.iter().any(|metric| metric.extends.is_some()) {
+        return Ok(());
+    }
+    let mut declarations = Vec::with_capacity(metrics.len());
+    for metric in metrics.iter() {
+        let mut value =
+            serde_json::to_value(metric).map_err(|e| SqlctxError::Validation(e.to_string()))?;
+        if metric.extends.is_some() {
+            let fields = value.as_object_mut().unwrap();
+            fields.retain(|_, value| !value.is_null());
+            if metric.public {
+                fields.remove("public");
+            }
+            if metric.agg.is_none()
+                && matches!(
+                    metric.r#type,
+                    super::MetricType::Simple | super::MetricType::Derived
+                )
+            {
+                fields.remove("type");
+            }
+        }
+        declarations.push(value);
+    }
+    resolve_metric_declarations(&mut declarations)?;
+    for (metric, resolved) in metrics.iter_mut().zip(declarations) {
+        if metric.extends.is_some() {
+            *metric = serde_json::from_value(resolved)
+                .map_err(|e| SqlctxError::Validation(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
 
 /// Merge a child model with its parent.
 ///
@@ -14,13 +112,13 @@ use crate::error::{Result, SqlctxError};
 /// List fields (dimensions, metrics, relationships, segments, pre-aggregations) are merged by name,
 /// with child items overriding parent items of the same name.
 pub fn merge_model(child: &Model, parent: &Model) -> Model {
-    // Start with parent's table/sql, override with child if set
-    let table = child.table.clone().or_else(|| parent.table.clone());
-    let sql = child.sql.clone().or_else(|| parent.sql.clone());
-    let source_uri = child
-        .source_uri
-        .clone()
-        .or_else(|| parent.source_uri.clone());
+    // Source kinds are alternatives. In particular, inherited SQL must not
+    // shadow a physical table explicitly selected by the child.
+    let source = if child.table.is_some() || child.sql.is_some() || child.source_uri.is_some() {
+        child
+    } else {
+        parent
+    };
     let extends = child.extends.clone();
     let child_primary_key_columns = if child.primary_key_columns.is_empty() {
         vec![child.primary_key.clone()]
@@ -120,12 +218,21 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
         pre_aggs_map.insert(pre_agg.name.clone(), pre_agg.clone());
     }
     let pre_aggregations: Vec<_> = pre_aggs_map.into_values().collect();
+    let inherited_fields = |parent: &[String], child: &[String]| {
+        let mut seen = HashSet::new();
+        parent
+            .iter()
+            .chain(child)
+            .filter(|name| seen.insert(*name))
+            .cloned()
+            .collect()
+    };
 
     Model {
         name: child.name.clone(),
-        table,
-        sql,
-        source_uri,
+        table: source.table.clone(),
+        sql: source.sql.clone(),
+        source_uri: source.source_uri.clone(),
         extends,
         primary_key,
         primary_key_columns,
@@ -134,6 +241,14 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
         metrics,
         relationships,
         segments,
+        required_filters: inherited_fields(&parent.required_filters, &child.required_filters),
+        required_filters_or_groups: inherited_fields(
+            &parent.required_filters_or_groups,
+            &child.required_filters_or_groups,
+        ),
+        visibility: parent.visibility.clone(),
+        security: parent.security.clone(),
+        invariant_filters: inherited_fields(&parent.invariant_filters, &child.invariant_filters),
         pre_aggregations,
         default_time_dimension,
         default_grain,
@@ -206,6 +321,9 @@ pub fn resolve_model_inheritance(
         resolve(&name, &models, extends_map, &mut resolved, &mut in_progress)?;
     }
 
+    for model in resolved.values_mut() {
+        resolve_native_metrics(&mut model.metrics)?;
+    }
     Ok(resolved)
 }
 
@@ -231,6 +349,16 @@ mod tests {
         assert_eq!(merged.table, Some("base_table".to_string()));
         assert_eq!(merged.dimensions.len(), 2); // status + category
         assert_eq!(merged.metrics.len(), 2); // revenue + order_count
+    }
+
+    #[test]
+    fn child_table_supersedes_parent_query() {
+        let mut parent = Model::new("base", "id");
+        parent.sql = Some("SELECT * FROM base_table".into());
+        let child = Model::new("child", "id").with_table("child_table");
+        let merged = merge_model(&child, &parent);
+        assert_eq!(merged.table.as_deref(), Some("child_table"));
+        assert_eq!(merged.sql, None);
     }
 
     #[test]

@@ -93,6 +93,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ar_archive_writer"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
+dependencies = [
+ "object",
+]
+
+[[package]]
 name = "arrow-array"
 version = "57.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1568,6 +1577,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1770,14 +1788,27 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "polyglot-sql"
-version = "0.1.15"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2182e70eca8ef9207889597fec219bfa64efa2ec6ae8ead9a02bf95899fc6a4"
+checksum = "1ab2d7866809210b13c4bce29010723937965806453503d51922d23193565f96"
 dependencies = [
+ "polyglot-sql-ast-derive",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "unicode-segmentation",
+ "yoke",
+]
+
+[[package]]
+name = "polyglot-sql-ast-derive"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffd578d2e0bf1f8423e17d7dab8149641cb28b7525ee940f18244c058d7c05d6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1818,6 +1849,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "psm"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
+dependencies = [
+ "ar_archive_writer",
+ "cc",
 ]
 
 [[package]]
@@ -2351,42 +2392,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "sqlctx"
-version = "0.1.0"
-dependencies = [
- "adbc_core",
- "adbc_driver_manager",
- "arrow-array",
- "arrow-ipc",
- "arrow-schema",
- "axum",
- "chrono",
- "crossterm",
- "lazy_static",
- "mime_guess",
- "minijinja",
- "nom",
- "once_cell",
- "polyglot-sql",
- "pyo3",
- "ratatui",
- "regex",
- "rmcp",
- "rust-embed",
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tower-lsp",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-test",
- "windows-sys",
-]
-
-[[package]]
 name = "signal-hook"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2446,10 +2451,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlctx"
+version = "0.1.0"
+dependencies = [
+ "adbc_core",
+ "adbc_driver_manager",
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
+ "axum",
+ "chrono",
+ "crossterm",
+ "lazy_static",
+ "mime_guess",
+ "minijinja",
+ "nom",
+ "once_cell",
+ "polyglot-sql",
+ "pyo3",
+ "ratatui",
+ "regex",
+ "rmcp",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "stacker",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tower-lsp",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+ "windows-sys",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stacker"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "707f49d46706bacf8a2b00d51dace3f9de527c13eec3778f570c411f89e69967"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
+ "psm",
+ "windows-sys",
+]
 
 [[package]]
 name = "static_assertions"

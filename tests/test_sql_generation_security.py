@@ -352,7 +352,7 @@ def test_safe_eval_arithmetic_operations_work():
 def test_conversion_invalid_entity_rejected():
     """Conversion metric rejects entity names with SQL injection."""
     from sqlctx.core.semantic_graph import SemanticGraph
-    from sqlctx.sql.generator import SQLGenerator
+    from tests.engine_helpers import compile_graph
 
     events = Model(
         name="events",
@@ -377,16 +377,15 @@ def test_conversion_invalid_entity_rejected():
     )
     graph = SemanticGraph()
     graph.add_model(events)
-    gen = SQLGenerator(graph)
 
     with pytest.raises(ValueError, match="Invalid entity"):
-        gen.generate(metrics=["events.conv"], dimensions=["events.event_time"])
+        compile_graph(graph, metrics=["events.conv"], dimensions=["events.event_time"])
 
 
 def test_conversion_invalid_window_rejected():
     """Conversion metric rejects window values with SQL injection."""
     from sqlctx.core.semantic_graph import SemanticGraph
-    from sqlctx.sql.generator import SQLGenerator
+    from tests.engine_helpers import compile_graph
 
     events = Model(
         name="events",
@@ -411,16 +410,15 @@ def test_conversion_invalid_window_rejected():
     )
     graph = SemanticGraph()
     graph.add_model(events)
-    gen = SQLGenerator(graph)
 
     with pytest.raises(ValueError, match="Invalid window"):
-        gen.generate(metrics=["events.conv"], dimensions=["events.event_time"])
+        compile_graph(graph, metrics=["events.conv"], dimensions=["events.event_time"])
 
 
 def test_conversion_event_name_quotes_escaped():
     """Conversion metric escapes single quotes in event names."""
     from sqlctx.core.semantic_graph import SemanticGraph
-    from sqlctx.sql.generator import SQLGenerator
+    from tests.engine_helpers import compile_graph
 
     events = Model(
         name="events",
@@ -445,9 +443,8 @@ def test_conversion_event_name_quotes_escaped():
     )
     graph = SemanticGraph()
     graph.add_model(events)
-    gen = SQLGenerator(graph)
 
-    sql = gen.generate(metrics=["events.conv"], dimensions=["events.event_time"])
+    sql = compile_graph(graph, metrics=["events.conv"], dimensions=["events.event_time"])
     assert "sign''up" in sql
     assert "pur''chase" in sql
 

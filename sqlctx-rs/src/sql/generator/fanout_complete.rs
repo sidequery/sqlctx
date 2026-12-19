@@ -56,7 +56,10 @@ pub(super) fn generate_entity_aggregates(
     required.extend(dimensions.iter().map(|dimension| dimension.model.clone()));
     required.extend(generator.find_filter_models(&query.filters));
     required.extend(query.prepared_policies.model_names().cloned());
-    let anchor = query.consumption_base_model.as_deref().unwrap_or(owner);
+    let anchor =
+        generator
+            .graph
+            .join_anchor(query.consumption_base_model.as_deref(), owner, &required);
     let paths = generator.build_join_paths(anchor, &required)?;
     let source_paths = generator.build_join_paths(anchor, &sources.iter().cloned().collect())?;
     let population_edges: HashSet<_> = source_paths
@@ -138,7 +141,7 @@ pub(super) fn generate_entity_aggregates(
     }
     let mut selections = Vec::new();
     for (metric, alias) in metrics {
-        let sql = if metric.sql_is_complete {
+        let sql = if metric.sql_is_complete || sources.len() > 1 {
             let sql = crate::core::replace_model_placeholder(
                 metric
                     .sql
@@ -172,7 +175,9 @@ pub(super) fn generate_entity_aggregates(
                     // either expression under a fresh internal metric name, never
                     // beside SELECT * under a colliding source-column name.
                     let source_model = generator.graph.get_model(source).unwrap();
-                    let raw = if super::aggregate_plan::has_logical_inputs(metric) {
+                    let raw = if !metric.sql_is_complete
+                        || super::aggregate_plan::has_logical_inputs(metric)
+                    {
                         source_model
                             .get_dimension(&column.field)
                             .map(|dimension| dimension.sql_expr().to_string())
@@ -186,7 +191,23 @@ pub(super) fn generate_entity_aggregates(
             }
             let parsed = replace_semantic_columns(parse_semantic_expression(&sql)?, &replacements)?;
             let sql = generator.emit_expression(&parsed)?;
-            if !dimensions.is_empty() && !SqlGenerator::is_inline_aggregate_expression(&sql) {
+            if !metric.sql_is_complete {
+                // A joined graph measure aggregates the bound row expression
+                // once, after all source inputs have been projected.
+                match metric
+                    .agg
+                    .as_ref()
+                    .ok_or_else(|| unsupported("inline_aggregate"))?
+                {
+                    Aggregation::CountDistinct | Aggregation::Count => {
+                        generator.count_sql(metric, &sql)
+                    }
+                    kind => generator.aggregate_sql(kind, &sql)?,
+                }
+            } else if !query.ungrouped
+                && !dimensions.is_empty()
+                && !SqlGenerator::is_inline_aggregate_expression(&sql)
+            {
                 format!("ANY_VALUE({sql})")
             } else {
                 sql
@@ -212,7 +233,9 @@ pub(super) fn generate_entity_aggregates(
                     .as_ref()
                     .ok_or_else(|| unsupported("inline_aggregate"))?
                 {
-                    Aggregation::CountDistinct => format!("COUNT(DISTINCT {raw})"),
+                    Aggregation::CountDistinct | Aggregation::Count => {
+                        generator.count_sql(metric, &raw)
+                    }
                     Aggregation::Expression => return Err(unsupported("inline_aggregate")),
                     kind => generator.aggregate_sql(kind, &raw)?,
                 }
@@ -258,8 +281,14 @@ pub(super) fn generate_entity_aggregates(
         *collisions.entry(dimension.alias.clone()).or_insert(0usize) += 1;
     }
     let mut outer = Vec::new();
+    let mut groups = Vec::new();
     for (index, dimension) in dimensions.iter().enumerate() {
         let source = generator.output_alias(&dimension.model, &dimension.alias, &collisions);
+        groups.push(if generator.dialect == DialectType::TSQL {
+            generator.quote_identifier(&source)
+        } else {
+            (index + 1).to_string()
+        });
         outer.push(format!(
             "{} AS __sqlctx_dimension_{index}",
             generator.quote_identifier(&source)
@@ -279,10 +308,7 @@ pub(super) fn generate_entity_aggregates(
         "SELECT {}\nFROM (\n{source}\n) AS __sqlctx_entities",
         outer.join(", ")
     );
-    if !dimensions.is_empty() {
-        let groups = (1..=dimensions.len())
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>();
+    if !query.ungrouped && !dimensions.is_empty() {
         sql.push_str(&format!("\nGROUP BY {}", groups.join(", ")));
     }
     if grouped_totals {

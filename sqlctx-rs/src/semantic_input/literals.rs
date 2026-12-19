@@ -1,37 +1,31 @@
-//! Compatibility for Snowflake string literals in polyglot-sql 0.1.x.
-//!
-//! Its Snowflake tokenizer preserves backslashes and cannot read escaped quotes;
-//! its string generator expects backslashes to have been escaped already.
-//! Keep this adjustment at the syntax boundary, before semantic binding.
+//! Normalize PostgreSQL escape strings and validate Snowflake numeric escapes.
+//! Polyglot accepts malformed numeric escapes as text and decodes each
+//! four-digit Unicode escape independently. Its generator handles escaping.
 
 use std::borrow::Cow;
 
-use polyglot_sql::dialects::{DialectImpl, SnowflakeDialect};
-use polyglot_sql::expressions::Literal;
-use polyglot_sql::tokens::{TokenType, Tokenizer};
+use polyglot_sql::tokens::TokenType;
 use polyglot_sql::{DialectType, Expression};
-use serde_json::Value;
 
 use crate::error::{Result, SqlctxError};
 
-/// Convert authored Snowflake strings to the representation its library parser
-/// expects. Call once on the original SQL immediately before each library parse
+/// Normalize authored strings using the source dialect's token boundaries.
+/// Call once on the original SQL immediately before each library parse
 /// or transpile call; never feed the returned text through this helper again.
 /// Dollar strings, identifiers, comments, and all other SQL remain untouched.
 pub(super) fn source_sql(sql: &str, source: DialectType) -> Result<Cow<'_, str>> {
-    if source != DialectType::Snowflake || !sql.contains('\\') {
-        return Ok(Cow::Borrowed(sql));
-    }
-    let mut config = SnowflakeDialect.tokenizer_config();
-    // Use the existing lexer to locate whole literals, including escaped quotes.
-    // Decode raw spans below because the lexer lacks Snowflake Unicode/octal
-    // escapes and accepts extra escape sequences that Snowflake does not.
-    config.string_escapes.push('\\');
-    let tokens = Tokenizer::new(config)
+    let string_kind = match source {
+        DialectType::Snowflake if sql.contains('\\') => TokenType::String,
+        DialectType::PostgreSQL if sql.contains("E'") || sql.contains("e'") => {
+            TokenType::EscapeString
+        }
+        _ => return Ok(Cow::Borrowed(sql)),
+    };
+    let dialect = super::dialects::configured(source);
+    let tokens = dialect
         .tokenize(sql)
         .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    // In 0.1.x spans count Unicode scalar positions despite their byte-offset
-    // documentation. Convert them to byte offsets before slicing UTF-8 text.
+    // Convert the tokenizer's Unicode scalar positions to UTF-8 byte offsets.
     let offsets: Vec<usize> = sql
         .char_indices()
         .map(|(offset, _)| offset)
@@ -40,25 +34,24 @@ pub(super) fn source_sql(sql: &str, source: DialectType) -> Result<Cow<'_, str>>
     let mut output = String::with_capacity(sql.len());
     let mut previous = 0;
     for token in tokens {
-        if token.token_type != TokenType::String {
+        if token.token_type != string_kind {
             continue;
         }
         let start = *offsets.get(token.span.start).ok_or_else(invalid_escape)?;
         let end = *offsets.get(token.span.end).ok_or_else(invalid_escape)?;
         let raw = sql.get(start..end).ok_or_else(invalid_escape)?;
-        if !raw.starts_with('\'') || !raw.contains('\\') {
+        let value = if source == DialectType::PostgreSQL {
+            decode_postgres(raw)?
+        } else if raw.starts_with('\'') && raw.contains('\\') {
+            decode_single_quoted(raw)?
+        } else {
             continue;
-        }
-        let value = decode_single_quoted(raw)?;
+        };
         output.push_str(&sql[previous..start]);
-        // The unmodified Snowflake library parser reads standard doubled quotes
-        // and literal backslashes, so DuckDB literal emission is its input form.
         output.push_str(
-            &polyglot_sql::generate(
-                &Expression::Literal(Literal::String(value)),
-                DialectType::DuckDB,
-            )
-            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?,
+            &dialect
+                .generate(&Expression::string(value))
+                .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?,
         );
         previous = end;
     }
@@ -69,51 +62,64 @@ pub(super) fn source_sql(sql: &str, source: DialectType) -> Result<Cow<'_, str>>
     Ok(Cow::Owned(output))
 }
 
-/// Prepare canonical DuckDB literal values for the Snowflake generator. Apply
-/// exactly once before emitting the source SQL for the full transpile pipeline.
-/// Other sources must first enter the canonical DuckDB representation.
-pub(super) fn target_expression(expression: Expression, target: DialectType) -> Result<Expression> {
-    if target != DialectType::Snowflake {
-        return Ok(expression);
-    }
-    fn escape(value: &mut Value) -> std::result::Result<(), serde_json::Error> {
-        // The pinned library traversal omits some typed-function children.
-        // Walk the serialized AST exhaustively, matching complete literal nodes
-        // and leaving identifier/metadata strings unchanged.
-        match value {
-            Value::Object(fields) if fields.len() == 1 && fields.contains_key("literal") => {
-                let expression = serde_json::from_value::<Expression>(value.clone())?;
-                let text = match expression {
-                    Expression::Literal(Literal::String(text)) => Some(text),
-                    Expression::Literal(Literal::DollarString(text)) => {
-                        Some(polyglot_sql::tokens::parse_dollar_string_token(&text).1)
+// Polyglot retains the backslash in E'...' tokens. Decode before emitting
+// ordinary strings so both the intermediate parser and PostgreSQL see the
+// same value. Octal/hex escapes are bytes, Unicode escapes are code points.
+fn decode_postgres(raw: &str) -> Result<String> {
+    let invalid = || SqlctxError::SqlParse("Invalid PostgreSQL string escape".into());
+    let content = raw.get(2..raw.len() - 1).ok_or_else(invalid)?;
+    let mut chars = content.chars().peekable();
+    let mut bytes = Vec::with_capacity(content.len());
+    while let Some(ch) = chars.next() {
+        let decoded = match ch {
+            '\'' if chars.next_if_eq(&'\'').is_some() => '\'',
+            '\\' => match chars.next().ok_or_else(invalid)? {
+                'b' => '\x08',
+                'f' => '\x0c',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                first @ ('0'..='7' | 'x') => {
+                    let radix = if first == 'x' { 16 } else { 8 };
+                    let mut byte = first.to_digit(radix);
+                    for _ in 0..2 {
+                        let Some(digit) = chars.next_if(|c| c.is_digit(radix)) else {
+                            break;
+                        };
+                        byte =
+                            Some(byte.unwrap_or_default() * radix + digit.to_digit(radix).unwrap());
                     }
-                    _ => None,
-                };
-                if let Some(text) = text {
-                    *value = serde_json::to_value(Expression::Literal(Literal::String(
-                        text.replace('\\', "\\\\"),
-                    )))?;
+                    if let Some(byte) = byte {
+                        bytes.push(byte as u8);
+                        continue;
+                    }
+                    'x'
                 }
-            }
-            Value::Object(fields) => {
-                for child in fields.values_mut() {
-                    escape(child)?;
+                prefix @ ('u' | 'U') => {
+                    let mut code = read_hex_escape(&mut chars, if prefix == 'u' { 4 } else { 8 })
+                        .map_err(|_| invalid())?;
+                    if (0xd800..=0xdbff).contains(&code) {
+                        if chars.next() != Some('\\') || chars.next() != Some('u') {
+                            return Err(invalid());
+                        }
+                        let low = read_hex_escape(&mut chars, 4).map_err(|_| invalid())?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return Err(invalid());
+                        }
+                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                    }
+                    char::from_u32(code).ok_or_else(invalid)?
                 }
-            }
-            Value::Array(values) => {
-                for child in values {
-                    escape(child)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+                other => other,
+            },
+            other => other,
+        };
+        bytes.extend_from_slice(decoded.encode_utf8(&mut [0; 4]).as_bytes());
     }
-    let convert_error = |error: serde_json::Error| SqlctxError::SqlGeneration(error.to_string());
-    let mut value = serde_json::to_value(expression).map_err(convert_error)?;
-    escape(&mut value).map_err(convert_error)?;
-    serde_json::from_value(value).map_err(convert_error)
+    if bytes.contains(&0) {
+        return Err(invalid());
+    }
+    String::from_utf8(bytes).map_err(|_| invalid())
 }
 
 fn invalid_escape() -> SqlctxError {
@@ -188,8 +194,7 @@ fn decode_single_quoted(raw: &str) -> Result<String> {
                 }
                 char::from_u32(code).ok_or_else(invalid_escape)?
             }
-            // Snowflake ignores the slash in unrecognized sequences, unlike
-            // the library tokenizer's generic escape behavior.
+            // Snowflake ignores the slash in unrecognized sequences.
             other => other,
         };
         value.push(decoded);
@@ -200,12 +205,13 @@ fn decode_single_quoted(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polyglot_sql::expressions::Literal;
 
     fn first_literal(sql: &str, dialect: DialectType) -> String {
         let Expression::Select(select) = polyglot_sql::parse_one(sql, dialect).unwrap() else {
             panic!("expected SELECT");
         };
-        let Expression::Literal(Literal::String(value)) = &select.expressions[0] else {
+        let Some(Literal::String(value)) = crate::core::literal(&select.expressions[0]) else {
             panic!("expected string literal");
         };
         value.clone()
@@ -224,7 +230,7 @@ mod tests {
             let sql = format!("SELECT {source}");
             let prepared = source_sql(&sql, DialectType::Snowflake).unwrap();
             let generated = polyglot_sql::Dialect::get(DialectType::Snowflake)
-                .transpile_to(&prepared, DialectType::DuckDB)
+                .transpile(&prepared, DialectType::DuckDB)
                 .unwrap();
             assert_eq!(first_literal(&generated[0], DialectType::DuckDB), expected);
         }
@@ -267,7 +273,7 @@ mod tests {
             let sql = format!("SELECT {source}");
             let prepared = source_sql(&sql, DialectType::Snowflake).unwrap();
             let generated = polyglot_sql::Dialect::get(DialectType::Snowflake)
-                .transpile_to(&prepared, DialectType::DuckDB)
+                .transpile(&prepared, DialectType::DuckDB)
                 .unwrap();
             assert_eq!(first_literal(&generated[0], DialectType::DuckDB), expected);
         }
@@ -292,13 +298,15 @@ mod tests {
             r"literal\u26c4",
             "é⛄$$",
         ] {
-            let expression = Expression::Literal(Literal::String(value.into()));
-            let prepared = target_expression(expression, DialectType::Snowflake).unwrap();
-            let source = polyglot_sql::generate(&prepared, DialectType::DuckDB).unwrap();
-            let snowflake = polyglot_sql::Dialect::get(DialectType::DuckDB)
-                .transpile_to(&format!("SELECT {source}"), DialectType::Snowflake)
-                .unwrap();
-            let decoded = source_sql(&snowflake[0], DialectType::Snowflake).unwrap();
+            let expression = Expression::string(value);
+            let generated = super::super::dialects::emit(
+                expression,
+                DialectType::DuckDB,
+                DialectType::Snowflake,
+            )
+            .unwrap();
+            let query = format!("SELECT {generated}");
+            let decoded = source_sql(&query, DialectType::Snowflake).unwrap();
             assert_eq!(first_literal(&decoded, DialectType::Snowflake), value);
         }
     }
@@ -329,7 +337,7 @@ mod tests {
     fn nested_typed_function_literals_receive_target_escaping() {
         use polyglot_sql::expressions::{BinaryOp, RegexpReplaceFunc};
 
-        let literal = |text: &str| Expression::Literal(Literal::String(text.into()));
+        let literal = |text: &str| Expression::string(text);
         let expression = Expression::RegexpReplace(Box::new(RegexpReplaceFunc {
             this: Expression::Concat(Box::new(BinaryOp::new(
                 literal(r"root\"),
@@ -338,9 +346,11 @@ mod tests {
             pattern: literal(r"\w"),
             replacement: literal(r"\1"),
             flags: None,
+            options: None,
         }));
-        let escaped = target_expression(expression, DialectType::Snowflake).unwrap();
-        let generated = polyglot_sql::generate(&escaped, DialectType::Snowflake).unwrap();
+        let generated =
+            super::super::dialects::emit(expression, DialectType::DuckDB, DialectType::Snowflake)
+                .unwrap();
         for expected in [r"'root\\'", r"'leaf\\'", r"'\\w'", r"'\\1'"] {
             assert!(generated.contains(expected), "{generated}");
         }

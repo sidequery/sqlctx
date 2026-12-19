@@ -20,7 +20,7 @@ fn error(message: impl Into<String>) -> SqlctxError {
 fn q(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
-fn key(name: &Identifier) -> String {
+pub(crate) fn key(name: &Identifier) -> String {
     if name.quoted {
         name.name.clone()
     } else {
@@ -37,6 +37,16 @@ fn declared(name: &str) -> Identifier {
 fn sql(expr: &Expression) -> Result<String> {
     crate::semantic_input::dialects::emit(expr.clone(), DialectType::DuckDB, DialectType::DuckDB)
 }
+
+fn numeric_literal(expression: &Expression) -> Option<&str> {
+    if let Expression::Literal(literal) = expression {
+        if let Literal::Number(number) = literal.as_ref() {
+            return Some(number);
+        }
+    }
+    None
+}
+
 /// Lower a bound window filter after window evaluation and before DISTINCT,
 /// ordering and pagination. Every visible projection already has a stable slot.
 fn lower_bound_qualify(mut expression: Expression) -> Result<Expression> {
@@ -98,7 +108,7 @@ fn lower_bound_qualify(mut expression: Expression) -> Result<Expression> {
             outer.order_by = inner.order_by.take();
             if let Some(order) = &mut outer.order_by {
                 for (index, ordered) in order.expressions.iter_mut().enumerate() {
-                    if matches!(&ordered.this, Expression::Literal(Literal::Number(_))) {
+                    if numeric_literal(&ordered.this).is_some() {
                         continue;
                     }
                     let existing = inner.expressions.iter().find_map(|projection| match projection {
@@ -796,12 +806,8 @@ struct Source {
 }
 // Public adapters resolve names against the live database before rewriting.
 // Identifier parts stay separate so quoted dotted names cannot alias schemas.
-pub(super) fn bound_view_name<'a>(
-    graph: &'a SemanticGraph,
-    table: &TableRef,
-    dialect: DialectType,
-) -> Option<&'a str> {
-    let requested: Vec<_> = table
+pub(crate) fn view_parts(table: &TableRef, dialect: DialectType) -> Vec<String> {
+    table
         .catalog
         .iter()
         .chain(table.schema.iter())
@@ -809,14 +815,24 @@ pub(super) fn bound_view_name<'a>(
         .map(|part| match dialect {
             // Match the database-normalized binding keys produced by ossie_views,
             // independently of Ossie's portable semantic identifier rules.
-            DialectType::DuckDB | DialectType::BigQuery | DialectType::Redshift => {
-                part.name.to_lowercase()
-            }
+            DialectType::DuckDB
+            | DialectType::BigQuery
+            | DialectType::Redshift
+            | DialectType::Spark
+            | DialectType::Databricks => part.name.to_lowercase(),
             DialectType::PostgreSQL if !part.quoted => part.name.to_lowercase(),
             DialectType::ClickHouse => part.name.clone(),
             _ => key(part),
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn bound_view_name<'a>(
+    graph: &'a SemanticGraph,
+    table: &TableRef,
+    dialect: DialectType,
+) -> Option<&'a str> {
+    let requested = view_parts(table, dialect);
     graph
         .metadata()?
         .get("ossie_view_bindings")?
@@ -1469,40 +1485,40 @@ impl<'a> Compiler<'a> {
             Expression::Select(select) => self.select(*select, inherited, outer),
             Expression::Subquery(subquery) => self.query(subquery.this, inherited, outer),
             Expression::Paren(paren) => self.query(paren.this, inherited, outer),
-            Expression::Union(union) => self.set(
-                union.left,
-                union.right,
+            Expression::Union(mut union) => self.set(
+                std::mem::replace(&mut union.left, Expression::null()),
+                std::mem::replace(&mut union.right, Expression::null()),
                 if union.all { "UNION ALL" } else { "UNION" },
-                union.with,
-                union.order_by,
-                union.limit,
-                union.offset,
+                union.with.take(),
+                union.order_by.take(),
+                union.limit.take(),
+                union.offset.take(),
                 inherited,
                 outer,
             ),
-            Expression::Intersect(set) => self.set(
-                set.left,
-                set.right,
+            Expression::Intersect(mut set) => self.set(
+                std::mem::replace(&mut set.left, Expression::null()),
+                std::mem::replace(&mut set.right, Expression::null()),
                 if set.all {
                     "INTERSECT ALL"
                 } else {
                     "INTERSECT"
                 },
-                set.with,
-                set.order_by,
-                set.limit,
-                set.offset,
+                set.with.take(),
+                set.order_by.take(),
+                set.limit.take(),
+                set.offset.take(),
                 inherited,
                 outer,
             ),
-            Expression::Except(set) => self.set(
-                set.left,
-                set.right,
+            Expression::Except(mut set) => self.set(
+                std::mem::replace(&mut set.left, Expression::null()),
+                std::mem::replace(&mut set.right, Expression::null()),
                 if set.all { "EXCEPT ALL" } else { "EXCEPT" },
-                set.with,
-                set.order_by,
-                set.limit,
-                set.offset,
+                set.with.take(),
+                set.order_by.take(),
+                set.limit.take(),
+                set.offset.take(),
                 inherited,
                 outer,
             ),
@@ -1590,10 +1606,14 @@ impl<'a> Compiler<'a> {
                     };
                     let mut recursive_scope = ctes.clone();
                     recursive_scope.insert(key(&cte.alias), recursive_source);
-                    let Expression::Union(union) = cte.this else {
+                    let Expression::Union(mut union) = cte.this else {
                         unreachable!()
                     };
-                    let step = self.query(union.right, &recursive_scope, outer.clone())?;
+                    let step = self.query(
+                        std::mem::replace(&mut union.right, Expression::null()),
+                        &recursive_scope,
+                        outer.clone(),
+                    )?;
                     if step.has_measures() {
                         return Err(error(
                             "recursive set operands cannot carry unevaluated measures",
@@ -1910,8 +1930,7 @@ impl<'a> Compiler<'a> {
                     for suffix in group_options(expression.clone()) {
                         let mut values = prefix.clone();
                         for value in suffix {
-                            let value = if let Expression::Literal(Literal::Number(number)) = &value
-                            {
+                            let value = if let Some(number) = numeric_literal(&value) {
                                 number
                                     .parse::<usize>()
                                     .ok()
@@ -1931,6 +1950,7 @@ impl<'a> Compiler<'a> {
             }
             group.all = None;
             group.expressions = vec![Expression::GroupingSets(Box::new(GroupingSets {
+                options: None,
                 expressions: sets
                     .into_iter()
                     .map(|expressions| Expression::Tuple(Box::new(Tuple { expressions })))
@@ -2518,8 +2538,7 @@ impl<'a> Compiler<'a> {
                     for options in &sets {
                         let mut values = previous.clone();
                         for value in options {
-                            let value = if let Expression::Literal(Literal::Number(number)) = value
-                            {
+                            let value = if let Some(number) = numeric_literal(value) {
                                 number
                                     .parse::<usize>()
                                     .ok()
@@ -2631,7 +2650,7 @@ impl<'a> Compiler<'a> {
                 .transpose()?;
             if let Some(order) = &select.order_by {
                 for (value, slot) in order.expressions.iter().zip(&order_slots) {
-                    let value = if let Expression::Literal(Literal::Number(number)) = &value.this {
+                    let value = if let Some(number) = numeric_literal(&value.this) {
                         number
                             .parse::<usize>()
                             .ok()
@@ -3201,7 +3220,7 @@ fn restore_qualified_stars(
 
 /// Translate the draft's illustrative marker using lexer spans, never textual
 /// replacements in string literals or quoted identifiers.
-fn preprocess_measure_syntax(source: &str) -> Result<String> {
+pub(crate) fn preprocess_measure_syntax(source: &str) -> Result<String> {
     let tokens = polyglot_sql::Dialect::get(DialectType::DuckDB)
         .tokenize(source)
         .map_err(|err| error(err.to_string()))?;
@@ -3270,7 +3289,7 @@ impl QueryRewriter<'_> {
             .and_then(|metadata| metadata.get("ossie_views"))
             .is_some()
     }
-    pub(super) fn ossie_relational_query_relevant(
+    pub(crate) fn ossie_relational_query_relevant(
         &self,
         query: &Expression,
         input: DialectType,
@@ -3344,7 +3363,9 @@ impl QueryRewriter<'_> {
         if !self.ossie_relational_query_relevant(&statements[0], input)? {
             return Ok(None);
         }
-        let zero_rows = matches!(&statements[0],Expression::Select(select) if select.limit.as_ref().is_some_and(|limit|matches!(&limit.this,Expression::Literal(Literal::Number(number)) if number=="0"))||select.where_clause.as_ref().is_some_and(|filter|sql(&filter.this).is_ok_and(|value|value.eq_ignore_ascii_case("FALSE"))));
+        let zero_rows = matches!(&statements[0], Expression::Select(select)
+            if select.limit.as_ref().is_some_and(|limit| numeric_literal(&limit.this) == Some("0"))
+                || select.where_clause.as_ref().is_some_and(|filter| sql(&filter.this).is_ok_and(|value|value.eq_ignore_ascii_case("FALSE"))));
         let relation = compiler.query(statements.remove(0), &HashMap::new(), None)?;
         if relation.has_measures() && !zero_rows {
             return Err(error("top-level unevaluated measures require AGG"));

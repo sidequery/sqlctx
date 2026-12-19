@@ -289,6 +289,9 @@ def test_missing_input_dialect_is_invalid(source_graph, input_dialect):
 
 
 def test_legacy_materializer_cannot_discard_invariant_filters():
+    pytest.importorskip("sqlctx_rs")
+    import duckdb
+
     model = Model(
         name="orders",
         table="orders",
@@ -297,9 +300,10 @@ def test_legacy_materializer_cannot_discard_invariant_filters():
         metrics=[Metric(name="revenue", agg="sum", sql="amount")],
     )
     rollup = PreAggregation(name="total", measures=["revenue"])
-    with pytest.raises(UnsupportedSemanticFeaturesError) as caught:
-        generate_preaggregation_materialization_sql_with_rust(model, rollup)
-    assert caught.value.capabilities == ["preaggregation.invariant_filters"]
+    sql = generate_preaggregation_materialization_sql_with_rust(model, rollup)
+    with duckdb.connect() as connection:
+        connection.execute("create table orders as select * from (values (10, false), (99, true)) t(amount, deleted)")
+        assert connection.execute(sql).fetchall() == [(10,)]
 
 
 def test_rewrite_output_dialect_keeps_input_sql_and_graph_dialect(source_graph):

@@ -1322,7 +1322,7 @@ def test_dimension_window_in_sql_generation():
     from sqlctx.core.metric import Metric
     from sqlctx.core.model import Model
     from sqlctx.core.semantic_graph import SemanticGraph
-    from sqlctx.sql.generator import SQLGenerator
+    from tests.engine_helpers import compile_graph
 
     graph = SemanticGraph()
     model = Model(
@@ -1347,8 +1347,8 @@ def test_dimension_window_in_sql_generation():
     )
     graph.add_model(model)
 
-    gen = SQLGenerator(graph, dialect="duckdb")
-    sql = gen.generate(
+    sql = compile_graph(
+        graph,
         metrics=["events.event_count"],
         dimensions=["events.next_event"],
     )

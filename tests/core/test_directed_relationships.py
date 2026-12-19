@@ -6,8 +6,33 @@ import pytest
 from sqlctx import Dimension, Metric, Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
+from sqlctx.rust_bridge import compile_semantic_input, validate_semantic_input
 from sqlctx.semantic_handoff import graph_handoff_requirements
 from sqlctx.sql.generator import SQLGenerator
+
+
+@pytest.fixture(params=["python", "rust"])
+def compile_query(request):
+    if request.param == "rust":
+        pytest.importorskip("sqlctx_rs")
+
+    def compile_graph(graph, *, metrics, dimensions, base_model=None, filters=None):
+        if request.param == "python":
+            return SQLGenerator(graph, base_model=base_model).generate(
+                metrics=metrics, dimensions=dimensions, filters=filters
+            )
+        assert validate_semantic_input(graph, metrics, dimensions) == []
+        return compile_semantic_input(
+            graph,
+            {
+                "metrics": metrics,
+                "dimensions": dimensions,
+                "filters": filters or [],
+                "consumption_base_model": base_model,
+            },
+        )
+
+    return compile_graph
 
 
 @pytest.mark.parametrize("kind", ["many_to_one", "one_to_many", "one_to_one", "many_to_many", "cross"])
@@ -87,7 +112,7 @@ def test_directed_junction_and_nested_role_paths():
             graph.find_relationship_path(source, "orders")
 
 
-def test_dimension_first_query_selects_permitted_anchor_and_keeps_inner_predicate():
+def test_dimension_first_query_selects_permitted_anchor_and_keeps_inner_predicate(compile_query):
     graph = SemanticGraph()
     graph.add_model(
         Model(
@@ -110,7 +135,7 @@ def test_dimension_first_query_selects_permitted_anchor_and_keeps_inner_predicat
     graph.add_model(
         Model(name="tiers", table="tiers", primary_key="id", dimensions=[Dimension(name="id", type="numeric")])
     )
-    sql = SQLGenerator(graph).generate(metrics=["orders.revenue"], dimensions=["tiers.id"])
+    sql = compile_query(graph, metrics=["orders.revenue"], dimensions=["tiers.id"])
     with duckdb.connect() as connection:
         connection.execute(
             "CREATE TABLE orders AS SELECT * FROM (VALUES (1,5,'e'),(2,15,'e'),(3,30,'w'),(4,25,'e')) t(id,amount,region)"
@@ -118,12 +143,12 @@ def test_dimension_first_query_selects_permitted_anchor_and_keeps_inner_predicat
         connection.execute("CREATE TABLE tiers AS SELECT * FROM (VALUES (1,10,'e'),(2,20,'w')) t(id,threshold,region)")
         assert set(connection.execute(sql).fetchall()) == {(1, 40), (2, 30)}
     with pytest.raises(ValueError, match="No.*path"):
-        SQLGenerator(graph, base_model="tiers").generate(metrics=["orders.revenue"], dimensions=["tiers.id"])
+        compile_query(graph, base_model="tiers", metrics=["orders.revenue"], dimensions=["tiers.id"])
 
 
 @pytest.mark.parametrize("reversible", [False, True])
 @pytest.mark.parametrize("kind", ["many_to_one", "many_to_many", "cross"])
-def test_target_side_measure_is_not_duplicated_by_permitted_join(reversible, kind):
+def test_target_side_measure_is_not_duplicated_by_permitted_join(compile_query, reversible, kind):
     graph = SemanticGraph()
     graph.add_model(
         Model(
@@ -150,7 +175,7 @@ def test_target_side_measure_is_not_duplicated_by_permitted_join(reversible, kin
             metrics=[Metric(name="credit", agg="sum", sql="credit")],
         )
     )
-    sql = SQLGenerator(graph).generate(metrics=["customers.credit"], dimensions=["orders.region"])
+    sql = compile_query(graph, metrics=["customers.credit"], dimensions=["orders.region"])
     with duckdb.connect() as connection:
         connection.execute(
             "CREATE TABLE orders AS SELECT * FROM (VALUES (1,10,'east'),(2,10,'east'),(3,20,'east')) t(id,customer_id,region)"
@@ -162,7 +187,7 @@ def test_target_side_measure_is_not_duplicated_by_permitted_join(reversible, kin
 
 
 @pytest.mark.parametrize("filter_only", [False, True])
-def test_directed_cycle_deduplicates_the_actual_join_target(filter_only):
+def test_directed_cycle_deduplicates_the_actual_join_target(compile_query, filter_only):
     graph = SemanticGraph()
     graph.add_model(
         Model(
@@ -212,8 +237,9 @@ def test_directed_cycle_deduplicates_the_actual_join_target(filter_only):
     ]
     # Anchor at orders explicitly. The measure owner would otherwise anchor the
     # query and reach orders through the permitted customers -> accounts route.
-    generator = SQLGenerator(graph, base_model="orders")
-    sql = generator.generate(
+    sql = compile_query(
+        graph,
+        base_model="orders",
         metrics=["customers.credit", "customers.count", "customers.double_credit"],
         dimensions=[] if filter_only else ["orders.region"],
         filters=["orders.region = 'east'"] if filter_only else None,
@@ -231,7 +257,7 @@ def test_directed_cycle_deduplicates_the_actual_join_target(filter_only):
 
 
 @pytest.mark.parametrize("metrics", [["orders.amount", "customers.credit"], ["customers.credit", "orders.amount"]])
-def test_multiple_metric_grains_use_permitted_anchor_in_each_population(metrics):
+def test_multiple_metric_grains_use_permitted_anchor_in_each_population(compile_query, metrics):
     graph = SemanticGraph()
     graph.add_model(
         Model(
@@ -255,7 +281,7 @@ def test_multiple_metric_grains_use_permitted_anchor_in_each_population(metrics)
             metrics=[Metric(name="credit", agg="sum", sql="credit")],
         )
     )
-    sql = SQLGenerator(graph).generate(metrics=metrics, dimensions=["orders.region"])
+    sql = compile_query(graph, metrics=metrics, dimensions=["orders.region"])
     with duckdb.connect() as connection:
         connection.execute(
             "CREATE TABLE orders AS SELECT * FROM (VALUES (1,10,'east',4),(2,10,'east',5)) t(id,customer_id,region,amount)"
@@ -267,7 +293,7 @@ def test_multiple_metric_grains_use_permitted_anchor_in_each_population(metrics)
 
 @pytest.mark.parametrize("reversible", [False, True])
 @pytest.mark.parametrize("reverse_metrics", [False, True])
-def test_one_to_many_derived_metric_keeps_its_own_aggregate_grain(reversible, reverse_metrics):
+def test_one_to_many_derived_metric_keeps_its_own_aggregate_grain(compile_query, reversible, reverse_metrics):
     graph = SemanticGraph()
     graph.add_model(
         Model(
@@ -300,7 +326,7 @@ def test_one_to_many_derived_metric_keeps_its_own_aggregate_grain(reversible, re
     metrics = ["customers.double_credit", "orders.amount"]
     if reverse_metrics:
         metrics.reverse()
-    sql = SQLGenerator(graph).generate(metrics=metrics, dimensions=["customers.region"])
+    sql = compile_query(graph, metrics=metrics, dimensions=["customers.region"])
     with duckdb.connect() as connection:
         connection.execute("CREATE TABLE customers AS SELECT 10 AS id, 100 AS credit, 'east' AS region")
         connection.execute("CREATE TABLE orders AS SELECT * FROM (VALUES (1,10,4),(2,10,5)) t(id,customer_id,amount)")
@@ -313,7 +339,7 @@ def test_one_to_many_derived_metric_keeps_its_own_aggregate_grain(reversible, re
     ("kind", "target_key"),
     [("many_to_one", None), ("many_to_one", "region_key"), ("one_to_many", None), ("one_to_one", None)],
 )
-def test_nested_role_projects_incoming_relationship_keys(reversible, kind, target_key):
+def test_nested_role_projects_incoming_relationship_keys(compile_query, reversible, kind, target_key):
     graph = SemanticGraph()
     graph.add_model(
         Model(
@@ -356,7 +382,7 @@ def test_nested_role_projects_incoming_relationship_keys(reversible, kind, targe
             dimensions=[Dimension(name="region", type="categorical")],
         )
     )
-    sql = SQLGenerator(graph).generate(metrics=["orders.amount"], dimensions=["buyer$regions.region"])
+    sql = compile_query(graph, metrics=["orders.amount"], dimensions=["buyer$regions.region"])
     with duckdb.connect() as connection:
         connection.execute("CREATE TABLE orders AS SELECT 1 AS id, 10 AS customer_id, 5 AS amount")
         region_id = 1000 if target_key else 100

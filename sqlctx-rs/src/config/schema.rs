@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::core::{
     Aggregation, CohortInnerMetric, ComparisonCalculation, ComparisonType, Dimension,
     DimensionType, Metric, MetricType, Model, Parameter, ParameterType, PreAggregation,
-    PreAggregationType, RefreshKey, Relationship, RelationshipType, Segment, TimeGrain,
+    PreAggregationType, RefreshKey, Relationship, RelationshipType, Segment, TableCalculation,
+    TimeGrain,
 };
 
 pub const NATIVE_FORMAT_VERSION: u32 = 1;
@@ -29,6 +30,12 @@ pub struct SqlctxConfig {
     pub metrics: Vec<MetricConfig>,
     #[serde(default)]
     pub parameters: Vec<ParameterConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_calculations: Vec<TableCalculation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explores: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_queries: Vec<serde_json::Value>,
     #[serde(default)]
     pub sql_metrics: Option<String>,
     #[serde(default)]
@@ -70,6 +77,16 @@ pub struct ModelConfig {
     pub relationships: Vec<RelationshipConfig>,
     #[serde(default)]
     pub segments: Vec<SegmentConfig>,
+    #[serde(default)]
+    pub required_filters: Vec<String>,
+    #[serde(default)]
+    pub required_filters_or_groups: Vec<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub security: Option<crate::core::SecurityPolicy>,
+    #[serde(default)]
+    pub invariant_filters: Vec<String>,
     #[serde(default)]
     pub pre_aggregations: Vec<PreAggregationConfig>,
     pub default_time_dimension: Option<String>,
@@ -391,6 +408,26 @@ impl SqlctxConfig {
                 &format!("models.{}.default_grain", model.name),
                 TIME_GRAINS,
             )?;
+            validate_optional_enum(
+                model.visibility.as_deref(),
+                &format!("models.{}.visibility", model.name),
+                &["public", "internal", "private"],
+            )?;
+            for (policy, fields) in [
+                ("required_filters", &model.required_filters),
+                (
+                    "required_filters_or_groups",
+                    &model.required_filters_or_groups,
+                ),
+            ] {
+                for field in fields {
+                    crate::semantic_input::required_filters::local_name(
+                        &model.name,
+                        policy,
+                        field,
+                    )?;
+                }
+            }
             if let Some(freshness) = &model.freshness {
                 if freshness.watermark.is_some() && freshness.sql.is_some() {
                     return Err(crate::error::SqlctxError::validation_issue(
@@ -535,6 +572,13 @@ impl SqlctxConfig {
 impl ModelConfig {
     /// Convert to core Model type
     pub fn into_model(self) -> Model {
+        let prefix = format!("{}.", self.name);
+        let local_fields = |fields: Vec<String>| {
+            fields
+                .into_iter()
+                .map(|field| field.strip_prefix(&prefix).unwrap_or(&field).to_owned())
+                .collect()
+        };
         let primary_key_columns = self
             .primary_key_columns
             .unwrap_or_else(|| self.primary_key.into_columns());
@@ -546,6 +590,11 @@ impl ModelConfig {
         Model {
             name: self.name,
             table: self.table,
+            required_filters: local_fields(self.required_filters),
+            required_filters_or_groups: local_fields(self.required_filters_or_groups),
+            visibility: self.visibility,
+            security: self.security,
+            invariant_filters: self.invariant_filters,
             sql: self.sql,
             source_uri: self.source_uri,
             extends: self.extends,
@@ -753,6 +802,7 @@ impl MetricConfig {
             agg,
             sql,
             sql_is_complete: complete_distinct_aggregation,
+            count_big: false,
             numerator: self.numerator,
             denominator: self.denominator,
             offset_window: self.offset_window,
@@ -1028,6 +1078,7 @@ fn validate_metric_config(metric: &MetricConfig, field_path: &str) -> crate::err
             "count",
             "count_distinct",
             "countdistinct",
+            "approx_count_distinct",
             "sum",
             "avg",
             "average",
@@ -1076,6 +1127,7 @@ fn validate_metric_config(metric: &MetricConfig, field_path: &str) -> crate::err
                     "count",
                     "count_distinct",
                     "countdistinct",
+                    "approx_count_distinct",
                     "sum",
                     "avg",
                     "average",

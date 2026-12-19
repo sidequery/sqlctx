@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
@@ -33,7 +34,7 @@ def _definition(value: BaseModel) -> dict[str, Any]:
     field is absent. Source identity/type fields excluded by authoring exports
     remain part of this compiler input.
     """
-    if isinstance(value, Model) and value.extends:
+    if isinstance(value, (Model, Metric)) and value.extends:
         # Unresolved children distinguish omitted fields from explicit clears
         # and default-valued overrides. The receiver applies inheritance.
         data = value.model_dump(mode="json", exclude_unset=True)

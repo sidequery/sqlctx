@@ -7,14 +7,20 @@ import pytest
 from sqlctx import Dimension, Metric, Model, Relationship, SemanticLayer
 
 
-@pytest.fixture
-def python_layer():
-    return SemanticLayer(engine="python", auto_register=False)
+@pytest.fixture(params=["python", "rust"])
+def query_layer(request):
+    if request.param == "rust":
+        pytest.importorskip("sqlctx_rs")
+    layer = SemanticLayer(engine=request.param, fallback=False, auto_register=False)
+    try:
+        yield layer
+    finally:
+        layer.adapter.close()
 
 
 @pytest.mark.parametrize("owner", ["a", "b"])
-def test_direct_many_to_many_deduplicates_both_directions(python_layer, owner):
-    layer = python_layer
+def test_direct_many_to_many_deduplicates_both_directions(query_layer, owner):
+    layer = query_layer
     for name in ["a", "b"]:
         layer.add_model(
             Model(
@@ -34,10 +40,10 @@ def test_direct_many_to_many_deduplicates_both_directions(python_layer, owner):
 
 @pytest.mark.parametrize("aggregate,expected", [("SUM", 30), ("AVG", 15)])
 @pytest.mark.parametrize("fanout", [False, True])
-def test_sql_first_distinct_aggregate(python_layer, aggregate, expected, fanout):
+def test_sql_first_distinct_aggregate(query_layer, aggregate, expected, fanout):
     metric = Metric(name="value", sql=f"{aggregate}(DISTINCT amount)")
     assert metric.agg is None and metric.sql_is_complete
-    layer = python_layer
+    layer = query_layer
     layer.add_model(
         Model(
             name="sales",
@@ -62,8 +68,8 @@ def test_sql_first_distinct_aggregate(python_layer, aggregate, expected, fanout)
 
 
 @pytest.fixture
-def sales(python_layer):
-    python_layer.add_model(
+def sales(query_layer):
+    query_layer.add_model(
         Model(
             name="sales",
             sql="""SELECT * FROM (VALUES
@@ -84,7 +90,7 @@ def sales(python_layer):
             ],
         )
     )
-    return python_layer
+    return query_layer
 
 
 @pytest.mark.parametrize("options", [{}, {"window_order": "day"}, {"grain_to_date": "month"}, {"window": "2 days"}])
@@ -204,8 +210,8 @@ def test_cumulative_combines_base_and_wrapper_filters(sales):
 @pytest.mark.parametrize("multistep", [False, True])
 @pytest.mark.parametrize("table_backed", [False, True])
 @pytest.mark.parametrize("limit", [None, 1])
-def test_conversion_source_expressions_and_pagination(python_layer, multistep, table_backed, limit):
-    layer = python_layer
+def test_conversion_source_expressions_and_pagination(query_layer, multistep, table_backed, limit):
+    layer = query_layer
     source = """SELECT * FROM (VALUES
         (1, 'signup', TIMESTAMP '2024-01-01', 'a'),
         (1, 'purchase', TIMESTAMP '2024-01-02', 'a'),

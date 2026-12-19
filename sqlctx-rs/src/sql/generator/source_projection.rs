@@ -47,93 +47,82 @@ fn bind_source(
 }
 
 fn collect(
-    value: &serde_json::Value,
+    expression: &Expression,
     bindings: &Bindings,
     ctes: &HashSet<String>,
     sources: &HashSet<String>,
     columns: &mut HashMap<String, HashSet<String>>,
-) -> Result<()> {
-    match value {
-        serde_json::Value::Object(fields) => {
-            if let Some(select) = fields.get("select").filter(|_| fields.len() == 1) {
-                let parsed: polyglot_sql::expressions::Select =
-                    serde_json::from_value(select.clone())
-                        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                let mut ctes = ctes.clone();
-                if let Some(with) = &parsed.with {
-                    if with.recursive {
-                        ctes.extend(with.ctes.iter().map(|cte| cte.alias.name.clone()));
-                    }
-                    for cte in &with.ctes {
-                        let body = serde_json::to_value(&cte.this)
-                            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                        collect(&body, bindings, &ctes, sources, columns)?;
-                        ctes.insert(cte.alias.name.clone());
-                    }
+) {
+    use polyglot_sql::traversal::ExpressionWalk;
+
+    match expression {
+        Expression::Select(select) => {
+            let mut ctes = ctes.clone();
+            if let Some(with) = &select.with {
+                if with.recursive {
+                    ctes.extend(with.ctes.iter().map(|cte| cte.alias.name.clone()));
                 }
-                let mut local = bindings.clone();
-                for source in parsed
-                    .from
-                    .iter()
-                    .flat_map(|from| &from.expressions)
-                    .chain(parsed.joins.iter().map(|join| &join.this))
-                {
-                    bind_source(source, &mut local, &ctes, sources);
+                for cte in &with.ctes {
+                    collect(&cte.this, bindings, &ctes, sources, columns);
+                    ctes.insert(cte.alias.name.clone());
                 }
-                for (key, child) in select.as_object().expect("serialized SELECT") {
-                    if key != "with" {
-                        collect(child, &local, &ctes, sources, columns)?;
-                    }
-                }
-            } else if let Some(lambda) = fields.get("lambda").filter(|_| fields.len() == 1) {
-                let mut local = bindings.clone();
-                for parameter in lambda["parameters"].as_array().into_iter().flatten() {
-                    if let Some(name) = parameter["name"].as_str() {
-                        local.insert(name.to_string(), None);
-                    }
-                }
-                collect(&lambda["body"], &local, ctes, sources, columns)?;
-            } else if let Some(column) = fields.get("column").filter(|_| fields.len() == 1) {
-                let column: polyglot_sql::expressions::Column =
-                    serde_json::from_value(column.clone())
-                        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                if let Some(source) = column
-                    .table
+            }
+            let mut local = bindings.clone();
+            for source in select
+                .from
+                .iter()
+                .flat_map(|from| &from.expressions)
+                .chain(select.joins.iter().map(|join| &join.this))
+            {
+                bind_source(source, &mut local, &ctes, sources);
+            }
+            for child in expression.children() {
+                // WITH bodies were visited in declaration order, before the
+                // SELECT's local aliases became visible. Skip only those nodes.
+                if select
+                    .with
                     .as_ref()
-                    .and_then(|table| bindings.get(&table.name))
-                    .and_then(Option::as_ref)
+                    .is_some_and(|with| with.ctes.iter().any(|cte| std::ptr::eq(child, &cte.this)))
                 {
-                    columns
-                        .entry(source.clone())
-                        .or_default()
-                        .insert(column.name.name);
+                    continue;
                 }
-            } else {
-                for child in fields.values() {
-                    collect(child, bindings, ctes, sources, columns)?;
-                }
+                collect(child, &local, &ctes, sources, columns);
             }
         }
-        serde_json::Value::Array(items) => {
-            for child in items {
-                collect(child, bindings, ctes, sources, columns)?;
+        Expression::Lambda(lambda) => {
+            let mut local = bindings.clone();
+            for parameter in &lambda.parameters {
+                local.insert(parameter.name.clone(), None);
+            }
+            collect(&lambda.body, &local, ctes, sources, columns);
+        }
+        Expression::Column(column) => {
+            if let Some(Some(source)) = column
+                .table
+                .as_ref()
+                .and_then(|table| bindings.get(&table.name))
+            {
+                columns
+                    .entry(source.clone())
+                    .or_default()
+                    .insert(column.name.name.clone());
             }
         }
-        _ => {}
+        _ => {
+            for child in expression.children() {
+                collect(child, bindings, ctes, sources, columns);
+            }
+        }
     }
-    Ok(())
 }
 
 impl SqlGenerator<'_> {
-    /// Walk the complete AST, including typed aggregate children omitted by the
-    /// parser's visitor, while preserving relation and lambda scopes.
+    /// Polyglot's generated child walker includes typed aggregate payloads.
     pub(super) fn query_source_columns(
         &self,
         sql: &str,
     ) -> Result<HashMap<String, HashSet<String>>> {
         let expression = crate::semantic_input::dialects::parse(sql, self.dialect)?;
-        let value = serde_json::to_value(expression)
-            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
         let sources = self
             .graph
             .model_instances()
@@ -141,12 +130,46 @@ impl SqlGenerator<'_> {
             .collect();
         let mut columns = HashMap::new();
         collect(
-            &value,
+            &expression,
             &Bindings::new(),
             &HashSet::new(),
             &sources,
             &mut columns,
-        )?;
+        );
         Ok(columns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_respects_ctes_correlated_sources_and_lambda_parameters() {
+        let sql = "WITH sales AS (SELECT s.amount FROM sales AS s)
+                   SELECT SUM(o.price) FILTER (WHERE o.active),
+                          (SELECT MAX(s.amount) FROM sales AS s WHERE s.amount > o.minimum),
+                          list_transform(o.items, lambda o : o.value)
+                   FROM orders AS o";
+        let expression = crate::semantic_input::dialects::parse(sql, DialectType::DuckDB).unwrap();
+        let sources = HashSet::from(["sales".into(), "orders".into()]);
+        let mut columns = HashMap::new();
+        collect(
+            &expression,
+            &Bindings::new(),
+            &HashSet::new(),
+            &sources,
+            &mut columns,
+        );
+        assert_eq!(columns["sales"], HashSet::from(["amount".into()]));
+        assert_eq!(
+            columns["orders"],
+            HashSet::from([
+                "price".into(),
+                "active".into(),
+                "minimum".into(),
+                "items".into()
+            ])
+        );
     }
 }

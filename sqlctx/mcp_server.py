@@ -14,7 +14,8 @@ from mcp.server.fastmcp import FastMCP
 
 from sqlctx.core.semantic_layer import SemanticLayer
 from sqlctx.loaders import load_from_directory
-from sqlctx.server.common import check_response_size, execute_bounded
+from sqlctx.server.common import check_response_size, execute_bounded, native_server_module
+from sqlctx.server.common import validate_filter_expression as _validate_filter
 
 SQLCTX_MCP_INSTRUCTIONS = """
 sqlctx is the authoritative semantic layer for analytical questions. Discover
@@ -105,53 +106,7 @@ def _convert_to_json_compatible(value: Any) -> Any:
     return value
 
 
-def _validate_filter(filter_str: str, dialect: str | None = None) -> None:
-    """Validate a filter string to prevent SQL injection.
-
-    Parses the filter as a SQL expression using the active dialect and rejects
-    DDL/DML statements and multi-statement input.
-    """
-    import sqlglot
-
-    # Detect multi-statement input via sqlglot parsing (not raw string check,
-    # which would false-positive on semicolons inside string literals).
-    try:
-        statements = sqlglot.parse(f"SELECT 1 WHERE {filter_str}", dialect=dialect)
-    except Exception:
-        raise ValueError(f"Invalid filter expression: {filter_str}")
-
-    if len(statements) > 1:
-        raise ValueError("Filter contains disallowed SQL: multi-statement input")
-
-    parsed = statements[0]
-    if parsed is None:
-        raise ValueError(f"Invalid filter expression: {filter_str}")
-
-    # Build the disallowed SQL node types defensively because sqlglot class
-    # names can vary by version (e.g., AlterTable vs Alter).
-    disallowed_type_names = (
-        "Drop",
-        "Insert",
-        "Delete",
-        "Update",
-        "Create",
-        "Command",
-        "AlterTable",
-        "Alter",
-    )
-    disallowed_types = tuple(
-        expr_type
-        for type_name in disallowed_type_names
-        if (expr_type := getattr(sqlglot.exp, type_name, None)) is not None
-    )
-
-    # Walk the parse tree and reject DDL/DML nodes
-    for node in parsed.walk():
-        if disallowed_types and isinstance(node, disallowed_types):
-            raise ValueError(f"Filter contains disallowed SQL: {type(node).__name__}")
-
-
-def _freeze_current_timestamp(filter_str: str, dialect: str | None = None) -> str:
+def _freeze_current_timestamp(filter_str: str, dialect: str | None = None, *, native=None) -> str:
     """Replace CURRENT_TIMESTAMP in an MCP filter with one UTC timestamp literal.
 
     Iceberg readers can prune timestamp partitions when the boundary is a literal,
@@ -160,14 +115,21 @@ def _freeze_current_timestamp(filter_str: str, dialect: str | None = None) -> st
     compilation time preserves query-start semantics and exposes a constant to the
     storage planner.
     """
-    import sqlglot
-    from sqlglot import exp
-
     if "current_timestamp" not in filter_str.lower():
         return filter_str
 
-    parsed = sqlglot.parse_one(filter_str, dialect=dialect)
     frozen_at = datetime.now(UTC)
+    if native is not None:
+        prefix = "SELECT 1 WHERE "
+        rewritten = native.freeze_current_time(
+            prefix + filter_str, dialect or "duckdb", frozen_at.isoformat(), None, timestamp_only=True
+        )
+        return rewritten.removeprefix(prefix)
+
+    import sqlglot
+    from sqlglot import exp
+
+    parsed = sqlglot.parse_one(filter_str, dialect=dialect)
     literal = exp.cast(
         exp.Literal.string(frozen_at.isoformat(sep=" ", timespec="microseconds")),
         exp.DataType.Type.TIMESTAMPTZ,
@@ -882,8 +844,8 @@ def run_query(
 
     # Validate filter to prevent SQL injection
     if where:
-        _validate_filter(where, dialect=layer.dialect)
-        where = _freeze_current_timestamp(where, dialect=layer.dialect)
+        _validate_filter(where, dialect=layer.dialect, layer=layer)
+        where = _freeze_current_timestamp(where, dialect=layer.dialect, native=native_server_module(layer))
 
     # Compile SQL. Pass the server-level static user attributes so model access
     # gates and row filters are enforced (None -> secured models are denied).
@@ -999,8 +961,8 @@ def create_chart(
 
     # Validate filter to prevent SQL injection
     if where:
-        _validate_filter(where, dialect=layer.dialect)
-        where = _freeze_current_timestamp(where, dialect=layer.dialect)
+        _validate_filter(where, dialect=layer.dialect, layer=layer)
+        where = _freeze_current_timestamp(where, dialect=layer.dialect, native=native_server_module(layer))
 
     # Compile and execute query (same as run_query)
     sql = layer.compile(

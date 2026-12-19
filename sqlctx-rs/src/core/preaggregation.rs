@@ -1,32 +1,87 @@
-//! Shared additive state SQL for rollup builds and lambda fresh-source legs.
+//! Shared state SQL for rollup builds and lambda fresh-source legs.
 
 use super::{Aggregation, MetricType, Model, PreAggregation, PreAggregationType};
 use crate::error::{Result, SqlctxError};
 
+impl Aggregation {
+    /// These columns hold the final result for one group, not a mergeable state.
+    pub(crate) fn requires_exact_rollup_grain(&self) -> bool {
+        matches!(
+            self,
+            Self::CountDistinct
+                | Self::ApproxCountDistinct
+                | Self::Median
+                | Self::Stddev
+                | Self::StddevPop
+                | Self::Variance
+                | Self::VariancePop
+        )
+    }
+}
+
 pub(crate) fn materialization_sql(
     model: &Model,
     preagg: &PreAggregation,
+    invariant_filters: &[String],
     partition_filter: Option<&str>,
 ) -> Result<String> {
     let unsupported = |feature: &str| SqlctxError::UnsupportedSemanticFeatures {
         capabilities: vec![format!("preaggregation.materialization.{feature}")],
     };
+    let source_expression =
+        |sql: &str| self::source_expression(model, sql, None, polyglot_sql::DialectType::DuckDB);
+    let mut filters = invariant_filters
+        .iter()
+        .filter(|sql| !sql.trim().is_empty())
+        .map(|sql| source_expression(sql).map(|predicate| format!("({predicate})")))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(predicate) = partition_filter {
+        filters.push(format!("({predicate})"));
+    }
+    let where_clause = if filters.is_empty() {
+        String::new()
+    } else {
+        format!("\nWHERE {}", filters.join(" AND "))
+    };
+    let from_clause = if let Some(model_sql) = model.sql.as_ref() {
+        format!("({model_sql}) AS t")
+    } else {
+        model
+            .table
+            .clone()
+            .ok_or_else(|| unsupported("missing_source"))?
+    };
+    if preagg.preagg_type == PreAggregationType::OriginalSql {
+        let base = match &model.sql {
+            Some(sql) if filters.is_empty() => sql.clone(),
+            _ => format!("SELECT * FROM {from_clause}{where_clause}"),
+        };
+        let Some(sql) = &preagg.sql else {
+            return Ok(base);
+        };
+        let alias = format!("{}__base", model.name);
+        let scoped = model.sql.is_some() || !filters.is_empty();
+        let bound =
+            replace_model_placeholder(sql, Some(if scoped { &alias } else { &from_clause }))?;
+        if bound == *sql && !filters.is_empty() {
+            return Err(unsupported("unscoped_original_sql"));
+        }
+        return Ok(if scoped && bound != *sql {
+            format!("WITH {alias} AS (\n{base}\n)\n{bound}")
+        } else {
+            bound
+        });
+    }
     if !preagg.has_unique_output_names() {
         return Err(unsupported("output_alias_collision"));
     }
-    if !matches!(
-        preagg.preagg_type,
-        PreAggregationType::Rollup | PreAggregationType::Lambda
-    ) || preagg.sql.is_some()
-    {
+    if preagg.sql.is_some() {
         return Err(unsupported("type_or_custom_sql"));
     }
     if preagg.time_dimension.is_some() != preagg.granularity.is_some() {
         return Err(unsupported("incomplete_time_grain"));
     }
 
-    let source_expression =
-        |sql: &str| self::source_expression(model, sql, None, polyglot_sql::DialectType::DuckDB);
     let mut select_exprs = Vec::new();
     let mut group_by_positions = Vec::new();
     if let (Some(time_dimension), Some(granularity)) =
@@ -67,11 +122,8 @@ pub(crate) fn materialization_sql(
         let measure = model.get_metric(measure_name).ok_or_else(|| {
             SqlctxError::Validation(format!("Unknown rollup measure '{measure_name}'"))
         })?;
-        // Derived declarations carry no stored column; their leaves are rebuilt
-        // by the query router, matching the Python materialization contract.
-        if measure.agg.is_none()
-            && matches!(measure.r#type, MetricType::Derived | MetricType::Ratio)
-        {
+        // Derived and complete expressions carry no stored state.
+        if measure.agg.is_none() {
             continue;
         }
         if measure.r#type != MetricType::Simple
@@ -88,16 +140,9 @@ pub(crate) fn materialization_sql(
         }
         let aggregate = match measure.agg.as_ref() {
             Some(Aggregation::Sum | Aggregation::Avg) => "SUM",
-            Some(Aggregation::Count) => "COUNT",
-            Some(Aggregation::CountDistinct)
-                if preagg.preagg_type == PreAggregationType::Rollup =>
-            {
-                "COUNT"
-            }
-            Some(Aggregation::Min) => "MIN",
-            Some(Aggregation::Max) => "MAX",
-            // Lambda and distribution states need mergeable state, not distinct scalars.
-            _ => return Err(unsupported("measure_aggregation")),
+            Some(Aggregation::CountDistinct) => "COUNT",
+            Some(Aggregation::Expression) | None => return Err(unsupported("measure_aggregation")),
+            Some(agg) => agg.as_sql(),
         };
         let count_rows = measure.agg == Some(Aggregation::Count)
             && measure
@@ -140,21 +185,10 @@ pub(crate) fn materialization_sql(
     if select_exprs.is_empty() {
         return Err(unsupported("empty_rollup"));
     }
-    let from_clause = if let Some(model_sql) = model.sql.as_ref() {
-        format!("({model_sql}) AS t")
-    } else {
-        model
-            .table
-            .clone()
-            .ok_or_else(|| unsupported("missing_source"))?
-    };
     let mut sql = format!(
-        "SELECT\n  {}\nFROM {from_clause}",
+        "SELECT\n  {}\nFROM {from_clause}{where_clause}",
         select_exprs.join(",\n  ")
     );
-    if let Some(predicate) = partition_filter {
-        sql.push_str(&format!("\nWHERE ({predicate})"));
-    }
     if !group_by_positions.is_empty() {
         sql.push_str(&format!("\nGROUP BY {}", group_by_positions.join(", ")));
     }
@@ -221,6 +255,14 @@ pub(crate) fn source_expression(
     let placeholder_owner = format!("\"{}\"", model.name.replace('"', "\"\""));
     let source = replace_model_placeholder(sql, Some(&placeholder_owner))?;
     let expression = super::parse_semantic_expression(&source)?;
+    // A bare source column has no nested expression or qualifier to rebind.
+    if alias.is_none()
+        && matches!(&expression, Expression::Column(column) if !column.join_mark && column.table.is_none())
+    {
+        return crate::semantic_input::dialects::configured(dialect)
+            .generate(&expression)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()));
+    }
     super::validate_row_expression(&expression, "preaggregation.source_scope")?;
     fn bind(value: &mut serde_json::Value, model: &Model, alias: Option<&str>) -> Result<()> {
         match value {
@@ -266,7 +308,8 @@ pub(crate) fn source_expression(
     bind(&mut value, model, alias)?;
     let expression: Expression =
         serde_json::from_value(value).map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    polyglot_sql::generate(&expression, dialect)
+    crate::semantic_input::dialects::configured(dialect)
+        .generate(&expression)
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
@@ -307,7 +350,7 @@ mod tests {
             "name":"state", "measures":["revenue"]
         }))
         .unwrap();
-        let sql = materialization_sql(&model, &preagg, None).unwrap();
+        let sql = materialization_sql(&model, &preagg, &[], None).unwrap();
         assert!(
             sql.contains(
                 "id IN (SELECT order_id FROM paid_orders WHERE paid_orders.label = 'é{model}.x')"
@@ -324,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn distinct_materialization_filters_input_and_declines_lambda() {
+    fn distinct_materialization_filters_input_in_both_lambda_legs() {
         let model: Model = serde_json::from_value(serde_json::json!({
             "name":"orders", "table":"orders", "primary_key":"id", "metrics":[
                 {"name":"people", "agg":"count_distinct", "sql":"person", "filters":["paid"]}
@@ -335,7 +378,7 @@ mod tests {
             "name":"state", "measures":["people"]
         }))
         .unwrap();
-        let sql = materialization_sql(&model, &preagg, None).unwrap();
+        let sql = materialization_sql(&model, &preagg, &[], None).unwrap();
         assert!(
             sql.contains(
                 "COUNT(DISTINCT CASE WHEN (paid) THEN person ELSE NULL END) as people_raw"
@@ -343,7 +386,8 @@ mod tests {
             "{sql}"
         );
         preagg.preagg_type = PreAggregationType::Lambda;
-        assert!(materialization_sql(&model, &preagg, None).is_err());
+        let fresh = materialization_sql(&model, &preagg, &[], Some("id >= 2")).unwrap();
+        assert_eq!(fresh, format!("{sql}\nWHERE (id >= 2)"));
     }
 
     #[test]
@@ -359,7 +403,7 @@ mod tests {
             serde_json::json!({"name":"state", "type":"lambda", "measures":["average","values"]}),
         )
         .unwrap();
-        let sql = materialization_sql(&model, &preagg, Some("id >= 2")).unwrap();
+        let sql = materialization_sql(&model, &preagg, &[], Some("id >= 2")).unwrap();
         assert!(
             sql.contains("SUM(CASE WHEN (paid) THEN amount ELSE NULL END) as average_raw"),
             "{sql}"

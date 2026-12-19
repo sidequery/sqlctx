@@ -4,7 +4,7 @@ import pytest
 from sqlctx import Dimension, Metric, Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 
 @pytest.fixture
@@ -113,7 +113,7 @@ def test_calculated_metrics_preserve_each_source_grain(ratio_graph, query, expec
         con.execute("create table customers(id integer, region varchar)")
         # Customer 3 has no orders and still belongs to the unfiltered denominator.
         con.execute("insert into customers values (1, 'east'), (2, 'east'), (3, 'west')")
-        sql = SQLGenerator(ratio_graph).generate(use_preaggregations=False, **query)
+        sql = compile_graph(ratio_graph, use_preaggregations=False, **query)
         assert con.execute(sql).fetchall() == expected
 
 
@@ -122,14 +122,15 @@ def test_filtered_ratio_rejects_unknown_customer_grain(ratio_graph):
     ratio_graph.get_model("orders").relationships[0].primary_key = "id"
     ratio_graph.build_adjacency()
     with pytest.raises(ValueError, match="primary.key"):
-        SQLGenerator(ratio_graph).generate(
-            metrics=["revenue_per_customer"], filters=["orders.amount > 60"], use_preaggregations=False
+        compile_graph(
+            ratio_graph, metrics=["revenue_per_customer"], filters=["orders.amount > 60"], use_preaggregations=False
         )
 
 
 def test_mixed_row_and_calculation_or_rejected(ratio_graph):
     with pytest.raises(ValueError, match="Cannot combine row-level fields and calculated aggregate metrics"):
-        SQLGenerator(ratio_graph).generate(
+        compile_graph(
+            ratio_graph,
             metrics=["revenue_per_customer"],
             filters=["revenue_per_customer > 90 OR orders.amount > 60"],
             use_preaggregations=False,
@@ -141,7 +142,7 @@ def test_cross_model_calculation_output_name_collisions(ratio_graph):
         ratio_graph.get_model(model_name).metrics.append(
             Metric(name="same", type="derived", sql=f"orders.revenue / customers.customer_count * {multiplier}")
         )
-    sql = SQLGenerator(ratio_graph).generate(metrics=["orders.same", "customers.same"], use_preaggregations=False)
+    sql = compile_graph(ratio_graph, metrics=["orders.same", "customers.same"], use_preaggregations=False)
     with duckdb.connect() as con:
         con.execute("create table orders(id integer, customer_id integer, amount integer)")
         con.execute("insert into orders values (1, 1, 100), (2, 1, 100), (3, 2, 40)")

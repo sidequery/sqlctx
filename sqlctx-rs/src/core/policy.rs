@@ -196,9 +196,7 @@ fn render_row_filter_in_dialect(
                 let text = value.as_str().expect("string kind has a string value");
                 // Values must be quoted for the parser that consumes the
                 // rendered template, including dialect-specific backslashes.
-                let literal = Expression::Literal(polyglot_sql::expressions::Literal::String(
-                    text.to_owned(),
-                ));
+                let literal = Expression::string(text);
                 let sql =
                     crate::semantic_input::dialects::emit(literal, DialectType::DuckDB, dialect)
                         .map_err(|error| {

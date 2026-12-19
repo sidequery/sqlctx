@@ -12,11 +12,12 @@ from sqlctx.core.consumption import Explore
 from sqlctx.core.inheritance import merge_model
 from sqlctx.core.segment import Segment
 from sqlctx.sql.query_rewriter import QueryRewriter
+from tests.engine_helpers import query_rewriter
 
 
 @pytest.fixture
 def required_layer():
-    layer = SemanticLayer(auto_register=False, engine="python")
+    layer = SemanticLayer(auto_register=False)
     layer.add_model(
         Model(
             name="events",
@@ -60,13 +61,20 @@ def test_engine_dispatch_cannot_bypass_requirements(required_layer, native_dispa
         with pytest.raises(ValueError, match="a query on events must filter events.event_date"):
             layer.compile(metrics=["events.count"])
         native_dispatch.compile_with_semantic_input.assert_not_called()
-        native_dispatch.validate_with_semantic_input.assert_not_called()
+        if engine == "rust":
+            native_dispatch.validate_with_semantic_input.assert_called_once()
+            graph, request = map(json.loads, native_dispatch.validate_with_semantic_input.call_args.args)
+            assert graph["models"][0]["required_filters"] == ["event_date"]
+            assert request["metrics"] == ["events.count"]
+            assert request["filters"] == []
+        else:
+            native_dispatch.validate_with_semantic_input.assert_not_called()
         sql = layer.compile(metrics=["events.count"], filters=["events.event_date >= '2024-01-01'"])
         assert required_layer.adapter.execute(sql).fetchall() == [(1,)]
         if engine != "python":
             native_dispatch.compile_with_semantic_input.assert_called_once()
             snapshot = json.loads(native_dispatch.compile_with_semantic_input.call_args.args[0])
-            assert "required_filters" not in snapshot["models"][0]
+            assert snapshot["models"][0]["required_filters"] == ["event_date"]
             assert layer.last_engine_selection["engine"] == "rust"
     finally:
         layer.adapter.close()
@@ -126,14 +134,7 @@ def test_invariants_do_not_satisfy_caller_obligations(required_layer):
         required_layer.compile(metrics=["events.count"])
 
 
-def test_graph_metric_and_intermediate_join_model(required_layer):
-    layer = required_layer
-    layer.add_metric(Metric(name="total", type="derived", sql="{events.count} * 2"))
-    with pytest.raises(ValueError, match="must filter events.event_date"):
-        layer.compile(metrics=["total"])
-    layer.add_metric(Metric(name="stats.total", type="derived", sql="{events.count} * 2"))
-    with pytest.raises(ValueError, match="must filter events.event_date"):
-        QueryRewriter(layer.graph).rewrite("select stats.total from metrics")
+def add_intermediate_model(layer):
     layer.graph.models["events"].relationships = [Relationship(name="mapping", type="many_to_one", foreign_key="id")]
     layer.add_model(
         Model(
@@ -148,6 +149,21 @@ def test_graph_metric_and_intermediate_join_model(required_layer):
     layer.add_model(
         Model(name="users", table="users", primary_key="id", dimensions=[Dimension(name="name", type="categorical")])
     )
+
+
+def test_graph_metric_preflight(required_layer):
+    layer = required_layer
+    layer.add_metric(Metric(name="total", type="derived", sql="{events.count} * 2"))
+    with pytest.raises(ValueError, match="must filter events.event_date"):
+        layer.compile(metrics=["total"])
+    layer.add_metric(Metric(name="stats.total", type="derived", sql="{events.count} * 2"))
+    with pytest.raises(ValueError, match="must filter events.event_date"):
+        query_rewriter(layer.graph).rewrite("select stats.total from metrics")
+
+
+def test_intermediate_join_model(required_layer):
+    layer = required_layer
+    add_intermediate_model(layer)
     with pytest.raises(ValueError, match="must filter or group by mapping.test_name"):
         layer.compile(metrics=["events.count"], dimensions=["users.name"], filters=["events.event_date > '2024-01-01'"])
     sql = layer.compile(
@@ -156,6 +172,12 @@ def test_graph_metric_and_intermediate_join_model(required_layer):
         filters=["events.event_date > '2024-01-01'"],
     )
     assert "mapping" in sql
+
+
+def test_graph_metric_selected_with_required_filter(required_layer):
+    required_layer.add_metric(Metric(name="total", type="derived", sql="events.count * 2"))
+    result = required_layer.query(metrics=["total"], filters=["events.event_date >= '2024-01-01'"])
+    assert result.fetchall() == [(2,)]
 
 
 @pytest.mark.parametrize("rust", [False, True])
@@ -180,7 +202,7 @@ def test_sql_group_fields_and_aliases(required_layer, group):
     model = required_layer.graph.models["events"]
     model.required_filters = []
     model.required_filters_or_groups = ["test_name"]
-    sql = QueryRewriter(required_layer.graph).rewrite(f"select test_name as test, count from events group by {group}")
+    sql = query_rewriter(required_layer.graph).rewrite(f"select test_name as test, count from events group by {group}")
     assert len(required_layer.adapter.execute(sql).fetchall()) == 2
 
 
@@ -214,7 +236,16 @@ def test_cli_filter_error_and_success(required_layer, tmp_path):
     from sqlctx.cli import app
 
     SqlctxAdapter().export(required_layer.graph, tmp_path / "models.yml")
-    args = ["query", "--models", str(tmp_path), "--engine", "python", "--metric", "events.count", "--dry-run"]
+    args = [
+        "query",
+        "--models",
+        str(tmp_path),
+        "--engine",
+        required_layer.engine,
+        "--metric",
+        "events.count",
+        "--dry-run",
+    ]
     runner = CliRunner()
     missing = runner.invoke(app, args)
     assert missing.exit_code != 0
@@ -320,3 +351,143 @@ def test_cached_sql_observes_policy_mutations(required_layer, policy, mutation):
 
     getattr(model, policy).clear()
     assert required_layer.sql(query).fetchall() == [(2,)]
+
+
+@pytest.fixture
+def native_request(required_layer):
+    """Call the native entrypoints directly so Python preflight cannot satisfy the assertions."""
+    from sqlctx.semantic_handoff import graph_to_semantic_input
+
+    runtime = pytest.importorskip("sqlctx_rs")
+
+    def snapshot():
+        return json.dumps(graph_to_semantic_input(required_layer.graph))
+
+    return runtime, snapshot
+
+
+@pytest.mark.parametrize("entrypoint", ["compile_with_semantic_input", "validate_with_semantic_input"])
+def test_native_requires_caller_filter_before_planning(required_layer, native_request, entrypoint):
+    runtime, snapshot = native_request
+    run = getattr(runtime, entrypoint)
+    model = required_layer.graph.models["events"]
+    model.invariant_filters = ["event_date >= '2024-01-01'"]
+    required_layer.add_metric(Metric(name="stats.total", type="derived", sql="events.count * 2"))
+    for query in (
+        {"metrics": ["events.count"]},
+        {"metrics": ["stats.total"]},
+        {"metrics": ["events.count"], "filters": ["events.status = 'events.event_date'"]},
+        {"metrics": ["events.count"], "dimensions": ["events.event_date__day"]},
+    ):
+        with pytest.raises(runtime.QueryValidationError, match="must filter events.event_date"):
+            run(snapshot(), json.dumps(query))
+
+    for options in (
+        {"segments": ["events.recent"]},
+        {"filters": ['"events"."event_date" >= \'2024-01-01\'']},
+    ):
+        result = run(snapshot(), json.dumps({"metrics": ["events.count"], **options}))
+        if entrypoint == "compile_with_semantic_input":
+            assert required_layer.adapter.execute(result).fetchall() == [(1,)]
+        else:
+            assert result == []
+
+
+def test_native_required_filters_are_local_to_each_select(required_layer, native_request):
+    runtime, snapshot = native_request
+    for query in (
+        "select e.count from events e",
+        "select e.count from events e having e.event_date >= '2024-01-01'",
+        "select * from (select count from events) e where event_date >= '2024-01-01'",
+        "select e.count from events e where exists (select event_date from events where event_date > '2024-01-01')",
+        "with unused as (select count from events) select count from events where event_date > '2024-01-01'",
+        "select count from events where event_date > '2024-01-01' union all select count from events",
+        "select events.count from metrics",
+    ):
+        with pytest.raises(runtime.QueryValidationError, match="must filter events.event_date"):
+            runtime.rewrite_with_semantic_input(snapshot(), query)
+    sql = runtime.rewrite_with_semantic_input(
+        snapshot(), "select e.count from events e where e.event_date >= '2024-01-01'"
+    )
+    assert required_layer.adapter.execute(sql).fetchall() == [(1,)]
+
+
+def test_native_inherited_requirements_and_explicit_grouping(required_layer, native_request):
+    runtime, snapshot = native_request
+    source = json.loads(snapshot())
+    source["models"][0]["required_filters"] = ["events.event_date"]
+    source["models"].append(
+        {"name": "child", "extends": "events", "required_filters": [], "required_filters_or_groups": ["test_name"]}
+    )
+    graph = json.dumps(source)
+    with pytest.raises(runtime.QueryValidationError, match="must filter child.event_date"):
+        runtime.rewrite_with_semantic_input(graph, "select count from child")
+    query = "select test_name as category, count from child where event_date >= '2024-01-01'"
+    with pytest.raises(runtime.QueryValidationError, match="must filter or group by child.test_name"):
+        runtime.rewrite_with_semantic_input(graph, query)
+    sql = runtime.rewrite_with_semantic_input(graph, f"{query} group by category")
+    assert required_layer.adapter.execute(sql).fetchall() == [("a", 1)]
+    with pytest.raises(runtime.QueryValidationError, match="must filter or group by child.test_name"):
+        runtime.compile_with_semantic_input(
+            graph,
+            json.dumps(
+                {"dimensions": ["child.test_name"], "filters": ["child.event_date is not null"], "ungrouped": True}
+            ),
+        )
+
+
+def test_native_graph_metric_and_intermediate_requirements(required_layer, native_request):
+    runtime, snapshot = native_request
+    required_layer.add_metric(Metric(name="stats.total", type="derived", sql="events.count * 2"))
+    with pytest.raises(runtime.QueryValidationError, match="must filter events.event_date"):
+        runtime.rewrite_with_semantic_input(snapshot(), "select stats.total from metrics")
+    add_intermediate_model(required_layer)
+    query = {"metrics": ["events.count"], "dimensions": ["users.name"], "filters": ["events.event_date is not null"]}
+    with pytest.raises(runtime.QueryValidationError, match="must filter or group by mapping.test_name"):
+        runtime.compile_with_semantic_input(snapshot(), json.dumps(query))
+
+
+def test_yaml_runtime_enforces_filters_without_python_preflight(required_layer, native_request):
+    from sqlctx.rust_bridge import models_to_rust_yaml
+
+    runtime, _ = native_request
+    source = models_to_rust_yaml([required_layer.graph.models["events"]])
+    loaded = json.loads(runtime.load_graph_with_yaml(source))
+    assert loaded["models"][0]["required_filters"] == ["event_date"]
+    missing = "metrics: [events.count]"
+    present = missing + "\nsegments: [events.recent]"
+    for entrypoint in (runtime.compile_with_yaml, runtime.validate_query_with_yaml):
+        with pytest.raises(ValueError, match="must filter events.event_date"):
+            entrypoint(source, missing)
+    assert runtime.validate_query_with_yaml(source, present) == []
+    assert required_layer.adapter.execute(runtime.compile_with_yaml(source, present)).fetchall() == [(1,)]
+    with pytest.raises(ValueError, match="must filter events.event_date"):
+        runtime.rewrite_with_yaml(source, "select count from events")
+    sql = runtime.rewrite_with_yaml(source, "select e.count from events e where e.event_date >= '2024-01-01'")
+    assert required_layer.adapter.execute(sql).fetchall() == [(1,)]
+
+
+def test_yaml_required_field_inheritance_and_validation(required_layer, native_request):
+    runtime, _ = native_request
+    source = """
+models:
+  - name: events
+    table: event_rows
+    primary_key: id
+    required_filters: [events.event_date]
+    dimensions: [{name: event_date, type: time}, {name: test_name}]
+    metrics: [{name: total, agg: count}]
+  - name: child
+    extends: events
+    required_filters: []
+    required_filters_or_groups: [test_name]
+"""
+    with pytest.raises(ValueError, match="must name fields on events"):
+        runtime.load_graph_with_yaml(source.replace("events.event_date", "child.event_date"))
+    with pytest.raises(ValueError, match="must filter child.event_date"):
+        runtime.rewrite_with_yaml(source, "select total from child")
+    query = "select test_name, total from child where event_date >= '2024-01-01'"
+    with pytest.raises(ValueError, match="must filter or group by child.test_name"):
+        runtime.rewrite_with_yaml(source, query)
+    sql = runtime.rewrite_with_yaml(source, f"{query} group by test_name")
+    assert required_layer.adapter.execute(sql).fetchall() == [("a", 1)]

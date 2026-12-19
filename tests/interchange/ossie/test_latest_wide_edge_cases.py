@@ -118,7 +118,7 @@ def test_cross_output_dialect_preserves_stored_array_index_and_metric_inputs(ind
         ]
     lowered = lower(data)
     assert lowered.valid, lowered.diagnostics
-    layer = SemanticLayer.from_catalog(lowered.catalog, engine="python", fallback=False)
+    layer = SemanticLayer.from_catalog(lowered.catalog, fallback=False)
     try:
         sql = layer.compile_ossie_wide({"metrics": ["orders.first_sum"]}, dialect="snowflake")
         assert "[0]" in sql

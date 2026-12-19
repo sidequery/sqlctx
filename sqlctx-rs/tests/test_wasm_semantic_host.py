@@ -143,6 +143,16 @@ def test_parser_work_limits_return_errors_not_traps(method, expression, diagnost
     assert diagnostic in result["error"]
 
 
+@pytest.mark.parametrize("nesting,operators", [(14, 30), (16, 32)])
+def test_combined_nesting_and_operator_budget(nesting, operators):
+    model = copy.deepcopy(SOURCE)
+    del model["models"][0]["security"]
+    combined = "(" * nesting + "NOT " * operators + "true" + ")" * nesting
+    result = call("rewrite", source=model, sql=f"select {combined}")
+    assert "result" in result, result
+    assert rows(result["result"]) == [(True,)]
+
+
 def test_near_nesting_limit_and_literal_delimiters_are_accepted():
     model = copy.deepcopy(SOURCE)
     del model["models"][0]["security"]
@@ -150,9 +160,6 @@ def test_near_nesting_limit_and_literal_delimiters_are_accepted():
     compiled = call("compile", source=model, query={"metrics": ["orders.revenue"]})
     assert "result" in compiled, compiled
     assert rows(compiled["result"]) == [(110,)]
-    combined = "(" * 14 + "NOT " * 30 + "true" + ")" * 14
-    result = call("rewrite", source=model, sql=f"select {combined}")
-    assert "result" in result, result
     result = call("rewrite", source=model, sql="select " + "NOT " * 30 + "true")
     assert "result" in result, result
     # Flat projections can exceed 256 tokens without recursive expression depth.

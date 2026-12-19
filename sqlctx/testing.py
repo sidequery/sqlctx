@@ -214,6 +214,12 @@ def _referenced_columns(expression: str, dialect: str) -> set[str]:
     bare = _bare_identifier(expression)
     if bare is not None:
         return {bare}
+    from sqlctx.runtime import native_authoring
+
+    if native_authoring():
+        from sqlctx.core.dependency_analyzer import _extract_column_reference_parts
+
+        return {name for model, name in _extract_column_reference_parts(expression) if not model}
     try:
         import sqlglot
         from sqlglot import exp

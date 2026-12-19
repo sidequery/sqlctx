@@ -325,7 +325,12 @@ def test_run_query_freezes_current_timestamp_for_partition_pruning(demo_layer):
 
     sql = result["sql"].upper()
     assert "CURRENT_TIMESTAMP" not in sql
-    assert re.search(r"CAST\('.*\+00:00' AS TIMESTAMPTZ\) - INTERVAL '24' HOURS", sql)
+    # Both interval spellings are valid. Verify the actual boundary shift.
+    match = re.search(r"(CAST\('[^']+\+00:00' AS TIMESTAMPTZ\)) - (INTERVAL [^\n]+)", sql)
+    assert match
+    instant, interval = match.groups()
+    seconds = demo_layer.adapter.execute(f"SELECT epoch({instant}) - epoch({instant} - {interval})").fetchone()[0]
+    assert seconds == 24 * 60 * 60
 
 
 def test_run_query_with_order_by(demo_layer):

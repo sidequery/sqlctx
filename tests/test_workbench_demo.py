@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 
 from sqlctx import SemanticLayer, load_from_directory
-from sqlctx.sql.query_rewriter import QueryRewriter
 from sqlctx.workbench.examples import EXAMPLE_QUERIES
+from tests.engine_helpers import query_rewriter
 
 
 def _load_demo_data_module():
@@ -41,7 +41,7 @@ def _load_demo_layer():
 
 def test_workbench_demo_starter_queries_execute():
     layer = _load_demo_layer()
-    rewriter = QueryRewriter(layer.graph, dialect=layer.dialect)
+    rewriter = query_rewriter(layer.graph, dialect=layer.dialect)
 
     for name, sql in EXAMPLE_QUERIES.items():
         if name == "Custom":

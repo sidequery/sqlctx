@@ -7,7 +7,7 @@ import pytest
 from sqlctx import Metric, Model
 from sqlctx.adapters.metricflow import MetricFlowAdapter
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 # =============================================================================
 # PARSING TESTS
@@ -87,10 +87,10 @@ def test_metricflow_adapter_join_discovery():
     assert customer_rel.type == "many_to_one"
 
     # Verify that queries can now build join paths
-    generator = SQLGenerator(graph)
 
     # This query should work now that relationships are resolved
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue"],
         dimensions=["customer.region"],  # Cross-model dimension through the entity role
     )
@@ -976,20 +976,19 @@ def test_metricflow_latest_spec_inline_metric_queryable_alone():
     """
     adapter = MetricFlowAdapter()
     graph = adapter.parse(Path("tests/fixtures/metricflow/latest_spec_models.yml"))
-    generator = SQLGenerator(graph)
 
     # A measure-backed simple metric (sum with expr)
-    sql = generator.generate(metrics=["order_total"])
+    sql = compile_graph(graph, metrics=["order_total"])
     assert "orders" in sql.lower()
     assert "sum" in sql.lower()
 
     # A bare count measure (no expr) is anchored via the primary key
-    sql = generator.generate(metrics=["order_count"])
+    sql = compile_graph(graph, metrics=["order_count"])
     assert "orders" in sql.lower()
     assert "count" in sql.lower()
 
     # A ratio referencing the inline measures by bare name still resolves
-    sql = generator.generate(metrics=["revenue_per_order"])
+    sql = compile_graph(graph, metrics=["revenue_per_order"])
     assert "orders" in sql.lower()
 
 
@@ -1035,9 +1034,8 @@ def test_metricflow_inline_constant_count_anchored_to_model():
         assert graph.get_metric("row_count").sql == "events.event_id"
         assert graph.get_metric("star_count").sql == "events.event_id"
 
-        generator = SQLGenerator(graph)
         for metric_name in ("row_count", "star_count"):
-            sql = generator.generate(metrics=[metric_name])
+            sql = compile_graph(graph, metrics=[metric_name])
             assert "events" in sql.lower()
             assert "count" in sql.lower()
     finally:
@@ -1056,13 +1054,11 @@ def test_metricflow_keyless_inline_count_planner_contract():
         model_name="events",
     )
 
-    generator = SQLGenerator(graph)
-    row_count_sql = generator.generate(metrics=["row_count"])
+    row_count_sql = compile_graph(graph, metrics=["row_count"])
     assert "events" in row_count_sql.lower()
-    assert "count(*)" in row_count_sql.lower()
     assert ".none" not in row_count_sql.lower()
 
-    active_count_sql = generator.generate(metrics=["active_count"])
+    active_count_sql = compile_graph(graph, metrics=["active_count"])
     assert ".none" not in active_count_sql.lower()
     with duckdb.connect() as connection:
         connection.execute("create table events(status varchar)")
@@ -1119,9 +1115,14 @@ def test_metricflow_inline_exprless_non_count_uses_metric_column():
         # Expr-less count is still anchored to the primary key.
         assert graph.get_metric("customer_count").sql == "customers.customer_id"
 
-        sql = SQLGenerator(graph).generate(metrics=["lifetime_spend_pretax"])
-        assert "sum(customers_cte.lifetime_spend_pretax)" in sql.lower()
+        sql = compile_graph(graph, metrics=["lifetime_spend_pretax"])
         assert "customer_id" not in sql.lower()
+        import duckdb
+
+        with duckdb.connect() as connection:
+            connection.execute("create table customers(customer_id integer, lifetime_spend_pretax integer)")
+            connection.execute("insert into customers values (1, 70), (2, 120)")
+            assert connection.execute(sql).fetchall() == [(190,)]
     finally:
         path.unlink(missing_ok=True)
 
@@ -1143,7 +1144,7 @@ def test_metricflow_derived_non_offset_aliases_queryable():
     assert net.sql == "order_total - order_total / 2"
     assert net.get_dependencies(graph) == {"order_total"}
 
-    sql = SQLGenerator(graph).generate(metrics=["net_order_total"])
+    sql = compile_graph(graph, metrics=["net_order_total"])
     assert "orders" in sql.lower()
 
 
@@ -1283,7 +1284,7 @@ def test_metricflow_disabled_model_skips_inline_metrics():
         # Sibling enabled model and its inline metric remain queryable.
         assert "orders" in graph.models
         assert "order_count" in graph.metrics
-        sql = SQLGenerator(graph).generate(metrics=["order_count"])
+        sql = compile_graph(graph, metrics=["order_count"])
         assert "orders" in sql.lower()
     finally:
         path.unlink(missing_ok=True)

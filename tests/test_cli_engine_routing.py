@@ -8,11 +8,12 @@ from typer.testing import CliRunner
 import sqlctx.cli as cli_module
 from sqlctx.cli import app
 from sqlctx.semantic_handoff import RustBackendUnavailableError
+from tests.optional_dep_stubs import NativeTransportStub
 
 
 @pytest.fixture
 def models(tmp_path, monkeypatch):
-    monkeypatch.setattr("sqlctx.core.semantic_layer.get_rust_module", lambda: object())
+    monkeypatch.setattr("sqlctx.core.semantic_layer.get_rust_module", lambda: NativeTransportStub("orders", "revenue"))
     monkeypatch.setattr(cli_module, "_loaded_config", None)
     monkeypatch.setattr(cli_module, "_project_context", None)
     path = tmp_path / "orders.yml"
@@ -32,7 +33,7 @@ def test_explicit_cli_engine_is_forwarded_without_environment_mutation(models, m
         calls.append(sql)
         return "SELECT 42 AS rust_result"
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    monkeypatch.setattr("sqlctx.sql.native_rewrite.rewrite_semantic_input", rewrite)
     runner = CliRunner()
     arguments = [*command, "SELECT revenue FROM orders", "--models", str(models)]
     result = runner.invoke(app, [*arguments, "--engine", "rust"])
@@ -53,6 +54,7 @@ def test_cli_typed_unavailable_respects_engine_fallback(models, monkeypatch, eng
         raise RustBackendUnavailableError("semantic entrypoint missing")
 
     monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", unavailable)
+    monkeypatch.setattr("sqlctx.sql.native_rewrite.rewrite_semantic_input", unavailable)
     result = CliRunner().invoke(
         app, ["rewrite", "SELECT revenue FROM orders", "--models", str(models), "--engine", engine]
     )

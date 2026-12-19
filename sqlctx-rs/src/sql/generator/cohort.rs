@@ -17,7 +17,47 @@ fn aggregate(generator: &SqlGenerator<'_>, kind: &Aggregation, expression: &str)
 }
 
 impl SqlGenerator<'_> {
+    // Conversion, retention and cohort queries expose their own result schema.
+    // Resolve exact graph names before interpreting dots as SQL qualification.
+    pub(super) fn population_order(
+        &self,
+        items: &[String],
+        names: &[&str],
+        metric_type: &str,
+    ) -> Result<String> {
+        let mut order = Vec::new();
+        for item in items {
+            let (field, direction) = crate::sql::split_order_field(item, names);
+            let name = if names.contains(&field) {
+                field.to_owned()
+            } else if let Ok(Expression::Column(column)) = parse_semantic_expression(field) {
+                column.name.name
+            } else {
+                String::new()
+            };
+            if !names.contains(&name.as_str()) {
+                return Err(SqlctxError::UnsupportedSemanticFeatures {
+                    capabilities: vec![format!("metric.{metric_type}_order_by")],
+                });
+            }
+            order.push(format!("{} {direction}", self.population_identifier(&name)));
+        }
+        Ok(order.join(", "))
+    }
+
     fn cohort_source_expression(&self, model: &Model, expression: &str) -> Result<String> {
+        self.population_source_expression(model, expression, "cohort")
+    }
+
+    pub(super) fn population_source_expression(
+        &self,
+        model: &Model,
+        expression: &str,
+        metric_type: &str,
+    ) -> Result<String> {
+        let unsupported = |shape: &str| SqlctxError::UnsupportedSemanticFeatures {
+            capabilities: vec![format!("metric.{metric_type}_{shape}")],
+        };
         if let Some(dimension) = model.get_dimension(expression.trim()) {
             if dimension.window.is_some() {
                 return Err(unsupported("non_row_expression"));
@@ -25,11 +65,11 @@ impl SqlGenerator<'_> {
             if dimension.sql_expr() == dimension.name {
                 return Ok(self.population_identifier(&dimension.name));
             }
-            return self.population_physical_expression(model, dimension.sql_expr(), "cohort");
+            return self.population_physical_expression(model, dimension.sql_expr(), metric_type);
         }
         let expression = bind_population_owner(expression, model)?;
         let parsed = parse_semantic_expression(&expression)?;
-        validate_row_expression(&parsed, "metric.cohort_non_row_expression")?;
+        validate_row_expression(&parsed, &format!("metric.{metric_type}_non_row_expression"))?;
         let mut replacements = HashMap::new();
         for column in semantic_column_references(&expression)? {
             if column
@@ -43,7 +83,7 @@ impl SqlGenerator<'_> {
                 if dimension.window.is_some() {
                     return Err(unsupported("non_row_expression"));
                 }
-                self.population_physical_expression(model, dimension.sql_expr(), "cohort")?
+                self.population_physical_expression(model, dimension.sql_expr(), metric_type)?
             } else {
                 self.population_identifier(&column.field)
             };
@@ -85,7 +125,7 @@ impl SqlGenerator<'_> {
         reference: &MetricRef,
         dimensions: &[DimensionRef],
     ) -> Result<String> {
-        if query.ungrouped || query.use_preaggregations || !query.table_calculations.is_empty() {
+        if !query.table_calculations.is_empty() {
             return Err(unsupported("query_shape"));
         }
         // Direct query identifiers use target syntax. The source-expression
@@ -102,18 +142,22 @@ impl SqlGenerator<'_> {
             .entity
             .as_deref()
             .ok_or_else(|| SqlctxError::Validation("cohort requires entity".into()))?;
-        if !Self::is_simple_identifier(entity) {
+        let field = entity
+            .strip_prefix(&format!("{}.", model.name))
+            .unwrap_or(entity);
+        if !Self::is_simple_identifier(field) {
             return Err(unsupported("entity_expression"));
         }
-        let entity_sql = self.cohort_source_expression(model, entity)?;
+        let entity_sql = if field == entity {
+            self.cohort_source_expression(model, entity)?
+        } else {
+            self.population_physical_expression(model, entity, "cohort")?
+        };
         let mut fields = HashMap::from([(entity.to_ascii_lowercase(), entity.to_string())]);
         let mut inner_select = vec![format!("{entity_sql} AS {}", quote(entity))];
         let mut inner_group = vec![entity_sql];
         let mut output_dimensions = Vec::new();
         for name in metric.entity_dimensions.iter().flatten() {
-            if model.get_dimension(name).is_none() {
-                return Err(unsupported("entity_dimension"));
-            }
             output_dimensions.push(DimensionRef {
                 model: model.name.clone(),
                 name: name.clone(),
@@ -132,7 +176,7 @@ impl SqlGenerator<'_> {
         }
         let mut output_names = HashSet::new();
         for dimension in &output_dimensions {
-            if dimension.model != model.name || model.get_dimension(&dimension.name).is_none() {
+            if dimension.model != model.name {
                 return Err(unsupported("joined_dimension"));
             }
             if !output_names.insert(dimension.alias.to_ascii_lowercase())
@@ -140,7 +184,22 @@ impl SqlGenerator<'_> {
             {
                 return Err(unsupported("output_alias_collision"));
             }
-            let mut sql = self.cohort_source_expression(model, &dimension.name)?;
+            let mut sql = if model.get_dimension(&dimension.name).is_some() {
+                self.cohort_source_expression(model, &dimension.name)?
+            } else if metric
+                .entity_dimensions
+                .iter()
+                .flatten()
+                .any(|name| name == &dimension.name)
+            {
+                // Authored cohort groupings may name a physical source column.
+                quote(&dimension.name)
+            } else {
+                return Err(SqlctxError::Validation(format!(
+                    "Dimension '{}' not found in model '{}'",
+                    dimension.name, model.name
+                )));
+            };
             if let Some(grain) = &dimension.granularity {
                 sql = self.date_trunc_sql(grain, &sql)?;
             }
@@ -193,6 +252,16 @@ impl SqlGenerator<'_> {
         filters.extend(metric.filters.clone());
         let mut predicates = Vec::new();
         for filter in &filters {
+            // Python also accepts an authored segment name as a cohort filter.
+            let name = filter.trim();
+            let name = name
+                .strip_prefix(&format!("{}.", model.name))
+                .unwrap_or(name);
+            if let Some(segment) = model.get_segment(name).filter(|segment| segment.public) {
+                let sql = self.population_physical_expression(model, &segment.sql, "cohort")?;
+                predicates.push(format!("({sql})"));
+                continue;
+            }
             for column in semantic_column_references(filter)? {
                 if model.get_metric(&column.field).is_some()
                     || self.graph.get_metric(&column.field).is_some()
@@ -232,7 +301,7 @@ impl SqlGenerator<'_> {
             }
             None => {
                 return Err(SqlctxError::Validation(
-                    "Cohort outer aggregation requires sql".into(),
+                    "Cohort outer aggregation requires a 'sql' field".into(),
                 ))
             }
         };
@@ -256,26 +325,14 @@ impl SqlGenerator<'_> {
                     .join(", ")
             ));
         }
-        let mut order = Vec::new();
         let names: Vec<_> = output_dimensions
             .iter()
             .map(|dimension| dimension.alias.as_str())
             .chain(std::iter::once(metric.name.as_str()))
             .collect();
-        for item in &query.order_by {
-            let (field, direction) = crate::sql::split_order_field(item, &names);
-            let name = field
-                .strip_prefix(&format!("{}.", model.name))
-                .unwrap_or(field);
-            if !name.eq_ignore_ascii_case(&metric.name)
-                && !output_names.contains(&name.to_ascii_lowercase())
-            {
-                return Err(unsupported("order_by"));
-            }
-            order.push(format!("{} {direction}", quote(name)));
-        }
+        let order = self.population_order(&query.order_by, &names, "cohort")?;
         if !order.is_empty() {
-            sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
+            sql.push_str(&format!("\nORDER BY {order}"));
         }
         if let Some(limit) = query.limit {
             sql.push_str(&format!("\nLIMIT {limit}"));

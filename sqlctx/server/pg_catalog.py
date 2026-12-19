@@ -15,6 +15,8 @@ import logging
 import threading
 from typing import Any
 
+from sqlctx.server.common import native_server_module
+
 CATALOG_DATABASE = "sqlctx"
 SEMANTIC_SCHEMA = "semantic_layer"
 # The PostgreSQL version reported to clients. Drivers parse it to pick features.
@@ -148,6 +150,17 @@ def is_catalog_query(statement: Any, semantic_names: set[str]) -> bool:
     Anything touching a semantic model or a physical table is not a catalog
     query and must go through semantic authorization.
     """
+    if isinstance(statement, dict):
+        if not statement["catalog_candidate"]:
+            return False
+        for table, schema, _ in statement["tables"]:
+            name = table.lower()
+            if (schema or "").lower() in ("pg_catalog", "information_schema"):
+                continue
+            if schema or name not in _PG_CATALOG_RELATIONS or name in semantic_names:
+                return False
+        return bool(statement["tables"]) or any(_session_function(name) for name in statement["functions"])
+
     from sqlglot import exp
 
     cte_names = {cte.alias_or_name.lower() for cte in statement.find_all(exp.CTE)}
@@ -174,13 +187,23 @@ def is_catalog_query(statement: Any, semantic_names: set[str]) -> bool:
 
     for function in statement.find_all(exp.Func):
         name = (function.name if isinstance(function, exp.Anonymous) else function.sql_name()).lower()
-        if name in _SESSION_FUNCTIONS or name.startswith("pg_") or (name.startswith("has_") and "privilege" in name):
+        if _session_function(name):
             return True
     return False
 
 
+def _session_function(name: str) -> bool:
+    return name in _SESSION_FUNCTIONS or name.startswith("pg_") or (name.startswith("has_") and "privilege" in name)
+
+
 def postgres_column_names(statement: Any, table: Any) -> Any:
     """Name unaliased function columns the way PostgreSQL does (``version``, not ``"version"()``)."""
+    if isinstance(statement, dict):
+        labels = statement["labels"]
+        if len(labels) != table.num_columns:
+            return table
+        return table.rename_columns([label or name for label, name in zip(labels, table.column_names)])
+
     from sqlglot import exp
 
     if not isinstance(statement, exp.Select) or len(statement.expressions) != table.num_columns:
@@ -194,7 +217,24 @@ def postgres_column_names(statement: Any, table: Any) -> Any:
     return table.rename_columns(names)
 
 
-def use_compatibility_objects(sql: str) -> str:
+def wire_tokens(sql: str, dialect: str, native=None) -> list[tuple[str, str, int, int]]:
+    """Normalize SQL tokens to kind, text and half-open source offsets."""
+    if native is not None:
+        try:
+            return native.wire_tokens(sql, dialect)
+        except ValueError:
+            return []
+    import sqlglot
+    from sqlglot.errors import SqlglotError
+
+    try:
+        tokens = sqlglot.tokenize(sql, read=dialect)
+    except SqlglotError:
+        return []
+    return [(t.token_type.name.lower(), t.text, t.start, t.end + 1) for t in tokens]
+
+
+def use_compatibility_objects(sql: str, *, native=None) -> str:
     """Point a client's catalog SQL at the compatibility objects.
 
     Drivers schema-qualify builtin functions: ``pg_catalog.func(...)`` becomes
@@ -206,36 +246,29 @@ def use_compatibility_objects(sql: str) -> str:
     lowered_sql = sql.lower()
     if "pg_catalog" not in lowered_sql and not any(name in lowered_sql for name in _OVERRIDDEN_RELATIONS):
         return sql
-    import sqlglot
-    from sqlglot.errors import SqlglotError
-    from sqlglot.tokens import TokenType
-
-    try:
-        tokens = sqlglot.tokenize(sql, read="postgres")
-    except SqlglotError:
-        return sql
+    tokens = wire_tokens(sql, "postgres", native)
 
     def token_type(index: int):
-        return tokens[index].token_type if index < len(tokens) else None
+        return tokens[index][0] if index < len(tokens) else None
 
     pieces: list[str] = []
     position = 0
-    for index, token in enumerate(tokens):
-        if token.token_type is TokenType.STRING:
+    for index, (kind, text, start, end) in enumerate(tokens):
+        if kind not in ("var", "identifier"):
             continue
-        name = token.text.lower()
-        if name == "pg_catalog" and token_type(index + 1) is TokenType.DOT and index + 2 < len(tokens):
-            is_call = token_type(index + 3) is TokenType.L_PAREN
-            if is_call or tokens[index + 2].text.lower() in _OVERRIDDEN_RELATIONS:
-                pieces.append(sql[position : token.start])
-                position = tokens[index + 2].start
-        elif name in _OVERRIDDEN_RELATIONS and token_type(index + 1) not in (TokenType.DOT, TokenType.L_PAREN):
+        name = text.lower()
+        if name == "pg_catalog" and token_type(index + 1) == "dot" and index + 2 < len(tokens):
+            is_call = token_type(index + 3) == "l_paren"
+            if is_call or tokens[index + 2][1].lower() in _OVERRIDDEN_RELATIONS:
+                pieces.append(sql[position:start])
+                position = tokens[index + 2][2]
+        elif name in _OVERRIDDEN_RELATIONS and token_type(index + 1) not in ("dot", "l_paren"):
             # A relation reference; "pg_attribute.attname" (a column qualifier) is left alone.
-            pieces.append(sql[position : token.start])
+            pieces.append(sql[position:start])
             pieces.append(f"{name}_compat()")
-            if token_type(index + 1) not in (TokenType.VAR, TokenType.IDENTIFIER, TokenType.ALIAS):
+            if token_type(index + 1) not in ("var", "identifier", "alias"):
                 pieces.append(f" AS {name}")
-            position = token.end + 1
+            position = end
     pieces.append(sql[position:])
     return "".join(pieces)
 
@@ -256,7 +289,8 @@ class PgCatalog:
         cursor = self._database(frozenset(visible_models), include_sources).cursor()
         try:
             cursor.execute(f"USE {CATALOG_DATABASE}")
-            return fetch_arrow_reader(cursor.execute(use_compatibility_objects(sql))).read_all()
+            native = native_server_module(self.layer)
+            return fetch_arrow_reader(cursor.execute(use_compatibility_objects(sql, native=native))).read_all()
         finally:
             cursor.close()
 

@@ -87,9 +87,12 @@ pub struct SemanticGraph {
     metrics: HashMap<String, Metric>,
     model_metrics: HashMap<String, Metric>,
     table_calculations: HashMap<String, TableCalculation>,
+    explores: Vec<serde_json::Value>,
+    saved_queries: Vec<serde_json::Value>,
     parameters: HashMap<String, Parameter>,
     /// Adjacency list: model -> edges
     adjacency: HashMap<String, Vec<AdjacencyEdge>>,
+    has_directed_edges: bool,
     /// Query instances remain separate from their canonical model declarations.
     role_models: HashMap<String, String>,
     role_owners: HashMap<String, String>,
@@ -159,6 +162,10 @@ impl SemanticGraph {
                     format!("metric.graph_scope.{reference}")
                 }],
             }),
+            _ if metric.r#type == MetricType::Retention => Err(SqlctxError::Validation(format!(
+                "Ambiguous model for retention metric '{reference}': entity '{}' exists in multiple models: {}",
+                metric.entity.as_deref().unwrap(), owners.join(", ")
+            ))),
             _ => Err(SqlctxError::AmbiguousReference {
                 field: metric.entity.clone().unwrap(),
                 models: owners.join(", "),
@@ -171,16 +178,19 @@ impl SemanticGraph {
     }
 
     fn validate_model(model: &Model) -> Result<()> {
+        Self::validate_model_source(model)?;
+        Self::validate_unique_model_names(model)?;
+        Self::validate_default_time_dimension(model)?;
+        Self::validate_pre_aggregation_references(model)
+    }
+
+    pub(crate) fn validate_model_source(model: &Model) -> Result<()> {
         if model.table.is_none() && model.sql.is_none() && model.source_uri.is_none() {
             return Err(SqlctxError::Validation(format!(
                 "Model '{}' must have one of 'table', 'sql', or 'source_uri' defined",
                 model.name
             )));
         }
-
-        Self::validate_unique_model_names(model)?;
-        Self::validate_default_time_dimension(model)?;
-        Self::validate_pre_aggregation_references(model)?;
 
         Ok(())
     }
@@ -248,7 +258,7 @@ impl SemanticGraph {
         Ok(())
     }
 
-    fn validate_pre_aggregation_references(model: &Model) -> Result<()> {
+    pub(crate) fn validate_pre_aggregation_references(model: &Model) -> Result<()> {
         for preagg in &model.pre_aggregations {
             if let Some(measures) = preagg.measures.as_ref() {
                 for measure in measures {
@@ -295,9 +305,20 @@ impl SemanticGraph {
 
     /// Add a model to the graph
     pub fn add_model(&mut self, model: Model) -> Result<()> {
-        let name = model.name.clone();
-
         Self::validate_model(&model)?;
+        self.insert_model(model)
+    }
+
+    /// Keep imported view names and edges available for binding. Source and
+    /// rollup validity are checked on the resolved query population instead.
+    pub(crate) fn add_query_model(&mut self, model: Model) -> Result<()> {
+        Self::validate_unique_model_names(&model)?;
+        Self::validate_default_time_dimension(&model)?;
+        self.insert_model(model)
+    }
+
+    fn insert_model(&mut self, model: Model) -> Result<()> {
+        let name = model.name.clone();
         if self.models.contains_key(&name) {
             return Err(SqlctxError::Validation(format!(
                 "Model '{name}' already exists"
@@ -633,6 +654,42 @@ impl SemanticGraph {
         self.table_calculations.values()
     }
 
+    /// Preserve source order and metadata. Decode execution fields only when
+    /// selected, as for named contracts on the versioned semantic boundary.
+    pub fn set_consumption_catalogs(
+        &mut self,
+        explores: Vec<serde_json::Value>,
+        saved_queries: Vec<serde_json::Value>,
+    ) -> Result<()> {
+        for (kind, entries) in [("explores", &explores), ("saved_queries", &saved_queries)] {
+            let mut names = HashSet::new();
+            for entry in entries {
+                let name = entry["name"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| {
+                        SqlctxError::Validation(format!("{kind} entry requires a non-empty name"))
+                    })?;
+                if !names.insert(name) {
+                    return Err(SqlctxError::Validation(format!(
+                        "Duplicate {kind} entry '{name}'"
+                    )));
+                }
+            }
+        }
+        self.explores = explores;
+        self.saved_queries = saved_queries;
+        Ok(())
+    }
+
+    pub fn explores(&self) -> &[serde_json::Value] {
+        &self.explores
+    }
+
+    pub fn saved_queries(&self) -> &[serde_json::Value] {
+        &self.saved_queries
+    }
+
     /// Add a parameter to the graph
     pub fn add_parameter(&mut self, parameter: Parameter) -> Result<()> {
         if self.parameters.contains_key(&parameter.name) {
@@ -764,6 +821,7 @@ impl SemanticGraph {
     fn rebuild_adjacency(&mut self) -> Result<()> {
         let instances = self.rebuild_role_instances()?;
         self.adjacency.clear();
+        self.has_directed_edges = false;
 
         for (instance, canonical) in instances {
             let model = &self.models[&canonical];
@@ -831,19 +889,6 @@ impl SemanticGraph {
                             None,
                             rel.edge_id.clone(),
                         ));
-                        // through -> source (many_to_one)
-                        self.adjacency
-                            .entry(through_instance.clone())
-                            .or_default()
-                            .push((
-                                instance.clone(),
-                                source_fks,
-                                source_pk,
-                                RelationshipType::ManyToOne,
-                                None,
-                                rel.edge_id.clone(),
-                            ));
-
                         // through -> target (many_to_one)
                         self.adjacency
                             .entry(through_instance.clone())
@@ -852,6 +897,23 @@ impl SemanticGraph {
                                 related_instance.clone(),
                                 target_fks.clone(),
                                 target_pk.clone(),
+                                RelationshipType::ManyToOne,
+                                None,
+                                rel.edge_id.clone(),
+                            ));
+
+                        if !rel.reversible() {
+                            self.has_directed_edges = true;
+                            continue;
+                        }
+                        // through -> source (many_to_one)
+                        self.adjacency
+                            .entry(through_instance.clone())
+                            .or_default()
+                            .push((
+                                instance.clone(),
+                                source_fks,
+                                source_pk,
                                 RelationshipType::ManyToOne,
                                 None,
                                 rel.edge_id.clone(),
@@ -925,6 +987,10 @@ impl SemanticGraph {
             // Add reverse edges for relationships
             for rel in &model.relationships {
                 if !rel.active {
+                    continue;
+                }
+                if !rel.reversible() {
+                    self.has_directed_edges = true;
                     continue;
                 }
                 let Some(related_instance) = self
@@ -1017,6 +1083,80 @@ impl SemanticGraph {
             }
         }
         Ok(())
+    }
+
+    /// Keep the preferred measure owner when possible. A directed edge may
+    /// require starting on the other side. Explicit Explore anchors stay fixed.
+    pub(crate) fn join_anchor<'a>(
+        &self,
+        explicit: Option<&'a str>,
+        preferred: &'a str,
+        required: &'a HashSet<String>,
+    ) -> &'a str {
+        if let Some(anchor) = explicit {
+            return anchor;
+        }
+        if !self.has_directed_edges || required.len() < 2 {
+            return preferred;
+        }
+        let reaches_all = |start: &str| {
+            let mut seen = HashSet::from([start]);
+            let mut pending = vec![start];
+            while let Some(model) = pending.pop() {
+                for edge in self.adjacency.get(model).into_iter().flatten() {
+                    if seen.insert(&edge.0) {
+                        pending.push(&edge.0);
+                    }
+                }
+            }
+            required.iter().all(|model| seen.contains(model.as_str()))
+        };
+        if reaches_all(preferred) {
+            return preferred;
+        }
+        required
+            .iter()
+            .filter(|name| reaches_all(name))
+            .min()
+            .map(String::as_str)
+            .unwrap_or(preferred)
+    }
+
+    pub(crate) fn has_directed_edges(&self) -> bool {
+        self.has_directed_edges
+    }
+
+    /// Include all intermediate models that can contribute to a population.
+    /// Two outgoing branches need not have a path from one leaf to the other.
+    pub(crate) fn population_paths(
+        &self,
+        required: &HashSet<String>,
+        explicit: Option<&str>,
+    ) -> Result<Vec<JoinPath>> {
+        let mut names: Vec<_> = required.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        let mut paths = Vec::new();
+        if self.has_directed_edges && !names.is_empty() {
+            let root = self.join_anchor(explicit, names[0], required);
+            for &from in &names {
+                if explicit.is_some() && from != root {
+                    continue;
+                }
+                for &to in &names {
+                    match self.find_join_path_with_context(from, to, Some(required)) {
+                        Err(SqlctxError::NoJoinPath { .. }) if from != root => continue,
+                        path => paths.push(path?),
+                    }
+                }
+            }
+        } else {
+            for (index, &from) in names.iter().enumerate() {
+                for &to in &names[index + 1..] {
+                    paths.push(self.find_join_path_with_context(from, to, Some(required))?);
+                }
+            }
+        }
+        Ok(paths)
     }
 
     /// Find a unique shortest join path, rejecting distinct equal-length routes.

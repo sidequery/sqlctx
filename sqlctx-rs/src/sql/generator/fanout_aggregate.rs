@@ -134,6 +134,7 @@ impl SqlGenerator<'_> {
         having: &[String],
         ranks: &[(String, String)],
         source: &str,
+        groups: &mut [String],
     ) -> Result<(String, Vec<String>)> {
         let expressions = select
             .iter()
@@ -167,6 +168,14 @@ impl SqlGenerator<'_> {
         let mut outer = Vec::new();
         for parsed in expressions {
             outer.push(projection.emit(serde_json::to_value(parsed).map_err(json_error)?)?);
+        }
+        // SQL Server requires the grouping expressions in the outer scope,
+        // where only the projected fanout columns are visible.
+        if self.dialect == DialectType::TSQL {
+            for group in groups {
+                let parsed = expression(group, self.dialect)?;
+                *group = projection.emit(serde_json::to_value(parsed).map_err(json_error)?)?;
+            }
         }
         let mut outer_having = Vec::new();
         for predicate in having {

@@ -1,5 +1,6 @@
 """Tests for SQL query rewriter."""
 
+import duckdb
 import pytest
 import sqlglot
 
@@ -193,6 +194,56 @@ def test_zero_limit_and_offset_are_preserved(semantic_layer):
     result = semantic_layer.sql(sql)
     rows = _rows(result)
     assert rows == []
+
+
+def test_pagination_expressions_reach_database(semantic_layer):
+    # SQL bounds are expressions evaluated by DuckDB, unlike the integer
+    # options on the structured API. Invalid bounds cannot silently disappear.
+    for sql in (
+        "select orders.revenue from metrics",
+        "select orders.revenue + 1 as total from metrics",
+        "select * from (select orders.revenue from metrics) q",
+    ):
+        for clause, expression in (("limit", "(0 + 0)"), ("offset", "(1 + 0)")):
+            with pytest.raises(duckdb.BinderException, match="LIMIT/OFFSET cannot be negative"):
+                semantic_layer.sql(f"{sql} {clause} -1")
+            assert semantic_layer.sql(f"{sql} {clause} {expression}").fetchall() == []
+
+
+def test_inner_pagination_expression_stays_inside_aggregate(semantic_layer):
+    sql = "select count(*) from (select orders.status from metrics limit (0 + 0)) q"
+    assert semantic_layer.sql(sql).fetchall() == [(0,)]
+
+
+def test_unknown_semantic_expression_rejected(semantic_layer):
+    for sql, diagnostic in (
+        ("select absent.revenue + 1 from metrics", "Model 'absent' not found"),
+        ("select orders.revenue__day from metrics", "Field 'orders.revenue__day' not found"),
+        ("select orders.revenue from metrics order by orders.missing", "Field 'orders.missing' not found"),
+        ("select orders.revenue from metrics order by lower(orders.missing)", "Field 'orders.missing' not found"),
+        ("select orders.revenue + 1 from metrics order by orders.status__day", "non-time dimension 'status'"),
+        ("select orders.revenue from metrics order by missing", "fully qualified"),
+    ):
+        with pytest.raises(ValueError, match=diagnostic):
+            semantic_layer.sql(sql)
+
+
+def test_sort_dependencies_do_not_escape_projection(semantic_layer):
+    for sql, expected in (
+        ("select orders.status from metrics order by orders.revenue", [("pending",), ("completed",)]),
+        ("select o.revenue as total from orders o order by lower(o.status)", [(250,), (200,)]),
+        ("select orders.revenue + 1 as total from metrics order by orders.status desc", [(201,), (251,)]),
+        ("select orders.status from metrics having orders.revenue > 200 order by orders.revenue", [("completed",)]),
+    ):
+        assert semantic_layer.sql(sql).fetchall() == expected, sql
+
+
+def test_having_binds_renamed_outputs_without_rewriting_text_literals(semantic_layer):
+    sql = """
+        select orders.status, orders.revenue as total from metrics
+        having orders.revenue > 200 and 'orders.revenue' <> 'revenue'
+    """
+    assert semantic_layer.sql(sql).fetchall() == [("completed", 250)]
 
 
 def test_join_query(semantic_layer):

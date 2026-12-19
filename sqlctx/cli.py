@@ -2995,7 +2995,11 @@ def validate(
     engine, fallback = _resolve_engine_options(engine, fallback)
 
     rust_models: list[str] | None = None
-    # Authoring validation remains Python-backed for every engine selection.
+    # The authoring checks are shared, including their fidelity diagnostics.
+    # Use the selected engine for parsing embedded SQL during those checks.
+    from sqlctx.runtime import authoring_engine
+
+    authoring = "rust" if engine == "rust" and not fallback else "python"
     try:
         import warnings as warnings_module
 
@@ -3006,7 +3010,7 @@ def validate(
             # Duplicate-model shadowing surfaces as a structured fidelity note
             # below; the stdlib warning would print a second, uglier copy.
             warnings_module.simplefilter("ignore")
-            with capture_import_report() as fidelity_report:
+            with authoring_engine(authoring), capture_import_report() as fidelity_report:
                 if authoring_mode == "ossie-portable":
                     report = validate_directory(
                         directory,
@@ -3076,7 +3080,7 @@ def validate(
             # receives the versioned graph rather than a second native YAML parse.
             with warnings_module.catch_warnings():
                 warnings_module.simplefilter("ignore")
-                runtime_layer = _load_graph_layer(directory, engine="python", ossie_scope=ossie_scope)
+                runtime_layer = _load_graph_layer(directory, engine=authoring, ossie_scope=ossie_scope)
             runtime_errors = validate_semantic_input(runtime_layer.graph, [], [], input_dialect=runtime_layer.dialect)
             if runtime_errors:
                 report.errors.extend(f"Rust compatibility: {error}" for error in runtime_errors)
@@ -3099,11 +3103,14 @@ def validate(
     if live:
         try:
             _resolve_connection(connection=connection, database=db, models=directory, required=True)
-            layer = _load_query_layer(directory, connection=connection, db=db, engine="python", ossie_scope=ossie_scope)
+            layer = _load_query_layer(
+                directory, connection=connection, db=db, engine=authoring, ossie_scope=ossie_scope
+            )
             from sqlctx.testing import check_schema_drift
 
             with progress("Checking live database schema"):
-                drift = check_schema_drift(layer)
+                with authoring_engine(authoring):
+                    drift = check_schema_drift(layer)
             report.errors.extend(drift.errors)
             report.warnings.extend(drift.warnings)
             report.info.append(f"Live schema check: {drift.checked_models} model(s) probed against the database")

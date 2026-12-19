@@ -151,6 +151,19 @@ def rewrite_transport_sql(
     ``SemanticLayer.freeze_current_time``); callers that cache the rewrite pass
     False and freeze each use of the cached SQL themselves.
     """
+    if getattr(layer, "_native_only", False):
+        from sqlctx.sql.native_rewrite import explain_native_sql
+
+        rewritten = explain_native_sql(
+            layer,
+            query,
+            strict=strict,
+            user_attributes=user_attributes,
+            transport=transport,
+            use_preaggregations=use_preaggregations,
+        ).rewritten_sql
+        return layer._freeze_current_time_sql(rewritten) if freeze_current_time else rewritten
+
     from sqlctx.core.semantic_layer import SecurityError
     from sqlctx.sql.query_rewriter import QueryRewriter
 

@@ -29,8 +29,8 @@ impl SqlGenerator<'_> {
         let column = Expression::Raw(Raw {
             sql: format!("({column_expr})"),
         });
-        let zone = Expression::Literal(Literal::String(timezone.to_string()));
-        let utc = Expression::Literal(Literal::String("UTC".to_string()));
+        let zone = Expression::string(timezone);
+        let utc = Expression::string("UTC");
         let function = |name: &str, arguments: Vec<Expression>| {
             Expression::Anonymous(Box::new(Anonymous {
                 this: Box::new(Expression::Identifier(Identifier::new(name))),

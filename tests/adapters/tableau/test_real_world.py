@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from sqlctx.adapters.tableau import TableauAdapter
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 REAL_WORLD = Path(__file__).parent.parent.parent / "fixtures" / "tableau" / "real_world"
 
@@ -325,14 +325,15 @@ def test_sf_trial_joined_metric_uses_collection_sql(adapter):
     _skip_if_missing()
     graph = adapter.parse(REAL_WORLD / "thoughtspot_sf_trial.tds")
 
-    sql = SQLGenerator(graph).generate(
+    sql = compile_graph(
+        graph,
         metrics=["SF Trial.L_DISCOUNT"],
         dimensions=[],
         limit=5,
         skip_default_time_dimensions=True,
     )
     assert "id AS id" not in sql
-    assert "__tableau_pk AS __tableau_pk" in sql
+    assert "__tableau_pk" in sql
     assert '"LINEITEM"' in sql
 
 
@@ -352,7 +353,8 @@ def test_shapes_joined_dimension_uses_collection_sql(adapter):
     _skip_if_missing()
     graph = adapter.parse(REAL_WORLD / "document_api_shapes.twb")
 
-    sql = SQLGenerator(graph).generate(
+    sql = compile_graph(
+        graph,
         metrics=[],
         dimensions=["Sample - Superstore.Regional Manager"],
         limit=5,

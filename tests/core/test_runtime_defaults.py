@@ -13,6 +13,7 @@ import sqlctx.rust_bridge as rust_bridge
 from sqlctx import Metric, Model, SemanticLayer
 from sqlctx.config import RuntimeConfig
 from sqlctx.semantic_handoff import RustBackendUnavailableError
+from tests.optional_dep_stubs import NativeTransportStub
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +24,10 @@ def normal_runtime_environment(monkeypatch):
             monkeypatch.delenv(key)
 
 
-class Runtime:
+class Runtime(NativeTransportStub):
+    def __init__(self):
+        super().__init__("orders", "count")
+
     def validate_with_semantic_input(self, *_args):
         return []
 
@@ -82,6 +86,19 @@ def test_missing_rust_extra_reports_install_command_and_auto_executes_with_pytho
         SemanticLayer(engine="rust")
     with _count_layer(engine="auto") as layer:
         assert layer.sql("select count from orders").fetchall() == [(2,)]
+        assert layer.last_engine_selection["engine"] == "python"
+        assert "sqlctx[rust]" in layer.last_engine_selection["reason"]
+
+
+def test_explicit_fallback_can_author_aggregates_without_native_extension(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sqlctx_rs", None)
+    with SemanticLayer(engine="rust", fallback=True) as layer:
+        Model(
+            name="orders",
+            sql="SELECT 10 AS amount UNION ALL SELECT 20",
+            metrics=[Metric(name="total", sql="SUM(amount)")],
+        )
+        assert layer.query(metrics=["orders.total"]).fetchall() == [(30,)]
         assert layer.last_engine_selection["engine"] == "python"
         assert "sqlctx[rust]" in layer.last_engine_selection["reason"]
 

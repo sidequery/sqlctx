@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import TYPE_CHECKING, Literal, get_args, get_origin
 
-from sqlctx.sql.aggregation_detection import sql_has_aggregate
+from sqlctx.runtime import native_authoring
 
 if TYPE_CHECKING:
     from sqlctx.core.consumption import Explore, SavedQuery
@@ -76,6 +76,7 @@ def _validate_consumption_expressions(
     *,
     query_metrics: list[str] | None = None,
     query_dimensions: list[str] | None = None,
+    referenced_fields: set[str] | None = None,
 ) -> list[str]:
     from sqlctx.core.consumption import expression_field_references
 
@@ -85,9 +86,14 @@ def _validate_consumption_expressions(
             base_model,
             graph_metrics=graph.metrics.keys(),
             graph_models=graph.models.keys(),
+            order=field_kind == "ordering",
         )
     except Exception as error:
         return [f"{label} contains an invalid {field_kind} expression: {error}"]
+    if not references:
+        return []
+    if referenced_fields is not None:
+        referenced_fields.update(references)
     errors = [
         f"{label} {field_kind} field '{reference}' is not a metric or dimension"
         for reference in sorted(references)
@@ -116,23 +122,10 @@ def _validate_consumption_expressions(
 
 def _validate_order_fields_selected(
     label: str,
-    expressions: list[str],
+    references: set[str],
     selected_metrics: list[str],
     selected_dimensions: list[str],
-    base_model: str,
-    graph: "SemanticGraph",
 ) -> list[str]:
-    from sqlctx.core.consumption import expression_field_references
-
-    try:
-        references = expression_field_references(
-            expressions,
-            base_model,
-            graph_metrics=graph.metrics.keys(),
-            graph_models=graph.models.keys(),
-        )
-    except Exception:
-        return []
     selected = {*selected_metrics, *selected_dimensions}
     outside = sorted(references - selected)
     if not outside:
@@ -146,11 +139,23 @@ def _validate_consumption_base_model(
     metrics: list[str],
     dimensions: list[str],
     graph: "SemanticGraph",
-    filters: list[str] | None = None,
+    segments: list[str] | None = None,
+    parameters: dict | None = None,
 ) -> list[str]:
-    from sqlctx.sql.generator import SQLGenerator
+    if native_authoring():
+        from sqlctx.core.native_consumption import selected_models as native_selected_models
 
-    selected_models = SQLGenerator(graph)._find_required_models(metrics, dimensions, filters or [])
+        try:
+            selected_models = native_selected_models(graph, metrics, dimensions, segments, parameters)
+        except ValueError as error:
+            return [f"{label} has invalid model references: {error}"]
+    else:
+        from sqlctx.sql.generator import SQLGenerator
+
+        generator = SQLGenerator(graph)
+        selected_models = generator._find_required_models(
+            metrics, dimensions, generator._resolve_segments(segments or [])
+        )
     errors: list[str] = []
     for model_name in selected_models:
         if model_name == base_model:
@@ -164,6 +169,8 @@ def _validate_consumption_base_model(
 
 def validate_explore(explore: "Explore", graph: "SemanticGraph") -> tuple[list[str], list[str]]:
     """Validate a curated Explore/View contract against the physical graph."""
+    from sqlctx.core.parameter import ParameterSet
+
     errors, warnings = validate_governance(explore, f"Explore '{explore.name}'")
     if explore.model not in graph.models:
         errors.append(f"Explore '{explore.name}' references model '{explore.model}' which doesn't exist")
@@ -195,17 +202,35 @@ def validate_explore(explore: "Explore", graph: "SemanticGraph") -> tuple[list[s
         for reference in _qualified_consumption_metrics(references, explore.model, graph):
             if not _is_metric_or_dimension(reference, graph):
                 errors.append(f"Explore '{explore.name}' {field_kind} field '{reference}' is not a metric or dimension")
-    errors.extend(
-        _validate_consumption_expressions(
-            f"Explore '{explore.name}'",
-            "filter",
-            [*explore.filters, *explore.default_filters],
-            explore.model,
-            graph,
-            query_metrics=qualified_metrics,
-            query_dimensions=qualified_dimensions,
+    parameters = ParameterSet(graph.parameters)
+    for filters, allowed in [(explore.filters, None), (explore.default_filters, explore.allowed_filter_fields)]:
+        if not filters:
+            continue
+        try:
+            expressions = [parameters.interpolate(sql) for sql in filters]
+        except (KeyError, TypeError, ValueError) as error:
+            errors.append(f"Explore '{explore.name}' has invalid parameter defaults: {error}")
+            continue
+        fields: set[str] = set()
+        errors.extend(
+            _validate_consumption_expressions(
+                f"Explore '{explore.name}'",
+                "filter",
+                expressions,
+                explore.model,
+                graph,
+                query_metrics=qualified_metrics,
+                query_dimensions=qualified_dimensions,
+                referenced_fields=fields,
+            )
         )
-    )
+        if allowed is not None:
+            denied = sorted(fields - set(_qualified_consumption_metrics(allowed, explore.model, graph)))
+            if denied:
+                errors.append(
+                    f"Explore '{explore.name}' default filters reference fields that are not allowed: {', '.join(denied)}"
+                )
+    ordering_fields: set[str] = set()
     errors.extend(
         _validate_consumption_expressions(
             f"Explore '{explore.name}'",
@@ -215,16 +240,15 @@ def validate_explore(explore: "Explore", graph: "SemanticGraph") -> tuple[list[s
             graph,
             query_metrics=qualified_metrics,
             query_dimensions=qualified_dimensions,
+            referenced_fields=ordering_fields,
         )
     )
     errors.extend(
         _validate_order_fields_selected(
             f"Explore '{explore.name}' default",
-            explore.default_order_by,
+            ordering_fields,
             _qualified_consumption_metrics(explore.default_metrics, explore.model, graph),
             _qualified_consumption_refs(explore.default_dimensions, explore.model),
-            explore.model,
-            graph,
         )
     )
     if not metrics and not dimensions:
@@ -274,6 +298,8 @@ def validate_saved_query(saved_query: "SavedQuery", graph: "SemanticGraph") -> t
         inherited_explore_filters = []
     if not preserved_external_syntax:
         errors.extend(validate_query(metrics, dimensions, graph))
+        filter_fields: set[str] = set()
+        ordering_fields: set[str] = set()
         errors.extend(
             _validate_consumption_expressions(
                 f"Saved query '{saved_query.name}'",
@@ -283,6 +309,7 @@ def validate_saved_query(saved_query: "SavedQuery", graph: "SemanticGraph") -> t
                 graph,
                 query_metrics=metrics,
                 query_dimensions=dimensions,
+                referenced_fields=filter_fields,
             )
         )
         errors.extend(
@@ -294,16 +321,15 @@ def validate_saved_query(saved_query: "SavedQuery", graph: "SemanticGraph") -> t
                 graph,
                 query_metrics=metrics,
                 query_dimensions=dimensions,
+                referenced_fields=ordering_fields,
             )
         )
         errors.extend(
             _validate_order_fields_selected(
                 f"Saved query '{saved_query.name}'",
-                saved_query.order_by,
+                ordering_fields,
                 metrics,
                 dimensions,
-                base_model,
-                graph,
             )
         )
         valid_segments: list[str] = []
@@ -332,9 +358,6 @@ def validate_saved_query(saved_query: "SavedQuery", graph: "SemanticGraph") -> t
             else:
                 valid_segments.append(segment_ref)
         if explore is not None:
-            from sqlctx.sql.generator import SQLGenerator
-
-            segment_filters = SQLGenerator(graph)._resolve_segments(valid_segments)
             errors.extend(
                 _validate_consumption_base_model(
                     f"Saved query '{saved_query.name}'",
@@ -342,7 +365,8 @@ def validate_saved_query(saved_query: "SavedQuery", graph: "SemanticGraph") -> t
                     metrics,
                     dimensions,
                     graph,
-                    filters=segment_filters,
+                    segments=valid_segments,
+                    parameters=saved_query.parameters,
                 )
             )
             errors.extend(
@@ -373,20 +397,9 @@ def validate_saved_query(saved_query: "SavedQuery", graph: "SemanticGraph") -> t
                         f"'{explore.name}': {', '.join(denied_dimensions)}"
                     )
 
-            from sqlctx.core.consumption import expression_field_references
-
-            graph_metrics = graph.metrics.keys()
             if explore.allowed_filter_fields is not None:
                 allowed_filters = set(_qualified_consumption_metrics(explore.allowed_filter_fields, base_model, graph))
-                denied_filters = sorted(
-                    expression_field_references(
-                        validated_filters,
-                        base_model,
-                        graph_metrics=graph_metrics,
-                        graph_models=graph.models.keys(),
-                    )
-                    - allowed_filters
-                )
+                denied_filters = sorted(filter_fields - allowed_filters)
                 if denied_filters:
                     errors.append(
                         f"Saved query '{saved_query.name}' filters on field(s) not allowed by Explore "
@@ -394,15 +407,7 @@ def validate_saved_query(saved_query: "SavedQuery", graph: "SemanticGraph") -> t
                     )
             if explore.allowed_order_by is not None:
                 allowed_ordering = set(_qualified_consumption_metrics(explore.allowed_order_by, base_model, graph))
-                denied_ordering = sorted(
-                    expression_field_references(
-                        saved_query.order_by,
-                        base_model,
-                        graph_metrics=graph_metrics,
-                        graph_models=graph.models.keys(),
-                    )
-                    - allowed_ordering
-                )
+                denied_ordering = sorted(ordering_fields - allowed_ordering)
                 if denied_ordering:
                     errors.append(
                         f"Saved query '{saved_query.name}' orders by field(s) not allowed by Explore "
@@ -523,8 +528,11 @@ def validate_model(model: "Model") -> list[str]:
 
         if measure.agg in valid_aggs:
             continue
-        if measure.agg is None and measure.sql and sql_has_aggregate(measure.sql):
-            continue
+        if measure.agg is None and measure.sql:
+            from sqlctx.sql.aggregation_detection import sql_has_aggregate
+
+            if sql_has_aggregate(measure.sql):
+                continue
         # Opaque complete expressions (e.g. imported Cube/Tesseract
         # number_agg/time/string/boolean measures) preserve their sql verbatim
         # with agg=None and are valid even when the sql is a plain column.
@@ -879,6 +887,7 @@ def validate_query(metrics: list[str], dimensions: list[str], graph: "SemanticGr
     # Validate dimension references
     for dim_ref in dimensions:
         # Handle granularity suffix
+        granularity = None
         if "__" in dim_ref:
             dim_ref_base, granularity = dim_ref.rsplit("__", 1)
             # Validate granularity
@@ -887,6 +896,7 @@ def validate_query(metrics: list[str], dimensions: list[str], graph: "SemanticGr
                     f"Invalid time granularity '{granularity}' in '{dim_ref}'. "
                     f"Must be one of: second, minute, hour, day, week, month, quarter, year"
                 )
+                granularity = None
             dim_ref = dim_ref_base
 
         if "." in dim_ref:
@@ -914,6 +924,14 @@ def validate_query(metrics: list[str], dimensions: list[str], graph: "SemanticGr
                     )
                 elif dimension:
                     _add_untranslated_dax_dimension_error(dim_ref, dimension)
+                if granularity and (dimension or relationship_key):
+                    if not dimension or dimension.type != "time":
+                        errors.append(f"Cannot apply granularity to non-time dimension '{dim_name}'")
+                    elif (
+                        dimension.supported_granularities is not None
+                        and granularity not in dimension.supported_granularities
+                    ):
+                        errors.append(f"Invalid time granularity '{granularity}' for dimension '{dim_name}'")
         else:
             errors.append(f"Dimension reference '{dim_ref}' must be in 'model.dimension' format")
 
@@ -947,17 +965,24 @@ def validate_query(metrics: list[str], dimensions: list[str], graph: "SemanticGr
             continue
         model_list.append(model_name)
     query_model_set = frozenset(model_list)
+    anchor = graph.directed_join_anchor(model_list)
     for i, model_a in enumerate(model_list):
-        for model_b in model_list[i + 1 :]:
+        # Two directed branches may share a selected root without either
+        # leaf being able to reach the other.
+        for model_b in model_list if anchor else model_list[i + 1 :]:
             try:
                 graph.find_relationship_path(model_a, model_b, query_models=query_model_set)
             except AmbiguousJoinPathError as exc:
                 errors.append(str(exc))
             except (ValueError, KeyError):
+                if anchor and model_a != anchor:
+                    continue
                 # Catch both ValueError (no path) and KeyError (model doesn't exist)
                 errors.append(
                     f"No join path found between models '{model_a}' and '{model_b}'. "
                     f"Add relationships to enable joining these models."
                 )
+                if anchor:
+                    return errors
 
     return errors

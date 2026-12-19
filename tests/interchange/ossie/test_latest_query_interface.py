@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from sqlctx import SemanticLayer
 from sqlctx.cli import app
 from sqlctx.interchange.ossie import OssieParseOptions, lower_ossie_document, parse_ossie_document
-from sqlctx.sql.query_rewriter import QueryRewriter
+from tests.engine_helpers import query_rewriter
 from tests.rust_layer_adapter import _rust_request
 
 FIXTURES = Path(__file__).resolve().parents[2] / "ossie-fixtures/latest-query-172a3e5"
@@ -21,7 +21,7 @@ def test_physical_window_query_keeps_its_native_session_semantics():
     parsed = parse_ossie_document((FIXTURES / "scott/scott_model.ossie.yaml").read_bytes())
     lowered = lower_ossie_document(parsed, target_dialect="duckdb")
     graph = next(iter(lowered.catalog.scopes.values())).graph
-    rewriter = QueryRewriter(graph, use_rust_rewriter=False)
+    rewriter = query_rewriter(graph)
     query = "SELECT ROW_NUMBER() OVER (ORDER BY x) FROM (VALUES (NULL), (1)) AS unrelated(x)"
     assert rewriter.rewrite(query) == query
     assert rewriter.explain(query).rewritten_sql == query

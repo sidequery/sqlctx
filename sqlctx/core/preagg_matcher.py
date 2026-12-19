@@ -6,6 +6,7 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.pre_aggregation import PreAggregation
 from sqlctx.core.query_plan import PreaggCandidate, PreaggCheck
+from sqlctx.runtime import native_authoring
 
 # These materialize finalized values, not mergeable aggregate states.
 FINALIZED_AGGREGATIONS = frozenset(
@@ -192,14 +193,21 @@ class PreAggregationMatcher:
         Inclusive lower/exclusive upper literal bounds aligned to the rollup grain
         are safe. Other expressions conservatively use the source query.
         """
+        if not preagg.time_dimension or not preagg.granularity:
+            return True
+        if native_authoring():
+            from sqlctx_rs import rollup_bucket_filter
+
+            try:
+                return all(rollup_bucket_filter(sql, preagg.time_dimension, preagg.granularity) for sql in filters)
+            except ValueError:
+                return False
+
         from datetime import datetime
 
         import sqlglot
         from sqlglot import exp
         from sqlglot.errors import SqlglotError
-
-        if not preagg.time_dimension or not preagg.granularity:
-            return True
 
         def aligned(value):
             if isinstance(value, exp.Cast):
@@ -273,8 +281,16 @@ class PreAggregationMatcher:
         import re
 
         columns = set()
+        native = native_authoring()
+        if native:
+            from sqlctx_rs import rollup_filter_columns
+
         for filter_expr in filters:
             try:
+                if native:
+                    columns.update(rollup_filter_columns(filter_expr))
+                    continue
+
                 import sqlglot
                 from sqlglot import exp
 
@@ -404,14 +420,35 @@ class PreAggregationMatcher:
 
     def _count_matches_average_population(self, average: Metric, count: Metric) -> bool:
         """An AVG denominator must count the same qualifying non-null inputs."""
+        if count.agg != "count" or count.type not in (None, "simple") or count.sql_is_complete:
+            return False
+        if native_authoring():
+            from sqlctx_rs import rollup_normalized_input
+
+            def native_input(sql):
+                return rollup_normalized_input(self.model.name, sql)
+
+            def equivalent(left, right):
+                return left.strip() == right.strip() or native_input(left)[0] == native_input(right)[0]
+
+            try:
+                if len(average.filters or []) != len(count.filters or []) or not all(
+                    equivalent(left, right)
+                    for left, right in zip(average.filters or [], count.filters or [], strict=True)
+                ):
+                    return False
+                count_input = count.sql or "*"
+                return equivalent(average.sql_expr, count_input) or (
+                    native_input(average.sql_expr)[1] and (count_input.strip() == "*" or native_input(count_input)[1])
+                )
+            except ValueError:
+                return False
+
         import sqlglot
         from sqlglot import exp
         from sqlglot.errors import SqlglotError
 
         from sqlctx.sql.fragment import replace_outside_sql_protected
-
-        if count.agg != "count" or count.type not in (None, "simple") or count.sql_is_complete:
-            return False
 
         def normalize(sql):
             sql = replace_outside_sql_protected(sql, "{model}", self.model.name)

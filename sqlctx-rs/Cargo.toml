@@ -12,7 +12,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 
 [features]
 default = []
-python = ["dep:pyo3"]
+python = ["dep:pyo3", "dep:stacker"]
 python-adbc = ["python", "adbc-exec"]
 adbc-exec = ["dep:adbc_driver_manager", "dep:adbc_core", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:url"]
 wasm = ["dep:wasm-bindgen"]
@@ -25,7 +25,7 @@ workbench-tui = ["dep:ratatui", "dep:crossterm"]
 workbench-adbc = ["workbench-tui", "adbc-exec"]
 
 [dependencies]
-polyglot-sql = "0.1.4"
+polyglot-sql = { version = "0.14.11", default-features = false, features = ["all-dialects", "transpile", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
@@ -35,6 +35,7 @@ regex = "1.10"
 lazy_static = "1.5"
 nom = "7.1"
 pyo3 = { version = "0.29", optional = true, features = ["abi3-py311", "extension-module"] }
+stacker = { version = "0.1", optional = true }
 adbc_driver_manager = { version = "0.22.0", optional = true }
 adbc_core = { version = "0.22.0", optional = true }
 arrow-array = { version = ">=53.1.0, <58", default-features = false, optional = true }

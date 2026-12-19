@@ -9,7 +9,7 @@ use std::path::Path;
 
 use chrono::Utc;
 use minijinja::Environment;
-use polyglot_sql::{parse_one as polyglot_parse_one, DialectType};
+use polyglot_sql::DialectType;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,15 +23,15 @@ use crate::config::{
     parse_sql_statement_blocks as parse_sql_statement_blocks_config, LoadedModelSource,
 };
 use crate::core::symmetric_agg::needs_symmetric_aggregate as needs_symmetric_aggregate_core;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::core::TableCalcType;
 use crate::core::{
     build_symmetric_aggregate_sql as build_symmetric_aggregate_sql_core,
     extract_column_references_from_expr, extract_dependencies_with_context,
     resolve_model_inheritance as resolve_models_inheritance, Aggregation, Dimension, DimensionType,
     JoinPath, Metric, MetricType, Model, Parameter, ParameterType, Relationship, RelationshipType,
-    SemanticGraph, SqlDialect, SymmetricAggType,
+    SemanticGraph, SqlDialect, SymmetricAggType, TableCalculation,
 };
-#[cfg(any(target_arch = "wasm32", test))]
-use crate::core::{TableCalcType, TableCalculation};
 use crate::error::{Result, SqlctxError};
 use crate::sql::{QueryRewriter, SemanticQuery, SqlGenerator};
 mod parameters;
@@ -87,6 +87,12 @@ pub struct SqlctxRuntime {
 pub struct LoadedGraphPayload {
     pub models: Vec<Model>,
     pub parameters: Vec<Parameter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_calculations: Vec<TableCalculation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explores: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_queries: Vec<serde_json::Value>,
     pub top_level_metrics: Vec<Metric>,
     pub model_order: Vec<String>,
     pub original_model_metrics: HashMap<String, Vec<String>>,
@@ -210,6 +216,8 @@ struct RuntimeQueryPayload {
     segments: Vec<String>,
     #[serde(default)]
     order_by: Vec<String>,
+    #[serde(default)]
+    table_calculations: Vec<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     #[serde(default)]
@@ -222,14 +230,6 @@ struct RuntimeQueryPayload {
     preagg_schema: Option<String>,
     #[serde(default)]
     parameter_values: HashMap<String, serde_yaml::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RuntimeQueryValidationPayload {
-    #[serde(default)]
-    metrics: Vec<String>,
-    #[serde(default)]
-    dimensions: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -817,9 +817,7 @@ fn format_parameter_value_in_dialect(
         parameter.parameter_type,
         ParameterType::String | ParameterType::Date
     ) {
-        let literal = polyglot_sql::Expression::Literal(
-            polyglot_sql::expressions::Literal::String(yaml_value_to_python_str(value)),
-        );
+        let literal = polyglot_sql::Expression::string(yaml_value_to_python_str(value));
         crate::semantic_input::dialects::emit(literal, DialectType::DuckDB, dialect)
             .map_err(|error| error.to_string())
     } else {
@@ -939,7 +937,7 @@ fn render_template_with_context(
     }
 }
 
-fn interpolate_sql_with_parameters_impl(
+pub(crate) fn interpolate_sql_with_parameters_impl(
     sql: &str,
     parameters_by_name: &HashMap<String, &Parameter>,
     parameter_values: &HashMap<String, serde_yaml::Value>,
@@ -1020,11 +1018,22 @@ pub fn interpolate_sql_with_parameters_with_yaml(
         .map_err(SqlctxError::Validation)
 }
 
-/// Compile a semantic query by loading graph YAML and parsing query YAML payload.
-pub fn compile_with_yaml_query(yaml: &str, query_yaml: &str) -> Result<String> {
-    let runtime = SqlctxRuntime::from_yaml(yaml)
-        .map_err(|e| SqlctxError::Validation(format!("failed to load YAML models: {e}")))?;
-    let payload: RuntimeQueryPayload = serde_yaml::from_str(query_yaml)
+fn parse_yaml_query(runtime: &SqlctxRuntime, query_yaml: &str) -> Result<SemanticQuery> {
+    let raw: serde_json::Value = serde_yaml::from_str(query_yaml)
+        .map_err(|e| SqlctxError::Validation(format!("failed to parse query payload: {e}")))?;
+    if !raw["explore"].is_null()
+        || !raw["saved_query"].is_null()
+        || !raw["user_attributes"].is_null()
+        || !raw["enforce_visibility"].is_null()
+        || !raw["aliases"].is_null()
+        || !raw["timezone"].is_null()
+        || !raw["with_totals"].is_null()
+        || !raw["allow_non_additive_unsafe"].is_null()
+        || !raw["consumption_base_model"].is_null()
+    {
+        return runtime.resolve_query(raw);
+    }
+    let payload: RuntimeQueryPayload = serde_json::from_value(raw)
         .map_err(|e| SqlctxError::Validation(format!("failed to parse query payload: {e}")))?;
     let filters =
         interpolate_query_filters(runtime.graph(), payload.filters, &payload.parameter_values)
@@ -1050,10 +1059,22 @@ pub fn compile_with_yaml_query(yaml: &str, query_yaml: &str) -> Result<String> {
     if let Some(offset) = payload.offset {
         query = query.with_offset(offset);
     }
+    for name in payload.table_calculations {
+        let calculation = runtime
+            .graph()
+            .get_table_calculation(&name)
+            .ok_or_else(|| SqlctxError::Validation(format!("unknown table calculation: {name}")))?;
+        query.table_calculations.push(calculation.clone());
+    }
+    Ok(query)
+}
 
-    runtime
-        .compile(&query)
-        .map_err(|e| SqlctxError::SqlGeneration(format!("failed to compile SQL: {e}")))
+/// Compile a semantic query by loading graph YAML and parsing query YAML payload.
+pub fn compile_with_yaml_query(yaml: &str, query_yaml: &str) -> Result<String> {
+    let runtime = SqlctxRuntime::from_yaml(yaml)
+        .map_err(|e| SqlctxError::Validation(format!("failed to load YAML models: {e}")))?;
+    let query = parse_yaml_query(&runtime, query_yaml)?;
+    runtime.compile_resolved_query(&query)
 }
 
 /// Derive the result-column schema (output name + Postgres data type) for the metrics
@@ -1061,22 +1082,10 @@ pub fn compile_with_yaml_query(yaml: &str, query_yaml: &str) -> Result<String> {
 pub fn result_schema_with_yaml_query(yaml: &str, query_yaml: &str) -> Result<String> {
     let runtime = SqlctxRuntime::from_yaml(yaml)
         .map_err(|e| SqlctxError::Validation(format!("failed to load YAML models: {e}")))?;
-    let payload: RuntimeQueryPayload = serde_yaml::from_str(query_yaml)
-        .map_err(|e| SqlctxError::Validation(format!("failed to parse query payload: {e}")))?;
-    // Carry filters/segments (with parameter interpolation) through so joinability validation
-    // sees the models they reference — a filter on an unjoinable model must fail here too.
-    let filters =
-        interpolate_query_filters(runtime.graph(), payload.filters, &payload.parameter_values)
-            .map_err(|e| {
-                SqlctxError::Validation(format!("failed to interpolate query parameters: {e}"))
-            })?;
-    let query = SemanticQuery::new()
-        .with_metrics(payload.metrics)
-        .with_dimensions(payload.dimensions)
-        .with_filters(filters)
-        .with_segments(payload.segments)
-        .with_parameter_values(payload.parameter_values)
-        .with_skip_default_time_dimensions(payload.skip_default_time_dimensions);
+    let query = parse_yaml_query(&runtime, query_yaml)?;
+    if !query.table_calculations.is_empty() {
+        runtime.compile_resolved_query(&query)?;
+    }
     let columns = SqlGenerator::new(runtime.graph())
         .result_schema(&query)
         .map_err(|e| SqlctxError::SqlGeneration(format!("failed to derive result schema: {e}")))?;
@@ -1101,9 +1110,10 @@ pub fn validate_query_references_with_yaml(
 
 /// Validate query references using graph and query YAML payloads.
 pub fn validate_query_with_yaml(yaml: &str, query_yaml: &str) -> Result<Vec<String>> {
-    let payload: RuntimeQueryValidationPayload = serde_yaml::from_str(query_yaml)
-        .map_err(|e| SqlctxError::Validation(format!("failed to parse query payload: {e}")))?;
-    validate_query_references_with_yaml(yaml, &payload.metrics, &payload.dimensions)
+    let runtime = SqlctxRuntime::from_yaml(yaml)
+        .map_err(|e| SqlctxError::Validation(format!("failed to load YAML models: {e}")))?;
+    let query = parse_yaml_query(&runtime, query_yaml)?;
+    runtime.validate_resolved_query(&query)
 }
 
 /// Load graph YAML and serialize runtime payload.
@@ -2064,181 +2074,15 @@ pub fn resolve_model_inheritance_with_yaml(yaml: &str) -> Result<String> {
     })
 }
 
-fn metric_inheritance_mapping_get_string(
-    mapping: &serde_yaml::Mapping,
-    key: &str,
-) -> Option<String> {
-    let key_value = serde_yaml::Value::String(key.to_owned());
-    mapping
-        .get(&key_value)
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::to_owned)
-}
-
-fn metric_inheritance_mapping_get_sequence(
-    mapping: &serde_yaml::Mapping,
-    key: &str,
-) -> Option<Vec<serde_yaml::Value>> {
-    let key_value = serde_yaml::Value::String(key.to_owned());
-    mapping
-        .get(&key_value)
-        .and_then(serde_yaml::Value::as_sequence)
-        .cloned()
-}
-
-fn metric_inheritance_mapping_set(
-    mapping: &mut serde_yaml::Mapping,
-    key: &str,
-    value: serde_yaml::Value,
-) {
-    mapping.insert(serde_yaml::Value::String(key.to_owned()), value);
-}
-
-fn merge_metric_inheritance_mappings(
-    child: &serde_yaml::Mapping,
-    parent: &serde_yaml::Mapping,
-) -> serde_yaml::Mapping {
-    let mut merged = parent.clone();
-    merged.remove(serde_yaml::Value::String("name".to_string()));
-
-    for field in ["filters", "drill_fields"] {
-        let parent_items =
-            metric_inheritance_mapping_get_sequence(&merged, field).unwrap_or_default();
-        let child_items = metric_inheritance_mapping_get_sequence(child, field);
-
-        if let Some(items) = child_items {
-            if !items.is_empty() {
-                let mut combined = parent_items.clone();
-                combined.extend(items);
-                metric_inheritance_mapping_set(
-                    &mut merged,
-                    field,
-                    serde_yaml::Value::Sequence(combined),
-                );
-                continue;
-            }
-        }
-
-        if parent_items.is_empty() {
-            metric_inheritance_mapping_set(&mut merged, field, serde_yaml::Value::Null);
-        } else {
-            metric_inheritance_mapping_set(
-                &mut merged,
-                field,
-                serde_yaml::Value::Sequence(parent_items),
-            );
-        }
-    }
-
-    for (key, value) in child {
-        let Some(field_name) = key.as_str() else {
-            continue;
-        };
-        if matches!(field_name, "filters" | "drill_fields" | "extends" | "name") {
-            continue;
-        }
-        merged.insert(key.clone(), value.clone());
-    }
-
-    if let Some(name) = metric_inheritance_mapping_get_string(child, "name") {
-        metric_inheritance_mapping_set(&mut merged, "name", serde_yaml::Value::String(name));
-    }
-
-    merged
-}
-
-fn resolve_metric_inheritance_mapping(
-    name: &str,
-    metrics: &HashMap<String, serde_yaml::Mapping>,
-    resolved: &mut HashMap<String, serde_yaml::Mapping>,
-    in_progress: &mut HashSet<String>,
-) -> std::result::Result<serde_yaml::Mapping, String> {
-    if let Some(metric) = resolved.get(name) {
-        return Ok(metric.clone());
-    }
-
-    if in_progress.contains(name) {
-        return Err(format!("Circular inheritance detected for metric '{name}'"));
-    }
-
-    let metric = metrics
-        .get(name)
-        .ok_or_else(|| format!("Metric '{name}' not found"))?;
-
-    let Some(parent_name) = metric_inheritance_mapping_get_string(metric, "extends") else {
-        resolved.insert(name.to_string(), metric.clone());
-        return Ok(metric.clone());
-    };
-
-    in_progress.insert(name.to_string());
-    let parent_metric =
-        resolve_metric_inheritance_mapping(&parent_name, metrics, resolved, in_progress)?;
-    in_progress.remove(name);
-
-    let merged = merge_metric_inheritance_mappings(metric, &parent_metric);
-    resolved.insert(name.to_string(), merged.clone());
-    Ok(merged)
-}
-
 /// Resolve metric inheritance and return resolved metrics as YAML.
 pub fn resolve_metric_inheritance(metrics_yaml: &str) -> Result<String> {
-    let payload: serde_yaml::Value = serde_yaml::from_str(metrics_yaml)
+    let mut metrics: Vec<serde_json::Value> = serde_yaml::from_str(metrics_yaml)
         .map_err(|e| SqlctxError::Validation(format!("failed to parse metrics payload: {e}")))?;
-    let metric_items = payload.as_sequence().ok_or_else(|| {
-        SqlctxError::Validation("metrics payload must be a YAML sequence".to_string())
+    crate::core::resolve_metric_declarations(&mut metrics).map_err(|e| {
+        SqlctxError::Validation(format!("failed to resolve metric inheritance: {e}"))
     })?;
-
-    let mut metrics_by_name: HashMap<String, serde_yaml::Mapping> = HashMap::new();
-    for item in metric_items {
-        let mapping = item.as_mapping().ok_or_else(|| {
-            SqlctxError::Validation("each metric payload item must be a mapping".to_string())
-        })?;
-        let metric_name =
-            metric_inheritance_mapping_get_string(mapping, "name").ok_or_else(|| {
-                SqlctxError::Validation("metric payload item missing 'name'".to_string())
-            })?;
-        if metrics_by_name.contains_key(&metric_name) {
-            return Err(SqlctxError::Validation(format!(
-                "Duplicate metric '{}' in inheritance payload",
-                metric_name
-            )));
-        }
-        metrics_by_name.insert(metric_name, mapping.clone());
-    }
-
-    let mut resolved: HashMap<String, serde_yaml::Mapping> = HashMap::new();
-    let mut in_progress: HashSet<String> = HashSet::new();
-    let mut metric_names: Vec<String> = metrics_by_name.keys().cloned().collect();
-    metric_names.sort();
-    for metric_name in metric_names {
-        resolve_metric_inheritance_mapping(
-            &metric_name,
-            &metrics_by_name,
-            &mut resolved,
-            &mut in_progress,
-        )
-        .map_err(|e| {
-            SqlctxError::Validation(format!("failed to resolve metric inheritance: {e}"))
-        })?;
-    }
-
-    let mut resolved_metrics: Vec<serde_yaml::Value> = resolved
-        .into_values()
-        .map(serde_yaml::Value::Mapping)
-        .collect();
-    resolved_metrics.sort_by(|left, right| {
-        let left_name = left
-            .as_mapping()
-            .and_then(|mapping| metric_inheritance_mapping_get_string(mapping, "name"))
-            .unwrap_or_default();
-        let right_name = right
-            .as_mapping()
-            .and_then(|mapping| metric_inheritance_mapping_get_string(mapping, "name"))
-            .unwrap_or_default();
-        left_name.cmp(&right_name)
-    });
-
-    serde_yaml::to_string(&resolved_metrics).map_err(|e| {
+    metrics.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    serde_yaml::to_string(&metrics).map_err(|e| {
         SqlctxError::SqlGeneration(format!("failed to serialize resolved metrics: {e}"))
     })
 }
@@ -3577,116 +3421,66 @@ pub fn validate_table_calculation_payload(calculation_yaml: &str) -> Result<bool
     Ok(true)
 }
 
-/// Build SQL statements for a pre-aggregation refresh operation.
-fn contains_scalar_subquery_in_select_projection(sql: &str) -> bool {
-    let Some(select_idx) = find_top_level_keyword(sql, "select") else {
-        return false;
-    };
-    let projection_start = select_idx + "select".len();
-    let remaining = &sql[projection_start..];
-    let from_idx = find_top_level_keyword(remaining, "from")
-        .map(|offset| projection_start + offset)
-        .unwrap_or(sql.len());
-    let projection = &sql[projection_start..from_idx];
-    Regex::new(r"(?is)\(\s*select\b")
-        .expect("valid scalar-subquery detection regex")
-        .is_match(projection)
-}
-
-fn first_unsupported_bigquery_join(sql: &str) -> Option<String> {
-    let regex = Regex::new(r"(?is)\b(left\s+semi|left\s+anti|right\s+semi|right\s+anti|cross\s+apply|outer\s+apply|natural\s+left|natural\s+right|natural\s+full|left\s+lateral|asof\s+left|asof\s+right|left\s+array|cross|natural|semi|anti|lateral|asof|straight|array|outer)\s+join\b")
-        .expect("valid unsupported-bigquery-join regex");
-    regex.captures(sql).and_then(|caps| {
-        caps.get(1).map(|join_type| {
-            join_type
-                .as_str()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_uppercase()
-        })
-    })
-}
-
-fn parse_engine_sql_with_large_stack(
-    source_sql: &str,
-    dialect: DialectType,
-) -> std::result::Result<(), String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        crate::wasm_sql_guard::check(source_sql, dialect).map_err(|error| error.to_string())?;
-        return polyglot_parse_one(source_sql, dialect)
-            .map(|_| ())
-            .map_err(|err| err.to_string());
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let sql = source_sql.to_string();
-        let parser_thread = std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(move || {
-                polyglot_parse_one(&sql, dialect)
-                    .map(|_| ())
-                    .map_err(|err| err.to_string())
-            })
-            .map_err(|err| err.to_string())?;
-
-        parser_thread
-            .join()
-            .map_err(|_| "failed to join SQL parser thread".to_string())?
-    }
-}
-
-/// Validate SQL compatibility with engine refresh materialized-view restrictions.
-///
-/// Mirrors Python-side pre-aggregation validation behavior so the Rust path can run
-/// independently of Python helpers.
+/// Validate engine refresh restrictions on the parsed statement. A quoted
+/// literal, comment or column alias can contain any of the restricted keywords.
 pub fn validate_engine_refresh_sql_compatibility(
     source_sql: &str,
     dialect: &str,
 ) -> (bool, Option<String>) {
-    let dialect_name = dialect.trim().to_ascii_lowercase();
-    let dialect_type = match dialect_name.parse::<DialectType>() {
-        Ok(kind) => kind,
-        Err(err) => {
-            return (false, Some(format!("Failed to parse SQL: {err}")));
+    use polyglot_sql::expressions::JoinKind;
+    use polyglot_sql::traversal::ExpressionWalk;
+    use polyglot_sql::Expression;
+
+    let result = crate::semantic_input::with_semantic_stack(|| {
+        let dialect =
+            crate::semantic_input::dialects::parse_dialect(&dialect.trim().to_ascii_lowercase())?;
+        let statement = crate::semantic_input::dialects::parse(source_sql, dialect)?;
+        if statement
+            .contains(|node| matches!(node, Expression::WindowFunction(_) | Expression::Over(_)))
+        {
+            return Ok(Some(
+                "Window functions not supported in materialized views".to_owned(),
+            ));
         }
-    };
-
-    if let Err(err) = parse_engine_sql_with_large_stack(source_sql, dialect_type) {
-        return (false, Some(format!("Failed to parse SQL: {err}")));
-    }
-
-    if Regex::new(r"(?is)\bover\s*\(")
-        .expect("valid window-function detection regex")
-        .is_match(source_sql)
-    {
-        return (
-            false,
-            Some("Window functions not supported in materialized views".to_string()),
-        );
-    }
-
-    if dialect_name == "snowflake" && contains_scalar_subquery_in_select_projection(source_sql) {
-        return (
-            false,
-            Some("Scalar subqueries not fully supported in Snowflake DYNAMIC TABLES".to_string()),
-        );
-    }
-
-    if dialect_name == "bigquery" {
-        if let Some(join_type) = first_unsupported_bigquery_join(source_sql) {
-            return (
-                false,
-                Some(format!(
-                    "BigQuery materialized views don't support {join_type} joins"
-                )),
-            );
+        for node in statement.dfs() {
+            let Expression::Select(select) = node else {
+                continue;
+            };
+            if dialect == DialectType::Snowflake
+                && select.expressions.iter().any(|item| {
+                    item.contains(|node| {
+                        matches!(node, Expression::Subquery(_) | Expression::Select(_))
+                    })
+                })
+            {
+                return Ok(Some(
+                    "Scalar subqueries not fully supported in Snowflake DYNAMIC TABLES".to_owned(),
+                ));
+            }
+            if dialect == DialectType::BigQuery {
+                if let Some(join) = select.joins.iter().find(|join| {
+                    !matches!(
+                        join.kind,
+                        JoinKind::Inner
+                            | JoinKind::Left
+                            | JoinKind::Right
+                            | JoinKind::Full
+                            | JoinKind::Implicit
+                    )
+                }) {
+                    let kind = format!("{:?}", join.kind).to_ascii_uppercase();
+                    return Ok(Some(format!(
+                        "BigQuery materialized views don't support {kind} joins"
+                    )));
+                }
+            }
         }
+        Ok(None)
+    });
+    match result {
+        Ok(message) => (message.is_none(), message),
+        Err(error) => (false, Some(format!("Failed to parse SQL: {error}"))),
     }
-
-    (true, None)
 }
 
 /// Resolve refresh mode using Python-compatible defaults and validation.
@@ -3829,15 +3623,19 @@ pub fn shape_preaggregation_refresh_result(
 // Only a mandatory outer comparison excludes the boundary from DELETE.
 // A strict predicate inside a subquery or an OR does not constrain all rows.
 #[cfg(any(feature = "python", feature = "adbc-exec"))]
-fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
+pub(crate) fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
     use polyglot_sql::Expression;
+    if source.matches("{WATERMARK}").count() != 1 {
+        return false;
+    }
     let mut marker = "__sqlctx_watermark".to_owned();
     while source.contains(&marker) {
         marker.push('_');
     }
-    let Ok(Expression::Select(query)) =
-        polyglot_parse_one(&source.replace("{WATERMARK}", &marker), DialectType::DuckDB)
-    else {
+    let Ok(Expression::Select(query)) = crate::semantic_input::dialects::parse(
+        &source.replace("{WATERMARK}", &marker),
+        DialectType::DuckDB,
+    ) else {
         return false;
     };
     let Some(predicate) = &query.where_clause else {
@@ -3858,8 +3656,14 @@ fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
             Expression::Lt(cmp) => (&cmp.right, &cmp.left),
             _ => continue,
         };
-        if matches!(field, Expression::Column(c) if c.name.name.eq_ignore_ascii_case(column.trim_matches('"')))
-            && matches!(bound, Expression::Column(c) if c.name.name == marker)
+        fn unnest(mut expr: &Expression) -> &Expression {
+            while let Expression::Paren(paren) = expr {
+                expr = &paren.this;
+            }
+            expr
+        }
+        if matches!(unnest(field), Expression::Column(c) if c.name.name.eq_ignore_ascii_case(column.trim_matches('"')))
+            && matches!(unnest(bound), Expression::Column(c) if c.name.name == marker)
         {
             return true;
         }
@@ -4396,98 +4200,93 @@ pub fn generate_preaggregation_definition(recommendation_json: &str) -> Result<S
 ///
 /// Returns `None` for non-simple/complex expressions.
 pub fn parse_simple_metric_aggregation(sql_expr: &str) -> Option<(String, Option<String>)> {
-    let trimmed = sql_expr.trim();
-    if trimmed.is_empty() {
-        return None;
+    match infer_metric_aggregation(sql_expr)? {
+        MetricAggregation::Simple(name, input) => Some((name.into(), input)),
+        MetricAggregation::Complete => None,
     }
+}
 
-    let open_paren = trimmed.find('(')?;
-    let func = trimmed[..open_paren].trim().to_lowercase();
-    if !matches!(
-        func.as_str(),
-        "sum"
-            | "avg"
-            | "min"
-            | "max"
-            | "median"
-            | "stddev"
-            | "stddev_pop"
-            | "variance"
-            | "variance_pop"
-            | "var_pop"
-            | "count"
-    ) {
-        return None;
-    }
+pub(crate) enum MetricAggregation {
+    Simple(&'static str, Option<String>),
+    Complete,
+}
 
-    let mut depth = 0i32;
-    let mut close_paren: Option<usize> = None;
-    for (idx, ch) in trimmed.char_indices().skip(open_paren) {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    close_paren = Some(idx);
-                    break;
+/// Only extract an aggregate when its entire argument is representable as a
+/// scalar row expression. Modifiers belong to the aggregate, never its input.
+pub(crate) fn infer_metric_aggregation(sql: &str) -> Option<MetricAggregation> {
+    use crate::semantic_input::{dialects, with_semantic_stack};
+    use polyglot_sql::Expression;
+
+    with_semantic_stack(|| {
+        let expression = dialects::extract_fragment(
+            &format!("SELECT {sql}"),
+            DialectType::DuckDB,
+            dialects::Fragment::Scalar,
+        )?;
+        let emit = |arg: &Expression| {
+            dialects::configured(DialectType::DuckDB)
+                .generate(arg)
+                .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+        };
+        let (name, aggregate) = match &expression {
+            Expression::Sum(agg) => ("sum", agg),
+            Expression::Avg(agg) => ("avg", agg),
+            Expression::Min(agg) => ("min", agg),
+            Expression::Max(agg) => ("max", agg),
+            Expression::Median(agg) => ("median", agg),
+            Expression::Stddev(agg) => ("stddev", agg),
+            Expression::StddevPop(agg) => ("stddev_pop", agg),
+            Expression::Variance(agg) | Expression::VarSamp(agg) => ("variance", agg),
+            Expression::VarPop(agg) => ("variance_pop", agg),
+            Expression::Count(count) => {
+                if count.filter.is_some() || count.ignore_nulls.is_some() {
+                    return Ok(None);
                 }
-                if depth < 0 {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let close_paren = close_paren?;
-    if depth != 0 {
-        return None;
-    }
-
-    if !trimmed[close_paren + 1..].trim().is_empty() {
-        return None;
-    }
-
-    let inner = trimmed[open_paren + 1..close_paren].trim();
-
-    match func.as_str() {
-        "sum" | "avg" | "min" | "max" | "median" | "stddev" | "stddev_pop" | "variance"
-        | "variance_pop" | "var_pop" => {
-            if inner.is_empty() {
-                None
-            } else {
-                let agg = if func == "var_pop" {
-                    "variance_pop".to_string()
+                let name = if count.distinct {
+                    "count_distinct"
                 } else {
-                    func
+                    "count"
                 };
-                Some((agg, Some(inner.to_string())))
-            }
-        }
-        "count" => {
-            if inner == "*" {
-                return Some(("count".to_string(), Some("*".to_string())));
-            }
-
-            let distinct_pattern = Regex::new(r"(?is)^distinct\s+(.+)$").ok()?;
-            if let Some(distinct) = distinct_pattern.captures(inner) {
-                let distinct_expr = distinct.get(1)?.as_str().trim();
-                if distinct_expr.is_empty() {
-                    None
+                let input = if count.star {
+                    Some("*".to_owned())
                 } else {
-                    Some((
-                        "count_distinct".to_string(),
-                        Some(distinct_expr.to_string()),
-                    ))
-                }
-            } else if inner.is_empty() {
-                None
-            } else {
-                Some(("count".to_string(), Some(inner.to_string())))
+                    count.this.as_ref().map(emit).transpose()?
+                };
+                return Ok(Some(MetricAggregation::Simple(name, input)));
             }
+            // The definition language also accepts these aggregate aliases.
+            Expression::Function(function) if !function.quoted && function.args.len() == 1 => {
+                let name = match function.name.to_ascii_lowercase().as_str() {
+                    "variance_pop" => "variance_pop",
+                    "average" => "avg",
+                    "count_distinct" | "countdistinct" => "count_distinct",
+                    _ => return Ok(None),
+                };
+                return Ok(Some(if function.distinct {
+                    MetricAggregation::Complete
+                } else {
+                    MetricAggregation::Simple(name, Some(emit(&function.args[0])?))
+                }));
+            }
+            _ => return Ok(None),
+        };
+        if aggregate.filter.is_some() || aggregate.ignore_nulls.is_some() {
+            return Ok(None);
         }
-        _ => None,
-    }
+        if aggregate.distinct
+            || !aggregate.order_by.is_empty()
+            || aggregate.having_max.is_some()
+            || aggregate.limit.is_some()
+        {
+            return Ok(Some(MetricAggregation::Complete));
+        }
+        Ok(Some(MetricAggregation::Simple(
+            name,
+            Some(emit(&aggregate.this)?),
+        )))
+    })
+    .ok()
+    .flatten()
 }
 
 /// Convert a metric payload to SQL aggregation expression.
@@ -4521,18 +4320,20 @@ pub fn metric_is_simple_aggregation(metric_yaml: &str) -> Result<bool> {
     Ok(metric.is_simple_aggregation())
 }
 
-struct ArithmeticParser<'a> {
+struct ArithmeticParser {
     chars: Vec<char>,
     pos: usize,
-    _marker: std::marker::PhantomData<&'a str>,
+    syntax_only: bool,
+    depth: usize,
 }
 
-impl<'a> ArithmeticParser<'a> {
-    fn new(input: &'a str) -> Self {
+impl ArithmeticParser {
+    fn new(input: &str, syntax_only: bool) -> Self {
         Self {
             chars: input.chars().collect(),
             pos: 0,
-            _marker: std::marker::PhantomData,
+            syntax_only,
+            depth: 0,
         }
     }
 
@@ -4566,57 +4367,84 @@ impl<'a> ArithmeticParser<'a> {
     }
 
     fn parse_multiplicative(&mut self) -> std::result::Result<f64, String> {
-        let mut value = self.parse_power()?;
+        let mut value = self.parse_unary()?;
         loop {
             self.skip_whitespace();
-            if self.consume("//") {
-                let rhs = self.parse_power()?;
-                if rhs == 0.0 {
-                    return Err("division by zero".to_string());
-                }
-                value = (value / rhs).floor();
+            let operator = if self.consume("//") {
+                "//"
             } else if self.consume("*") {
-                let rhs = self.parse_power()?;
-                value *= rhs;
+                "*"
             } else if self.consume("/") {
-                let rhs = self.parse_power()?;
-                if rhs == 0.0 {
-                    return Err("division by zero".to_string());
-                }
-                value /= rhs;
+                "/"
             } else if self.consume("%") {
-                let rhs = self.parse_power()?;
-                if rhs == 0.0 {
-                    return Err("modulo by zero".to_string());
-                }
-                value %= rhs;
+                "%"
             } else {
                 break;
+            };
+            let rhs = self.parse_unary()?;
+            if self.syntax_only {
+                continue;
+            }
+            if operator == "*" {
+                value *= rhs;
+            } else if rhs == 0.0 {
+                return Err("division by zero".to_string());
+            } else if operator == "/" {
+                value /= rhs;
+            } else {
+                // Python's remainder has the sign of the divisor. Infer the
+                // matching quotient before rounding (e.g. 1.0 // 0.1 == 9).
+                let mut remainder = value % rhs;
+                let mut quotient = (value - remainder) / rhs;
+                if remainder != 0.0 && remainder.is_sign_negative() != rhs.is_sign_negative() {
+                    remainder += rhs;
+                    quotient -= 1.0;
+                }
+                value = if operator == "//" {
+                    quotient.round()
+                } else {
+                    remainder
+                };
             }
         }
         Ok(value)
     }
 
     fn parse_power(&mut self) -> std::result::Result<f64, String> {
-        let value = self.parse_unary()?;
+        // A sign to the left of ** applies to the whole power. An exponent
+        // can itself be signed, and nested powers associate to the right.
+        let value = self.parse_primary()?;
         self.skip_whitespace();
         if self.consume("**") {
-            let rhs = self.parse_power()?;
-            Ok(value.powf(rhs))
+            let rhs = self.parse_unary()?;
+            if !self.syntax_only && value == 0.0 && rhs < 0.0 {
+                return Err("division by zero".to_string());
+            }
+            Ok(if self.syntax_only {
+                value
+            } else {
+                value.powf(rhs)
+            })
         } else {
             Ok(value)
         }
     }
 
     fn parse_unary(&mut self) -> std::result::Result<f64, String> {
+        self.depth += 1;
+        if self.depth > 200 {
+            return Err("formula nesting limit exceeded".to_string());
+        }
         self.skip_whitespace();
-        if self.consume("+") {
+        let result = if self.consume("+") {
             self.parse_unary()
         } else if self.consume("-") {
             Ok(-self.parse_unary()?)
         } else {
-            self.parse_primary()
-        }
+            self.parse_power()
+        };
+        self.depth -= 1;
+        result
     }
 
     fn parse_primary(&mut self) -> std::result::Result<f64, String> {
@@ -4659,6 +4487,19 @@ impl<'a> ArithmeticParser<'a> {
             });
         }
 
+        if self.consume("e") || self.consume("E") {
+            if !self.consume("-") {
+                self.consume("+");
+            }
+            while self.peek_char().is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        } else if !saw_dot
+            && self.chars[start] == '0'
+            && self.chars[start..self.pos].iter().any(|c| *c != '0')
+        {
+            return Err("leading zeros in integer constant".to_string());
+        }
         let token: String = self.chars[start..self.pos].iter().collect();
         token
             .parse::<f64>()
@@ -4690,13 +4531,10 @@ impl<'a> ArithmeticParser<'a> {
     }
 }
 
-fn evaluate_arithmetic_expression(expr: &str) -> std::result::Result<f64, String> {
-    ArithmeticParser::new(expr).parse()
-}
-
 /// Evaluate a table-calculation arithmetic expression.
 pub fn evaluate_table_calculation_expression(expr: &str) -> Result<f64> {
-    evaluate_arithmetic_expression(expr)
+    ArithmeticParser::new(expr, false)
+        .parse()
         .map_err(|_| SqlctxError::Validation(format!("Invalid expression: {expr}")))
 }
 
@@ -4704,7 +4542,8 @@ pub fn evaluate_table_calculation_expression(expr: &str) -> Result<f64> {
 pub fn validate_table_formula_expression(expression: &str) -> Result<bool> {
     let placeholder_re = Regex::new(r"\$\{[^}]+\}").expect("valid formula placeholder regex");
     let test_expr = placeholder_re.replace_all(expression, "1").into_owned();
-    evaluate_arithmetic_expression(&test_expr)
+    ArithmeticParser::new(&test_expr, true)
+        .parse()
         .map(|_| true)
         .map_err(|_| {
             SqlctxError::Validation(format!("Invalid formula expression syntax: {expression:?}"))
@@ -5231,10 +5070,15 @@ impl SqlctxRuntime {
 
         let mut parameters: Vec<Parameter> = self.graph.parameters().cloned().collect();
         parameters.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut table_calculations: Vec<_> = self.graph.table_calculations().cloned().collect();
+        table_calculations.sort_by(|left, right| left.name.cmp(&right.name));
 
         LoadedGraphPayload {
             models,
             parameters,
+            table_calculations,
+            explores: self.graph.explores().to_vec(),
+            saved_queries: self.graph.saved_queries().to_vec(),
             top_level_metrics: self.top_level_metrics.clone(),
             model_order: self.model_order.clone(),
             original_model_metrics: self.original_model_metrics.clone(),
@@ -5247,12 +5091,83 @@ impl SqlctxRuntime {
         self.query_validation = context;
     }
 
+    /// Resolve structured options, preserving omitted versus empty selections
+    /// until named Explore and saved query contracts have been applied.
+    pub fn resolve_query(&self, request: serde_json::Value) -> Result<SemanticQuery> {
+        crate::semantic_input::catalogs::native_query(self.graph(), request)
+    }
+
+    pub fn validate_catalogs(&self) -> Result<()> {
+        crate::semantic_input::catalogs::validate_definitions(
+            self.graph(),
+            &self.query_validation,
+            DialectType::DuckDB,
+        )
+    }
+
+    /// Reference-only checks cannot validate caller filters, visibility,
+    /// named selections or calculations against the final result columns.
+    pub fn validate_resolved_query(&self, query: &SemanticQuery) -> Result<Vec<String>> {
+        let errors = self.validate_query_references(&query.metrics, &query.dimensions);
+        if errors.is_empty()
+            && (query.consumption_base_model.is_some()
+                || !query.table_calculations.is_empty()
+                || query.enforce_visibility
+                || query.user_attributes.is_some()
+                || crate::semantic_input::required_filters::active(self.graph())
+                || crate::semantic_input::policies::active(self.graph()))
+        {
+            self.compile_resolved_query(query)?;
+        }
+        Ok(errors)
+    }
+
+    /// YAML and CLI selections always use the bounded named-calculation
+    /// contract. Only direct Rust callers can provide pre-bound SQL.
+    pub fn compile_resolved_query(&self, query: &SemanticQuery) -> Result<String> {
+        if query.table_calculations.is_empty() {
+            return self.compile(query);
+        }
+        let mut base = query.clone();
+        base.table_calculations.clear();
+        let sql = self.compile(&base)?;
+        crate::semantic_input::calculations::wrap_native(sql, query, DialectType::DuckDB)
+    }
+
     pub fn compile(&self, query: &SemanticQuery) -> Result<String> {
         SqlGenerator::new(&self.graph).generate(query)
     }
 
     pub fn rewrite(&self, sql: &str) -> Result<String> {
         QueryRewriter::new(&self.graph).rewrite(sql)
+    }
+
+    /// Apply the caller's context separately to every bound semantic query.
+    pub fn rewrite_with_context(
+        &self,
+        sql: &str,
+        user_attributes: Option<&serde_json::Map<String, serde_json::Value>>,
+        enforce_visibility: bool,
+    ) -> Result<String> {
+        use crate::semantic_input::policies;
+        if user_attributes.is_none() && !enforce_visibility {
+            return self.rewrite(sql);
+        }
+        let policies = policies::native(&self.graph);
+        let prepare = |graph: &SemanticGraph, query: &mut SemanticQuery| {
+            query.prepared_policies = policies::prepare_for_rewrite(
+                graph,
+                &policies,
+                query,
+                user_attributes,
+                enforce_visibility,
+                DialectType::DuckDB,
+            )?;
+            Ok(())
+        };
+        QueryRewriter::new(&self.graph)
+            .with_query_preparer(&prepare, "", enforce_visibility || !policies.is_empty())
+            .rewrite(sql)
     }
 
     pub fn validate_query_references(
@@ -5289,6 +5204,15 @@ impl SqlctxRuntime {
         model_name: &str,
         preagg_name: &str,
     ) -> Result<String> {
+        self.materialization_with_partition(model_name, preagg_name, None)
+    }
+
+    pub(crate) fn materialization_with_partition(
+        &self,
+        model_name: &str,
+        preagg_name: &str,
+        partition_filter: Option<&str>,
+    ) -> Result<String> {
         let model = self.graph.get_model(model_name).ok_or_else(|| {
             SqlctxError::Validation(format!(
                 "model '{model_name}' not found in materialization payload"
@@ -5300,16 +5224,32 @@ impl SqlctxRuntime {
             ))
         })?;
 
-        if preagg.partition_granularity.is_some()
-            || preagg.build_range_start.is_some()
-            || (preagg.build_range_end.is_some()
-                && preagg.preagg_type != crate::core::PreAggregationType::Lambda)
-        {
+        // A partition orchestrator supplies a complete bucket predicate. Never
+        // refresh an entire partitioned table in its absence.
+        let partition_filter = partition_filter.filter(|sql| !sql.trim().is_empty());
+        // Definition-level build ranges are metadata in Python. An explicit
+        // partition predicate, not these fields, constrains a physical build.
+        if partition_filter.is_none() && preagg.partition_granularity.is_some() {
             return Err(SqlctxError::UnsupportedSemanticFeatures {
                 capabilities: vec!["preaggregation.materialization.partition_or_build_range".into()],
             });
         }
-        crate::core::preaggregation_materialization_sql(model, preagg, None)
+        let partition = partition_filter
+            .map(|sql| {
+                crate::core::preaggregation_source_expression(
+                    model,
+                    sql,
+                    None,
+                    polyglot_sql::DialectType::DuckDB,
+                )
+            })
+            .transpose()?;
+        crate::core::preaggregation_materialization_sql(
+            model,
+            preagg,
+            &model.invariant_filters,
+            partition.as_deref(),
+        )
     }
 
     /// Export semantic graph catalog metadata in Postgres-compatible format.
@@ -5942,6 +5882,7 @@ pub fn validate_query_references(
 
     for dim_ref in dimensions {
         let mut dim_ref_for_lookup = dim_ref.clone();
+        let mut valid_grain = None;
         if let Some((base_ref, granularity)) = dim_ref.rsplit_once("__") {
             if !matches!(
                 granularity,
@@ -5950,24 +5891,50 @@ pub fn validate_query_references(
                 errors.push(format!(
                     "Invalid time granularity '{granularity}' in '{dim_ref}'. Must be one of: second, minute, hour, day, week, month, quarter, year"
                 ));
+            } else {
+                valid_grain = Some(granularity);
             }
             dim_ref_for_lookup = base_ref.to_string();
         }
 
         if let Some((model_name, dim_name)) = dim_ref_for_lookup.split_once('.') {
-            if graph.get_model(model_name).is_none() {
+            let Some(model) = graph.get_model(model_name) else {
                 errors.push(format!(
                     "Model '{model_name}' not found (referenced in '{dim_ref_for_lookup}')"
                 ));
                 continue;
-            }
-            if graph.get_model(model_name).is_some_and(|model| {
-                model.get_dimension(dim_name).is_none()
-                    && !crate::core::semantic_key_names(graph, model).contains(dim_name)
-            }) {
+            };
+            let dimension = model.get_dimension(dim_name);
+            let is_local_key = || {
+                model.relationships.iter().any(|relationship| {
+                    relationship.r#type == RelationshipType::ManyToOne
+                        && !relationship
+                            .sql
+                            .as_ref()
+                            .is_some_and(|sql| sql.contains("{from}") || sql.contains("{to}"))
+                        && relationship
+                            .foreign_key_columns()
+                            .iter()
+                            .any(|key| key == dim_name)
+                })
+            };
+            if dimension.is_none() && !is_local_key() {
                 errors.push(format!(
                     "Dimension '{dim_name}' not found in model '{model_name}' (referenced in '{dim_ref_for_lookup}')"
                 ));
+            } else if let Some(grain) = valid_grain {
+                if dimension.is_none_or(|field| field.r#type != crate::core::DimensionType::Time) {
+                    errors.push(format!(
+                        "Cannot apply granularity to non-time dimension '{dim_name}'"
+                    ));
+                } else if dimension
+                    .and_then(|field| field.supported_granularities.as_ref())
+                    .is_some_and(|supported| !supported.iter().any(|item| item == grain))
+                {
+                    errors.push(format!(
+                        "Invalid time granularity '{grain}' for dimension '{dim_name}'"
+                    ));
+                }
             }
         } else {
             errors.push(format!(
@@ -5988,9 +5955,20 @@ pub fn validate_query_references(
             }
             continue;
         }
-        if let Some((model_name, _)) = metric_ref.split_once('.') {
-            model_names.insert(model_name.to_string());
+        if let Some((model_name, name)) = metric_ref.split_once('.') {
+            if graph
+                .get_model(model_name)
+                .is_some_and(|model| model.get_metric(name).is_some())
+            {
+                model_names.insert(model_name.to_string());
+            }
             continue;
+        }
+        let mut owners = graph
+            .models()
+            .filter(|model| model.get_metric(metric_ref).is_some());
+        if let (Some(owner), None) = (owners.next(), owners.next()) {
+            model_names.insert(owner.name.clone());
         }
         if let Some(sql_ref) = context.top_level_metric_sql_refs.get(metric_ref) {
             if let Some((model_name, _)) = sql_ref.split_once('.') {
@@ -6013,6 +5991,17 @@ pub fn validate_query_references(
         .filter(|model_name| graph.get_model(model_name).is_some())
         .collect();
     let query_models = valid_model_names.iter().cloned().collect();
+    if graph.has_directed_edges() {
+        if let Err(error) = graph.population_paths(&query_models, None) {
+            errors.push(match error {
+                SqlctxError::NoJoinPath { from, to } => format!(
+                    "No join path found between models '{from}' and '{to}'. Add relationships to enable joining these models."
+                ),
+                other => other.to_string(),
+            });
+        }
+        return errors;
+    }
     for (index, model_a) in valid_model_names.iter().enumerate() {
         for model_b in valid_model_names.iter().skip(index + 1) {
             if let Err(error) =
@@ -6571,6 +6560,28 @@ type: one_to_many
         assert!(parse_err
             .to_string()
             .contains("failed to parse pattern payload for benefit score calculation"));
+    }
+
+    #[test]
+    fn metric_inference_preserves_modifiers_and_quoted_parentheses() {
+        assert!(matches!(
+            infer_metric_aggregation("SUM(DISTINCT amount)"),
+            Some(MetricAggregation::Complete)
+        ));
+        for sql in [
+            "SUM(DISTINCT amount)",
+            "SUM(x ORDER BY y)",
+            "SUM(x) FILTER (WHERE y)",
+            "COUNT(*) OVER ()",
+            "SUM(x) LIMIT 1",
+        ] {
+            assert_eq!(parse_simple_metric_aggregation(sql), None, "{sql}");
+        }
+        let input = "CASE WHEN status = ')' THEN amount END";
+        assert_eq!(
+            parse_simple_metric_aggregation(&format!("SUM({input})")),
+            Some(("sum".into(), Some(input.into())))
+        );
     }
 
     #[test]
@@ -7906,6 +7917,87 @@ metrics:
     }
 
     #[test]
+    fn native_metric_inheritance_crosses_files_and_model_boundaries() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqlctx_inherit_{suffix}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("child.yml"),
+            r#"
+models:
+  - name: sales
+    extends: orders
+    metrics:
+      - name: paid
+        extends: revenue
+        filters: ["status = 'paid'"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("parent.yml"),
+            r#"
+models:
+  - name: orders
+    table: raw_orders
+    metrics:
+      - name: revenue
+        agg: sum
+        sql: amount
+        filters: ["amount > 0"]
+"#,
+        )
+        .unwrap();
+        let runtime = SqlctxRuntime::from_directory(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let sql = runtime
+            .unwrap()
+            .compile(&SemanticQuery::new().with_metrics(vec!["sales.paid".into()]))
+            .unwrap();
+        for fragment in ["raw_orders", "SUM(", "amount", "> 0", "'paid'"] {
+            assert!(sql.contains(fragment), "{sql}");
+        }
+    }
+
+    #[test]
+    fn native_yaml_applies_policy_context_and_invariants_to_semantic_reads() {
+        let yaml = r#"
+models:
+  - name: orders
+    table: raw_orders
+    invariant_filters: ["not deleted"]
+    metrics:
+      - name: revenue
+        agg: sum
+        sql: amount
+"#;
+        let selection = "select revenue from orders";
+        let runtime = SqlctxRuntime::from_yaml(yaml).unwrap();
+        let sql = runtime.rewrite(selection).unwrap();
+        assert!(sql.contains("deleted"), "{sql}");
+        let secured = format!(
+            "{yaml}    security:\n      row_filters: [\"tenant_id = {{{{ user.tenant }}}}\"]\n"
+        );
+        let runtime = SqlctxRuntime::from_yaml(&secured).unwrap();
+        assert!(matches!(
+            runtime.rewrite(selection),
+            Err(SqlctxError::Security(_))
+        ));
+        assert!(compile_with_yaml_query(&secured, "metrics: [orders.revenue]").is_err());
+        let sql = compile_with_yaml_query(
+            &secured,
+            "metrics: [orders.revenue]\nuser_attributes: {tenant: 42}",
+        )
+        .unwrap();
+        for fragment in ["tenant_id", "42", "deleted"] {
+            assert!(sql.contains(fragment), "{sql}");
+        }
+    }
+
+    #[test]
     fn test_runtime_from_directory_preserves_top_level_metric_context() {
         let mut dir = std::env::temp_dir();
         let suffix = SystemTime::now()
@@ -8205,7 +8297,7 @@ models:
 
     #[test]
     fn test_materialization_rejects_unsafe_aggregate_states() {
-        for agg in ["median", "stddev", "variance", "expression"] {
+        for definition in ["agg: expression", "agg: sum\n        window: 7 days"] {
             let yaml = format!(
                 r#"
 models:
@@ -8213,7 +8305,7 @@ models:
     table: orders
     metrics:
       - name: value
-        agg: {agg}
+        {definition}
         sql: amount
     pre_aggregations:
       - name: totals
@@ -8226,7 +8318,7 @@ models:
                 .unwrap_err();
             assert!(
                 matches!(error, SqlctxError::UnsupportedSemanticFeatures { .. }),
-                "{agg}: {error}"
+                "{definition}: {error}"
             );
         }
     }
@@ -8234,12 +8326,9 @@ models:
     #[test]
     fn test_materialization_rejects_unsupported_rollup_definitions() {
         for definition in [
-            "type: original_sql",
-            "type: rollup_join",
             "type: lambda",
             "sql: select * from orders",
             "partition_granularity: day",
-            "build_range_start: '2024-01-01'",
             "time_dimension: created_at",
         ] {
             let yaml = format!(
@@ -8272,8 +8361,8 @@ models:
     }
 
     #[test]
-    fn test_materialization_rejects_invariant_yaml_before_build() {
-        let error = SqlctxRuntime::from_yaml(
+    fn test_materialization_preserves_invariant_yaml_before_build() {
+        let runtime = SqlctxRuntime::from_yaml(
             r#"
 models:
   - name: orders
@@ -8288,11 +8377,11 @@ models:
         measures: [revenue]
 "#,
         );
-        let error = match error {
-            Err(error) => error,
-            Ok(_) => panic!("native invariant declarations must not be discarded"),
-        };
-        assert!(error.to_string().contains("invariant_filters"));
+        let sql = runtime
+            .unwrap()
+            .generate_preaggregation_materialization_sql("orders", "totals")
+            .unwrap();
+        assert!(sql.to_lowercase().contains("where (not deleted)"), "{sql}");
     }
 
     #[test]

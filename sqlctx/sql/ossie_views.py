@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from copy import copy, deepcopy
 
-import sqlglot
-from sqlglot import exp
-from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
-
+from sqlctx.rust_bridge import _call_semantic_entrypoint
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 
 
 def _view_key(table, dialect="duckdb"):
+    from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+
     if dialect == "duckdb":
         # DuckDB compares identifiers case insensitively, including quoted ones.
         return tuple(part.name.lower() for part in table.parts)
@@ -23,6 +23,9 @@ def _view_key(table, dialect="duckdb"):
 
 def resolve_view_name(graph, table, dialect="duckdb"):
     """Resolve a view using the session's database bindings, when available."""
+    import sqlglot
+    from sqlglot import exp
+
     metadata = graph.metadata or {}
     key = _view_key(table, dialect)
     bindings = metadata.get("ossie_view_bindings")
@@ -35,6 +38,8 @@ def resolve_view_name(graph, table, dialect="duckdb"):
 
 
 def _qualified(identity):
+    from sqlglot import exp
+
     catalog, schema, name = identity
     return exp.Table(
         this=exp.to_identifier(name, quoted=True),
@@ -52,6 +57,7 @@ class _ViewCatalog:
 
     def __init__(self, layer):
         self.dialect = layer.dialect
+        self.native = layer._rust_module if layer._native_only else None
         context = "SELECT CURRENT_CATALOG, CURRENT_SCHEMA"
         if self.dialect == "clickhouse":
             # ClickHouse exposes its database as both catalog and schema in
@@ -76,8 +82,14 @@ class _ViewCatalog:
             self.paths.append(("temp", "main"))
             if row[2]:
                 # Parsing identifiers keeps quoted dots and commas intact.
-                for item in sqlglot.parse_one("SELECT " + row[2], read=self.dialect).expressions:
-                    parts = [part.name for part in item.parts]
+                if self.native:
+                    names = _call_semantic_entrypoint(self.native, "ossie_view_names", row[2], self.dialect)
+                else:
+                    import sqlglot
+
+                    items = sqlglot.parse_one("SELECT " + row[2], read=self.dialect).expressions
+                    names = [[part.name for part in item.parts] for item in items]
+                for parts in names:
                     self.paths.append((self.catalog, parts[0]) if len(parts) == 1 else tuple(parts))
         if len(self.paths) <= (1 if self.dialect == "duckdb" else 0):
             self.paths.append((self.catalog, self.schema))
@@ -85,33 +97,48 @@ class _ViewCatalog:
             self.paths.extend([(self.catalog, "main"), ("system", "main"), ("system", "pg_catalog")])
 
     def key(self, identity):
-        return _view_key(_qualified(identity), self.dialect)
+        if self.dialect in {"duckdb", "bigquery", "redshift", "spark", "databricks"}:
+            return tuple(part.lower() for part in identity)
+        return tuple(identity)
+
+    def identity(self, name):
+        if self.native:
+            return tuple(_call_semantic_entrypoint(self.native, "ossie_view_names", name, self.dialect)[0])
+        import sqlglot
+        from sqlglot import exp
+
+        table = sqlglot.parse_one(name, read=self.dialect, into=exp.Table)
+        return table.catalog, table.db, table.name
 
     def candidates(self, table, *, create=False, temporary=False):
-        table = normalize_identifiers(table.copy(), dialect=self.dialect)
+        if isinstance(table, tuple):
+            catalog, db, name = ("",) * (3 - len(table)) + table
+        else:
+            from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+
+            table = normalize_identifiers(table.copy(), dialect=self.dialect)
+            catalog, db, name = table.catalog, table.db, table.name
         if temporary:
-            return [("temp", "main", table.name)]
-        if table.catalog:
-            return [(table.catalog, table.db, table.name)]
-        if table.db:
+            return [("temp", "main", name)]
+        if catalog:
+            return [(catalog, db, name)]
+        if db:
             # DuckDB allows catalog.table as shorthand for catalog.main.table.
-            schema = (self.catalog, table.db)
+            schema = (self.catalog, db)
             if self.dialect == "duckdb":
                 schema_exists = any(
-                    c.lower() == self.catalog.lower() and s.lower() == table.db.lower() for c, s in self.schemas
+                    c.lower() == self.catalog.lower() and s.lower() == db.lower() for c, s in self.schemas
                 )
-                catalog = next((c for c, _ in self.schemas if c.lower() == table.db.lower()), None)
+                catalog = next((c for c, _ in self.schemas if c.lower() == db.lower()), None)
                 if schema_exists and catalog is not None:
-                    raise _AmbiguousViewNameError(
-                        f"Ambiguous catalog or schema {table.db!r}; use a fully qualified name"
-                    )
+                    raise _AmbiguousViewNameError(f"Ambiguous catalog or schema {db!r}; use a fully qualified name")
                 if catalog is not None:
                     schema = (catalog, "main")
-                elif not create and table.db.lower() == "main":
-                    return [("temp", "main", table.name), (*schema, table.name)]
-            return [(*schema, table.name)]
+                elif not create and db.lower() == "main":
+                    return [("temp", "main", name), (*schema, name)]
+            return [(*schema, name)]
         paths = [(self.catalog, self.schema)] if create else self.paths
-        return [(*path, table.name) for path in paths]
+        return [(*path, name) for path in paths]
 
     def resolve(self, table, *, create=False, temporary=False):
         candidates = self.candidates(table, create=create, temporary=temporary)
@@ -125,30 +152,26 @@ class _ViewCatalog:
         bindings = []
         live = {self.key(identity) for identity in self.relations}
         for name in registry:
-            table = sqlglot.parse_one(name, read=self.dialect, into=exp.Table)
-            identity = (table.catalog, table.db, table.name)
+            identity = self.identity(name)
             if self.key(identity) not in live:
                 continue
-            aliases = [
-                table,
-                exp.Table(this=table.this.copy(), db=table.args["db"].copy()),
-                exp.Table(this=table.this.copy()),
-            ]
-            if self.dialect == "duckdb" and table.db == "main":
-                aliases.append(exp.Table(this=table.this.copy(), db=table.args["catalog"].copy()))
+            aliases = [identity, identity[1:], identity[2:]]
+            if self.dialect == "duckdb" and identity[1] == "main":
+                aliases.append((identity[0], identity[2]))
             for alias in aliases:
                 try:
                     resolved = self.resolve(alias)
                 except _AmbiguousViewNameError:
                     continue
                 if self.key(resolved) == self.key(identity):
-                    entry = {"parts": list(_view_key(alias, self.dialect)), "name": name}
+                    entry = {"parts": list(self.key(alias)), "name": name}
                     if entry not in bindings:
                         bindings.append(entry)
         return bindings
 
 
 def _relation_references(query):
+    from sqlglot import exp
     from sqlglot.optimizer.scope import traverse_scope
 
     for scope in traverse_scope(query):
@@ -170,11 +193,7 @@ def _set_identity(table, identity, dialect):
 def _refresh_bindings(layer, snapshot):
     registry = (layer.graph.metadata or {}).get("ossie_views", {})
     live = {snapshot.key(identity) for identity in snapshot.relations}
-    removed = [
-        name
-        for name in registry
-        if _view_key(sqlglot.parse_one(name, read=layer.dialect, into=exp.Table), layer.dialect) not in live
-    ]
+    removed = [name for name in registry if snapshot.key(snapshot.identity(name)) not in live]
     for name in removed:
         registry.pop(name)
         layer.graph.metadata.get("ossie_view_columns", {}).pop(name, None)
@@ -184,47 +203,21 @@ def _refresh_bindings(layer, snapshot):
         layer.graph._version += 1
 
 
-def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
-    """Return (handled, result), registering a recipe only after successful DDL."""
-    if not any((model.metadata or {}).get("ossie_scope_name") for model in layer.graph.models.values()):
-        return False, None
-    snapshot = None
-    if (layer.graph.metadata or {}).get("ossie_views"):
-        snapshot = _ViewCatalog(layer)
-        _refresh_bindings(layer, snapshot)
-    if "VIEW" not in sql.upper():
-        return False, None
+def _parse_python_ddl(sql, dialect):
+    import sqlglot
+    from sqlglot import exp
+
     from sqlctx.sql.ossie_relational import _measure_syntax
 
-    statements = sqlglot.parse(_measure_syntax(sql, layer.dialect), read=layer.dialect)
+    statements = sqlglot.parse(_measure_syntax(sql, dialect), read=dialect)
     if len(statements) != 1:
-        return False, None
+        return None
     statement = statements[0]
     if not isinstance(statement, (exp.Create, exp.Drop)) or str(statement.args.get("kind", "")).upper() != "VIEW":
-        return False, None
-    from sqlctx.core.transport_security import controls_are_active
-
-    if controls_are_active(layer) or user_attributes is not None:
-        from sqlctx.core.semantic_layer import SecurityError
-
-        raise SecurityError("Ossie view DDL cannot enforce active semantic security controls")
-    snapshot = snapshot or _ViewCatalog(layer)
-    registry = (layer.graph.metadata or {}).get("ossie_views", {})
+        return None
     if isinstance(statement, exp.Drop):
         tables = statement.args.get("tables") or [statement.this]
-        keys = {snapshot.key(snapshot.resolve(table)) for table in tables if isinstance(table, exp.Table)}
-        removed = [
-            name
-            for name in registry
-            if _view_key(sqlglot.parse_one(name, read=layer.dialect, into=exp.Table), layer.dialect) in keys
-        ]
-        result = layer.adapter.execute(sql)
-        for name in removed:
-            layer.graph.metadata["ossie_views"].pop(name)
-            layer.graph.metadata.get("ossie_view_columns", {}).pop(name, None)
-        if removed:
-            layer.graph._version += 1
-        return True, result
+        return {"drop": [table for table in tables if isinstance(table, exp.Table)]}
     table = statement.this
     aliases = []
     if isinstance(table, exp.Schema):
@@ -233,22 +226,6 @@ def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
     if not isinstance(table, exp.Table):
         raise ValueError("Ossie CREATE VIEW requires a relation name")
     temporary = statement.find(exp.TemporaryProperty) is not None
-    identity = snapshot.resolve(table, create=True, temporary=temporary)
-    key = snapshot.key(identity)
-    existing = next(
-        (
-            name
-            for name in registry
-            if _view_key(sqlglot.parse_one(name, read=layer.dialect, into=exp.Table), layer.dialect) == key
-        ),
-        None,
-    )
-    if statement.args.get("exists"):
-        if any(snapshot.key(relation) == key for relation in snapshot.relations):
-            # Preserve the database's no-op semantics and never register a recipe
-            # that did not replace the existing physical definition.
-            statement.set("expression", exp.select("1"))
-            return True, layer.adapter.execute(statement.sql(dialect=layer.dialect))
     definition = statement.args.get("expression")
     if definition is None:
         raise ValueError("Ossie CREATE VIEW requires a query")
@@ -261,10 +238,107 @@ def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
                 ),
             )
         )
+    return {
+        "create": table,
+        "temporary": temporary,
+        "exists": statement.args.get("exists"),
+        "query": definition.sql(dialect=dialect),
+        "definition": definition,
+        "statement": statement,
+    }
+
+
+def _bind_python_view(definition, compilation_graph, definition_catalog):
+    from sqlglot import exp
+
     from sqlctx.sql.ossie_relational import RelationalCompiler
 
-    definition_sql = definition.sql(dialect=layer.dialect)
-    name = _qualified(identity).sql(dialect=layer.dialect)
+    dialect = definition_catalog.dialect
+    compiler = RelationalCompiler(compilation_graph, dialect)
+    for reference in _relation_references(definition):
+        bound = resolve_view_name(compilation_graph, reference, dialect)
+        if bound is not None:
+            resolved = definition_catalog.identity(bound)
+        else:
+            if compiler.model_for(reference) is not None:
+                continue
+            resolved = definition_catalog.resolve(reference)
+            if resolved not in definition_catalog.relations:
+                continue
+        if not reference.args.get("alias"):
+            reference.set("alias", exp.TableAlias(this=reference.this.copy()))
+        _set_identity(reference, resolved, dialect)
+    return definition.sql(dialect=dialect), compiler.relevant(definition)
+
+
+def _render_view(snapshot, sql, ddl, physical):
+    if snapshot.native:
+        from sqlctx.sql.native_ossie import bind_view
+
+        physical, _ = bind_view(snapshot, physical)
+        return _call_semantic_entrypoint(snapshot.native, "ossie_view_ddl", sql, snapshot.dialect, physical)
+    import sqlglot
+
+    physical_query = sqlglot.parse_one(physical, read=snapshot.dialect)
+    for reference in _relation_references(physical_query):
+        resolved = snapshot.resolve(reference)
+        if resolved in snapshot.relations:
+            _set_identity(reference, resolved, snapshot.dialect)
+    statement = ddl["statement"]
+    statement.set("expression", physical_query)
+    return statement.sql(dialect=snapshot.dialect)
+
+
+def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
+    """Return (handled, result), registering a recipe only after successful DDL."""
+    if not any((model.metadata or {}).get("ossie_scope_name") for model in layer.graph.models.values()):
+        return False, None
+    snapshot = None
+    if (layer.graph.metadata or {}).get("ossie_views"):
+        snapshot = _ViewCatalog(layer)
+        _refresh_bindings(layer, snapshot)
+    if "VIEW" not in sql.upper():
+        return False, None
+    if layer._native_only:
+        parsed = _call_semantic_entrypoint(layer._rust_module, "ossie_view_ddl", sql, layer.dialect)
+        ddl = json.loads(parsed) if parsed is not None else None
+    else:
+        ddl = _parse_python_ddl(sql, layer.dialect)
+    if ddl is None:
+        return False, None
+    from sqlctx.core.transport_security import controls_are_active
+
+    if controls_are_active(layer) or user_attributes is not None:
+        from sqlctx.core.semantic_layer import SecurityError
+
+        raise SecurityError("Ossie view DDL cannot enforce active semantic security controls")
+    snapshot = snapshot or _ViewCatalog(layer)
+    registry = (layer.graph.metadata or {}).get("ossie_views", {})
+    if "drop" in ddl:
+        tables = (tuple(table) if layer._native_only else table for table in ddl["drop"])
+        keys = {snapshot.key(snapshot.resolve(table)) for table in tables}
+        removed = [name for name in registry if snapshot.key(snapshot.identity(name)) in keys]
+        result = layer.adapter.execute(sql)
+        for name in removed:
+            layer.graph.metadata["ossie_views"].pop(name)
+            layer.graph.metadata.get("ossie_view_columns", {}).pop(name, None)
+        if removed:
+            layer.graph._version += 1
+        return True, result
+    table = tuple(ddl["create"]) if layer._native_only else ddl["create"]
+    identity = snapshot.resolve(table, create=True, temporary=ddl["temporary"])
+    key = snapshot.key(identity)
+    existing = next((name for name in registry if snapshot.key(snapshot.identity(name)) == key), None)
+    if ddl["exists"] and any(snapshot.key(relation) == key for relation in snapshot.relations):
+        # Preserve the database's no-op semantics and never register a recipe
+        # that did not replace the existing physical definition.
+        return True, layer.adapter.execute(_render_view(snapshot, sql, ddl, "SELECT 1"))
+    definition_sql = ddl["query"]
+    if snapshot.native:
+        quote = "`" if layer.dialect in {"bigquery", "spark", "databricks", "mysql"} else '"'
+        name = ".".join(quote + part.replace(quote, quote * 2) + quote for part in identity)
+    else:
+        name = _qualified(identity).sql(dialect=layer.dialect)
     # Validate against the proposed registry, including self/transitive references,
     # without exposing a failed replacement to concurrent readers or cached queries.
     compilation_graph = copy(layer.graph)
@@ -281,23 +355,14 @@ def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
     compilation_graph.metadata["ossie_view_bindings"] = definition_catalog.bindings(proposed_views)
     # Database views bind their referenced relations at creation time. Preserve
     # that binding when a later caller changes schema or search_path.
-    for reference in _relation_references(definition):
-        bound = resolve_view_name(compilation_graph, reference, layer.dialect)
-        if bound is not None:
-            qualified = sqlglot.parse_one(bound, read=layer.dialect, into=exp.Table)
-            resolved = (qualified.catalog, qualified.db, qualified.name)
-        else:
-            if RelationalCompiler(compilation_graph, layer.dialect).model_for(reference) is not None:
-                continue
-            resolved = definition_catalog.resolve(reference)
-            if resolved not in definition_catalog.relations:
-                continue
-        if not reference.args.get("alias"):
-            reference.set("alias", exp.TableAlias(this=reference.this.copy()))
-        _set_identity(reference, resolved, layer.dialect)
-    definition_sql = definition.sql(dialect=layer.dialect)
+    if snapshot.native:
+        from sqlctx.sql.native_ossie import bind_view
+
+        definition_sql, relevant = bind_view(definition_catalog, definition_sql, compilation_graph)
+    else:
+        definition_sql, relevant = _bind_python_view(ddl["definition"], compilation_graph, definition_catalog)
     proposed_views[name] = definition_sql
-    if not RelationalCompiler(compilation_graph, layer.dialect).relevant(definition):
+    if not relevant:
         result = layer.adapter.execute(sql)
         if existing is not None:
             layer.graph.metadata["ossie_views"].pop(existing)
@@ -311,7 +376,7 @@ def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
 
         try:
             physical, columns = compile_ossie_view_semantic_input(
-                compilation_graph, definition_sql, dialect=layer.dialect
+                compilation_graph, definition_sql, dialect=layer.dialect, rust_module=layer._rust_module
             )
         except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as error:
             if layer._rust_no_fallback:
@@ -325,13 +390,7 @@ def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
         physical, columns = compile_ossie_view_definition(definition_sql, compilation_graph, layer.dialect)
         if layer.last_engine_selection is None:
             layer.last_engine_selection = {"engine": "python", "reason": None}
-    physical_query = sqlglot.parse_one(physical, read=layer.dialect)
-    for reference in _relation_references(physical_query):
-        resolved = snapshot.resolve(reference)
-        if resolved in snapshot.relations:
-            _set_identity(reference, resolved, layer.dialect)
-    statement.set("expression", physical_query)
-    result = layer.adapter.execute(statement.sql(dialect=layer.dialect))
+    result = layer.adapter.execute(_render_view(snapshot, sql, ddl, physical))
     if layer.graph.metadata is None:
         layer.graph.metadata = {}
     if existing is not None:

@@ -13,6 +13,7 @@ from sqlctx.core.preagg_matcher import PreAggregationMatcher
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 from tests.utils import fetch_dicts
 
 # ==========================================================================
@@ -84,8 +85,8 @@ class TestNullSafeJoin:
     def test_null_dimension_in_full_outer_join(self):
         """NULL customer_id must not crash or silently drop rows."""
         graph = self._build_multi_model_graph()
-        gen = SQLGenerator(graph)
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["orders.revenue", "line_items.total_qty"],
             dimensions=["orders.customer_id"],
         )
@@ -108,8 +109,8 @@ class TestNullSafeJoin:
     def test_join_condition_not_coalesce_equality(self):
         """The FULL OUTER JOIN must not use COALESCE-based equality for the join condition."""
         graph = self._build_multi_model_graph()
-        gen = SQLGenerator(graph)
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["orders.revenue", "line_items.total_qty"],
             dimensions=["orders.customer_id"],
         )
@@ -237,8 +238,8 @@ class TestSharedFiltersOnOuterQuery:
     def test_model_specific_filter_pushdown(self):
         """A filter like 'orders.amount > 50' should be pushed into the orders sub-query."""
         graph = self._build_graph()
-        gen = SQLGenerator(graph)
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["orders.revenue", "items.total_qty"],
             dimensions=["orders.order_date"],
             filters=["orders_cte.amount > 50"],
@@ -258,8 +259,8 @@ class TestSharedFiltersOnOuterQuery:
     def test_filter_rewrite_uses_ast(self):
         """The filter rewrite should use sqlglot AST, not string replacement."""
         graph = self._build_graph()
-        gen = SQLGenerator(graph)
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["orders.revenue", "items.total_qty"],
             dimensions=["orders.order_date"],
         )
@@ -274,11 +275,11 @@ class TestSharedFiltersOnOuterQuery:
         be split into two single-model filters, each pushed into its sub-query,
         rather than kept as an un-pushable shared filter."""
         graph = self._build_graph()
-        gen = SQLGenerator(graph)
 
         # This compound filter references two models but each conjunct only
         # references one. After decomposition, both should be pushed down.
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["orders.revenue", "items.total_qty"],
             dimensions=["orders.order_date"],
             filters=["orders_cte.amount > 50 AND items_cte.qty > 2"],
@@ -303,13 +304,13 @@ class TestSharedFiltersOnOuterQuery:
         SQL precedence silently turns it into 'A OR (B AND C)', a different
         predicate, and the wrong rows are included."""
         graph = self._build_graph()
-        gen = SQLGenerator(graph)
 
         # (amount = 50 OR amount = 100) AND order_date = '2024-01-01'
         # Correct: only id=1 (amount=100, date=2024-01-01) qualifies -> revenue 100.
         # Buggy flatten 'amount=50 OR amount=100 AND date=...' would also pull in
         # id=3 (amount=50, date=2024-01-02) -> a spurious 2024-01-02 row of 50.
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["orders.revenue"],
             dimensions=["orders.order_date"],
             filters=["(orders_cte.amount = 50 OR orders_cte.amount = 100) AND orders_cte.order_date = '2024-01-01'"],
@@ -410,8 +411,8 @@ class TestDuplicateSegmentResolution:
         graph.add_model(orders)
         graph.add_model(items)
 
-        gen = SQLGenerator(graph)
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["orders.revenue", "items.total_qty"],
             dimensions=["orders.order_date"],
             segments=["orders.completed"],
@@ -540,8 +541,8 @@ class TestConversionMetricDimensions:
         graph.add_model(events)
         graph.add_metric(signup_conversion)
 
-        gen = SQLGenerator(graph)
-        sql = gen.generate(
+        sql = compile_graph(
+            graph,
             metrics=["signup_conversion"],
             dimensions=["events.region"],
         )
@@ -594,8 +595,7 @@ class TestConversionMetricDimensions:
         graph.add_model(events)
         graph.add_metric(signup_conversion)
 
-        gen = SQLGenerator(graph)
-        sql = gen.generate(metrics=["signup_conversion"], dimensions=[])
+        sql = compile_graph(graph, metrics=["signup_conversion"], dimensions=[])
 
         conn = duckdb.connect(":memory:")
         rows = fetch_dicts(conn.execute(sql))
@@ -639,8 +639,7 @@ class TestConversionMetricDimensions:
         graph.add_model(events)
         graph.add_metric(conv)
 
-        gen = SQLGenerator(graph)
-        sql = gen.generate(metrics=["conv_rate"], dimensions=["events.region"])
+        sql = compile_graph(graph, metrics=["conv_rate"], dimensions=["events.region"])
 
         conn = duckdb.connect(":memory:")
         rows = fetch_dicts(conn.execute(sql))
@@ -688,8 +687,7 @@ class TestConversionMetricDimensions:
         graph.add_model(events)
         graph.add_metric(conv)
 
-        gen = SQLGenerator(graph)
-        sql = gen.generate(metrics=["conv"], dimensions=["events.event_date__month"])
+        sql = compile_graph(graph, metrics=["conv"], dimensions=["events.event_date__month"])
 
         # Should use DATE_TRUNC to compute the alias, not treat "event_date__month" as a raw column
         upper = sql.upper()
@@ -740,8 +738,7 @@ class TestConversionMetricDimensions:
         graph.add_model(events)
         graph.add_metric(conv)
 
-        gen = SQLGenerator(graph)
-        sql = gen.generate(metrics=["conv"], dimensions=["events.region"])
+        sql = compile_graph(graph, metrics=["conv"], dimensions=["events.region"])
 
         # SQL should reference server_region (the sql_expr), not just "region"
         assert "server_region" in sql

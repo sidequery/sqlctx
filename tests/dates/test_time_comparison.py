@@ -8,6 +8,7 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 from tests.utils import fetch_dicts
 
 
@@ -97,8 +98,7 @@ def test_model_level_time_comparison_metric():
     assert graph.metrics["revenue_mom_change"].type == "time_comparison"
 
     # Verify it works in SQL generation
-    generator = SQLGenerator(graph)
-    sql = generator.generate(metrics=["revenue_mom_change"], dimensions=["sales.calendar_month"])
+    sql = compile_graph(graph, metrics=["revenue_mom_change"], dimensions=["sales.calendar_month"])
 
     print("\nMoM Difference SQL:")
     print(sql)

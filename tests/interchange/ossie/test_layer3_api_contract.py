@@ -32,7 +32,7 @@ def test_native_binding_error_does_not_fall_back_to_python():
     def native(*_):
         raise ValueError("E_AMBIGUOUS_PATH: Multiple directed paths")
 
-    layer = SemanticLayer(engine="python", auto_register=False)
+    layer = SemanticLayer(auto_register=False)
     try:
         layer._use_rust_sql_generator = True
         layer._rust_no_fallback = False
@@ -45,7 +45,7 @@ def test_native_binding_error_does_not_fall_back_to_python():
 
 
 def test_strict_wide_rejects_unhandled_security_context():
-    layer = SemanticLayer(engine="python", auto_register=False)
+    layer = SemanticLayer(auto_register=False)
     try:
         with pytest.raises(OssieWideQueryError) as result:
             layer.query_ossie_wide({"metrics": ["orders.count"]}, user_attributes={"tenant_id": 1})
@@ -55,7 +55,7 @@ def test_strict_wide_rejects_unhandled_security_context():
 
 
 def test_strict_wide_rejects_visibility_enforcement_even_without_policy_models():
-    layer = SemanticLayer(engine="python", auto_register=False, enforce_visibility=True)
+    layer = SemanticLayer(auto_register=False, enforce_visibility=True)
     try:
         with pytest.raises(OssieWideQueryError) as result:
             layer.compile_ossie_wide({"metrics": ["orders.count"]})
@@ -71,7 +71,7 @@ def test_wide_compile_preserves_graph_input_dialect_when_output_changes():
         captured.update(input=json.loads(input_json), output=dialect)
         return "SELECT 1"
 
-    layer = SemanticLayer(engine="python", auto_register=False, freeze_current_time=False)
+    layer = SemanticLayer(auto_register=False, freeze_current_time=False)
     try:
         layer.dialect = "postgres"
         layer._use_rust_sql_generator = True

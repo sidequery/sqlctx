@@ -11,6 +11,13 @@ def extract_column_references(sql_expr: str) -> set[str]:
 
 def _extract_column_reference_parts(sql_expr: str) -> list[tuple[str | None, str]]:
     """Extract column references as optional table/model qualifier plus column name."""
+    from sqlctx.runtime import native_authoring
+
+    if native_authoring():
+        from sqlctx_rs import metric_column_references
+
+        return metric_column_references(sql_expr)
+
     import sqlglot
     from sqlglot import expressions as exp
 

@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{invalid, unsupported};
+use crate::core::TableCalcType;
 use crate::error::Result;
+use crate::sql::SemanticQuery;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +53,7 @@ impl Formula<'_> {
             .source
             .as_bytes()
             .get(self.position)
-            .is_some_and(u8::is_ascii_whitespace)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == 0x0b)
         {
             self.position += 1;
         }
@@ -156,13 +158,67 @@ impl Formula<'_> {
     }
 }
 
+/// Native SemanticQuery also accepts SQL window fragments and pre-bound
+/// expressions (e.g. the WASM aggregate rewriter). Keep those inline. The
+/// Python-compatible calculation types share the finalized-result compiler.
+pub(crate) fn uses_result_calculations(query: &SemanticQuery, dialect: DialectType) -> bool {
+    !query.table_calculations.is_empty()
+        && matches!(dialect, DialectType::DuckDB | DialectType::PostgreSQL)
+        && query.table_calculations.iter().all(|calc| {
+            if calc.order_by.as_ref().is_some_and(|v| !v.is_empty())
+                || (calc.calc_type != TableCalcType::PercentOfColumnTotal
+                    && calc.partition_by.as_ref().is_some_and(|v| !v.is_empty()))
+            {
+                return false;
+            }
+            match calc.calc_type {
+                TableCalcType::DenseRank
+                | TableCalcType::Difference
+                | TableCalcType::Lead
+                | TableCalcType::Lag => false,
+                TableCalcType::Formula => calc.expression.as_deref().is_some_and(|expr| {
+                    expr.contains("${")
+                        || expr.chars().all(|c| {
+                            c.is_ascii_digit() || c.is_ascii_whitespace() || ".eE+-*/()".contains(c)
+                        })
+                }),
+                TableCalcType::Percentile
+                | TableCalcType::PercentOfTotal
+                | TableCalcType::PercentOfColumnTotal => true,
+                _ => !query.order_by.is_empty(),
+            }
+        })
+}
+
+pub(crate) fn wrap_native(
+    sql: String,
+    query: &SemanticQuery,
+    dialect: DialectType,
+) -> Result<String> {
+    let catalog = serde_json::to_value(&query.table_calculations)
+        .map_err(|error| invalid("query.table_calculations", error))?;
+    let names: Vec<_> = query
+        .table_calculations
+        .iter()
+        .map(|calc| calc.name.clone())
+        .collect();
+    super::with_semantic_stack(|| {
+        wrap(
+            sql,
+            &catalog,
+            &names,
+            &query.order_by,
+            dialect,
+            &query.aliases,
+        )
+    })
+}
+
 /// Special generators (retention and cohort entity dimensions) can expand the
 /// result beyond the requested metric/dimension lists. The finalized projection
 /// is authoritative for a post-result calculation's columns and their order.
 fn output_columns(sql: &str, dialect: DialectType) -> Result<Vec<String>> {
-    #[cfg(target_arch = "wasm32")]
-    crate::wasm_sql_guard::check(sql, dialect)?;
-    let expression = polyglot_sql::parse_one(sql, dialect)
+    let expression = super::dialects::parse(sql, dialect)
         .map_err(|error| invalid("query.table_calculations", error))?;
     let Expression::Select(select) = expression else {
         return Err(unsupported("table_calculation.result_projection"));
@@ -216,7 +272,7 @@ pub(super) fn wrap(
     }
     // The semantic result has already applied pagination with this order.
     // Preserve its direction and NULL placement in the calculation ordinal.
-    let Expression::Select(result_select) = polyglot_sql::parse_one(&sql, dialect)
+    let Expression::Select(result_select) = super::dialects::parse(&sql, dialect)
         .map_err(|error| invalid("query.table_calculations", error))?
     else {
         return Err(unsupported("table_calculation.result_projection"));
@@ -403,6 +459,33 @@ pub(super) fn wrap(
 mod tests {
     use super::*;
     use crate::semantic_input::compile_with_semantic_input;
+
+    #[test]
+    fn native_calculations_wrap_the_selected_page_and_match_its_schema() {
+        let source = r#"
+models:
+  - name: orders
+    table: orders
+    primary_key: id
+    dimensions: [{name: status, type: categorical}]
+    metrics: [{name: revenue, agg: sum, sql: amount}]
+table_calculations:
+  - {name: median, type: percentile, field: revenue, percentile: 0.5}
+  - {name: sequence, type: row_number}
+  - {name: ratio, type: formula, expression: '${revenue} / ${median}'}
+"#;
+        let query = "metrics: [orders.revenue]\ndimensions: [orders.status]\norder_by: [orders.status]\nlimit: 2\noffset: 1\ntable_calculations: [median, sequence, ratio]";
+        let sql = crate::runtime::compile_with_yaml_query(source, query).unwrap();
+        assert!(sql.find("LIMIT 2").unwrap() < sql.find("PERCENTILE_CONT").unwrap());
+        let schema: Value = serde_json::from_str(
+            &crate::runtime::result_schema_with_yaml_query(source, query).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(schema.as_array().unwrap().len(), 5);
+        assert_eq!(schema[2]["name"], "median");
+        assert_eq!(schema[3]["data_type"], "BIGINT");
+        assert_eq!(schema[4]["name"], "ratio");
+    }
 
     #[test]
     fn actual_projection_keeps_expanded_columns_and_quoted_aliases() {

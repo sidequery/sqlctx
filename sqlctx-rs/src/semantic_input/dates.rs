@@ -1,8 +1,9 @@
-//! Source-aware corrections for date expressions emitted by polyglot-sql 0.1.x.
+//! Source-aware corrections for date expressions emitted by polyglot-sql.
 
-use polyglot_sql::expressions::{Function, Literal};
+use std::cell::Cell;
+
+use polyglot_sql::expressions::Function;
 use polyglot_sql::{DialectType, Expression};
-use serde_json::Value;
 
 use crate::error::{Result, SqlctxError};
 
@@ -15,68 +16,49 @@ pub(super) fn normalize_transpiled(
     source: DialectType,
     target: DialectType,
 ) -> Result<String> {
-    if source != DialectType::Snowflake || target != DialectType::DuckDB {
+    if source != DialectType::Snowflake
+        || target != DialectType::DuckDB
+        || !sql
+            .as_bytes()
+            .windows(b"DATEDIFF".len())
+            .any(|name| name.eq_ignore_ascii_case(b"DATEDIFF"))
+    {
         return Ok(sql.to_owned());
     }
     let expression = super::dialects::parse(sql, target)?;
-    let convert_error = |error: serde_json::Error| SqlctxError::SqlGeneration(error.to_string());
-    let mut value = serde_json::to_value(expression).map_err(convert_error)?;
-    if !normalize(&mut value).map_err(convert_error)? {
-        return Ok(sql.to_owned());
-    }
-    let expression = serde_json::from_value(value).map_err(convert_error)?;
-    polyglot_sql::generate(&expression, target)
-        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
-}
-
-fn normalize(value: &mut Value) -> std::result::Result<bool, serde_json::Error> {
-    // The library's AST visitor misses some typed-function children. Walk all
-    // serialized descendants first so nested DATEDIFF calls are corrected too.
-    let mut changed = false;
-    match value {
-        Value::Object(fields) => {
-            for child in fields.values_mut() {
-                changed |= normalize(child)?;
-            }
-            if fields.len() == 1 && fields.contains_key("function") {
-                let Expression::Function(mut function) = serde_json::from_value(value.clone())?
-                else {
-                    unreachable!();
-                };
-                if function.name.eq_ignore_ascii_case("DATEDIFF") && function.args.len() == 3 {
-                    if let Some(unit) = generated_unit(&function.args[0]) {
-                        function.args.swap(1, 2);
-                        function.args[0] = Expression::Literal(Literal::String(unit.clone()));
-                        function.name = "DATE_DIFF".into();
-                        if unit == "week" {
-                            // Snowflake's default WEEK_START=0 (also 1) counts
-                            // Monday boundaries. DuckDB's week difference counts
-                            // complete seven-day spans unless both ends are
-                            // truncated to their calendar weeks first.
-                            for argument in &mut function.args[1..] {
-                                *argument = Expression::Function(Box::new(Function::new(
-                                    "DATE_TRUNC".to_owned(),
-                                    vec![
-                                        Expression::Literal(Literal::String("week".into())),
-                                        argument.clone(),
-                                    ],
-                                )));
-                            }
-                        }
-                        *value = serde_json::to_value(Expression::Function(function))?;
-                        changed = true;
+    let changed = Cell::new(false);
+    let expression = polyglot_sql::traversal::transform_all(expression, &|node| {
+        let Expression::Function(mut function) = node else {
+            return Ok(node);
+        };
+        if function.name.eq_ignore_ascii_case("DATEDIFF") && function.args.len() == 3 {
+            if let Some(unit) = generated_unit(&function.args[0]) {
+                function.args.swap(1, 2);
+                function.name = "DATE_DIFF".into();
+                if unit == "week" {
+                    // Snowflake's default WEEK_START=0 (also 1) counts Monday
+                    // boundaries. DuckDB counts complete seven-day spans unless
+                    // both ends are truncated to their calendar weeks first.
+                    for argument in &mut function.args[1..] {
+                        let date = std::mem::replace(argument, Expression::null());
+                        *argument = Expression::Function(Box::new(Function::new(
+                            "DATE_TRUNC".to_owned(),
+                            vec![Expression::string("week"), date],
+                        )));
                     }
                 }
+                function.args[0] = Expression::string(unit);
+                changed.set(true);
             }
         }
-        Value::Array(values) => {
-            for child in values {
-                changed |= normalize(child)?;
-            }
-        }
-        _ => {}
+        Ok(Expression::Function(function))
+    })
+    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+    if !changed.get() {
+        return Ok(sql.to_owned());
     }
-    Ok(changed)
+    polyglot_sql::generate(&expression, target)
+        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
 fn generated_unit(expression: &Expression) -> Option<String> {
@@ -113,7 +95,7 @@ mod tests {
 
     fn transpile(sql: &str) -> String {
         let generated = polyglot_sql::Dialect::get(DialectType::Snowflake)
-            .transpile_to(sql, DialectType::DuckDB)
+            .transpile(sql, DialectType::DuckDB)
             .unwrap();
         normalize_transpiled(&generated[0], DialectType::Snowflake, DialectType::DuckDB).unwrap()
     }
@@ -132,7 +114,9 @@ mod tests {
             panic!("expected {name}, got {expression:?}");
         };
         assert!(function.name.eq_ignore_ascii_case(name));
-        let Expression::Literal(Literal::String(actual_unit)) = &function.args[0] else {
+        let Some(polyglot_sql::expressions::Literal::String(actual_unit)) =
+            crate::core::literal(&function.args[0])
+        else {
             panic!("expected quoted date unit");
         };
         assert!(actual_unit.eq_ignore_ascii_case(unit));
@@ -185,10 +169,7 @@ mod tests {
             assert_eq!(truncated.len(), 1);
             date_column(&truncated[0], column);
         }
-        assert_eq!(
-            coalesce.expressions[1],
-            Expression::Literal(Literal::Number("0".into()))
-        );
+        assert_eq!(coalesce.expressions[1], Expression::number(0));
     }
 
     #[test]

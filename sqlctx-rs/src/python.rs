@@ -1,5 +1,14 @@
 //! Python bindings for sqlctx-rs via PyO3.
 
+mod clock;
+mod consumption;
+mod metrics;
+mod ossie;
+mod prepared;
+mod rollup;
+mod transport;
+mod wire;
+
 use crate::adapters::{OssieConsumerProfile, OssieForwardAdapter, OssieSerialization, OssieTarget};
 #[cfg(feature = "python-adbc")]
 use crate::db::{execute_with_adbc as execute_with_adbc_native, AdbcExecutionRequest, AdbcValue};
@@ -28,7 +37,6 @@ use crate::runtime::{
     format_parameter_value_with_yaml as format_parameter_value_with_yaml_native,
     generate_catalog_metadata_with_yaml as generate_catalog_metadata_with_yaml_native,
     generate_preaggregation_definition as generate_preaggregation_definition_native,
-    generate_preaggregation_materialization_sql_with_yaml as generate_preaggregation_materialization_sql_with_yaml_native,
     generate_preaggregation_name as generate_preaggregation_name_native,
     generate_time_comparison_sql as generate_time_comparison_sql_native,
     interpolate_sql_with_parameters_with_yaml as interpolate_sql_with_parameters_with_yaml_native,
@@ -122,6 +130,12 @@ fn semantic_input_error(py: Python<'_>, error: SqlctxError) -> PyErr {
         }
         SqlctxError::Validation(_)
         | SqlctxError::ValidationIssue { .. }
+        | SqlctxError::InvalidReference { .. }
+        | SqlctxError::CircularDependency(_)
+        | SqlctxError::ModelNotFound(..)
+        | SqlctxError::MetricNotFound { .. }
+        | SqlctxError::DimensionNotFound { .. }
+        | SqlctxError::SegmentNotFound { .. }
         | SqlctxError::AmbiguousReference { .. }
         | SqlctxError::AmbiguousJoinPath { .. }
         | SqlctxError::NoJoinPath { .. }
@@ -134,10 +148,13 @@ fn semantic_input_error(py: Python<'_>, error: SqlctxError) -> PyErr {
 #[pyfunction]
 fn compile_with_semantic_input(
     py: Python<'_>,
-    input_json: &str,
+    input_json: &Bound<'_, PyAny>,
     query_json: &str,
 ) -> PyResult<String> {
-    crate::semantic_input::compile_with_semantic_input(input_json, query_json)
+    if let Ok(input) = input_json.cast::<prepared::PreparedInput>() {
+        return input.get().compile(py, query_json);
+    }
+    crate::semantic_input::compile_with_semantic_input(input_json.extract()?, query_json)
         .map_err(|error| semantic_input_error(py, error))
 }
 
@@ -170,10 +187,13 @@ fn compile_ossie_view_definition(
 #[pyfunction]
 fn validate_with_semantic_input(
     py: Python<'_>,
-    input_json: &str,
+    input_json: &Bound<'_, PyAny>,
     query_json: &str,
 ) -> PyResult<Vec<String>> {
-    crate::semantic_input::validate_with_semantic_input(input_json, query_json)
+    if let Ok(input) = input_json.cast::<prepared::PreparedInput>() {
+        return input.get().validate(py, query_json);
+    }
+    crate::semantic_input::validate_with_semantic_input(input_json.extract()?, query_json)
         .map_err(|error| semantic_input_error(py, error))
 }
 
@@ -405,6 +425,13 @@ fn load_graph_with_sql(sql_content: &str) -> PyResult<String> {
     })
 }
 
+/// Parse a file without resolving dependencies on other project files.
+#[pyfunction]
+fn parse_sql_file_payload(sql_content: &str) -> PyResult<String> {
+    crate::config::parse_sql_file_payload(sql_content)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 /// Parse supported graph definitions from a directory and return a serialized graph payload.
 #[pyfunction]
 fn load_graph_from_directory(path: &str) -> PyResult<String> {
@@ -539,13 +566,18 @@ fn validate_query_references(
 
 /// Generate materialization SQL for a model pre-aggregation using sqlctx-rs schema.
 #[pyfunction]
+#[pyo3(signature = (yaml, model_name, preagg_name, *, partition_filter=None))]
 fn generate_preaggregation_materialization_sql(
     py: Python<'_>,
     yaml: &str,
     model_name: &str,
     preagg_name: &str,
+    partition_filter: Option<&str>,
 ) -> PyResult<String> {
-    generate_preaggregation_materialization_sql_with_yaml_native(yaml, model_name, preagg_name)
+    crate::runtime::SqlctxRuntime::from_yaml(yaml)
+        .and_then(|runtime| {
+            runtime.materialization_with_partition(model_name, preagg_name, partition_filter)
+        })
         .map_err(|e| match e {
             SqlctxError::UnsupportedSemanticFeatures { .. } => semantic_input_error(py, e),
             SqlctxError::Validation(_)
@@ -1655,6 +1687,13 @@ fn ossie_select_scope(
 /// Python module entrypoint.
 #[pymodule]
 fn sqlctx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    clock::register(m)?;
+    consumption::register(m)?;
+    metrics::register(m)?;
+    ossie::register(m)?;
+    rollup::register(m)?;
+    transport::register(m)?;
+    wire::register(m)?;
     m.add("SecurityError", m.py().get_type::<SecurityError>())?;
     m.add(
         "YardstickBindingError",
@@ -1668,6 +1707,7 @@ fn sqlctx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "UnsupportedSemanticFeaturesError",
         m.py().get_type::<UnsupportedSemanticFeaturesError>(),
     )?;
+    m.add_function(wrap_pyfunction!(prepared::prepare_semantic_input, m)?)?;
     m.add_function(wrap_pyfunction!(compile_with_semantic_input, m)?)?;
     m.add_function(wrap_pyfunction!(compile_ossie_wide_with_semantic_input, m)?)?;
     m.add_function(wrap_pyfunction!(compile_ossie_view_definition, m)?)?;
@@ -1682,6 +1722,7 @@ fn sqlctx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_with_yaml, m)?)?;
     m.add_function(wrap_pyfunction!(load_graph_with_yaml, m)?)?;
     m.add_function(wrap_pyfunction!(load_graph_with_sql, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_sql_file_payload, m)?)?;
     m.add_function(wrap_pyfunction!(load_graph_from_directory, m)?)?;
     m.add_function(wrap_pyfunction!(export_osi, m)?)?;
     m.add_function(wrap_pyfunction!(parse_sql_definitions_payload, m)?)?;

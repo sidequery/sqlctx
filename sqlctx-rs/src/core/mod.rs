@@ -13,6 +13,15 @@ mod segment;
 pub mod symmetric_agg;
 mod table_calc;
 
+pub(crate) fn literal(
+    expr: &polyglot_sql::Expression,
+) -> Option<&polyglot_sql::expressions::Literal> {
+    match expr {
+        polyglot_sql::Expression::Literal(value) => Some(value),
+        _ => None,
+    }
+}
+
 pub use dependency::{
     check_circular_dependencies, extract_column_references_from_expr, extract_dependencies,
     extract_dependencies_with_context, outer_semantic_column_references, parse_semantic_expression,
@@ -22,6 +31,7 @@ pub use dependency::{
 pub(crate) use dependency::{is_aggregate_ast_kind, is_aggregate_ast_node};
 pub use graph::{JoinPath, JoinStep, SemanticGraph};
 pub use inheritance::{merge_model, resolve_model_inheritance};
+pub(crate) use inheritance::{resolve_metric_declarations, resolve_native_metrics};
 pub use key_expression::{has_computed_keys, is_computed_key, key_expression, semantic_key_names};
 pub use model::{
     Aggregation, CohortInnerMetric, ComparisonCalculation, ComparisonType, Dimension,

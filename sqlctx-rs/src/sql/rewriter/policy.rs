@@ -120,6 +120,9 @@ impl QueryRewriter<'_> {
         let rewriter = QueryRewriter {
             graph: &graph,
             query_preparer: None,
+            query_validator: None,
+            wildcard_column: None,
+            required_filters: false,
             policy_definitions: &reserved,
             rename_only: true,
             security_controls: false,
@@ -175,7 +178,7 @@ impl QueryRewriter<'_> {
                 return Ok(Expression::Paren(paren));
             }
             Expression::Select(_) => {}
-            other if self.query_preparer.is_none() => return Ok(other),
+            other if !self.requires_semantic_sources() => return Ok(other),
             Expression::Values(values) => {
                 return self.rewrite_scalar_scopes(
                     Expression::Values(values),
@@ -208,6 +211,11 @@ impl QueryRewriter<'_> {
                         && self.names_model(table))
                 })
             });
+        // Inspect the caller's WHERE and explicit GROUP BY before lowering
+        // combines them with HAVING, JOIN predicates and implicit grouping.
+        if semantic_leaf && self.required_filters {
+            crate::semantic_input::required_filters::validate_select(self.graph, &select)?;
+        }
         // Scalar subqueries form independent scopes, including when hidden in
         // typed function arguments. Do not revisit already compiled sources.
         let from = select.from.take();
@@ -225,7 +233,7 @@ impl QueryRewriter<'_> {
                     // `metrics` is a virtual relation, not a physical table in
                     // an arbitrary catalog/schema. Qualified model names still
                     // resolve through the policy preparer below.
-                    if self.query_preparer.is_some()
+                    if self.requires_semantic_sources()
                         && table.name.name.eq_ignore_ascii_case("metrics")
                         && (table.schema.is_some() || table.catalog.is_some())
                     {
@@ -237,7 +245,7 @@ impl QueryRewriter<'_> {
                     }
                 }
             }
-            let mut compiled = self.compile_semantic_select(*select, nested)?;
+            let mut compiled = self.compile_semantic_select(*select, nested, &ctes)?;
             // Keep the existing semantic-root error contract even though the
             // renamed input CTE would no longer capture the generated source.
             // Only names actually emitted for this query are conflicts.
@@ -312,7 +320,7 @@ impl QueryRewriter<'_> {
                     .rewrite_policy_query(node.clone(), ctes, names, true)
                     .map(Some);
             }
-            if self.query_preparer.is_some()
+            if self.requires_semantic_sources()
                 && matches!(
                     node,
                     Expression::Table(_) | Expression::Raw(_) | Expression::Command(_)
@@ -388,7 +396,7 @@ impl QueryRewriter<'_> {
                     .then(|| ctes.get(&table.name.name.to_ascii_lowercase()))
                     .flatten();
                 let Some(binding) = binding else {
-                    if self.query_preparer.is_some() {
+                    if self.requires_semantic_sources() {
                         return Err(unsupported());
                     }
                     return Ok(Expression::Table(table));
@@ -426,7 +434,7 @@ impl QueryRewriter<'_> {
                 }
                 Ok(Expression::JoinedTable(joined))
             }
-            other if self.query_preparer.is_none() => {
+            other if !self.requires_semantic_sources() => {
                 self.rewrite_scalar_scopes(other, ctes, names)
             }
             _ => Err(unsupported()),
@@ -552,6 +560,45 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("rewrite.policy_select_shape"));
+    }
+
+    #[test]
+    fn semantic_predicates_can_only_read_visible_ctes() {
+        let mut graph = SemanticGraph::new();
+        graph
+            .add_model(
+                Model::new("orders", "id")
+                    .with_table("physical_orders")
+                    .with_dimension(Dimension::categorical("status"))
+                    .with_metric(Metric::sum("revenue", "amount")),
+            )
+            .unwrap();
+        let rewriter = QueryRewriter::new(&graph);
+        let allowed = "WITH Allowed AS (SELECT 'paid' AS status)";
+        let leaf =
+            "SELECT orders.revenue FROM orders WHERE orders.status IN (SELECT status FROM allowed)";
+        for sql in [
+            format!("{allowed} {leaf}"),
+            format!(
+                "{allowed} {}",
+                leaf.replace("FROM allowed", "FROM allowed AS a")
+            ),
+            format!("{allowed}, totals AS ({leaf}) SELECT * FROM totals"),
+            format!("{allowed} SELECT * FROM ({leaf}) AS totals"),
+        ] {
+            let rewritten = rewriter.rewrite(&sql).unwrap();
+            assert!(rewritten.contains("physical_orders"), "{rewritten}");
+        }
+        for sql in [
+            leaf.to_owned(),
+            leaf.replace("FROM allowed", "FROM range(1)"),
+            format!("{allowed} {}", leaf.replace("FROM allowed", "FROM main.allowed")),
+            format!("WITH totals AS ({leaf}), allowed AS (SELECT 'paid' AS status) SELECT * FROM totals"),
+            leaf.replace(" WHERE ", " HAVING "),
+        ] {
+            let error = rewriter.rewrite(&sql).unwrap_err();
+            assert!(error.to_string().contains("physical data sources"), "{sql}: {error}");
+        }
     }
 
     #[test]

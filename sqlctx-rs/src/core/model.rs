@@ -244,6 +244,9 @@ pub struct Metric {
     /// Source expression is already complete and must not be reinterpreted as an aggregation input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sql_is_complete: bool,
+    /// Preserve authored SQL Server count width after lowering a complete aggregate.
+    #[serde(skip)]
+    pub count_big: bool,
     /// Numerator metric (for ratio metrics)
     pub numerator: Option<String>,
     /// Denominator metric (for ratio metrics)
@@ -375,6 +378,7 @@ impl Metric {
             agg: Some(Aggregation::Sum),
             sql: None,
             sql_is_complete: false,
+            count_big: false,
             numerator: None,
             denominator: None,
             offset_window: None,
@@ -722,6 +726,14 @@ impl Relationship {
         self.target_model.as_deref().unwrap_or(&self.name)
     }
 
+    pub(crate) fn reversible(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .and_then(|meta| meta.get("reversible"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    }
+
     pub fn one_to_many(target: impl Into<String>) -> Self {
         Self {
             r#type: RelationshipType::OneToMany,
@@ -1001,6 +1013,17 @@ pub struct Model {
     /// Segments (reusable filters)
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// Caller obligations apply independently to every participating model.
+    #[serde(default)]
+    pub required_filters: Vec<String>,
+    #[serde(default)]
+    pub required_filters_or_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<super::SecurityPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariant_filters: Vec<String>,
     /// Pre-aggregations for query routing
     #[serde(default)]
     pub pre_aggregations: Vec<PreAggregation>,
@@ -1038,6 +1061,11 @@ impl Model {
             metrics: Vec::new(),
             relationships: Vec::new(),
             segments: Vec::new(),
+            required_filters: Vec::new(),
+            required_filters_or_groups: Vec::new(),
+            visibility: None,
+            security: None,
+            invariant_filters: Vec::new(),
             pre_aggregations: Vec::new(),
             default_time_dimension: None,
             default_grain: None,

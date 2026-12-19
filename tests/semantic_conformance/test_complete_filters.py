@@ -78,6 +78,28 @@ def test_complete_filters_use_physical_values_under_semantic_name_collision(laye
     assert_result(layer, {"metrics": ["orders.physical_two"]}, ["physical_two"], [(2,)])
 
 
+@pytest.mark.parametrize("aggregate,expected", [("percentile_cont", 1.5), ("percentile_disc", 1)])
+def test_ordered_set_filters_mask_order_values_and_keep_constant_fraction(layer, aggregate, expected):
+    layer.graph.models["orders"].metrics.append(
+        Metric(
+            name="paid_median",
+            sql=f"{aggregate}(0.5) within group (order by amount)",
+            sql_is_complete=True,
+            filters=["status = 'paid'"],
+        )
+    )
+    assert_result(
+        layer,
+        {
+            "metrics": ["orders.paid_median", "orders.total"],
+            "dimensions": ["orders.region"],
+            "order_by": ["orders.region"],
+        },
+        ["region", "paid_median", "total"],
+        [("north", expected, 3), ("south", None, 10)],
+    )
+
+
 def test_groups_without_matching_measure_rows_keep_other_measures(layer):
     assert_result(
         layer,
@@ -124,13 +146,7 @@ def test_filter_conjunction_preserves_disjunction_grouping(layer):
     "expression",
     [
         "COUNT(DISTINCT *)",
-        "COUNT(2)",
-        "COUNT(DISTINCT 1)",
-        "COUNT(DISTINCT NULL)",
-        "COUNT(1 + 0)",
-        "COUNT(CAST(NULL AS INTEGER))",
         "COUNT((SELECT 1))",
-        "SUM(1)",
         "SUM(COALESCE(other.amount, amount))",
         "SUM(CASE WHEN amount > 0 THEN other.amount ELSE 0 END)",
         "SUM((SELECT amount))",
@@ -609,15 +625,63 @@ def test_unused_invalid_complete_metric_does_not_break_other_query(row_count_lay
     row_count_layer.graph.models["orders"].metrics.append(
         Metric(name="unused", sql=sql, sql_is_complete=True, filters=[predicate])
     )
-    # Python lowers selected metrics lazily; Rust validates the entire semantic
-    # input and rejects malformed definitions even when they are not selected.
-    # This is validation timing for invalid SQL, not a gap in valid semantics.
-    if row_count_layer.engine == "rust":
-        with pytest.raises(UnsupportedSemanticFeaturesError) as caught:
-            row_count_layer.compile(metrics=["orders.paid_rows"])
-        assert set(caught.value.capabilities) == {"metric.complete_filters"}
-    else:
-        assert_result(row_count_layer, {"metrics": ["orders.paid_rows"]}, ["paid_rows"], [(3,)])
+    assert_result(row_count_layer, {"metrics": ["orders.paid_rows"]}, ["paid_rows"], [(3,)])
+    assert row_count_layer.sql("select orders.paid_rows from metrics").fetchall() == [(3,)]
+
+
+@pytest.mark.parametrize("layer", ["rust"], indirect=True)
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres"])
+def test_invalid_complete_metric_is_checked_through_dependencies_and_rewrites(row_count_layer, dialect):
+    from sqlctx.rust_bridge import compile_semantic_input, rewrite_semantic_input, validate_semantic_input
+
+    graph = row_count_layer.graph
+    graph.models["orders"].metrics.extend(
+        [
+            Metric(name="broken", sql="SUM(", sql_is_complete=True, filters=["status = 'paid'"]),
+            Metric(name="wrapped", type="derived", sql="broken + 1"),
+        ]
+    )
+    graph.add_metric(Metric(name="indirect", type="derived", sql="orders.wrapped * 2"))
+    before = graph_to_semantic_input(graph)
+    assert validate_semantic_input(graph, ["orders.paid_rows"], [], input_dialect=dialect) == []
+    sql = rewrite_semantic_input(graph, "select paid_rows from orders", input_dialect=dialect)
+    assert row_count_layer.adapter.execute(sql).fetchall() == [(3,)]
+    sql = rewrite_semantic_input(graph, "select sum(amount) from complete_orders", input_dialect=dialect)
+    assert row_count_layer.adapter.execute(sql).fetchall() == [(13,)]
+    for reference in ["orders.broken", "orders.wrapped", "indirect"]:
+        with pytest.raises(UnsupportedSemanticFeaturesError, match="metric.complete_filters"):
+            validate_semantic_input(graph, [reference], [], input_dialect=dialect)
+        with pytest.raises(UnsupportedSemanticFeaturesError, match="metric.complete_filters"):
+            compile_semantic_input(graph, {"metrics": [reference]}, input_dialect=dialect)
+        with pytest.raises(UnsupportedSemanticFeaturesError, match="metric.complete_filters"):
+            rewrite_semantic_input(graph, f"select {reference} from metrics", input_dialect=dialect)
+    for clause in [{"filters": ["orders.broken > 0"]}, {"order_by": ["orders.broken + 1 desc"]}]:
+        with pytest.raises(UnsupportedSemanticFeaturesError, match="metric.complete_filters"):
+            compile_semantic_input(graph, {"metrics": ["orders.paid_rows"], **clause}, input_dialect=dialect)
+    assert graph_to_semantic_input(graph) == before
+
+
+@pytest.mark.parametrize("other_sql", ["SUM(", "SUM(amount)"])
+def test_unrelated_metric_cannot_shadow_local_dimension(row_count_layer, other_sql):
+    row_count_layer.add_model(
+        Model(
+            name="other",
+            table="unrelated_rows",
+            primary_key="id",
+            metrics=[Metric(name="region", sql=other_sql, sql_is_complete=True, filters=["amount > 0"])],
+        )
+    )
+    assert_result(
+        row_count_layer,
+        {
+            "metrics": ["orders.paid_rows"],
+            "dimensions": ["orders.region"],
+            "filters": ["region = 'north'"],
+            "order_by": ["region"],
+        },
+        ["region", "paid_rows"],
+        [("north", 3)],
+    )
 
 
 def test_selected_complete_row_count_invalid_filter_is_rejected(row_count_layer):
@@ -687,16 +751,12 @@ def test_unowned_graph_complete_count_remains_explicitly_unsupported(expression)
         layer.adapter.close()
 
 
-@pytest.mark.parametrize("layer", ["python"], indirect=True)
 @pytest.mark.parametrize("expression", ["COUNT(*)", "COUNT_BIG(*)"])
-def test_tsql_complete_row_count_retains_existing_path(row_count_layer, expression):
-    from sqlctx.sql.generator import SQLGenerator
-
+def test_tsql_filtered_count_preserves_source_across_repeated_compiles(row_count_layer, expression):
     metric = row_count_layer.graph.models["orders"].get_metric("paid_rows")
     metric.sql = expression
-    sql = SQLGenerator(row_count_layer.graph, dialect="tsql").generate(metrics=["orders.paid_rows"])
-    # SQLGlot preserves the authored COUNT/COUNT_BIG width for TSQL.
-    # Filter lowering must leave that existing complete-expression path intact.
-    assert expression in sql
-    assert "CASE WHEN" not in sql
+    for _ in range(2):
+        sql = row_count_layer.compile(metrics=["orders.paid_rows"], dialect="tsql")
+        assert expression.split("(")[0] + "(" in sql
+        assert "CASE WHEN" in sql
     assert metric.sql == expression

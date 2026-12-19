@@ -808,7 +808,7 @@ fn drop_sql_dependency(
                 || crate::core::is_aggregate_ast_node(node)
                 || fields.contains_key("window")
                 || fields.contains_key("window_function");
-            if let Some(column) = fields.get("column") {
+            if let Some(column) = fields.get("column").filter(|value| value.is_object()) {
                 let name = column["name"]["name"].as_str().unwrap_or("");
                 if self
                     .field

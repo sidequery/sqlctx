@@ -28,7 +28,7 @@ def _layer(fields, metrics=()):
     )
     lowered = lower_ossie_document(parsed)
     assert lowered.valid, lowered.diagnostics
-    return SemanticLayer.from_catalog(lowered.catalog, engine="python", fallback=False, auto_register=False)
+    return SemanticLayer.from_catalog(lowered.catalog, fallback=False, auto_register=False)
 
 
 @pytest.mark.parametrize("session_order", ["NULLS_FIRST", "NULLS_LAST"])

@@ -211,10 +211,10 @@ def test_transport_raw_sql_is_denied_when_invariants_are_active():
         raise AssertionError("raw SQL transport must fail closed for invariant-scoped models")
 
 
-def test_rust_payload_excludes_unsupported_invariants():
+def test_rust_payload_preserves_invariants():
     payload = _model_dump_for_rust(_orders())
 
-    assert "invariant_filters" not in payload
+    assert payload["invariant_filters"] == ["tenant_id = 1"]
 
 
 def test_legacy_python_sql_generator_falls_back_for_invariants(monkeypatch):

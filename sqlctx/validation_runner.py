@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlctx import SemanticLayer, load_from_directory
+from sqlctx.runtime import native_authoring
 from sqlctx.validation import validate_metric, validate_model, validate_model_warnings
 
 
@@ -51,7 +52,7 @@ def validate_directory(
     if authoring_mode == "ossie-portable" and not ossie_expression_dialect:
         raise ValueError("Portable authoring requires an explicit ossie_expression_dialect")
 
-    layer = SemanticLayer(engine="python")
+    layer = SemanticLayer(engine="rust" if native_authoring() else "python")
     load_from_directory(layer, str(directory), ossie_scope_id=ossie_scope_id)
 
     if not layer.graph.models:
@@ -108,6 +109,21 @@ def validate_directory(
     report.info.append(f"Total dimensions: {total_dims}")
     report.info.append(f"Total metrics: {total_metrics}")
     report.info.append(f"Total relationships: {total_rels}")
+
+    # A single query intentionally ignores unused definitions. An explicit
+    # project validation checks every contract after loading all sidecars.
+    from sqlctx.validation import validate_explore, validate_saved_query
+
+    for definitions, validate, kind in (
+        (layer.graph.explores, validate_explore, "Explore"),
+        (layer.graph.saved_queries, validate_saved_query, "Saved query"),
+    ):
+        for name, definition in definitions.items():
+            errors, warnings = validate(definition, layer.graph)
+            label = f"{kind} '{name}'"
+            for error in dict.fromkeys(errors):
+                report.errors.append(error if error.startswith(label) else f"{label} has an invalid reference. {error}")
+            report.warnings.extend(warnings)
 
     if authoring_mode == "ossie-portable" and not report.errors:
         from sqlctx.interchange.ossie import synthesize_ossie_document

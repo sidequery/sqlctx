@@ -150,7 +150,8 @@ impl SqlGenerator<'_> {
                 *item = format!("{reference} {suffix}").trim_end().to_owned();
             }
         }
-        inner.aliases.clear();
+        // Keep aliases available to bind selected window-result predicates.
+        // The final projection still owns the actual renaming.
         let sql = generator.generate_from_model(&inner, None)?;
         generator.alias_result(sql, &aliases)
     }
@@ -171,8 +172,7 @@ impl SqlGenerator<'_> {
         let mut projections = Vec::new();
         let mut replacements = HashMap::new();
         let mut renamed = false;
-        // polyglot 0.1.15 incorrectly splits ASC/DESC suffixes even inside
-        // quoted identifiers. Keep output names literal at this boundary.
+        // Output names may contain literal ASC/DESC suffixes.
         let quote = |name: &str| {
             let dialect = polyglot_sql::Dialect::get(self.dialect);
             let style = &dialect.generator_config().identifier_quote_style;

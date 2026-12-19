@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use polyglot_sql::expressions::{Literal, StrToDate};
 use polyglot_sql::{DialectType, Expression};
 
 use super::{
@@ -19,7 +20,7 @@ fn unsupported() -> SqlctxError {
 
 // Deliberately exclude aggregates, windows, subqueries and arbitrary functions.
 // These row-local operators cannot depend on another row or evaluation order.
-fn deterministic_scalar(expression: &Expression) -> bool {
+fn normalize_key_scalar(expression: &mut Expression) -> bool {
     match expression {
         Expression::Column(column) => !column.join_mark,
         Expression::Literal(_) => true,
@@ -29,21 +30,61 @@ fn deterministic_scalar(expression: &Expression) -> bool {
         | Expression::Div(binary)
         | Expression::Mod(binary)
         | Expression::Concat(binary) => {
-            deterministic_scalar(&binary.left) && deterministic_scalar(&binary.right)
+            normalize_key_scalar(&mut binary.left) && normalize_key_scalar(&mut binary.right)
         }
-        Expression::Paren(paren) => deterministic_scalar(&paren.this),
-        Expression::Neg(unary) => deterministic_scalar(&unary.this),
+        Expression::Paren(paren) => normalize_key_scalar(&mut paren.this),
+        Expression::Neg(unary) => normalize_key_scalar(&mut unary.this),
         Expression::Cast(cast) => {
-            cast.format.is_none() && cast.default.is_none() && deterministic_scalar(&cast.this)
+            cast.format.is_none() && cast.default.is_none() && normalize_key_scalar(&mut cast.this)
         }
         Expression::DPipe(concat) => {
             concat.safe.is_none()
-                && deterministic_scalar(&concat.this)
-                && deterministic_scalar(&concat.expression)
+                && normalize_key_scalar(&mut concat.this)
+                && normalize_key_scalar(&mut concat.expression)
         }
-        Expression::Coalesce(arguments) => arguments.expressions.iter().all(deterministic_scalar),
+        Expression::Coalesce(arguments) => {
+            arguments.expressions.iter_mut().all(normalize_key_scalar)
+        }
+        Expression::RegexpExtract(extract) => {
+            normalize_key_scalar(&mut extract.this)
+                && normalize_key_scalar(&mut extract.pattern)
+                && extract.group.as_mut().is_none_or(normalize_key_scalar)
+        }
+        Expression::Function(function)
+            if !function.quoted
+                && !function.distinct
+                && ((function.name.eq_ignore_ascii_case("REGEXP_EXTRACT")
+                    && (2..=4).contains(&function.args.len()))
+                    || (function.name.eq_ignore_ascii_case("CONCAT")
+                        && !function.args.is_empty())) =>
+        {
+            function.args.iter_mut().all(normalize_key_scalar)
+        }
+        // BigQuery exports can retain PARSE_DATE in an identity expression.
+        // The typed AST emits the right argument order and cast for DuckDB.
+        Expression::Function(function)
+            if !function.quoted
+                && !function.distinct
+                && function.name.eq_ignore_ascii_case("PARSE_DATE") =>
+        {
+            let [unit, value] = function.args.as_mut_slice() else {
+                return false;
+            };
+            let Some(Literal::String(format)) = crate::core::literal(unit) else {
+                return false;
+            };
+            if !matches!(format.as_str(), "%Y%m%d" | "%Y-%m-%d") || !normalize_key_scalar(value) {
+                return false;
+            }
+            *expression = Expression::StrToDate(Box::new(StrToDate {
+                this: Box::new(value.clone()),
+                format: Some(format.clone()),
+                safe: None,
+            }));
+            true
+        }
         Expression::DateTrunc(trunc) | Expression::TimestampTrunc(trunc) => {
-            deterministic_scalar(&trunc.this)
+            normalize_key_scalar(&mut trunc.this)
         }
         Expression::Function(function)
             if !function.quoted
@@ -51,9 +92,9 @@ fn deterministic_scalar(expression: &Expression) -> bool {
                 && function.args.len() == 2 =>
         {
             matches!(
-                &function.args[0],
-                Expression::Literal(polyglot_sql::expressions::Literal::String(_))
-            ) && deterministic_scalar(&function.args[1])
+                crate::core::literal(&function.args[0]),
+                Some(Literal::String(_))
+            ) && normalize_key_scalar(&mut function.args[1])
         }
         _ => false,
     }
@@ -79,7 +120,7 @@ fn source_column(alias: Option<&str>, key: &str, dialect: DialectType) -> Result
             format!("\"{}\"", name.replace('"', "\"\""))
         }
     }
-    parse_semantic_expression(&alias.map_or_else(
+    let sql = alias.map_or_else(
         || identifier(key, dialect),
         |alias| {
             format!(
@@ -88,7 +129,19 @@ fn source_column(alias: Option<&str>, key: &str, dialect: DialectType) -> Result
                 identifier(key, dialect)
             )
         },
-    ))
+    );
+    // DATE and TIME are also type tokens. The key is known to be a column
+    // here, so quote it if the parser would otherwise interpret it as SQL.
+    if let Ok(column @ Expression::Column(_)) = parse_semantic_expression(&sql) {
+        return Ok(column);
+    }
+    let quoted = format!("\"{}\"", key.replace('"', "\"\""));
+    match alias {
+        Some(alias) => {
+            parse_semantic_expression(&format!("{}.{}", identifier(alias, dialect), quoted))
+        }
+        None => parse_semantic_expression(&quoted),
+    }
 }
 
 /// Validate and bind a declared key (including a foreign-key dimension).
@@ -105,13 +158,11 @@ pub fn key_expression(
     if dimension.window.is_some() {
         return Err(unsupported());
     }
-    let sql = dimension
-        .sql
-        .as_deref()
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("\"{}\"", key.replace('"', "\"\"")));
+    let Some(sql) = dimension.sql.as_deref().filter(|sql| *sql != key) else {
+        return source_column(alias, key, dialect);
+    };
     let sql = sql.replace("{model}", &model.name);
-    let expression = parse_semantic_expression(&sql)?;
+    let mut expression = parse_semantic_expression(&sql)?;
     let identity = matches!(&expression, Expression::Column(column)
         if column.name.name == key && column.table.as_ref().is_none_or(|owner| owner.name == model.name));
     // A time dimension's grain controls display, not its row identity. Joins and
@@ -122,7 +173,7 @@ pub fn key_expression(
     {
         return Err(unsupported());
     }
-    if !deterministic_scalar(&expression) {
+    if !normalize_key_scalar(&mut expression) {
         return Err(unsupported());
     }
     let columns = semantic_column_references(&sql)?;
@@ -157,6 +208,9 @@ pub fn semantic_key_names(graph: &SemanticGraph, model: &Model) -> HashSet<Strin
 
 pub fn is_computed_key(model: &Model, key: &str) -> Result<bool> {
     let expression = key_expression(model, key, None, DialectType::DuckDB)?;
+    if let Expression::Column(column) = &expression {
+        return Ok(column.name.name != key || column.table.is_some());
+    }
     // Column replacement nodes are Raw; parse the bound result to distinguish
     // an identity column from a renamed column or a computed expression.
     let sql = polyglot_sql::generate(&expression, DialectType::DuckDB)
@@ -179,6 +233,45 @@ pub fn has_computed_keys(graph: &SemanticGraph, model: &Model) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::core::Dimension;
+
+    #[test]
+    fn date_and_time_identities_are_physical_columns() {
+        for name in ["date", "time", "timestamp"] {
+            let model =
+                Model::new("events", name).with_dimension(Dimension::time(name).with_sql(name));
+            assert!(!is_computed_key(&model, name).unwrap());
+            let bound = key_expression(&model, name, Some("e"), DialectType::DuckDB).unwrap();
+            assert!(matches!(bound, Expression::Column(column)
+                if column.name.name == name && column.table.as_ref().is_some_and(|table| table.name == "e")));
+        }
+    }
+
+    #[test]
+    fn imported_session_key_validates_nested_function_arguments() {
+        for input in [
+            "random()",
+            "MAX(raw_date)",
+            "other.raw_date",
+            "(select raw_date)",
+        ] {
+            let sql = format!("CONCAT(id, PARSE_DATE('%Y%m%d', {input}))");
+            let model =
+                Model::new("events", "id").with_dimension(Dimension::new("id").with_sql(sql));
+            assert!(key_expression(&model, "id", None, DialectType::DuckDB).is_err());
+        }
+    }
+
+    #[test]
+    fn imported_regexp_key_binds_only_the_physical_column() {
+        let sql = r"regexp_extract(raw_id, r'^\d+')";
+        let model = Model::new("events", "id").with_dimension(Dimension::new("id").with_sql(sql));
+        let expression = key_expression(&model, "id", Some("e"), DialectType::DuckDB).unwrap();
+        let bound = polyglot_sql::generate(&expression, DialectType::DuckDB).unwrap();
+        assert!(
+            bound.contains("e.raw_id") && bound.contains(r"'^\d+'"),
+            "{bound}"
+        );
+    }
 
     #[test]
     fn key_inputs_preserve_quoted_cte_case() {

@@ -13,7 +13,7 @@ use crate::adapters::ossie::{
 use crate::adapters::{Adapter, CubeAdapter, OsiAdapter};
 use crate::core::{
     extract_dependencies, resolve_model_inheritance, Metric, Model, Parameter, Relationship,
-    RelationshipType, SemanticGraph,
+    RelationshipType, SemanticGraph, TableCalculation,
 };
 use crate::error::{Result, SqlctxError};
 
@@ -29,6 +29,9 @@ struct ParsedConfig {
     /// Top-level metrics assigned to an owning model (native format).
     top_level_metrics: Vec<Metric>,
     top_level_parameters: Vec<Parameter>,
+    table_calculations: Vec<TableCalculation>,
+    explores: Vec<serde_json::Value>,
+    saved_queries: Vec<serde_json::Value>,
     /// Graph-level metrics added directly to the graph (OSI), never reassigned.
     graph_metrics: Vec<Metric>,
     /// Graph-level metadata payload (OSI import state).
@@ -120,6 +123,9 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
         extends_map,
         top_level_metrics,
         top_level_parameters,
+        table_calculations,
+        explores,
+        saved_queries,
         graph_metrics,
         graph_metadata,
         ..
@@ -142,6 +148,8 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
     // Resolve inheritance
     let models_map = collect_unique_models(models)?;
     let mut resolved_models = resolve_model_inheritance(models_map, &extends_map)?;
+    let mut top_level_metrics = top_level_metrics;
+    crate::core::resolve_native_metrics(&mut top_level_metrics)?;
     if !resolved_models.is_empty() && !top_level_metrics.is_empty() {
         assign_top_level_metrics(&mut resolved_models, top_level_metrics.clone())?;
     }
@@ -157,6 +165,10 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
     for parameter in top_level_parameters {
         graph.add_parameter(parameter)?;
     }
+    for calculation in table_calculations {
+        graph.add_table_calculation(calculation)?;
+    }
+    graph.set_consumption_catalogs(explores, saved_queries)?;
     if let Some(metadata) = graph_metadata {
         graph.set_metadata(metadata);
     }
@@ -270,6 +282,9 @@ fn parse_sql_content(content: &str) -> Result<ParsedConfig> {
     let mut models: Vec<Model> = Vec::new();
     let mut top_level_metrics: Vec<Metric> = Vec::new();
     let mut top_level_parameters: Vec<Parameter> = Vec::new();
+    let mut table_calculations = Vec::new();
+    let mut explores = Vec::new();
+    let mut saved_queries = Vec::new();
     let mut graph_metadata: Option<serde_json::Value> = None;
 
     match parse_sql_models(content) {
@@ -323,7 +338,22 @@ fn parse_sql_content(content: &str) -> Result<ParsedConfig> {
                 })?;
             top_level_parameters.extend(sql_parameters);
 
-            if let Some(frontmatter) = frontmatter {
+            if let Some(mut frontmatter) = frontmatter {
+                for (key, catalog) in [
+                    ("explores", &mut explores),
+                    ("saved_queries", &mut saved_queries),
+                ] {
+                    if let Some(value) = frontmatter.remove(key) {
+                        *catalog = serde_yaml::from_value(value).map_err(|error| {
+                            SqlctxError::Validation(format!("invalid {key}: {error}"))
+                        })?;
+                    }
+                }
+                if let Some(value) = frontmatter.remove("table_calculations") {
+                    table_calculations = serde_yaml::from_value(value).map_err(|error| {
+                        SqlctxError::Validation(format!("invalid table_calculations: {error}"))
+                    })?;
+                }
                 if frontmatter.contains_key("name") {
                     let mut model = model_from_sql_frontmatter(frontmatter)?;
                     model.metrics.extend(sql_metrics);
@@ -352,14 +382,41 @@ fn parse_sql_content(content: &str) -> Result<ParsedConfig> {
         }
     }
 
+    let extends_map = models
+        .iter()
+        .filter_map(|model| Some((model.name.clone(), model.extends.clone()?)))
+        .collect();
     Ok(ParsedConfig {
         models,
-        extends_map: HashMap::new(),
+        extends_map,
         top_level_metrics,
         top_level_parameters,
+        table_calculations,
+        explores,
+        saved_queries,
         graph_metadata,
         ..Default::default()
     })
+}
+
+/// The Python directory loader combines sibling files before binding references.
+/// A single file can declare metrics whose owning model lives in another file.
+#[cfg(feature = "python")]
+pub(crate) fn parse_sql_file_payload(content: &str) -> Result<String> {
+    if !content.trim_start().starts_with("---") {
+        return Ok(super::sql_parser::project_declarations(content)?.to_string());
+    }
+    let parsed = parse_sql_content(content)?;
+    let payload = serde_json::json!({
+        "models": parsed.models,
+        "top_level_metrics": parsed.top_level_metrics,
+        "parameters": parsed.top_level_parameters,
+        "table_calculations": parsed.table_calculations,
+        "explores": parsed.explores,
+        "saved_queries": parsed.saved_queries,
+        "metadata": parsed.graph_metadata,
+    });
+    Ok(payload.to_string())
 }
 
 /// Load a semantic graph from SQL content with metadata.
@@ -370,6 +427,9 @@ pub fn load_from_sql_string_with_metadata(content: &str) -> Result<LoadedGraphMe
         extends_map,
         top_level_metrics,
         top_level_parameters,
+        table_calculations,
+        explores,
+        saved_queries,
         graph_metadata,
         ..
     } = parsed;
@@ -390,6 +450,8 @@ pub fn load_from_sql_string_with_metadata(content: &str) -> Result<LoadedGraphMe
 
     let models_map = collect_unique_models(models)?;
     let mut resolved_models = resolve_model_inheritance(models_map, &extends_map)?;
+    let mut top_level_metrics = top_level_metrics;
+    crate::core::resolve_native_metrics(&mut top_level_metrics)?;
     if !resolved_models.is_empty() && !top_level_metrics.is_empty() {
         assign_top_level_metrics(&mut resolved_models, top_level_metrics.clone())?;
     }
@@ -404,6 +466,10 @@ pub fn load_from_sql_string_with_metadata(content: &str) -> Result<LoadedGraphMe
     for parameter in top_level_parameters {
         graph.add_parameter(parameter)?;
     }
+    for calculation in table_calculations {
+        graph.add_table_calculation(calculation)?;
+    }
+    graph.set_consumption_catalogs(explores, saved_queries)?;
     if let Some(metadata) = graph_metadata {
         graph.set_metadata(metadata);
     }
@@ -505,6 +571,9 @@ fn load_sources_with_metadata(
     let mut all_extends_map: HashMap<String, String> = HashMap::new();
     let mut all_top_level_metrics: Vec<Metric> = Vec::new();
     let mut all_top_level_parameters: Vec<Parameter> = Vec::new();
+    let mut all_table_calculations = Vec::new();
+    let mut all_explores = Vec::new();
+    let mut all_saved_queries = Vec::new();
     let mut all_graph_metrics: Vec<Metric> = Vec::new();
     let mut model_order: Vec<String> = Vec::new();
     let mut model_sources: HashMap<String, LoadedModelSource> = HashMap::new();
@@ -536,6 +605,9 @@ fn load_sources_with_metadata(
                     extends_map,
                     top_level_metrics,
                     top_level_parameters,
+                    table_calculations,
+                    explores,
+                    saved_queries,
                     graph_metrics,
                     graph_metadata,
                     explicit_relationships,
@@ -564,6 +636,9 @@ fn load_sources_with_metadata(
                 all_extends_map.extend(extends_map);
                 all_top_level_metrics.extend(top_level_metrics);
                 all_top_level_parameters.extend(top_level_parameters);
+                all_table_calculations.extend(table_calculations);
+                all_explores.extend(explores);
+                all_saved_queries.extend(saved_queries);
                 all_graph_metrics.extend(graph_metrics);
                 merge_graph_metadata(&mut merged_graph_metadata, graph_metadata);
             }
@@ -575,6 +650,9 @@ fn load_sources_with_metadata(
                     extends_map,
                     top_level_metrics,
                     top_level_parameters,
+                    table_calculations,
+                    explores,
+                    saved_queries,
                     graph_metadata,
                     ..
                 } = parsed;
@@ -599,6 +677,9 @@ fn load_sources_with_metadata(
                 all_extends_map.extend(extends_map);
                 all_top_level_metrics.extend(top_level_metrics);
                 all_top_level_parameters.extend(top_level_parameters);
+                all_table_calculations.extend(table_calculations);
+                all_explores.extend(explores);
+                all_saved_queries.extend(saved_queries);
                 merge_graph_metadata(&mut merged_graph_metadata, graph_metadata);
             }
             _ => {}
@@ -623,6 +704,7 @@ fn load_sources_with_metadata(
     // declare relationships explicitly, e.g. OSI).
     infer_relationships(&mut all_models, &explicit_rel_models);
     let mut resolved_models = resolve_model_inheritance(all_models, &all_extends_map)?;
+    crate::core::resolve_native_metrics(&mut all_top_level_metrics)?;
     if !resolved_models.is_empty() && !all_top_level_metrics.is_empty() {
         assign_top_level_metrics(&mut resolved_models, all_top_level_metrics.clone())?;
     }
@@ -639,6 +721,10 @@ fn load_sources_with_metadata(
     for parameter in all_top_level_parameters {
         graph.add_parameter(parameter)?;
     }
+    for calculation in all_table_calculations {
+        graph.add_table_calculation(calculation)?;
+    }
+    graph.set_consumption_catalogs(all_explores, all_saved_queries)?;
     if let Some(metadata) = merged_graph_metadata {
         graph.set_metadata(metadata);
     }
@@ -835,7 +921,7 @@ fn parse_content_with_extends(content: &str, format: ConfigFormat) -> Result<Par
 fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Result<ParsedConfig> {
     match format {
         ConfigFormat::Sqlctx => {
-            let config: SqlctxConfig = serde_yaml::from_str(content)
+            let mut config: SqlctxConfig = serde_yaml::from_str(content)
                 .map_err(|e| SqlctxError::Validation(format!("YAML parse error: {e}")))?;
             config.validate_contract()?;
             let extends_map: HashMap<String, String> = config
@@ -844,6 +930,9 @@ fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Re
                 .filter_map(|m| m.extends.as_ref().map(|e| (m.name.clone(), e.clone())))
                 .collect();
             let graph_metadata = config.metadata.clone();
+            let table_calculations = std::mem::take(&mut config.table_calculations);
+            let explores = std::mem::take(&mut config.explores);
+            let saved_queries = std::mem::take(&mut config.saved_queries);
             let (mut models, mut top_level_metrics, top_level_parameters) = config.into_parts()?;
             apply_embedded_sql_definitions(content, &mut models, &mut top_level_metrics)?;
 
@@ -852,6 +941,9 @@ fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Re
                 extends_map,
                 top_level_metrics,
                 top_level_parameters,
+                table_calculations,
+                explores,
+                saved_queries,
                 graph_metadata,
                 ..Default::default()
             })

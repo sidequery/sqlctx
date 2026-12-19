@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import subprocess
@@ -426,10 +425,10 @@ def _assert_query_rows_match(query: _QueryBlock, actual_rows: list[tuple[object,
             )
 
 
-def _execute_statement_sql(layer: SemanticLayer, adapter: YardstickAdapter, sql: str) -> None:
+def _execute_statement_sql(layer: SemanticLayer, adapter: YardstickAdapter, sql: str, header: str = "") -> None:
     from tests.queries.yardstick_replay_runtime import replay_runtime
 
-    replay_runtime(layer, adapter).execute(sql)
+    replay_runtime(layer, adapter).session(header).execute(sql)
 
 
 def _create_view_models_from_statement(
@@ -768,11 +767,11 @@ def _assert_definition_corpus_matches(paths: list[Path]) -> None:
 
 def _apply_statement(layer: SemanticLayer, adapter: YardstickAdapter, statement: _StatementBlock) -> None:
     if not statement.expect_error:
-        _execute_statement_sql(layer, adapter, statement.sql)
+        _execute_statement_sql(layer, adapter, statement.sql, statement.header)
         return
 
     with pytest.raises(Exception) as exc_info:
-        _execute_statement_sql(layer, adapter, statement.sql)
+        _execute_statement_sql(layer, adapter, statement.sql, statement.header)
 
     # An unsupported replay capability is not proof of the expected SQL error.
     if isinstance(exc_info.value, NotImplementedError):
@@ -801,35 +800,11 @@ def _apply_statement(layer: SemanticLayer, adapter: YardstickAdapter, statement:
             )
 
 
-# Yardstick #72 added a mixed fixture to the legacy (non-PEG) corpus. Its
-# attached-store metadata, session/transaction behavior, and implicit measures
-# are native extension integration checks, not sqlctx query capabilities.
-# Require review of any changed fixture so no new assertions disappear silently.
-_DEFINITION_STORE_FIXTURE_SHA256 = "8301ba931eee4043223d37efb30e819a2b957a4d1e9e93f92cf984fd33da6e82"
-_DEFINITION_STORE_PORTABLE_STATEMENTS = {13, 16, 28, 72}
-_DEFINITION_STORE_PORTABLE_QUERIES = {23, 42, 54, 75}
-
-
-def _portable_definition_store_records(path: Path) -> tuple[list[_StatementBlock], list[_QueryBlock]]:
-    digest = hashlib.sha256(path.read_text().rstrip("\n").encode()).hexdigest()
-    assert digest == _DEFINITION_STORE_FIXTURE_SHA256, (
-        f"{path}: upstream definition-store fixture changed; review the native/portable replay boundary"
-    )
-    statements, queries = _parse_measures_test(path)
-    portable_statements = [record for record in statements if record.line in _DEFINITION_STORE_PORTABLE_STATEMENTS]
-    portable_queries = [record for record in queries if record.line in _DEFINITION_STORE_PORTABLE_QUERIES]
-    assert {record.line for record in portable_statements} == _DEFINITION_STORE_PORTABLE_STATEMENTS
-    assert {record.line for record in portable_queries} == _DEFINITION_STORE_PORTABLE_QUERIES
-    return portable_statements, portable_queries
-
-
-def _replay_yardstick_sql_test(
-    path: Path, records: tuple[list[_StatementBlock], list[_QueryBlock]] | None = None
-) -> None:
+def _replay_yardstick_sql_test(path: Path) -> None:
     if not path.exists():
         pytest.skip(f"Yardstick SQL test file not found: {path}")
 
-    statements, queries = _parse_measures_test(path) if records is None else records
+    statements, queries = _parse_measures_test(path)
     assert queries, f"No query blocks parsed from Yardstick SQL test: {path}"
 
     layer = SemanticLayer(connection="duckdb:///:memory:")
@@ -846,7 +821,7 @@ def _replay_yardstick_sql_test(
             try:
                 from tests.queries.yardstick_replay_runtime import replay_runtime
 
-                actual_rows = replay_runtime(layer, adapter).execute(query.sql)
+                actual_rows = replay_runtime(layer, adapter).session(query.header).execute(query.sql)
             except Exception as exc:
                 pytest.fail(
                     "\n".join(
@@ -864,9 +839,10 @@ def _replay_yardstick_sql_test(
         for statement in statements[statement_index:]:
             _apply_statement(layer, adapter, statement)
     finally:
-        layer.adapter.close()
         if hasattr(layer, "_yardstick_replay_runtime"):
+            layer._yardstick_replay_runtime.close_sessions()
             del layer._yardstick_replay_runtime
+        layer.adapter.close()
 
 
 def test_yardstick_measures_test_replay():
@@ -881,18 +857,81 @@ def test_yardstick_upstream_create_view_definitions():
 @pytest.mark.yardstick_upstream
 def test_yardstick_upstream_sql_replay():
     for path in _yardstick_upstream_sql_test_paths():
-        if path.name == "definition_store.test":
-            _replay_yardstick_sql_test(path, _portable_definition_store_records(path))
-        else:
-            _replay_yardstick_sql_test(path)
+        _replay_yardstick_sql_test(path)
 
 
-def test_changed_definition_store_fixture_requires_review(tmp_path):
+def test_replay_auto_uses_available_native_rewriter():
+    from tests.queries.yardstick_replay_runtime import replay_runtime
+
+    pytest.importorskip("sqlctx_rs")
+    layer = SemanticLayer(connection="duckdb:///:memory:", engine="auto")
+    try:
+        runtime = replay_runtime(layer, YardstickAdapter())
+        runtime.execute("CREATE TABLE sales AS SELECT 7 AS amount")
+        runtime.execute("CREATE VIEW sales_v AS SELECT SUM(amount) AS MEASURE total FROM sales")
+        assert runtime.execute("SELECT AGGREGATE(total) FROM sales_v") == [(7,)]
+        assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+    finally:
+        layer.adapter.close()
+
+
+def test_replay_stored_definitions_follow_named_connection_snapshots(tmp_path):
     path = tmp_path / "definition_store.test"
-    path.write_text("query I\nSELECT 123;\n----\n456\n")
+    path.write_text(
+        """statement ok
+ATTACH ':memory:' AS defs;
+CREATE TABLE sales AS SELECT 7 AS amount;
 
-    with pytest.raises(AssertionError, match="review the native/portable replay boundary"):
-        _portable_definition_store_records(path)
+statement ok
+SET yardstick_definition_table='defs.main.views';
+
+statement ok reader
+SET yardstick_definition_table='defs.main.views';
+
+statement ok
+CREATE VIEW sales_v AS SELECT SUM(amount) AS MEASURE total FROM sales;
+
+statement ok reader
+BEGIN;
+
+query I reader
+SELECT AGGREGATE(total) FROM sales_v;
+----
+7
+
+statement ok
+CREATE OR REPLACE VIEW sales_v AS SELECT SUM(amount * 2) AS MEASURE total FROM sales;
+
+query I reader
+SELECT AGGREGATE(total) FROM sales_v;
+----
+7
+
+statement ok reader
+COMMIT;
+
+query I reader
+SELECT AGGREGATE(total) FROM sales_v;
+----
+14
+"""
+    )
+    _replay_yardstick_sql_test(path)
+
+
+def test_replay_schema_shadowing_keeps_declared_source_and_quoted_view_name():
+    from tests.queries.yardstick_replay_runtime import replay_runtime
+
+    layer = SemanticLayer(connection="duckdb:///:memory:")
+    try:
+        runtime = replay_runtime(layer, YardstickAdapter())
+        runtime.execute("CREATE TABLE sales AS SELECT 7 AS amount")
+        runtime.execute('CREATE VIEW "sales.v""quoted" AS SELECT amount, SUM(amount) AS MEASURE total FROM sales')
+        runtime.execute("CREATE SCHEMA other; CREATE TABLE other.sales AS SELECT 42 AS amount")
+        runtime.execute("SET schema='other'")
+        assert runtime.execute('SELECT MIN(amount), AGGREGATE(total) FROM main."sales.v""quoted"') == [(7, 7)]
+    finally:
+        layer.adapter.close()
 
 
 def test_replay_binds_measure_and_grouping_projection_aliases(tmp_path):
@@ -941,8 +980,11 @@ SELECT AGGREGATE(tally) AS year, year + 1 AS next_year FROM sales_v;
     _replay_yardstick_sql_test(path)
 
 
-def test_connected_wildcard_alias_checks_current_physical_columns():
-    layer = SemanticLayer(connection="duckdb:///:memory:", engine="python")
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_connected_wildcard_alias_checks_current_physical_columns(engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    layer = SemanticLayer(connection="duckdb:///:memory:", engine=engine, fallback=False)
     try:
         layer.adapter.execute("CREATE TABLE sales(amount INTEGER)")
         layer.adapter.execute("INSERT INTO sales VALUES (10), (20), (30)")
@@ -958,6 +1000,9 @@ def test_connected_wildcard_alias_checks_current_physical_columns():
         assert layer.sql(
             "SELECT AGGREGATE(tally) AS year, year + 1 AS next_year FROM sales_v GROUP BY year ORDER BY next_year"
         ).fetchall() == [(2, 2023), (1, 2024)]
+        layer.adapter.execute("ALTER TABLE sales DROP COLUMN year")
+        assert layer.sql(query).fetchall() == [(3, 4)]
+        assert layer.last_engine_selection == {"engine": engine, "reason": None}
     finally:
         layer.adapter.close()
 

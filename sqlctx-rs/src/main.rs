@@ -309,10 +309,42 @@ fn load_runtime(models_path: &str) -> CliResult<SqlctxRuntime> {
     ))
 }
 
-fn build_query_from_options(options: &ParsedOptions) -> CliResult<SemanticQuery> {
+fn user_attributes(
+    options: &ParsedOptions,
+) -> CliResult<Option<serde_json::Map<String, serde_json::Value>>> {
+    let Some(path) = option_value(options, "--user-attrs-file") else {
+        return Ok(None);
+    };
+    let content = fs::read_to_string(&path)
+        .map_err(|error| format!("Cannot read user attributes '{path}': {error}"))?;
+    serde_json::from_str(&content)
+        .map(Some)
+        .map_err(|_| "--user-attrs-file must contain a JSON object".into())
+}
+
+fn uses_query_context(options: &ParsedOptions) -> bool {
+    [
+        "--explore",
+        "--saved-query",
+        "--table-calculation",
+        "--enforce-visibility",
+        "--user-attrs-file",
+    ]
+    .iter()
+    .any(|key| option_flag(options, key))
+}
+
+fn build_query_from_options(
+    runtime: &SqlctxRuntime,
+    options: &ParsedOptions,
+) -> CliResult<SemanticQuery> {
     let metrics = option_values(options, "--metric");
     let dimensions = option_values(options, "--dimension");
-    if metrics.is_empty() && dimensions.is_empty() {
+    if metrics.is_empty()
+        && dimensions.is_empty()
+        && !options.contains_key("--explore")
+        && !options.contains_key("--saved-query")
+    {
         return Err("query requires at least one --metric or --dimension".to_string());
     }
 
@@ -320,11 +352,46 @@ fn build_query_from_options(options: &ParsedOptions) -> CliResult<SemanticQuery>
     let segments = option_values(options, "--segment");
     let order_by = option_values(options, "--order-by");
     let limit = option_usize(options, "--limit")?;
+    let offset = option_usize(options, "--offset")?;
     let ungrouped = option_flag(options, "--ungrouped");
     let use_preaggregations = option_flag(options, "--use-preaggregations");
     let skip_default_time_dimensions = option_flag(options, "--skip-default-time-dimensions");
     let preagg_database = option_value(options, "--preagg-database");
     let preagg_schema = option_value(options, "--preagg-schema");
+
+    if uses_query_context(options) {
+        // Empty arrays would override authored defaults and violate saved query
+        // immutability. Only forward selections supplied on the command line.
+        let mut request = serde_json::json!({
+            "explore": option_value(options, "--explore"),
+            "saved_query": option_value(options, "--saved-query"),
+            "limit": limit, "offset": offset,
+            "ungrouped": ungrouped,
+            "use_preaggregations": use_preaggregations,
+            "skip_default_time_dimensions": skip_default_time_dimensions,
+            "preagg_database": preagg_database, "preagg_schema": preagg_schema,
+            "enforce_visibility": option_flag(options, "--enforce-visibility"),
+            "user_attributes": user_attributes(options)?,
+        });
+        for (field, values) in [
+            ("metrics", metrics),
+            ("dimensions", dimensions),
+            ("filters", filters),
+            ("segments", segments),
+            ("order_by", order_by),
+            (
+                "table_calculations",
+                option_values(options, "--table-calculation"),
+            ),
+        ] {
+            if !values.is_empty() {
+                request[field] = serde_json::json!(values);
+            }
+        }
+        return runtime
+            .resolve_query(request)
+            .map_err(|error| error.to_string());
+    }
 
     let mut query = SemanticQuery::new()
         .with_metrics(metrics)
@@ -340,13 +407,14 @@ fn build_query_from_options(options: &ParsedOptions) -> CliResult<SemanticQuery>
     if let Some(limit) = limit {
         query = query.with_limit(limit);
     }
+    query.offset = offset;
     Ok(query)
 }
 
 fn compile_command(args: &[String]) -> CliResult<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Usage: sqlctx compile --models <path> [--metric <model.metric> ...] [--dimension <model.dimension> ...] [--filter <sql> ...] [--segment <model.segment> ...] [--order-by <expr> ...] [--limit <n>] [--use-preaggregations] [--preagg-database <db>] [--preagg-schema <schema>] [--skip-default-time-dimensions]"
+            "Usage: sqlctx compile --models <path> [--explore <name> | --saved-query <name>] [--metric <model.metric> ...] [--dimension <model.dimension> ...] [--filter <sql> ...] [--segment <model.segment> ...] [--order-by <expr> ...] [--limit <n>] [--offset <n>] [--table-calculation <name> ...] [--enforce-visibility] [--use-preaggregations] [--preagg-database <db>] [--preagg-schema <schema>] [--skip-default-time-dimensions] [--user-attrs-file <path>]"
         );
         return Ok(());
     }
@@ -355,9 +423,9 @@ fn compile_command(args: &[String]) -> CliResult<()> {
     expect_no_positionals(&positionals, "compile")?;
     let models = require_option(&options, "--models")?;
     let runtime = load_runtime(&models)?;
-    let query = build_query_from_options(&options)?;
+    let query = build_query_from_options(&runtime, &options)?;
     let sql = runtime
-        .compile(&query)
+        .compile_resolved_query(&query)
         .map_err(|e| format!("failed to compile query: {e}"))?;
     println!("{sql}");
     Ok(())
@@ -365,7 +433,7 @@ fn compile_command(args: &[String]) -> CliResult<()> {
 
 fn rewrite_command(args: &[String]) -> CliResult<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: sqlctx rewrite --models <path> (--sql <query> | --sql-file <file>)");
+        println!("Usage: sqlctx rewrite --models <path> (--sql <query> | --sql-file <file>) [--user-attrs-file <path>] [--enforce-visibility]");
         return Ok(());
     }
 
@@ -383,7 +451,11 @@ fn rewrite_command(args: &[String]) -> CliResult<()> {
     };
 
     let rewritten = runtime
-        .rewrite(&sql)
+        .rewrite_with_context(
+            &sql,
+            user_attributes(&options)?.as_ref(),
+            option_flag(&options, "--enforce-visibility"),
+        )
         .map_err(|e| format!("failed to rewrite SQL: {e}"))?;
     println!("{rewritten}");
     Ok(())
@@ -392,7 +464,7 @@ fn rewrite_command(args: &[String]) -> CliResult<()> {
 fn validate_command(args: &[String]) -> CliResult<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Usage: sqlctx validate [models_path] [--models <path>] [--verbose] [--metric <model.metric> ...] [--dimension <model.dimension> ...]"
+            "Usage: sqlctx validate [models_path] [--models <path>] [--verbose] [--explore <name> | --saved-query <name>] [--metric <model.metric> ...] [--dimension <model.dimension> ...] [--table-calculation <name> ...] [--enforce-visibility] [--user-attrs-file <path>]"
         );
         return Ok(());
     }
@@ -413,8 +485,11 @@ fn validate_command(args: &[String]) -> CliResult<()> {
     let dimensions = option_values(&options, "--dimension");
     let verbose = option_flag(&options, "--verbose");
 
-    if !metrics.is_empty() || !dimensions.is_empty() {
-        let errors = runtime.validate_query_references(&metrics, &dimensions);
+    if !metrics.is_empty() || !dimensions.is_empty() || uses_query_context(&options) {
+        let query = build_query_from_options(&runtime, &options)?;
+        let errors = runtime
+            .validate_resolved_query(&query)
+            .map_err(|error| error.to_string())?;
         if errors.is_empty() {
             println!("ok");
             return Ok(());
@@ -431,6 +506,9 @@ fn validate_command(args: &[String]) -> CliResult<()> {
         return Err("No models found".to_string());
     }
 
+    runtime
+        .validate_catalogs()
+        .map_err(|error| error.to_string())?;
     println!("Validation passed");
     if verbose {
         println!("Models: {}", models_list.len());
@@ -1009,7 +1087,7 @@ fn convert_command(args: &[String]) -> CliResult<()> {
 fn query_command(args: &[String]) -> CliResult<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Usage: sqlctx query [--models <path>] [--sql <query> | --sql-file <path> | <query>] [--dry-run] [--output <csv_file>] [--connection <url> | --db <path>] [--driver <name>] [--uri <uri>] [--entrypoint <symbol>] [--dbopt <k=v>] [--connopt <k=v>] [--username <user>] [--password <password>]"
+            "Usage: sqlctx query [--models <path>] [--sql <query> | --sql-file <path> | <query>] [--dry-run] [--output <csv_file>] [--connection <url> | --db <path>] [--driver <name>] [--uri <uri>] [--entrypoint <symbol>] [--dbopt <k=v>] [--connopt <k=v>] [--username <user>] [--password <password>] [--user-attrs-file <path>] [--enforce-visibility]"
         );
         return Ok(());
     }
@@ -1028,7 +1106,11 @@ fn query_command(args: &[String]) -> CliResult<()> {
     };
 
     let rewritten = runtime
-        .rewrite(&sql)
+        .rewrite_with_context(
+            &sql,
+            user_attributes(&options)?.as_ref(),
+            option_flag(&options, "--enforce-visibility"),
+        )
         .map_err(|e| format!("failed to rewrite SQL: {e}"))?;
     if option_flag(&options, "--dry-run") {
         println!("{rewritten}");
@@ -1082,9 +1164,9 @@ fn run_command(args: &[String]) -> CliResult<()> {
 
         let models = require_option(&options, "--models")?;
         let runtime = load_runtime(&models)?;
-        let query = build_query_from_options(&options)?;
+        let query = build_query_from_options(&runtime, &options)?;
         let sql = runtime
-            .compile(&query)
+            .compile_resolved_query(&query)
             .map_err(|e| format!("failed to compile query: {e}"))?;
 
         let adbc = parse_adbc_cli_config(&options, "run")?;

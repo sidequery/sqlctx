@@ -78,7 +78,13 @@ supports:
   kinds retain their direction and row-preservation behavior.
 - Model access policies, SQL-literal-safe user attributes, row policies,
   invariant filters, and opt-in field visibility. Restrictions reach the source
-  CTEs of aggregate and temporal child queries.
+  CTEs of aggregate and temporal child queries. Native YAML carries these
+  policies too. Models with security policies require caller attributes.
+  Required filters and alternative filter groups are checked against the
+  request before row policies, invariants, and measure filters are added.
+- Model and metric inheritance. Metric parents resolve after model collections
+  merge, so a child metric can extend a metric from another file. Metric
+  filters and drill fields accumulate along the inheritance chain.
 - Running, rolling, and grain-to-date aggregates over period outputs, plus
   calendar comparisons and offset ratios. Windows partition by the selected
   non-time dimensions. Named comparisons use calendar intervals even without
@@ -122,8 +128,9 @@ input and metric filters, not the count's name. COUNT(*) is a valid denominator
 only when the AVG input is provably non-null, such as COALESCE(amount, 0).
 An incompatible denominator falls back to the raw AVG in both engines.
 Native COUNT(DISTINCT input) rollups retain scalar state only at the exact stored
-dimensions and time grain. Omitted dimensions, coarser buckets, lambda freshness,
-join regrouping, and derived dependencies use raw planning for distinct counts.
+dimensions and time grain. A lambda rollup can serve that grain by rebuilding
+the entire boundary bucket. Omitted dimensions, coarser buckets, join regrouping
+and derived dependencies use raw planning for distinct counts.
 Derived and ratio metrics reconstruct their source-local aggregate dependencies;
 metric predicates become HAVING over those reconstructed states. Empty count
 populations return zero, while nullable sums and averages remain null.
@@ -156,23 +163,27 @@ coarser query grains. Without a boundary, routing reads only the stored rollup.
 
 Active row policies and invariant filters always bypass rollups, including when
 routing was requested. Access and visibility checks still run before routing.
-Python materialization preserves invariants; the legacy Rust materialization helper
-continues to reject models with invariant filters instead of discarding them.
-Rust materialization supports filtered sum/count/min/max and AVG sum states, with
-separate count inputs defining the denominator. Custom SQL, partitioned builds,
-non-lambda partial build ranges and non-additive distribution states remain
-unsupported by that materializer.
+Both materializers apply invariants before building aggregate state. Rust
+supports filtered sum/count/min/max and AVG sum states, with separate count
+inputs defining the denominator. An `original_sql` definition with custom SQL
+must use `{model}` to read a restricted source. Partitioned builds require an
+explicit partition predicate. Declared build ranges alone do not filter rows.
+Typed date and timestamp boundaries can route to compatible stored buckets.
 
 Filtered complete measures are supported when their SQL AST is exactly
 `SUM(input)`, `AVG(input)`, `COUNT(input)`, `COUNT(DISTINCT input)`,
 `MIN(input)`, or `MAX(input)` over local physical row inputs, or exactly
-`COUNT(*)`, `COUNT(1)`, or `COUNT(NULL)`. Row inputs may use addition, subtraction,
+`COUNT(*)`, `COUNT(1)`, or `COUNT(NULL)`. Row inputs may use casts, addition, subtraction,
 multiplication, modulo, `CASE`, and `COALESCE`, with local columns, literals,
 comparisons, boolean conditions, null checks, ranges, and literal lists. The whole
 input is filtered after evaluation, so excluded rows cannot contribute a `CASE`
-or `COALESCE` fallback. Each new expression must reference a local physical column.
+or `COALESCE` fallback. A literal or constant expression still consumes one
+input per qualifying source row. For example, `COUNT(DISTINCT 1)` returns
+one for a nonempty qualifying group and zero for a group without matches.
 These aggregates can be declared inside a model or as graph metrics with an explicit
-model owner. The source declaration remains unchanged; its executable copy
+model owner. Inside a layer context, filtered complete metrics require an
+owner and do not implicitly register a second standalone metric.
+The source declaration remains unchanged. Its executable copy
 uses the ordinary per-measure filtered aggregate path. Local qualified columns
 are normalized without changing string literals, and each filter is parenthesized
 before conjunction. Filters use physical values even when a semantic dimension
@@ -194,19 +205,25 @@ values and returns null for groups containing no qualifying non-null values.
 Complete expressions outside that simple lowering retain their authored aggregate
 formula and local physical inputs. The entity aggregate planner handles aggregate
 combinations and statistical aggregates after source-key deduplication, applying
-each measure's filters to its inputs. Filtered opaque constants without an input,
+each measure's filters to its inputs. In supported mixed formulas such as
+`SUM(amount) / COUNT(*)`, each aggregate receives the same predicate, including
+the count in the denominator. Unsupported aggregate branches without an input,
 foreign-model inputs or predicates, unresolved templates, and invalid row-filter
 expressions remain rejected. Unowned graph measures remain unsupported on this path.
-Row-count execution coverage targets DuckDB and PostgreSQL. TSQL count widths
-require separate qualification, so Python TSQL retains its existing
-complete-expression path for `COUNT` and `COUNT_BIG`. TSQL filtered complete row
-counts are not qualified by this change.
+Whole-graph validation checks all declarations. A query can use unrelated
+metrics when a filtered complete expression cannot be lowered. Selecting
+that expression directly or through a dependency still requires validation.
+Row-count execution coverage targets DuckDB and PostgreSQL. TSQL preserves
+the declared `COUNT` or `COUNT_BIG` width and groups by expressions. Tests
+inspect the TSQL AST and execute translated SQL in DuckDB. Live SQL Server
+execution is a separate qualification step.
 
+Graph-level approximate distinct measures take an explicit row expression.
 Approximate distinct aggregates use target-dialect function generation in direct,
 complete, nested, cumulative, snapshot and cohort expressions. Target-SQL
 translation tests preserve filters and source populations; they do not establish
 function availability on every warehouse. Remaining capability gates include
-many-to-many paths without explicit keyed junctions, genuinely duplicate child
+many-to-many paths without join keys, genuinely duplicate child
 output aliases, invalid complete-expression inputs, and special-route population
 combinations that cannot preserve their source grain. Dedicated routes are
 described below and covered by their conformance suites.
@@ -244,9 +261,10 @@ Structured query compilation, query-reference validation, and SQL rewriting
 preserve unused table-calculation, Explore, and saved-query declarations without
 executing them. Catalog entries must be objects with unique non-empty names;
 their execution fields remain in the source snapshot. Whole-graph
-`SemanticInput::from_json` validation still rejects unsupported catalogs.
+`SemanticInput::from_json` and the native CLI's project validation check
+Explore and saved-query references, including unused entries.
 
-The Python layer resolves saved queries and Explores before dispatch, preserving
+Both the Python layer and the native structured API resolve saved queries and Explores, preserving
 visibility checks, selection and expression allowlists, mandatory filters,
 parameters, defaults, row limits, and saved-query immutability. The resolved
 `consumption_base_model` query field anchors ordinary Rust queries to the Explore
@@ -258,10 +276,11 @@ snapshot routes also retain the anchor when discovering and filtering their
 source populations. Foreign anchors on source-local event routes remain rejected
 where that route cannot retain the anchored population.
 
-Raw runtime requests that select `explore` or `saved_query` fail with typed
-capability errors. Resolve those named consumption contracts through the Python
-CLI or API; raw `consumption_base_model` supplies the population anchor, not named
-contract authorization. Structured compile and validation requests accept an
+Raw runtime requests can select `explore` or `saved_query`. Omitted selections
+inherit Explore defaults. An explicit empty list clears that default. Saved
+queries reject caller overrides of their stored selections. The native CLI
+accepts `--explore`, `--saved-query`, and repeatable `--table-calculation`
+options. Structured compile and validation requests accept an
 ordered `table_calculations` name list, applying supported calculations to the
 final selected result. See [Selecting result calculations](table-calculation-selection.md)
 for the expression, ordering, dependency and dialect contract. SQL rewrite
@@ -288,8 +307,8 @@ ordering and pagination, using the calculation contract described above.
 
 Selected dimensions, graph-level or wrapped retention metrics, combinations with
 other metrics, joined populations, aggregate predicates, window/subquery source
-expressions and ungrouped queries remain
-explicitly unsupported. Result acceptance is in
+expressions remain explicitly unsupported. The ungrouped flag preserves the
+fixed retention projection. Result acceptance is in
 `tests/semantic_conformance/test_retention_parity.py`; enabling this path requires
 the freshly built Rust extension to pass those cases, not only SQL compilation.
 Output date differences follow the selected dialect, including BigQuery and
@@ -398,9 +417,10 @@ of the snapshot dimension partition it. Grouping by the raw snapshot dimension
 needs no masking. Row restrictions apply before snapshot selection.
 
 Derived and ratio wrappers over source-local snapshot leaves are supported.
-Fanout, multiple metric owners, aggregate predicates,
-colliding output aliases, ungrouped output, and rollup routing
-remain gated for this snapshot path. Null defaults apply only to the final
+Predicates on selected snapshot metrics apply to the aggregated result.
+Ungrouped requests project authorized source rows. Rollup requests use live
+rows for snapshot selection. Fanout, multiple metric owners and colliding
+output aliases remain restricted. Null defaults apply only to the final
 aggregate after snapshot selection; null source inputs and additive sibling
 populations are preserved. This does not add raw-row cumulative
 semantics: cumulative references still operate on period outputs.
@@ -411,7 +431,9 @@ Source-local two-event conversion metrics (`base_event`, `conversion_event`,
 counts distinct base entities with a target event inside the inclusive interval,
 and divides by distinct base entities. Empty denominators return null. Grouping
 attributes are attributed to the base event. Query filters, metric filters,
-invariants, and caller policies constrain both event populations.
+invariants, and caller policies constrain both event populations. Conversion
+windows with no unit use days. Cohorts and both conversion paths keep their
+entity grouping for ungrouped requests and read live events when rollups are enabled.
 
 Entity, event and time dimensions may map to source expressions, and output
 identifiers retain quoting. The two-event path follows Python's last-declared
@@ -445,8 +467,8 @@ All steps read the same policy-, invariant-, query-, and metric-filtered populat
 The strict wrapper validates expressions and projects internal source columns before
 calling the existing sequential generator. Query filters may use `{model}` for
 the funnel's source, including the resolved owner of a graph-scoped funnel.
-Mixed metrics, joined populations, aggregate/window/subquery source expressions
-and rollup routing remain gated. Public output names must be unique ignoring case. Grouping dimensions
+Mixed metrics, joined populations and aggregate/window/subquery source expressions
+remain gated. Public output names must be unique ignoring case. Grouping dimensions
 can be named `entity` or `step_N_ts` because each step carries their values in
 separate internal columns. Null-default metadata retains Python's inert behavior.
 
@@ -474,10 +496,15 @@ back to DuckDB; this does not qualify live warehouse execution.
 PostgreSQL policy predicates emit target SQL before structured CTE assembly.
 The rewrite path preserves its DuckDB intermediate and emits PostgreSQL only
 from the final AST. `year(date)` policies explicitly lower to `extract(year
-from date)` and have a PostgreSQL row-result test. Date-difference predicates
-remain unsupported: PostgreSQL elapsed-duration lowering does not preserve
-DuckDB calendar-boundary counting for timestamps. Raw SQL nodes and unresolved
-generic function nodes are also rejected for PostgreSQL policy output.
+from date)` and have a PostgreSQL row-result test. Both engines translate
+`date_diff('day', started, ended)` and `datediff` in row policies and
+invariant filters using DuckDB boundary semantics. Crossing midnight by one
+microsecond counts as a day. Weeks count complete seven-day intervals between
+the two dates. Supported literal units are year, quarter, month, week, day,
+hour, minute, second, millisecond and microsecond, including their plurals.
+The execution tests cover timestamp inputs without time zones. Both engines
+reject dynamic or unrecognized units. Rust also rejects raw SQL nodes and
+unresolved generic function nodes for PostgreSQL policy output.
 
 Public PostgreSQL layers keep graph definitions in the version-1 DuckDB input
 contract while selecting PostgreSQL output. At the Python bridge, PostgreSQL

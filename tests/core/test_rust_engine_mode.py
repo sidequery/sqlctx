@@ -8,6 +8,9 @@ from sqlctx import Dimension, Metric, Model, SemanticLayer
 
 
 class FakeRustModule:
+    def catalog_models(self, _input_json, _query_json):
+        return ["orders"]
+
     def validate_with_semantic_input(self, _input_json, _query_json):
         return []
 

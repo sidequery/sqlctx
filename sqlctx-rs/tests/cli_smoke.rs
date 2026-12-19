@@ -248,6 +248,171 @@ fn cli_mcp_serve_alias_is_recognized() {
 }
 
 #[test]
+fn cli_applies_native_user_attributes_in_structured_and_sql_queries() {
+    let dir = unique_temp_dir("sqlctx_cli_user_attributes");
+    let models = dir.join("model.yml");
+    fs::write(
+        &models,
+        r#"
+models:
+  - name: orders
+    table: raw_orders
+    security:
+      row_filters: ["tenant_id = {{ user.tenant }}"]
+    invariant_filters: ["not deleted"]
+    metrics: [{name: revenue, agg: sum, sql: amount}]
+"#,
+    )
+    .unwrap();
+    let attributes = dir.join("attributes.json");
+    fs::write(&attributes, r#"{"tenant":42}"#).unwrap();
+    for command in ["compile", "validate", "query", "rewrite"] {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_sqlctx"));
+        cli.args([command, "--models"]).arg(&models);
+        if matches!(command, "compile" | "validate") {
+            cli.args(["--metric", "orders.revenue"]);
+        } else {
+            cli.args(["--sql", "select revenue from orders"]);
+            if command == "query" {
+                cli.arg("--dry-run");
+            }
+        }
+        assert!(!cli.output().unwrap().status.success());
+        let result = cli
+            .arg("--user-attrs-file")
+            .arg(&attributes)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let sql = String::from_utf8_lossy(&result.stdout);
+        if command == "validate" {
+            assert_eq!(sql.trim(), "ok");
+            continue;
+        }
+        for fragment in ["tenant_id", "42", "deleted"] {
+            assert!(sql.contains(fragment), "{sql}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_plain_validation_checks_caller_filters_before_compilation() {
+    let dir = unique_temp_dir("sqlctx_cli_required_filters");
+    let models = dir.join("events.yml");
+    fs::write(
+        &models,
+        r#"
+models:
+  - name: events
+    table: events
+    required_filters: [event_date]
+    dimensions: [{name: event_date, type: time}]
+    metrics: [{name: count, agg: count}]
+"#,
+    )
+    .unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_sqlctx"));
+    cli.args(["validate", "--models"])
+        .arg(&models)
+        .args(["--metric", "events.count"]);
+    let denied = cli.output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("must filter events.event_date"));
+    let allowed = cli
+        .args(["--filter", "events.event_date >= '2024-01-01'"])
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_compiles_and_validates_named_queries_from_a_directory() {
+    let dir = unique_temp_dir("sqlctx_cli_named_contracts");
+    write_retail_fixture(&dir);
+    fs::write(
+        dir.join("catalog.yml"),
+        r#"
+explores:
+  - name: sales
+    model: orders
+    allowed_metrics: [revenue]
+    default_metrics: [revenue]
+    filters: ["status = 'paid'"]
+    default_limit: 4
+saved_queries:
+  - name: recent
+    explore: sales
+    metrics: [revenue]
+    limit: 2
+table_calculations:
+  - {name: doubled, type: formula, expression: '${revenue} * 2'}
+"#,
+    )
+    .unwrap();
+    let invoke = |command: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sqlctx"))
+            .args([command, "--models"])
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (args, limit) in [
+        (["--explore", "sales"], "LIMIT 4"),
+        (["--saved-query", "recent"], "LIMIT 2"),
+    ] {
+        let validation = invoke("validate", &args);
+        assert!(
+            validation.status.success(),
+            "{}",
+            String::from_utf8_lossy(&validation.stderr)
+        );
+        let compiled = invoke(
+            "compile",
+            &[args[0], args[1], "--table-calculation", "doubled"],
+        );
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let sql = String::from_utf8_lossy(&compiled.stdout);
+        assert!(
+            sql.contains("'paid'") && sql.contains(limit) && sql.contains("doubled"),
+            "{sql}"
+        );
+    }
+    for command in ["compile", "validate"] {
+        let rejected = invoke(command, &["--saved-query", "recent", "--offset", "0"]);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("immutable"));
+    }
+    assert!(invoke("validate", &[]).status.success());
+    for (definition, missing) in [
+        ("explores: [{name: broken, model: orders, allowed_metrics: [missing_metric]}]", "missing_metric"),
+        ("saved_queries: [{name: broken, explore: missing_explore}]", "missing_explore"),
+        ("saved_queries: [{name: broken, metrics: [orders.revenue], segments: [orders.missing_segment]}]", "missing_segment"),
+    ] {
+        fs::write(dir.join("invalid.yml"), definition).unwrap();
+        let validation = invoke("validate", &[]);
+        assert!(!validation.status.success());
+        assert!(String::from_utf8_lossy(&validation.stderr).contains(missing));
+        assert!(invoke("compile", &["--saved-query", "recent"]).status.success());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_compile_accepts_yaml_model_file() {
     let dir = unique_temp_dir("sqlctx_cli_smoke");
     let models_path = dir.join("models.yml");
@@ -1070,10 +1235,16 @@ models:
     assert!(!failed.status.success());
     let stdout = String::from_utf8_lossy(&dry_run.stdout);
     assert!(stdout.contains("BEGIN TRANSACTION;"));
-    assert_eq!(
-        stdout.split("dry-run:").next().unwrap().trim(),
-        String::from_utf8_lossy(&failed.stdout).trim()
-    );
+    // Independent refreshes must use different staging tables. Compare the
+    // complete plans after substituting just the name each plan declared.
+    let dry_plan = stdout.split("dry-run:").next().unwrap().trim();
+    let executed = String::from_utf8_lossy(&failed.stdout);
+    let stage =
+        regex::Regex::new(r"CREATE TEMP TABLE (sqlctx_refresh_stage_[0-9a-f]{16}) AS").unwrap();
+    let dry_name = &stage.captures(dry_plan).unwrap()[1];
+    let executed_name = &stage.captures(&executed).unwrap()[1];
+    assert_ne!(dry_name, executed_name);
+    assert_eq!(dry_plan, executed.trim().replace(executed_name, dry_name));
     let read =
         || sql("select cast(revenue_raw as bigint) from orders_preagg_daily order by dt_day");
     assert_eq!(read(), vec![vec![AdbcValue::I64(10)]]);

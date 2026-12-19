@@ -193,25 +193,35 @@ def test_escape_string_parameter_values_roundtrip(query_layer, kind, value):
 
 
 def test_rewriter_cte_scope_does_not_authorize_structured_or_later_calls(query_layer):
-    from sqlctx.sql.query_rewriter import QueryRewriter
+    from tests.engine_helpers import compile_graph, query_rewriter
 
-    rewriter = QueryRewriter(query_layer.graph, dialect="duckdb", use_rust_rewriter=False)
+    rewriter = query_rewriter(query_layer.graph, dialect="duckdb")
     predicate = "events.user_id IN (SELECT user_id FROM allowed)"
     sql = "WITH allowed AS (SELECT 1 AS user_id) SELECT events.count FROM events WHERE " + predicate
     rewritten = rewriter.rewrite(sql)
     assert query_layer.conn.execute(rewritten).fetchall() == [(2,)]
     with pytest.raises(ValueError, match="physical data sources"):
-        rewriter.generator.generate(metrics=["events.count"], filters=[predicate])
+        compile_graph(query_layer.graph, metrics=["events.count"], filters=[predicate])
     with pytest.raises(ValueError, match="physical data sources"):
         rewriter.rewrite("SELECT events.count FROM events WHERE " + predicate)
     with pytest.raises(ValueError, match="physical data sources"):
         rewriter.rewrite(sql.replace("FROM allowed)", "FROM main.allowed)"))
 
 
-def test_cte_scope_allows_expression_plan_and_identifier_folding(query_layer):
-    from sqlctx.sql.query_rewriter import QueryRewriter
+def test_filter_local_cte_does_not_escape_its_subquery(query_layer):
+    predicate = "EXISTS (WITH local_rows AS (SELECT 1 AS n) SELECT 1 FROM local_rows WHERE n = 1)"
+    query = "SELECT events.count FROM events WHERE " + predicate
+    assert query_layer.sql(query).fetchall() == [(2,)]
+    with pytest.raises(ValueError, match="physical data sources"):
+        query_layer.sql(query + " AND EXISTS (SELECT 1 FROM local_rows)")
+    with pytest.raises(ValueError, match="physical data sources"):
+        query_layer.compile(metrics=["events.count"], filters=[predicate])
 
-    rewriter = QueryRewriter(query_layer.graph, dialect="duckdb", use_rust_rewriter=False)
+
+def test_cte_scope_allows_expression_plan_and_identifier_folding(query_layer):
+    from tests.engine_helpers import query_rewriter
+
+    rewriter = query_rewriter(query_layer.graph, dialect="duckdb")
     sql = """WITH Allowed AS (SELECT 1 AS user_id)
         SELECT events.count + 1 AS result FROM events
         WHERE events.user_id IN (SELECT user_id FROM allowed)"""

@@ -1,7 +1,7 @@
 //! Table calculations - window functions applied to query results
 //!
-//! Unlike Python sqlctx which post-processes results, we generate SQL
-//! window functions for efficiency in DuckDB.
+//! The query compiler applies selected calculations to finalized result rows.
+//! Standalone SQL fragments also support native window functions.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,8 @@ pub enum TableCalcType {
     Formula,
     /// Percentage of total for a field
     PercentOfTotal,
+    /// Percentage within a partition of the result
+    PercentOfColumnTotal,
     /// Percentage change from previous row
     PercentOfPrevious,
     /// Running cumulative sum
@@ -25,6 +27,8 @@ pub enum TableCalcType {
     RowNumber,
     /// Moving/rolling average
     MovingAverage,
+    /// Linearly interpolated percentile of non-null values
+    Percentile,
     /// Difference from previous row
     Difference,
     /// Lead (next row value)
@@ -35,6 +39,7 @@ pub enum TableCalcType {
 
 /// Table calculation definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableCalculation {
     /// Unique name for this calculation
     pub name: String,
@@ -54,7 +59,11 @@ pub struct TableCalculation {
     pub order_by: Option<Vec<String>>,
     /// Window size for moving average
     pub window_size: Option<i32>,
+    /// Quantile between zero and one, inclusive
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percentile: Option<f64>,
     /// Offset for lead/lag
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<i32>,
 }
 
@@ -70,6 +79,7 @@ impl TableCalculation {
             partition_by: None,
             order_by: None,
             window_size: None,
+            percentile: None,
             offset: None,
         }
     }
@@ -98,6 +108,11 @@ impl TableCalculation {
         self
     }
 
+    pub fn with_percentile(mut self, percentile: f64) -> Self {
+        self.percentile = Some(percentile);
+        self
+    }
+
     /// Set formula expression
     pub fn with_expression(mut self, expr: impl Into<String>) -> Self {
         self.expression = Some(expr.into());
@@ -108,13 +123,28 @@ impl TableCalculation {
     pub fn to_sql(&self) -> Result<String, String> {
         match self.calc_type {
             TableCalcType::Formula => self.formula_sql(),
-            TableCalcType::PercentOfTotal => self.percent_of_total_sql(),
+            TableCalcType::PercentOfTotal | TableCalcType::PercentOfColumnTotal => {
+                self.percent_of_total_sql()
+            }
             TableCalcType::PercentOfPrevious => self.percent_of_previous_sql(),
             TableCalcType::RunningTotal => self.running_total_sql(),
             TableCalcType::Rank => self.rank_sql(),
             TableCalcType::DenseRank => self.dense_rank_sql(),
             TableCalcType::RowNumber => self.row_number_sql(),
             TableCalcType::MovingAverage => self.moving_average_sql(),
+            TableCalcType::Percentile => {
+                let field = self.require_field()?;
+                let percentile = self
+                    .percentile
+                    .filter(|p| (0.0..=1.0).contains(p))
+                    .ok_or_else(|| {
+                        format!(
+                            "Percentile '{}' requires a value between 0 and 1",
+                            self.name
+                        )
+                    })?;
+                Ok(format!("QUANTILE_CONT({field}, {percentile}) OVER ()"))
+            }
             TableCalcType::Difference => self.difference_sql(),
             TableCalcType::Lead => self.lead_sql(),
             TableCalcType::Lag => self.lag_sql(),
@@ -190,6 +220,7 @@ impl TableCalculation {
         let field = self.require_field()?;
         let window = self
             .window_size
+            .filter(|size| *size > 0)
             .ok_or_else(|| format!("Moving average '{}' requires window_size", self.name))?;
         let order = self.order_clause()?;
         let partition = self.partition_clause();

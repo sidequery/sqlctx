@@ -3,7 +3,7 @@
 //! Warehouse SQL alternatives do not use this module. Unknown function calls
 //! remain extensions, as requested by the expression-language proposal.
 
-use polyglot_sql::expressions::{DateTimeField, ExtractFunc, Function, Literal};
+use polyglot_sql::expressions::{DateTimeField, ExtractFunc, Function};
 use polyglot_sql::tokens::TokenType;
 use polyglot_sql::{Dialect, DialectType, Error, Expression};
 
@@ -50,7 +50,6 @@ pub fn parse_portable_expression(sql: &str) -> Result<Expression, String> {
         return Err("OSSIE_SQL_2026 requires a scalar expression without an alias".into());
     }
     fn validate_tree(value: &serde_json::Value) -> Result<(), String> {
-        // The pinned DFS walker does not enumerate typed aggregate arguments.
         // Validate the same complete tree that the lowering pass transforms.
         if let Ok(node) = serde_json::from_value::<Expression>(value.clone()) {
             validate_node(&node)?;
@@ -112,7 +111,7 @@ fn validate_filter_populations(
     predicate: &serde_json::Value,
 ) -> Result<(), String> {
     fn datasets(value: &serde_json::Value, names: &mut std::collections::BTreeSet<String>) {
-        if let Some(column) = value.get("column") {
+        if let Some(column) = value.get("column").filter(|node| node.is_object()) {
             if let Some(name) = column["table"]["name"].as_str() {
                 names.insert(name.to_ascii_uppercase());
             }
@@ -399,7 +398,7 @@ fn bigquery_filter(node: Expression) -> polyglot_sql::Result<Expression> {
         aggregate.insert("star".into(), Value::Bool(false));
         aggregate.insert(
             "this".into(),
-            serde_json::to_value(Expression::Literal(Literal::Number("1".into())))
+            serde_json::to_value(Expression::number(1))
                 .map_err(|error| invalid(error.to_string()))?,
         );
     }
@@ -458,7 +457,7 @@ fn normalize(node: Expression, target: DialectType) -> polyglot_sql::Result<Expr
             Ok(Expression::Function(Box::new(Function::new(
                 "DATE_DIFF",
                 vec![
-                    Expression::Literal(Literal::String(unit)),
+                    Expression::string(unit),
                     function.expression.clone(),
                     function.this.clone(),
                 ],
@@ -631,9 +630,7 @@ pub fn lower_ossie_sql(sql: &str, target: DialectType) -> Result<String, String>
 fn lower_ossie_sql_inner(sql: &str, target: DialectType) -> Result<String, String> {
     let expression = parse_portable_expression(sql)?;
     let dialect = Dialect::get(target);
-    // The pinned Polyglot walker omits children of typed aggregates such as
-    // SUM/AVG. Follow the complete serialized AST, as semantic_input/dates does,
-    // so portable functions inside aggregates receive the same corrections.
+    // Lower child expressions first, including portable functions inside aggregates.
     fn rewrite(
         value: &mut serde_json::Value,
         target: DialectType,
