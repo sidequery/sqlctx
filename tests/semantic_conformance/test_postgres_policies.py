@@ -1,4 +1,4 @@
-"""Execute policy SQL from the built Rust extension on PostgreSQL, without fallback."""
+"""Execute policy SQL from the real compilers on PostgreSQL, without fallback."""
 
 import os
 
@@ -172,13 +172,79 @@ def test_postgres_translates_year_in_policy_and_invariant(postgres, graph, mode)
     assert postgres.execute(sql).fetchall() == [(30,)]
 
 
-@pytest.mark.parametrize("mode", ["compile", "rewrite"])
-def test_postgres_date_diff_policy_is_not_claimed_equivalent(postgres, graph, mode):
-    graph.models["secured"].invariant_filters = [
-        "date_diff('day', TIMESTAMP '2025-01-01 23:59:00', TIMESTAMP '2025-01-02 00:01:00') = 1"
+@pytest.fixture(scope="module")
+def boundary_dates(postgres):
+    postgres.execute(
+        "create temporary table policy_boundaries "
+        "(id integer, tenant integer, amount integer, started timestamp, ended timestamp)"
+    )
+    postgres.execute("""
+        insert into policy_boundaries values
+          (1, 1,   1, '2024-12-31 23:59:59.999999', '2025-01-01'),
+          (2, 1,   2, '2025-01-01 23:59:59.999999', '2025-01-08'),
+          (3, 1,   4, '2025-01-01 00:01', '2025-01-01 23:59'),
+          (4, 1,   8, '2025-01-01', '2024-12-31 23:59:59.999999'),
+          (5, 1,  16, null, '2025-01-01'),
+          (6, 2,  32, '2024-12-31 23:59:59.999999', '2025-01-01'),
+          (7, 1,  64, '2025-01-31 23:59:00', '2025-02-01 00:01:00'),
+          (8, 1, 128, '2025-03-31 23:59:59', '2025-04-01 00:00:00')
+    """)
+    return postgres
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("mode", ["compile", "sql"])
+@pytest.mark.parametrize(
+    "unit,expected",
+    [
+        ("year", 1),
+        ("quarter", 129),
+        ("month", 193),
+        ("week", 2),
+        ("day", 193),
+        ("hour", 193),
+        ("minute", 129),
+        ("second", 129),
+        ("millisecond", 1),
+        ("microsecond", 1),
+    ],
+)
+def test_postgres_policy_counts_calendar_boundaries(boundary_dates, graph, engine, mode, unit, expected):
+    # Each amount is a distinct bit. Row 1 crosses every boundary but week in
+    # just one microsecond. Row 2 spans seven dates but only six elapsed days.
+    model = graph.models["secured"]
+    model.table = "policy_boundaries"
+    model.invariant_filters = [f"date_diff('{unit}', started, ended) = 1"]
+    model.security.row_filters = [
+        "tenant = {{ user.tenant }}",
+        f"datediff('{unit}', ended, started) = -1",
     ]
-    with pytest.raises(UnsupportedSemanticFeaturesError, match="policy.unqualified_output_expression"):
-        policy_sql(graph, mode, {"role": "analyst", "tenant": 1, "enabled": True, "subject": "alice"})
+    layer = SemanticLayer(connection=boundary_dates, engine=engine, fallback=False, auto_register=False)
+    layer.graph = graph
+    attributes = {"role": "analyst", "tenant": 1}
+    if mode == "compile":
+        result = boundary_dates.execute(layer.compile(metrics=["secured.total"], user_attributes=attributes))
+    else:
+        result = layer.sql("select secured.total from metrics", user_attributes=attributes)
+    assert result.fetchall() == [(expected,)]
+    assert layer.last_engine_selection == {"engine": engine, "reason": None}
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("unit", ["unit_column", "'unsupported'"])
+def test_postgres_date_diff_rejects_unverified_units(graph, engine, unit):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    with SemanticLayer(engine=engine, fallback=False, auto_register=False) as layer:
+        layer.graph = graph
+        graph.models["secured"].invariant_filters = [f"date_diff({unit}, started, ended) = 1"]
+        error = UnsupportedSemanticFeaturesError if engine == "rust" else ValueError
+        with pytest.raises(error, match="policy.unqualified_output_expression|date_diff"):
+            layer.compile(
+                metrics=["secured.total"],
+                user_attributes={"role": "analyst", "tenant": 1, "enabled": True, "subject": "alice"},
+                dialect="postgres",
+            )
 
 
 @pytest.mark.parametrize("mode", ["compile", "query", "sql", "rewriter"])
@@ -274,3 +340,26 @@ def test_postgres_public_null_ordering_matches_adapter(postgres, graph, mode):
         )
     assert result.fetchone() == (None, 17)
     assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+
+
+@pytest.mark.parametrize(
+    "literal,expected",
+    [
+        (r"E'O\'Brien'", "O'Brien"),
+        (r"e'back\\slash'", "back\\slash"),
+        (r"E'line\nbreak'", "line\nbreak"),
+        (r"E'\xC3\251'", "é"),
+        (r"E'\uD83D\uDE00'", "\U0001f600"),
+        (r"E'\U0001f4a1'", "\U0001f4a1"),
+        (r"'C:\user'", r"C:\user"),
+    ],
+)
+def test_postgres_public_paths_reach_rust_with_escaped_values(postgres, literal, expected):
+    # Check the same literal against the server before passing it through
+    # both semantic entry points. The preceding Unicode text tests token spans.
+    assert postgres.execute(f"select {literal}").fetchone() == (expected,)
+    layer = SemanticLayer(connection=postgres, engine="rust", fallback=False, auto_register=False)
+    layer.add_model(Model(name="events", table="policy_population", metrics=[Metric(name="n", agg="count")]))
+    predicate = f"/* é */ {literal} = '{expected.replace(chr(39), chr(39) * 2)}'"
+    assert layer.query(metrics=["events.n"], filters=[predicate]).fetchone() == (8,)
+    assert layer.sql(f"select events.n from events where {predicate}").fetchone() == (8,)

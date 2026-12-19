@@ -57,7 +57,7 @@ def test_latest_export_expands_derived_dependencies_and_preserves_native_inputs(
     )
     lowered = lower_ossie_document(parsed)
     assert lowered.valid, lowered.diagnostics
-    layer = SemanticLayer.from_catalog(lowered.catalog, engine="python", fallback=False, auto_register=False)
+    layer = SemanticLayer.from_catalog(lowered.catalog, fallback=False, auto_register=False)
     try:
         assert layer.query(metrics=["total", "double_total", "ratio"]).fetchone() == (15, 30, 2)
     finally:
@@ -151,7 +151,7 @@ def test_latest_imported_dataset_metric_scopes_survive_graph_synthesis():
         assert [metric["name"] for metric in dataset["metrics"]] == ["total", "raw"]
     lowered = lower_ossie_document(parse_ossie_document(json.dumps(exported).encode(), options=options))
     assert lowered.valid, lowered.diagnostics
-    layer = SemanticLayer.from_catalog(lowered.catalog, engine="python", fallback=False, auto_register=False)
+    layer = SemanticLayer.from_catalog(lowered.catalog, fallback=False, auto_register=False)
     try:
         assert layer.query(metrics=["orders.total", "orders.raw"]).fetchone() == (20, 10)
         assert layer.query(metrics=["returns.total", "returns.raw"]).fetchone() == (6, 3)
@@ -183,7 +183,7 @@ def test_latest_export_preserves_quoted_physical_inputs_in_declared_fields():
         )
     )
     assert lowered.valid, lowered.diagnostics
-    layer = SemanticLayer.from_catalog(lowered.catalog, engine="python", fallback=False, auto_register=False)
+    layer = SemanticLayer.from_catalog(lowered.catalog, fallback=False, auto_register=False)
     try:
         assert layer.query(metrics=["total"]).fetchone() == (20,)
     finally:

@@ -478,7 +478,7 @@ def test_cumulative_with_time_comparison(layer):
 def test_time_comparison_over_derived_cumulative_chain():
     """Time comparison should support cumulative -> derived dependency chains."""
     from sqlctx.core.semantic_graph import SemanticGraph
-    from sqlctx.sql.generator import SQLGenerator
+    from tests.engine_helpers import compile_graph
     from tests.utils import fetch_dicts
 
     sales = Model(
@@ -517,8 +517,8 @@ def test_time_comparison_over_derived_cumulative_chain():
         )
     )
 
-    gen = SQLGenerator(graph)
-    sql = gen.generate(
+    sql = compile_graph(
+        graph,
         metrics=["ytd_abv", "yoy_ytd_abv_growth"],
         dimensions=["sales.month_start__month"],
         order_by=["sales.month_start__month"],
@@ -538,7 +538,7 @@ def test_time_comparison_over_derived_cumulative_chain():
 def test_time_comparison_over_ratio_cumulative_chain():
     """Time comparison should support cumulative -> ratio dependency chains."""
     from sqlctx.core.semantic_graph import SemanticGraph
-    from sqlctx.sql.generator import SQLGenerator
+    from tests.engine_helpers import compile_graph
     from tests.utils import fetch_dicts
 
     sales = Model(
@@ -577,8 +577,8 @@ def test_time_comparison_over_ratio_cumulative_chain():
         )
     )
 
-    gen = SQLGenerator(graph)
-    sql = gen.generate(
+    sql = compile_graph(
+        graph,
         metrics=["ytd_abv_ratio", "yoy_ytd_abv_ratio_growth"],
         dimensions=["sales.month_start__month"],
         order_by=["sales.month_start__month"],
@@ -598,7 +598,7 @@ def test_time_comparison_over_ratio_cumulative_chain():
 def test_time_comparison_with_dependency_free_expression_metric():
     """Dependency-free expression metrics should not be recomputed in outer window queries."""
     from sqlctx.core.semantic_graph import SemanticGraph
-    from sqlctx.sql.generator import SQLGenerator
+    from tests.engine_helpers import compile_graph
 
     sales = Model(
         name="sales",
@@ -637,8 +637,8 @@ def test_time_comparison_with_dependency_free_expression_metric():
         )
     )
 
-    gen = SQLGenerator(graph)
-    sql = gen.generate(
+    sql = compile_graph(
+        graph,
         metrics=["abv_inline", "ytd_revenue", "yoy_ytd_revenue_growth"],
         dimensions=["sales.month_start__month"],
         order_by=["sales.month_start__month"],

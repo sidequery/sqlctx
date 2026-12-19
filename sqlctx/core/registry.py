@@ -50,6 +50,11 @@ def auto_register_metric(metric):
     """
     layer = get_current_layer()
     if layer is not None:
+        # A filtered complete aggregate needs a model to bind its row predicate.
+        # Metric construction precedes Model construction, so registering here
+        # would leave an unowned copy and block explicit graph ownership.
+        if metric.sql_is_complete and metric.filters:
+            return
         # Only register if it's a metric type that makes sense at graph level
         # Don't register simple aggregations (they belong to models)
         if not metric.agg or metric.type in ("derived", "ratio"):

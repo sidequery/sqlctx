@@ -408,7 +408,8 @@ impl OssieCompiledScope {
 
 fn validate_scope_dependencies(graph: &SemanticGraph, target: OssieTarget) -> Result<()> {
     fn collect(value: &Value, graph: &SemanticGraph, dependencies: &mut Vec<String>) -> Result<()> {
-        if let Some(column) = value.get("column") {
+        // Polyglot also stores an integer "column" in source spans.
+        if let Some(column) = value.get("column").filter(|node| node.is_object()) {
             let field = column["name"]["name"].as_str().unwrap_or("");
             if let Some(model) = column["table"]["name"].as_str() {
                 if graph.get_model(model).is_none() {
@@ -1246,7 +1247,7 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
                 };
             }
         }
-        if let Some(column) = value.get("column") {
+        if let Some(column) = value.get("column").filter(|node| node.is_object()) {
             let field = key(&column["name"], label);
             let table = column
                 .get("table")
@@ -2766,6 +2767,11 @@ fn compile_scope(
             metrics: Vec::new(),
             relationships: Vec::new(),
             segments: Vec::<Segment>::new(),
+            required_filters: Vec::new(),
+            required_filters_or_groups: Vec::new(),
+            visibility: None,
+            security: None,
+            invariant_filters: Vec::new(),
             pre_aggregations: Vec::new(),
             default_time_dimension: None,
             default_grain: None,
@@ -3498,10 +3504,10 @@ fn bind_latest_metric_sql(
                     count.insert("star".into(), Value::Bool(false));
                     count.insert(
                         "this".into(),
-                        serde_json::to_value(Expression::column(format!(
-                            "{}.{}",
-                            models[owner].name, name
-                        )))
+                        serde_json::to_value(Expression::qualified_column(
+                            &models[owner].name,
+                            name,
+                        ))
                         .map_err(|error| error.to_string())?,
                     );
                     if let Some(predicate) = count.get_mut("filter") {

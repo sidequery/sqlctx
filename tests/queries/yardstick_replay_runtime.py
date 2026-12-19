@@ -117,9 +117,12 @@ class YardstickReplayRuntime:
         with warnings.catch_warnings(record=True) as emitted:
             warnings.simplefilter("always")
             try:
-                sql = QueryRewriter(self.layer.graph, dialect=self.adapter.dialect, use_rust_rewriter=False).rewrite(
-                    statement.sql
-                )
+                sql = QueryRewriter(
+                    self.layer.graph,
+                    dialect=self.adapter.dialect,
+                    use_rust_rewriter=self.layer.engine == "rust",
+                    rust_no_fallback=True,
+                ).rewrite(statement.sql)
             except YardstickBindingError as exc:
                 raise duckdb.BinderException(f"Binder Error: {exc}") from exc
         return sql, [warning for warning in emitted if issubclass(warning.category, YardstickWarning)]

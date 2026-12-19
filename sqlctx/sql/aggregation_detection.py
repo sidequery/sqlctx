@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
-import sqlglot
-from sqlglot import exp
-from sqlglot.errors import SqlglotError
+if TYPE_CHECKING:
+    from sqlglot import exp
 
 # SQLGlot treats some engine-specific aggregate functions as Anonymous.
 # Keep this focused on known aggregate forms we need to support.
@@ -31,6 +31,8 @@ _AGGREGATE_REGEX = re.compile(
 
 def expression_has_aggregate(expression: exp.Expression) -> bool:
     """Return True when expression contains an aggregate function."""
+    from sqlglot import exp
+
     if any(isinstance(node, exp.AggFunc) for node in expression.walk()):
         return True
 
@@ -45,6 +47,17 @@ def expression_has_aggregate(expression: exp.Expression) -> bool:
 
 def sql_has_aggregate(sql_expr: str, dialect: str = "duckdb") -> bool:
     """Return True when SQL expression contains an aggregate function."""
+    from sqlctx.runtime import native_authoring
+
+    if native_authoring():
+        from sqlctx_rs import sql_has_aggregate as native_has_aggregate
+
+        result = native_has_aggregate(sql_expr, dialect)
+        return result if result is not None else bool(_AGGREGATE_REGEX.search(sql_expr))
+
+    import sqlglot
+    from sqlglot.errors import SqlglotError
+
     try:
         parsed = sqlglot.parse_one(sql_expr, read=dialect)
         return expression_has_aggregate(parsed)

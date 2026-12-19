@@ -611,6 +611,24 @@ fn latest_dataset_metrics_bind_fields_source_columns_and_row_counts_separately()
 }
 
 #[test]
+fn clickhouse_count_star_preserves_the_declaring_dataset_qualifier() {
+    // ClickHouse quotes a dotted column name as a single identifier. The
+    // synthetic row input must stay qualified through serialization and reparse.
+    let scope = OssieForwardAdapter
+        .select_scope_with_revision(
+            &latest_document().to_string(),
+            OssieSerialization::Json,
+            OssieConsumerProfile::OssieCore,
+            OssieTarget::ClickHouse,
+            None,
+            Some(LATEST_REVISION),
+        )
+        .unwrap();
+    let graph = scope.into_graph().unwrap();
+    assert_eq!(graph.metric_owner("orders.rows"), Some("orders"));
+}
+
+#[test]
 fn latest_metric_namespaces_reject_undeclared_cross_dataset_and_metric_references() {
     for sql in [
         "SUM(missing)",

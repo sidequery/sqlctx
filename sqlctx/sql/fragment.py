@@ -21,7 +21,7 @@ def parse_query_fragment(
     dialect: str | None = None,
     *,
     order_by: bool = False,
-    query_ctes: frozenset[str] = frozenset(),
+    query_ctes: frozenset[str] | None = None,
 ) -> exp.Expression:
     """Parse a caller expression without granting access to new SQL relations.
 
@@ -42,6 +42,16 @@ def parse_query_fragment(
     expression = query.args.get(clause)
     if expression is None or (order_by and len(expression.expressions) != 1):
         raise ValueError("Expected one query expression")
+    local_cte_reads = set()
+    if query_ctes is not None and expression.find(exp.With):
+        # Authorize only actual bindings. A same-named relation outside
+        # the nested WITH (or in a preceding CTE) is still a physical read.
+        scope = build_scope(query)
+        if scope is not None:
+            for nested in scope.traverse():
+                for table in nested.tables:
+                    if table.name in nested.cte_sources:
+                        local_cte_reads.add(id(table))
     for node in expression.walk():
         if isinstance(node, exp.Table):
             identifier = node.this
@@ -49,7 +59,13 @@ def parse_query_fragment(
                 not isinstance(identifier, exp.Identifier)
                 or node.db
                 or node.catalog
-                or Dialect.get_or_raise(dialect).normalize_identifier(identifier.copy()).name not in query_ctes
+                or (
+                    id(node) not in local_cte_reads
+                    and (
+                        query_ctes is None
+                        or Dialect.get_or_raise(dialect).normalize_identifier(identifier.copy()).name not in query_ctes
+                    )
+                )
             ):
                 raise ValueError("Query expressions cannot introduce physical data sources")
         if isinstance(node, (exp.From, exp.Join)) and not isinstance(node.this, (exp.Table, exp.Subquery)):

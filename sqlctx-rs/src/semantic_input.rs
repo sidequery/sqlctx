@@ -2,7 +2,8 @@
 //!
 //! Python declarations remain available in `source`; the executable graph is a
 //! checked projection. Unsupported semantics fail before any SQL is generated.
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use polyglot_sql::DialectType;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -17,13 +18,15 @@ use crate::runtime::{
     interpolate_query_filters_with_dialect, validate_query_references, QueryValidationContext,
 };
 use crate::sql::{QueryRewriter, SemanticQuery, SqlGenerator};
-mod calculations;
+pub(crate) mod calculations;
+pub(crate) mod catalogs;
 mod dates;
 pub(crate) mod dialects;
 mod fragments;
 mod inheritance;
 mod literals;
-mod policies;
+pub(crate) mod policies;
+pub(crate) mod required_filters;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +54,7 @@ struct Envelope {
     import_warnings: Vec<Value>,
 }
 
+#[derive(Clone)]
 pub struct SemanticInput {
     pub graph: SemanticGraph,
     /// Original declarations, including metadata which has no executable core slot.
@@ -59,6 +63,7 @@ pub struct SemanticInput {
     policies: HashMap<String, policies::ModelPolicies>,
     input_dialect: DialectType,
     deferred_segment_dialects: dialects::SegmentDialects,
+    deferred_metrics: HashMap<String, SqlctxError>,
 }
 
 fn invalid(path: &str, message: impl std::fmt::Display) -> SqlctxError {
@@ -93,6 +98,22 @@ pub(crate) fn with_semantic_stack<T: Send>(
         if SEMANTIC_WORKER.get() {
             return operation();
         }
+        // The extension holds the GIL. Keep the protected stack but avoid
+        // spawning and joining an OS thread for each synchronous bridge call.
+        #[cfg(feature = "python")]
+        {
+            stacker::grow(16 * 1024 * 1024, || {
+                SEMANTIC_WORKER.set(true);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
+                SEMANTIC_WORKER.set(false);
+                result.unwrap_or_else(|_| {
+                    Err(SqlctxError::SqlGeneration(
+                        "semantic compiler thread panicked".into(),
+                    ))
+                })
+            })
+        }
+        #[cfg(not(feature = "python"))]
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
@@ -112,10 +133,10 @@ pub(crate) fn with_semantic_stack<T: Send>(
 }
 
 fn object(value: Value, path: &str) -> Result<Map<String, Value>> {
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| invalid(path, "expected an object"))
+    match value {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(invalid(path, "expected an object")),
+    }
 }
 
 fn deserialize<T: DeserializeOwned>(value: Value, path: &str) -> Result<T> {
@@ -232,11 +253,12 @@ fn filtered_row_input_shape(expression: &polyglot_sql::Expression) -> bool {
     match expression {
         // The downstream raw planner still expands this legacy placeholder.
         // Do not qualify literal contents that it would silently rewrite.
-        Expression::Literal(Literal::String(value)) => !value.contains("{model}"),
-        Expression::Column(_)
-        | Expression::Literal(Literal::Number(_))
-        | Expression::Boolean(_)
-        | Expression::Null(_) => true,
+        Expression::Literal(value) => match value.as_ref() {
+            Literal::String(value) => !value.contains("{model}"),
+            Literal::Number(_) => true,
+            _ => false,
+        },
+        Expression::Column(_) | Expression::Boolean(_) | Expression::Null(_) => true,
         Expression::Add(op)
         | Expression::Sub(op)
         | Expression::Mul(op)
@@ -253,6 +275,9 @@ fn filtered_row_input_shape(expression: &polyglot_sql::Expression) -> bool {
         }
         Expression::Neg(op) | Expression::Not(op) => filtered_row_input_shape(&op.this),
         Expression::Paren(paren) => filtered_row_input_shape(&paren.this),
+        Expression::Cast(cast) => {
+            cast.format.is_none() && cast.default.is_none() && filtered_row_input_shape(&cast.this)
+        }
         Expression::IsNull(predicate) => filtered_row_input_shape(&predicate.this),
         Expression::Between(predicate) => {
             predicate.symmetric.is_none()
@@ -337,8 +362,9 @@ fn lower_complete_filter(
         .get("sql")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid(path, "complete metric requires SQL"))?;
+    let sql = crate::core::replace_model_placeholder(sql, Some(owner))?;
     let expression =
-        parse_semantic_expression(sql).map_err(|_| unsupported("metric.complete_filters"))?;
+        parse_semantic_expression(&sql).map_err(|_| unsupported("metric.complete_filters"))?;
     let (aggregation, input) = match &expression {
         Expression::Sum(aggregate)
         | Expression::Avg(aggregate)
@@ -389,8 +415,9 @@ fn lower_complete_filter(
     };
     let input = if let Some(input) = input {
         match input {
-            Expression::Literal(polyglot_sql::expressions::Literal::Number(value))
-                if aggregation == "count" && value == "1" =>
+            Expression::Literal(value)
+                if aggregation == "count"
+                    && matches!(value.as_ref(),polyglot_sql::expressions::Literal::Number(n) if n == "1") =>
             {
                 "1".to_string()
             }
@@ -405,9 +432,8 @@ fn lower_complete_filter(
                 let expression: Expression = deserialize(ast, path)?;
                 let sql = polyglot_sql::generate(&expression, DialectType::DuckDB)
                     .map_err(|error| invalid(path, error))?;
-                if crate::core::semantic_column_references(&sql)?.is_empty() {
-                    return Err(unsupported("metric.complete_filters"));
-                }
+                // Constants still have a source population. Projecting the
+                // argument under the row predicate preserves DISTINCT and NULL.
                 sql
             }
         }
@@ -419,7 +445,8 @@ fn lower_complete_filter(
     let filters = filters
         .iter()
         .map(|filter| {
-            let expression = parse_semantic_expression(filter)
+            let filter = crate::core::replace_model_placeholder(filter, Some(owner))?;
+            let expression = parse_semantic_expression(&filter)
                 .map_err(|_| unsupported("metric.complete_filters"))?;
             if !SqlGenerator::preaggregation_filter_shape(&expression) {
                 return Err(unsupported("metric.complete_filters"));
@@ -443,8 +470,8 @@ fn lower_complete_filter(
 /// Complete expressions outside the simple lowering retain their physical row
 /// inputs. The entity aggregate planner applies filters to each projected input
 /// before evaluating the authored formula, just as the Python compiler does.
-fn validate_complete_filter_inputs(
-    raw: &Map<String, Value>,
+fn prepare_complete_filter_inputs(
+    raw: &mut Map<String, Value>,
     owner: Option<&str>,
     path: &str,
 ) -> Result<()> {
@@ -452,25 +479,49 @@ fn validate_complete_filter_inputs(
     let sql = raw
         .get("sql")
         .and_then(Value::as_str)
-        .ok_or_else(|| invalid(path, "complete metric requires SQL"))?
-        .replace("{model}", owner);
+        .ok_or_else(|| invalid(path, "complete metric requires SQL"))?;
+    let sql = crate::core::replace_model_placeholder(sql, Some(owner))?;
     let columns = crate::core::semantic_column_references(&sql)
         .map_err(|_| unsupported("metric.complete_filters"))?;
-    // A filtered opaque constant has no row input to attach the predicate to.
-    if columns.is_empty()
-        || columns.iter().any(|column| {
-            column
-                .model
-                .as_deref()
-                .is_some_and(|model| model != owner && model != format!("{owner}_cte"))
-        })
-    {
+    // An opaque formula is filtered through its physical inputs. Even if a
+    // sibling uses a column, COUNT(*) or SUM(1) would bypass that filter.
+    fn has_unfiltered_aggregate(node: &Value) -> bool {
+        fn has_column(node: &Value) -> bool {
+            match node {
+                Value::Object(fields) => {
+                    fields.get("column").is_some_and(Value::is_object)
+                        || fields.values().any(has_column)
+                }
+                Value::Array(items) => items.iter().any(has_column),
+                _ => false,
+            }
+        }
+        if crate::core::is_aggregate_ast_node(node) {
+            return !has_column(node);
+        }
+        match node {
+            Value::Object(fields) if fields.len() == 1 && fields.contains_key("filter") => {
+                !has_column(node)
+            }
+            Value::Object(fields) => fields.values().any(has_unfiltered_aggregate),
+            Value::Array(items) => items.iter().any(has_unfiltered_aggregate),
+            _ => false,
+        }
+    }
+    if columns.iter().any(|column| {
+        column
+            .model
+            .as_deref()
+            .is_some_and(|model| model != owner && model != format!("{owner}_cte"))
+    }) {
         return Err(unsupported("metric.complete_filters"));
     }
     let filters: Vec<String> = deserialize(raw.get("filters").cloned().unwrap_or_default(), path)?;
-    for filter in filters {
-        let filter = filter.replace("{model}", owner);
+    let mut predicates = Vec::new();
+    for filter in &filters {
+        let filter = crate::core::replace_model_placeholder(filter, Some(owner))?;
         let expression = parse_semantic_expression(&filter)?;
+        predicates.push(format!("({filter})"));
         crate::core::validate_row_expression(&expression, "metric.complete_filters")?;
         if crate::core::semantic_column_references(&filter)?
             .iter()
@@ -484,21 +535,148 @@ fn validate_complete_filter_inputs(
             return Err(unsupported("metric.complete_filters"));
         }
     }
+    let mut ast = serde_json::to_value(parse_semantic_expression(&sql)?)
+        .map_err(|error| invalid(path, error))?;
+    if has_unfiltered_aggregate(&ast) {
+        // Mask each argument exactly once. Masking physical columns first
+        // would change IS NULL predicates on nonmatching rows.
+        let predicate = predicates.join(" AND ");
+        mask_formula_aggregates(&mut ast, &predicate, path)?;
+        let parsed = deserialize(ast, path)?;
+        let sql = polyglot_sql::generate(&parsed, DialectType::DuckDB)
+            .map_err(|error| invalid(path, error))?;
+        raw.insert("sql".into(), json!(sql));
+        raw.insert("filters".into(), json!([]));
+    } else if columns.is_empty() {
+        return Err(unsupported("metric.complete_filters"));
+    }
     Ok(())
 }
 
-fn decode_metric(
-    value: Value,
-    path: &str,
-    owner: Option<&str>,
-    model_local: bool,
-) -> Result<Metric> {
+fn mask_formula_aggregates(node: &mut Value, predicate: &str, path: &str) -> Result<()> {
+    use polyglot_sql::Expression;
+    if crate::core::is_aggregate_ast_node(node) {
+        let mut aggregate: Expression = deserialize(node.take(), path)?;
+        let input = match &mut aggregate {
+            Expression::Count(count) if count.filter.is_none() && count.ignore_nulls.is_none() => {
+                if count.star && !count.distinct && count.this.is_none() {
+                    count.star = false;
+                    count.this = Some(parse_semantic_expression("1")?);
+                }
+                count
+                    .this
+                    .as_mut()
+                    .ok_or_else(|| unsupported("metric.complete_filters"))?
+            }
+            Expression::Sum(agg)
+            | Expression::Avg(agg)
+            | Expression::Min(agg)
+            | Expression::Max(agg)
+                if agg.filter.is_none()
+                    && agg.order_by.is_empty()
+                    && agg.limit.is_none()
+                    && agg.having_max.is_none()
+                    && agg.ignore_nulls.is_none() =>
+            {
+                &mut agg.this
+            }
+            _ => return Err(unsupported("metric.complete_filters")),
+        };
+        if !filtered_row_input_shape(input) {
+            return Err(unsupported("metric.complete_filters"));
+        }
+        let sql = polyglot_sql::generate(input, DialectType::DuckDB)
+            .map_err(|error| invalid(path, error))?;
+        *input = parse_semantic_expression(&format!("CASE WHEN {predicate} THEN {sql} END"))?;
+        *node = serde_json::to_value(aggregate).map_err(|error| invalid(path, error))?;
+        return Ok(());
+    }
+    match node {
+        Value::Object(fields) => {
+            if fields.len() == 1
+                && matches!(
+                    fields.keys().next().unwrap().as_str(),
+                    "window"
+                        | "window_function"
+                        | "subquery"
+                        | "select"
+                        | "column"
+                        | "raw"
+                        | "filter"
+                )
+            {
+                return Err(unsupported("metric.complete_filters"));
+            }
+            for child in fields.values_mut() {
+                mask_formula_aggregates(child, predicate, path)?;
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                mask_formula_aggregates(child, predicate, path)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Legacy derived formulas can wrap a qualified metric in braces. Normalize
+/// the executable copy before dependency analysis so validation, policies
+/// and generation all bind the same fields. Preserve literals and comments.
+fn normalize_braced_metric_references(sql: &mut String) -> Result<()> {
+    use polyglot_sql::{dialects::Dialect, TokenType};
+
+    if !sql.contains('{') || !sql.contains('.') {
+        return Ok(());
+    }
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let tokens = Dialect::get(DialectType::DuckDB)
+        .tokenize(sql)
+        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+    let mut chars: Vec<char> = sql.chars().collect();
+    for window in tokens.windows(5).rev() {
+        if window[0].token_type != TokenType::LBrace
+            || window[2].token_type != TokenType::Dot
+            || window[4].token_type != TokenType::RBrace
+            || !identifier(&window[1].text)
+            || !identifier(&window[3].text)
+        {
+            continue;
+        }
+        let mut start = window[0].span.start;
+        let end = window[4].span.end;
+        let reference = format!("{}.{}", window[1].text, window[3].text);
+        if chars[start + 1..end - 1]
+            .iter()
+            .copied()
+            .ne(reference.chars())
+            || start > 0 && chars[start - 1] == '{'
+            || chars.get(end) == Some(&'}')
+        {
+            continue;
+        }
+        if start > 0 && chars[start - 1] == '$' {
+            start -= 1;
+        }
+        chars.splice(start..end, reference.chars());
+    }
+    *sql = chars.into_iter().collect();
+    Ok(())
+}
+
+fn decode_metric(value: Value, path: &str, owner: Option<&str>) -> Result<Metric> {
     let mut raw = object(value, path)?;
     expression_language(&mut raw, path)?;
-    reject_active(&mut raw, "extends", "metric.inheritance")?;
+    raw.remove("extends");
     let complete = raw.remove("sql_is_complete").unwrap_or(json!(false));
     let mut complete: bool = deserialize(complete, &format!("{path}.sql_is_complete"))?;
     raw.insert("sql_is_complete".into(), json!(complete));
+    let mut count_big = false;
     if complete && raw.get("filters").is_some_and(|value| !neutral(value)) {
         if raw.get("agg").is_some_and(|value| !value.is_null()) {
             return Err(invalid(
@@ -507,13 +685,28 @@ fn decode_metric(
             ));
         }
         let mut lowered = raw.clone();
+        // Parse the argument list as COUNT so DISTINCT, stars and expressions
+        // follow the exact same validation and fanout handling as ordinary counts.
+        if let Some((name, args)) = raw
+            .get("sql")
+            .and_then(Value::as_str)
+            .and_then(|sql| sql.split_once('('))
+        {
+            if name.trim().eq_ignore_ascii_case("count_big") {
+                lowered.insert("sql".into(), json!(format!("COUNT({args}")));
+                count_big = true;
+            }
+        }
         match lower_complete_filter(&mut lowered, owner, path) {
             Ok(()) => {
                 raw = lowered;
                 complete = false;
             }
             Err(SqlctxError::UnsupportedSemanticFeatures { .. }) => {
-                validate_complete_filter_inputs(&raw, owner, path)?;
+                if count_big {
+                    return Err(unsupported("metric.complete_filters"));
+                }
+                prepare_complete_filter_inputs(&mut raw, owner, path)?;
             }
             Err(error) => return Err(error),
         }
@@ -570,12 +763,12 @@ fn decode_metric(
     let mut exemplar = Metric::new("");
     exemplar.logical_data_type = Some(String::new());
     exemplar.sql_is_complete = true;
-    let metric = project(raw, exemplar, path)?;
-    if metric.agg == Some(crate::core::Aggregation::ApproxCountDistinct)
-        && !model_local
-        && metric.r#type != crate::core::MetricType::Cohort
-    {
-        return Err(unsupported("metric.approx_count_distinct_model_scope"));
+    let mut metric: Metric = project(raw, exemplar, path)?;
+    metric.count_big = count_big;
+    if metric.r#type == crate::core::MetricType::Derived && !metric.sql_is_complete {
+        if let Some(sql) = &mut metric.sql {
+            normalize_braced_metric_references(sql)?;
+        }
     }
     if metric.non_additive_dimension.is_some() {
         if metric.r#type != crate::core::MetricType::Simple {
@@ -588,8 +781,6 @@ fn decode_metric(
             return Err(invalid(path, "non_additive_window must be min or max"));
         }
     }
-    SqlGenerator::validate_temporal_metric(&metric)?;
-    SqlGenerator::validate_retention_metric(&metric)?;
     Ok(metric)
 }
 
@@ -632,7 +823,40 @@ fn decode_relationship(value: Value, path: &str) -> Result<Relationship> {
     project(raw, exemplar, path)
 }
 
-fn decode_model(value: Value, path: &str) -> Result<Model> {
+/// A rejected filtered expression has no executable projection. Keep its
+/// identity for binding and dependency checks, never an unfiltered substitute.
+/// The full definition remains in SemanticInput::source.
+fn decode_scoped_metric(
+    mut value: Value,
+    path: &str,
+    owner: Option<&str>,
+    query_scoped: bool,
+) -> Result<Metric> {
+    if !query_scoped || !filtered_complete(&value) {
+        return decode_metric(value, path, owner);
+    }
+    if !value["sql"].is_null() {
+        match decode_metric(value.clone(), path, owner) {
+            Err(SqlctxError::UnsupportedSemanticFeatures { capabilities })
+                if capabilities == ["metric.complete_filters"] => {}
+            Err(SqlctxError::SqlParse(_)) => {}
+            other => return other,
+        }
+    }
+    value["sql"] = Value::Null;
+    value["filters"] = json!([]);
+    decode_metric(value, path, owner)
+}
+
+fn filtered_complete(value: &Value) -> bool {
+    value.get("sql_is_complete").and_then(Value::as_bool) == Some(true)
+        && value
+            .get("filters")
+            .and_then(Value::as_array)
+            .is_some_and(|filters| !filters.is_empty() && filters.iter().all(Value::is_string))
+}
+
+fn decode_model(value: Value, path: &str, query_scoped: bool) -> Result<Model> {
     let mut raw = object(value, path)?;
     expression_language(&mut raw, path)?;
     reject_active(&mut raw, "extends", "model.inheritance")?;
@@ -669,16 +893,20 @@ fn decode_model(value: Value, path: &str) -> Result<Model> {
         json!(keys.first().cloned().unwrap_or_default()),
     );
     raw.insert("primary_key_columns".into(), json!(keys));
-    if let Some(metrics) = raw.remove("metrics") {
+    // Keep executable-only state (such as count width) across model decoding.
+    let decoded_metrics = if let Some(metrics) = raw.remove("metrics") {
         let metrics: Vec<Value> = deserialize(metrics, path)?;
         let owner = raw.get("name").and_then(Value::as_str);
-        let metrics = metrics
+        metrics
             .into_iter()
             .enumerate()
-            .map(|(i, value)| decode_metric(value, &format!("{path}.metrics[{i}]"), owner, true))
-            .collect::<Result<Vec<_>>>()?;
-        raw.insert("metrics".into(), json!(metrics));
-    }
+            .map(|(i, value)| {
+                decode_scoped_metric(value, &format!("{path}.metrics[{i}]"), owner, query_scoped)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     if let Some(dimensions) = raw.remove("dimensions") {
         let dimensions: Vec<Value> = deserialize(dimensions, path)?;
         let dimensions = dimensions
@@ -717,10 +945,20 @@ fn decode_model(value: Value, path: &str) -> Result<Model> {
             .collect::<Result<Vec<_>>>()?;
         raw.insert("segments".into(), json!(segments));
     }
+    // Governance is normally descriptive, but Explore base visibility is
+    // part of the named contract after inheritance has been resolved.
+    let visibility = raw
+        .remove("visibility")
+        .map(|value| deserialize(value, path))
+        .transpose()?;
     let mut model = project(raw, Model::new("", ""), path)?;
+    model.metrics = decoded_metrics;
+    model.visibility = visibility;
     let primary_keys = model.primary_keys();
-    for key in &primary_keys {
-        crate::core::key_expression(&model, key, None, DialectType::DuckDB)?;
+    if !query_scoped {
+        for key in &primary_keys {
+            crate::core::key_expression(&model, key, None, DialectType::DuckDB)?;
+        }
     }
     for metric in &mut model.metrics {
         if metric.agg == Some(crate::core::Aggregation::CountDistinct)
@@ -740,9 +978,32 @@ fn decode_model(value: Value, path: &str) -> Result<Model> {
     Ok(model)
 }
 
-fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric]) -> Result<()> {
+fn validate_semantic_dependencies(
+    graph: &SemanticGraph,
+    graph_metrics: &[Metric],
+    query_scoped: bool,
+) -> Result<HashMap<String, SqlctxError>> {
     let mut definitions = Vec::new();
+    let mut deferred = HashMap::new();
+    let mut source_qualifiers = HashMap::new();
     for model in graph.models() {
+        if let Some(table) = model.table.as_deref().filter(|_| model.sql.is_none()) {
+            // Models with many metrics share one parsed physical source.
+            // Keep any parse error attached to that source's consumers.
+            let table = dialects::duckdb_table(table);
+            let qualifier = dialects::parse(&format!("SELECT * FROM {table}"), DialectType::DuckDB)
+                .map(|expression| match expression {
+                    polyglot_sql::Expression::Select(select) => select
+                        .from
+                        .and_then(|from| from.expressions.into_iter().next())
+                        .and_then(|expression| match expression {
+                            polyglot_sql::Expression::Table(table) => Some(table.name.name),
+                            _ => None,
+                        }),
+                    _ => None,
+                });
+            source_qualifiers.insert(model.name.as_str(), qualifier);
+        }
         for metric in &model.metrics {
             definitions.push((
                 format!("{}.{}", model.name, metric.name),
@@ -758,24 +1019,25 @@ fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric
             graph.metric_owner(&metric.name),
         ));
     }
-    let mut dependencies: HashMap<String, Vec<String>> = HashMap::new();
-    for (name, metric, context) in definitions {
+    fn resolve(
+        name: &str,
+        metric: &Metric,
+        context: Option<&str>,
+        graph: &SemanticGraph,
+        graph_metrics: &[Metric],
+        source_qualifiers: &HashMap<&str, Result<Option<String>>>,
+    ) -> Result<Vec<String>> {
+        SqlGenerator::validate_temporal_metric(metric)?;
+        SqlGenerator::validate_retention_metric(metric)?;
+        if metric.sql_is_complete && metric.sql.is_none() {
+            return Err(unsupported("metric.complete_filters"));
+        }
         let mut metric_dependencies = Vec::new();
         let source_qualifier = context
-            .and_then(|owner| graph.get_model(owner))
-            .filter(|model| model.sql.is_none())
-            .and_then(|model| model.table.as_deref())
-            .map(|table| dialects::parse(&format!("SELECT * FROM {table}"), DialectType::DuckDB))
+            .and_then(|owner| source_qualifiers.get(owner))
+            .map(|name| name.as_ref().map_err(Clone::clone))
             .transpose()?
-            .and_then(|expression| match expression {
-                polyglot_sql::Expression::Select(select) => select.from,
-                _ => None,
-            })
-            .and_then(|from| from.expressions.into_iter().next())
-            .and_then(|expression| match expression {
-                polyglot_sql::Expression::Table(table) => Some(table.name.name),
-                _ => None,
-            });
+            .and_then(Option::as_deref);
         let deferred_input_aliases: Vec<&str> = metric
             .metadata
             .as_ref()
@@ -790,23 +1052,27 @@ fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric
             })
             .filter_map(|input| input.get("alias").and_then(Value::as_str))
             .collect();
-        if metric.r#type == crate::core::MetricType::Cumulative {
-            // Cumulative SQL is a base metric reference, not a scalar SQL
-            // expression. Imports can retain unresolved bases; the temporal
-            // generator resolves them when selected. Keep known edges here so
-            // cycles remain invalid even before a query is compiled.
-            if let Some(reference) = metric.sql.as_ref().or(metric.base_metric.as_ref()) {
-                let mut dependency = reference.clone();
-                if let Some(model_name) = context {
-                    if graph
-                        .get_model(model_name)
-                        .is_some_and(|model| model.get_metric(reference).is_some())
-                    {
-                        dependency = format!("{model_name}.{reference}");
-                    }
-                }
-                metric_dependencies.push(dependency);
+        // Temporal base references are names, not scalar SQL expressions.
+        // Keep these edges so cycles and deferred metrics are visible even
+        // through a comparison or running total.
+        let base = match metric.r#type {
+            crate::core::MetricType::Cumulative => {
+                metric.sql.as_ref().or(metric.base_metric.as_ref())
             }
+            crate::core::MetricType::TimeComparison => metric.base_metric.as_ref(),
+            _ => None,
+        };
+        if let Some(reference) = base {
+            let mut dependency = reference.clone();
+            if let Some(model_name) = context {
+                if graph
+                    .get_model(model_name)
+                    .is_some_and(|model| model.get_metric(reference).is_some())
+                {
+                    dependency = format!("{model_name}.{reference}");
+                }
+            }
+            metric_dependencies.push(dependency);
         }
         // `base` is the generated period-output relation, not a model. Resolve
         // its metric name with the same ownership and cycle rules as other refs.
@@ -846,7 +1112,7 @@ fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric
                 // model of that name when one exists.
                 let model_name = column.model.as_deref().or(context).map(|name| {
                     if physical_input && graph.get_model(name).is_none() {
-                        if source_qualifier.as_deref() == Some(name) {
+                        if source_qualifier == Some(name) {
                             context.unwrap_or(name)
                         } else {
                             name.strip_suffix("_cte").unwrap_or(name)
@@ -858,7 +1124,7 @@ fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric
                 if let Some(model_name) = model_name {
                     graph
                         .get_model(model_name)
-                        .ok_or_else(|| invalid(&name, format!("unknown model '{model_name}'")))?;
+                        .ok_or_else(|| invalid(name, format!("unknown model '{model_name}'")))?;
                     // Complete aggregate SQL names physical columns. A semantic
                     // dimension with the same name does not redefine that input.
                 }
@@ -868,12 +1134,9 @@ fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric
                 let dependency = if let Some(model_name) = &column.model {
                     let model = graph
                         .get_model(model_name)
-                        .ok_or_else(|| invalid(&name, format!("unknown model '{model_name}'")))?;
+                        .ok_or_else(|| invalid(name, format!("unknown model '{model_name}'")))?;
                     if model.get_metric(&column.field).is_none() {
-                        return Err(invalid(
-                            &name,
-                            format!("unknown metric '{}'", column.name()),
-                        ));
+                        return Err(invalid(name, format!("unknown metric '{}'", column.name())));
                     }
                     column.name()
                 } else if context.is_some_and(|model| {
@@ -894,7 +1157,7 @@ fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric
                         .collect();
                     if candidates.len() != 1 {
                         return Err(invalid(
-                            &name,
+                            name,
                             format!(
                                 "metric '{}' has {} possible definitions",
                                 column.field,
@@ -907,35 +1170,74 @@ fn validate_semantic_dependencies(graph: &SemanticGraph, graph_metrics: &[Metric
                 metric_dependencies.push(dependency);
             }
         }
-        dependencies.insert(name, metric_dependencies);
+        Ok(metric_dependencies)
+    }
+    let mut dependencies: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, metric, context) in definitions {
+        // An imported catalog may retain raw template SQL or a dependency
+        // unavailable on this host. Never discard the definition: the planner
+        // must still bind its name and surface its error on any path to it.
+        match resolve(
+            &name,
+            metric,
+            context,
+            graph,
+            graph_metrics,
+            &source_qualifiers,
+        ) {
+            Ok(children) => {
+                dependencies.insert(name, children);
+            }
+            Err(error) if query_scoped => {
+                deferred.insert(name, error);
+            }
+            Err(error) => return Err(error),
+        }
     }
     fn visit(
         name: &str,
         dependencies: &HashMap<String, Vec<String>>,
-        active: &mut std::collections::HashSet<String>,
-        complete: &mut std::collections::HashSet<String>,
+        active: &mut HashSet<String>,
+        complete: &mut HashSet<String>,
+        deferred: &mut HashMap<String, SqlctxError>,
     ) -> Result<()> {
+        if let Some(error) = deferred.get(name) {
+            return Err(error.clone());
+        }
         if complete.contains(name) {
             return Ok(());
         }
         if !active.insert(name.to_string()) {
             return Err(SqlctxError::CircularDependency(name.to_string()));
         }
-        if let Some(children) = dependencies.get(name) {
-            for child in children {
-                visit(child, dependencies, active, complete)?;
-            }
-        }
+        let result = dependencies
+            .get(name)
+            .into_iter()
+            .flatten()
+            .try_for_each(|child| visit(child, dependencies, active, complete, deferred));
         active.remove(name);
+        if let Err(error) = result {
+            deferred.insert(name.to_owned(), error.clone());
+            return Err(error);
+        }
         complete.insert(name.to_string());
         Ok(())
     }
-    let mut active = std::collections::HashSet::new();
-    let mut complete = std::collections::HashSet::new();
+    let mut active = HashSet::new();
+    let mut complete = HashSet::new();
     for name in dependencies.keys() {
-        visit(name, &dependencies, &mut active, &mut complete)?;
+        let result = visit(
+            name,
+            &dependencies,
+            &mut active,
+            &mut complete,
+            &mut deferred,
+        );
+        if !query_scoped {
+            result?;
+        }
     }
-    Ok(())
+    Ok(deferred)
 }
 
 impl SemanticInput {
@@ -947,7 +1249,7 @@ impl SemanticInput {
         Self::decode_scoped(input, false)
     }
 
-    fn decode_scoped(input: &str, query_scoped: bool) -> Result<Self> {
+    pub(crate) fn decode_scoped(input: &str, query_scoped: bool) -> Result<Self> {
         Self::decode_with_default(input, query_scoped, None)
     }
 
@@ -968,9 +1270,24 @@ impl SemanticInput {
             return Err(invalid("version", "supported semantic input version is 1"));
         }
         let input_dialect = dialects::parse_dialect(&envelope.input_dialect)?;
-        envelope.models = inheritance::resolve(&envelope.models)?;
+        envelope.models = inheritance::resolve(&envelope.models, query_scoped)?;
+        for model in &mut envelope.models {
+            if let Some(metrics) = model.get_mut("metrics").and_then(Value::as_array_mut) {
+                if metrics.iter().any(|metric| !metric["extends"].is_null()) {
+                    crate::core::resolve_metric_declarations(metrics)?;
+                }
+            }
+        }
+        if envelope
+            .metrics
+            .iter()
+            .any(|metric| !metric["extends"].is_null())
+        {
+            crate::core::resolve_metric_declarations(&mut envelope.metrics)?;
+        }
         let policies = policies::decode_with_dialect(&envelope.models, input_dialect)?;
-        let deferred_segment_dialects = dialects::normalize(&mut envelope, input_dialect)?;
+        let deferred_segment_dialects =
+            dialects::normalize(&mut envelope, input_dialect, query_scoped)?;
         let unsupported_capabilities: Vec<String> = envelope
             .required_capabilities
             .into_iter()
@@ -978,17 +1295,13 @@ impl SemanticInput {
                 if let Some(name) = capability.strip_prefix("input_dialect.") {
                     return dialects::parse_dialect(name).is_err();
                 }
-                if query_scoped
-                    && matches!(
-                        capability.as_str(),
-                        "graph.table_calculations" | "graph.explores" | "graph.saved_queries"
-                    )
-                {
-                    return false;
-                }
                 !matches!(
                     capability.as_str(),
-                    "relationship.roles"
+                    "graph.table_calculations"
+                        | "graph.explores"
+                        | "graph.saved_queries"
+                        | "relationship.roles"
+                        | "relationship.forward_only"
                         | "relationship.inactive"
                         | "model.security"
                         | "model.invariant_filters"
@@ -1003,14 +1316,9 @@ impl SemanticInput {
                 capabilities: unsupported_capabilities,
             });
         }
-        for (name, values) in [
-            ("table_calculations", &envelope.table_calculations),
-            ("explores", &envelope.explores),
-            ("saved_queries", &envelope.saved_queries),
-        ] {
-            if !query_scoped && !values.is_empty() {
-                return Err(unsupported(name));
-            }
+        {
+            let name = "table_calculations";
+            let values = &envelope.table_calculations;
             // These are named catalog entries, not implicit query operations.
             // Keep their full declarations in source without executing them.
             let mut names = std::collections::HashSet::new();
@@ -1031,9 +1339,22 @@ impl SemanticInput {
         }
         let _ = envelope.import_warnings; // Descriptive state remains in source.
         let mut graph = SemanticGraph::new();
+        graph.set_consumption_catalogs(envelope.explores, envelope.saved_queries)?;
+        if !query_scoped {
+            for (index, calculation) in envelope.table_calculations.into_iter().enumerate() {
+                graph.add_table_calculation(deserialize(
+                    calculation,
+                    &format!("table_calculations[{index}]"),
+                )?)?;
+            }
+        }
         let mut models = Vec::new();
         for (index, model) in envelope.models.into_iter().enumerate() {
-            models.push(decode_model(model, &format!("models[{index}]"))?);
+            models.push(decode_model(
+                model,
+                &format!("models[{index}]"),
+                query_scoped,
+            )?);
         }
         let keys: HashMap<String, Vec<String>> = models
             .iter()
@@ -1127,6 +1448,13 @@ impl SemanticInput {
                 }
                 let foreign = relationship.foreign_key_columns.clone().unwrap_or_default();
                 if foreign.is_empty() {
+                    if query_scoped {
+                        // Imported metadata can identify a related dataset
+                        // without declaring a join predicate. Never infer a key
+                        // or let this edge participate in path discovery.
+                        relationship.active = false;
+                        continue;
+                    }
                     return Err(invalid(
                         "relationships",
                         "keyed relationships require explicit foreign_key",
@@ -1153,7 +1481,11 @@ impl SemanticInput {
                 relationship.primary_key = primary.first().cloned();
                 relationship.primary_key_columns = Some(primary);
             }
-            graph.add_model(model)?;
+            if query_scoped {
+                graph.add_query_model(model)?;
+            } else {
+                graph.add_model(model)?;
+            }
         }
         let mut metrics = Vec::new();
         for (index, metric) in envelope.metrics.into_iter().enumerate() {
@@ -1162,12 +1494,23 @@ impl SemanticInput {
                 .and_then(Value::as_str)
                 .and_then(|name| envelope.metric_owners.get(name))
                 .cloned();
-            let metric = decode_metric(
+            let metric = decode_scoped_metric(
                 metric,
                 &format!("metrics[{index}]"),
                 owner.as_deref(),
-                false,
+                query_scoped,
             )?;
+            if metric.agg == Some(crate::core::Aggregation::ApproxCountDistinct)
+                && metric.r#type == crate::core::MetricType::Simple
+                && metric
+                    .sql
+                    .as_deref()
+                    .is_none_or(|sql| matches!(sql.trim(), "" | "*"))
+            {
+                return Err(unsupported(
+                    "metric.approx_count_distinct_explicit_expression",
+                ));
+            }
             if metric.agg == Some(crate::core::Aggregation::CountDistinct)
                 && metric.r#type != crate::core::MetricType::Cohort
                 && metric
@@ -1181,7 +1524,7 @@ impl SemanticInput {
             metrics.push(metric);
         }
         graph.set_metric_scopes(envelope.metric_owners)?;
-        validate_semantic_dependencies(&graph, &metrics)?;
+        let deferred_metrics = validate_semantic_dependencies(&graph, &metrics, query_scoped)?;
         for (index, parameter) in envelope.parameters.into_iter().enumerate() {
             let path = format!("parameters[{index}]");
             let exemplar: Parameter = deserialize(json!({"name":"", "type":"string"}), &path)?;
@@ -1190,13 +1533,18 @@ impl SemanticInput {
         if let Some(metadata) = envelope.metadata {
             graph.set_metadata(metadata);
         }
+        let validation_context = QueryValidationContext::from_top_level_metrics(&metrics);
+        if !query_scoped {
+            catalogs::validate_definitions(&graph, &validation_context, input_dialect)?;
+        }
         Ok(Self {
             graph,
             source,
-            validation_context: QueryValidationContext::from_top_level_metrics(&metrics),
+            validation_context,
             policies,
             input_dialect,
             deferred_segment_dialects,
+            deferred_metrics,
         })
     }
 }
@@ -1204,6 +1552,8 @@ impl SemanticInput {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct QueryInput {
+    #[serde(skip)]
+    catalog: Option<catalogs::Selection>,
     consumption_base_model: Option<String>,
     #[serde(default)]
     table_calculations: Vec<String>,
@@ -1243,8 +1593,29 @@ struct QueryInput {
     enforce_visibility: bool,
 }
 
-fn query_input(query: &str) -> Result<QueryInput> {
-    runtime_request(query, "query")
+impl From<QueryInput> for SemanticQuery {
+    fn from(payload: QueryInput) -> Self {
+        Self {
+            consumption_base_model: payload.consumption_base_model,
+            metrics: payload.metrics,
+            dimensions: payload.dimensions,
+            filters: payload.filters,
+            segments: payload.segments,
+            order_by: payload.order_by,
+            aliases: payload.aliases,
+            timezone: payload.timezone,
+            with_totals: payload.with_totals,
+            limit: payload.limit,
+            offset: payload.offset,
+            ungrouped: payload.ungrouped,
+            use_preaggregations: payload.use_preaggregations,
+            allow_non_additive_unsafe: payload.allow_non_additive_unsafe,
+            skip_default_time_dimensions: payload.skip_default_time_dimensions,
+            preagg_database: payload.preagg_database,
+            preagg_schema: payload.preagg_schema,
+            ..Self::default()
+        }
+    }
 }
 
 fn population_filter_owner(query: &QueryInput, graph: &SemanticGraph) -> Result<Option<String>> {
@@ -1272,15 +1643,19 @@ fn population_filter_owner(query: &QueryInput, graph: &SemanticGraph) -> Result<
         .map(|_| owner))
 }
 
-fn prepare_query_input(mut query: QueryInput, input: &mut SemanticInput) -> Result<QueryInput> {
+fn prepare_query_expressions(
+    query: &mut QueryInput,
+    graph: &SemanticGraph,
+    input_dialect: DialectType,
+) -> Result<()> {
     let dialect = query
         .query_dialect
         .as_deref()
         .map(dialects::parse_dialect)
         .transpose()?
-        .unwrap_or(input.input_dialect);
+        .unwrap_or(input_dialect);
     query.filters = interpolate_query_filters_with_dialect(
-        &input.graph,
+        graph,
         std::mem::take(&mut query.filters),
         &query.parameter_values,
         dialect,
@@ -1293,7 +1668,7 @@ fn prepare_query_input(mut query: QueryInput, input: &mut SemanticInput) -> Resu
         if sql.contains("{model}")
             && crate::core::replace_model_placeholder_in_dialect(&sql, Some(""), dialect)? != sql
         {
-            if let Some(owner) = population_filter_owner(&query, &input.graph)? {
+            if let Some(owner) = population_filter_owner(query, graph)? {
                 let quoted = polyglot_sql::dialects::Dialect::get(dialect)
                     .generate(&polyglot_sql::Expression::Identifier(
                         polyglot_sql::expressions::Identifier::quoted(owner),
@@ -1307,7 +1682,7 @@ fn prepare_query_input(mut query: QueryInput, input: &mut SemanticInput) -> Resu
             }
         }
         fragments::validate_request_expression(&sql, dialect, false)?;
-        dialects::fragment(&sql, dialect, dialects::Fragment::Scalar)
+        dialects::fragment(&sql, dialect, dialects::Fragment::Predicate)
     })
     .collect::<Result<Vec<_>>>()?;
     let known_names: Vec<_> = query
@@ -1328,8 +1703,16 @@ fn prepare_query_input(mut query: QueryInput, input: &mut SemanticInput) -> Resu
             // Keep canonical semantic names in the request. Specialized
             // planners and table calculations bind these names before rendering
             // SQL identifiers; quoting here changes the lookup key.
-            let render_reference =
-                |reference: &str| format!("{reference} {suffix}").trim_end().to_owned();
+            let render_reference = |reference: &str| {
+                // A selected name bypasses dialect parsing. Carry PostgreSQL's
+                // default NULL ordering through the DuckDB intermediate plan.
+                let suffix = match (dialect, suffix.as_str()) {
+                    (DialectType::PostgreSQL, "DESC") => "DESC NULLS FIRST",
+                    (DialectType::PostgreSQL, "" | "ASC") => "ASC NULLS LAST",
+                    (_, other) => other,
+                };
+                format!("{reference} {suffix}").trim_end().to_owned()
+            };
             if let Some((reference, _)) = query.aliases.iter().find(|(_, alias)| *alias == field) {
                 return Ok(render_reference(reference));
             }
@@ -1345,6 +1728,117 @@ fn prepare_query_input(mut query: QueryInput, input: &mut SemanticInput) -> Resu
             dialects::fragment(sql, dialect, dialects::Fragment::Order)
         })
         .collect::<Result<Vec<_>>>()?;
+    Ok(())
+}
+
+impl SemanticInput {
+    // A reference-only validator may skip expression preparation only when
+    // no deferred source, metric or filter check can depend on the selection.
+    #[cfg(feature = "python")]
+    pub(crate) fn references_only(&self) -> bool {
+        self.deferred_metrics.is_empty()
+            && !required_filters::active(&self.graph)
+            && !self.needs_source_checks()
+    }
+
+    pub(crate) fn reference_errors(
+        &self,
+        metrics: &[String],
+        dimensions: &[String],
+    ) -> Vec<String> {
+        validate_query_references(&self.graph, metrics, dimensions, &self.validation_context)
+    }
+
+    fn needs_source_checks(&self) -> bool {
+        self.graph.models().any(|model| {
+            SemanticGraph::validate_model_source(model).is_err()
+                || model.primary_keys().iter().any(|key| {
+                    crate::core::key_expression(model, key, None, DialectType::DuckDB).is_err()
+                })
+        })
+    }
+
+    fn check_deferred_metrics(
+        &self,
+        metrics: &[String],
+        dimensions: &[String],
+        filters: &[String],
+        order_by: &[String],
+    ) -> Result<()> {
+        if self.deferred_metrics.is_empty() {
+            return Ok(());
+        }
+        // A bare filter or order column is local to the query population.
+        // An unrelated model can declare an unsupported metric of the same name.
+        let mut population = policies::Population::new(&self.graph);
+        for reference in metrics {
+            population.metric(reference, None)?;
+        }
+        for reference in dimensions {
+            population.field(reference)?;
+        }
+        let check = |reference: &str| {
+            let blocked = if self
+                .graph
+                .graph_metrics()
+                .any(|metric| metric.name == reference)
+            {
+                self.deferred_metrics.get(reference)
+            } else if let Some((owner, name)) = reference.split_once('.') {
+                // Roles use the definition of their canonical source model.
+                self.graph
+                    .get_model(owner)
+                    .and_then(|model| self.deferred_metrics.get(&format!("{}.{name}", model.name)))
+            } else {
+                population
+                    .models
+                    .iter()
+                    .filter_map(|owner| self.graph.get_model(owner))
+                    .find_map(|model| {
+                        self.deferred_metrics
+                            .get(&format!("{}.{reference}", model.name))
+                    })
+            };
+            if let Some(error) = blocked {
+                return Err(error.clone());
+            }
+            Ok(())
+        };
+        for reference in metrics {
+            check(reference)?;
+        }
+        for expression in filters {
+            for column in crate::core::semantic_column_references(expression)? {
+                check(&column.name())?;
+            }
+        }
+        for order in order_by {
+            let (field, _) = crate::sql::split_order_field(order, &[]);
+            check(field)?;
+            // Order expressions can refer to an unprojected aggregate. Known
+            // aliases may also be literal names containing spaces.
+            if let Ok(columns) = crate::core::semantic_column_references(field) {
+                for column in columns {
+                    check(&column.name())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn prepare_query_input(
+    mut query: QueryInput,
+    input: &mut Cow<'_, SemanticInput>,
+) -> Result<QueryInput> {
+    prepare_query_expressions(&mut query, &input.graph, input.input_dialect)?;
+    catalogs::qualify(&mut query, &input.graph)?;
+    input.check_deferred_metrics(
+        &query.metrics,
+        &query.dimensions,
+        &query.filters,
+        &query.order_by,
+    )?;
     let mut prepared_segments = std::collections::HashSet::new();
     for reference in &query.segments {
         let (instance, segment_name, _) = input.graph.parse_reference(reference)?;
@@ -1375,26 +1869,21 @@ fn prepare_query_input(mut query: QueryInput, input: &mut SemanticInput) -> Resu
         segment.sql = dialects::template_sql(
             &rendered[0],
             source_dialect,
-            Some(dialects::Fragment::Scalar),
+            Some(dialects::Fragment::Predicate),
         )?;
         // Keep selected segments on their trusted-definition path. Moving them
         // into caller filters would reject their physical subqueries or change
         // binding scope during policy preparation and recursive planning.
-        input.graph.replace_model(model)?;
+        input.to_mut().graph.replace_model(model)?;
     }
     Ok(query)
 }
 
-fn runtime_request<T: DeserializeOwned>(input: &str, path: &str) -> Result<T> {
+fn rewrite_context(input: &str) -> Result<RewriteContext> {
+    let path = "rewrite.context";
     let value = serde_json::from_str(input).map_err(|error| invalid(path, error))?;
     let mut value = object(value, path)?;
     for name in ["explore", "saved_query", "table_calculations"] {
-        if name == "table_calculations" && path == "query" {
-            if value.get(name).is_some_and(Value::is_null) {
-                value.remove(name);
-            }
-            continue;
-        }
         if let Some(request) = value.remove(name) {
             let inactive = request.is_null()
                 || (name == "table_calculations" && request.as_array().is_some_and(Vec::is_empty));
@@ -1469,10 +1958,11 @@ pub fn compile_ossie_wide_with_semantic_input(
 pub fn compile_ossie_view_definition(input_json: &str, sql: &str, dialect: &str) -> Result<Value> {
     with_semantic_stack(|| {
         let input = SemanticInput::decode(input_json)?;
-        if input
-            .policies
-            .values()
-            .any(|policy| policy.security.is_some() || !policy.invariant_filters.is_empty())
+        if required_filters::active(&input.graph)
+            || input
+                .policies
+                .values()
+                .any(|policy| policy.security.is_some() || !policy.invariant_filters.is_empty())
         {
             return Err(SqlctxError::Validation(
                 "Ossie measure views over native security/filter policies are not supported".into(),
@@ -1495,42 +1985,37 @@ fn compile_semantic_input(
     query_json: &str,
     default_dialect: Option<&str>,
 ) -> Result<String> {
-    let mut input = SemanticInput::decode_with_default(input_json, true, default_dialect)?;
-    let payload = prepare_query_input(query_input(query_json)?, &mut input)?;
+    let input = SemanticInput::decode_with_default(input_json, true, default_dialect)?;
+    compile_prepared(Cow::Owned(input), query_json, false)
+}
+
+pub(crate) fn compile_prepared(
+    mut input: Cow<'_, SemanticInput>,
+    query_json: &str,
+    instrument: bool,
+) -> Result<String> {
+    let mut payload = prepare_query_input(catalogs::resolve(query_json, &input)?, &mut input)?;
     let dialect = payload
         .dialect
         .as_deref()
         .unwrap_or("duckdb")
         .parse::<DialectType>()
         .map_err(|error| invalid("query.dialect", error))?;
-    let mut query = SemanticQuery {
-        consumption_base_model: payload.consumption_base_model,
-        metrics: payload.metrics,
-        dimensions: payload.dimensions,
-        filters: payload.filters,
-        segments: payload.segments,
-        order_by: payload.order_by,
-        aliases: payload.aliases,
-        timezone: payload.timezone,
-        with_totals: payload.with_totals,
-        limit: payload.limit,
-        offset: payload.offset,
-        ungrouped: payload.ungrouped,
-        use_preaggregations: payload.use_preaggregations,
-        allow_non_additive_unsafe: payload.allow_non_additive_unsafe,
-        skip_default_time_dimensions: payload.skip_default_time_dimensions,
-        preagg_database: payload.preagg_database,
-        preagg_schema: payload.preagg_schema,
-        ..SemanticQuery::default()
-    };
-    query.prepared_policies = policies::prepare(
+    let user_attributes = payload.user_attributes.take();
+    let enforce_visibility = payload.enforce_visibility;
+    let calculations = std::mem::take(&mut payload.table_calculations);
+    let mut query = SemanticQuery::from(payload);
+    let generator = SqlGenerator::new(&input.graph).with_dialect(dialect);
+    generator.validate_required_filters(&query)?;
+    let (prepared, models) = policies::prepare_with_dialects(
         &input.graph,
         &input.policies,
         &query,
-        payload.user_attributes.as_ref(),
-        payload.enforce_visibility,
-        dialect,
+        user_attributes.as_ref(),
+        enforce_visibility,
+        (dialect, dialect),
     )?;
+    query.prepared_policies = prepared;
     if query.prepared_policies.has_row_filters()
         || query
             .prepared_policies
@@ -1540,19 +2025,57 @@ fn compile_semantic_input(
     {
         query.use_preaggregations = false;
     }
-    let generator = SqlGenerator::new(&input.graph).with_dialect(dialect);
-    let sql = generator.generate(&query)?;
-    if payload.table_calculations.is_empty() {
-        return Ok(sql);
+    let mut sql = generator.generate_prechecked(&query)?;
+    if !calculations.is_empty() {
+        sql = calculations::wrap(
+            sql,
+            &input.source["table_calculations"],
+            &calculations,
+            &query.order_by,
+            dialect,
+            &query.aliases,
+        )?;
     }
-    calculations::wrap(
-        sql,
-        &input.source["table_calculations"],
-        &payload.table_calculations,
-        &query.order_by,
-        dialect,
-        &query.aliases,
-    )
+    // The Python layer needs query-log metadata. Reuse the resolved source
+    // population instead of loading a second SQL planner just for a comment.
+    if instrument && !sql.contains("-- sqlctx:") {
+        append_instrumentation(&mut sql, &query, models);
+    }
+    Ok(sql)
+}
+
+fn append_instrumentation(
+    sql: &mut String,
+    query: &SemanticQuery,
+    models: std::collections::BTreeSet<String>,
+) {
+    let mut metrics: Vec<_> = query.metrics.iter().map(String::as_str).collect();
+    let mut grains = Vec::new();
+    let mut dimensions = Vec::new();
+    for field in &query.dimensions {
+        if let Some((name, grain)) = field.rsplit_once("__") {
+            dimensions.push(name);
+            grains.push(grain);
+        } else {
+            dimensions.push(field.as_str());
+        }
+    }
+    metrics.sort_unstable();
+    dimensions.sort_unstable();
+    grains.sort_unstable();
+    grains.dedup();
+    let mut comment = format!(
+        "-- sqlctx: models={} metrics={} dimensions={}",
+        models.into_iter().collect::<Vec<_>>().join(","),
+        metrics.join(","),
+        dimensions.join(","),
+    );
+    if !grains.is_empty() {
+        comment.push_str(" granularities=");
+        comment.push_str(&grains.join(","));
+    }
+    sql.push('\n');
+    sql.push_str(&comment.replace(['\n', '\r'], " "));
 }
 
 pub fn validate_with_semantic_input(input_json: &str, query_json: &str) -> Result<Vec<String>> {
@@ -1560,26 +2083,30 @@ pub fn validate_with_semantic_input(input_json: &str, query_json: &str) -> Resul
 }
 
 fn validate_semantic_input(input_json: &str, query_json: &str) -> Result<Vec<String>> {
-    let mut input = SemanticInput::decode_scoped(input_json, true)?;
-    let query = query_input(query_json)?;
-    let errors = validate_query_references(
-        &input.graph,
-        &query.metrics,
-        &query.dimensions,
-        &input.validation_context,
-    );
+    let input = SemanticInput::decode_scoped(input_json, true)?;
+    validate_prepared(Cow::Owned(input), query_json)
+}
+
+pub(crate) fn validate_prepared(
+    mut input: Cow<'_, SemanticInput>,
+    query_json: &str,
+) -> Result<Vec<String>> {
+    let query = catalogs::resolve(query_json, &input)?;
+    let errors = input.reference_errors(&query.metrics, &query.dimensions);
     if !errors.is_empty() {
         return Ok(errors);
     }
     // Clause safety is part of validation even when no output options require
     // a compilation. Trusted policies and segments never exempt caller SQL.
-    let query = prepare_query_input(query, &mut input)?;
-    if query.consumption_base_model.is_some()
+    let mut query = prepare_query_input(query, &mut input)?;
+    let check_result = required_filters::active(&input.graph)
+        || query.consumption_base_model.is_some()
         || !query.table_calculations.is_empty()
         || !query.aliases.is_empty()
         || query.timezone.is_some()
-        || query.with_totals
-    {
+        || query.with_totals;
+    let check_sources = query.use_preaggregations || input.needs_source_checks();
+    if check_result || check_sources {
         let dialect = query
             .dialect
             .as_deref()
@@ -1588,35 +2115,29 @@ fn validate_semantic_input(input_json: &str, query_json: &str) -> Result<Vec<Str
             .map_err(|error| invalid("query.dialect", error))?;
         // Reference validation checks the selected result contract without
         // authorizing a caller or preparing row policies.
-        let semantic_query = SemanticQuery {
-            consumption_base_model: query.consumption_base_model,
-            metrics: query.metrics,
-            dimensions: query.dimensions,
-            filters: query.filters,
-            segments: query.segments,
-            order_by: query.order_by,
-            aliases: query.aliases,
-            timezone: query.timezone,
-            with_totals: query.with_totals,
-            limit: query.limit,
-            offset: query.offset,
-            ungrouped: query.ungrouped,
-            use_preaggregations: query.use_preaggregations,
-            allow_non_additive_unsafe: query.allow_non_additive_unsafe,
-            skip_default_time_dimensions: query.skip_default_time_dimensions,
-            preagg_database: query.preagg_database,
-            preagg_schema: query.preagg_schema,
-            ..SemanticQuery::default()
-        };
+        let calculations = std::mem::take(&mut query.table_calculations);
+        let enforce_visibility = query.enforce_visibility;
+        let semantic_query = SemanticQuery::from(query);
+        if check_sources {
+            policies::resolve_population(
+                &input.graph,
+                &input.policies,
+                &semantic_query,
+                enforce_visibility,
+            )?;
+        }
+        if !check_result {
+            return Ok(errors);
+        }
         let generator = SqlGenerator::new(&input.graph).with_dialect(dialect);
-        if query.table_calculations.is_empty() {
+        if calculations.is_empty() {
             generator.generate(&semantic_query)?;
         } else {
             let sql = generator.generate(&semantic_query)?;
             calculations::wrap(
                 sql,
                 &input.source["table_calculations"],
-                &query.table_calculations,
+                &calculations,
                 &semantic_query.order_by,
                 dialect,
                 &semantic_query.aliases,
@@ -1633,6 +2154,8 @@ pub fn rewrite_with_semantic_input(input_json: &str, sql: &str) -> Result<String
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RewriteContext {
+    #[serde(default)]
+    wildcard_columns: HashMap<String, Vec<String>>,
     output_dialect: Option<String>,
     sql_dialect: Option<String>,
     user_attributes: Option<Map<String, Value>>,
@@ -1666,6 +2189,8 @@ pub(crate) fn rewrite_with_default_dialect(
 struct RewriteDiagnostics {
     sql: String,
     warnings: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    requested_columns: std::collections::BTreeSet<String>,
 }
 
 /// Companion report for hosts that expose compiler warnings. The original
@@ -1687,7 +2212,7 @@ fn rewrite_semantic_input_diagnostics(
 ) -> Result<RewriteDiagnostics> {
     with_semantic_stack(|| {
         let input = SemanticInput::decode_with_default(input_json, true, default_dialect)?;
-        let context: RewriteContext = runtime_request(context_json, "rewrite.context")?;
+        let context = rewrite_context(context_json)?;
         let output_dialect = context
             .output_dialect
             .as_deref()
@@ -1701,6 +2226,7 @@ fn rewrite_semantic_input_diagnostics(
             .transpose()?
             .unwrap_or(input.input_dialect);
         let security_controls = context.enforce_visibility
+            || required_filters::active(&input.graph)
             || input
                 .policies
                 .values()
@@ -1719,12 +2245,43 @@ fn rewrite_semantic_input_diagnostics(
             )?;
             Ok(())
         };
-        let mut rewriter = QueryRewriter::new(&input.graph);
+        // A disconnected compiler cannot tell whether SELECT * exposed a
+        // column shadowing an alias. Ask only for the models with collisions.
+        let requested_columns = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let lookup = |model: &str, name: &str| {
+            if let Some(columns) = context
+                .wildcard_columns
+                .get(model)
+                .filter(|c| !c.is_empty())
+            {
+                return columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(name));
+            }
+            requested_columns.borrow_mut().insert(model.to_owned());
+            true
+        };
+        let mut rewriter = QueryRewriter::new(&input.graph).with_wildcard_column_lookup(&lookup);
+        let validate = |query: &SemanticQuery| {
+            input.check_deferred_metrics(
+                &query.metrics,
+                &query.dimensions,
+                &query.filters,
+                &query.order_by,
+            )
+        };
+        if !input.deferred_metrics.is_empty() {
+            rewriter = rewriter.with_query_validator(&validate);
+        }
         // Policy declarations live outside the ordinary Model graph. Reserve
         // their source names too, before the rewriter allocates any user CTE.
         let policy_definitions = serde_json::to_string(&input.policies)
             .map_err(|error| invalid("rewrite.policy_definitions", error))?;
-        if requires_policies || context.use_preaggregations || context.allow_non_additive_unsafe {
+        if requires_policies
+            || input.needs_source_checks()
+            || context.use_preaggregations
+            || context.allow_non_additive_unsafe
+        {
             rewriter =
                 rewriter.with_query_preparer(&prepare, &policy_definitions, security_controls);
         }
@@ -1732,6 +2289,7 @@ fn rewrite_semantic_input_diagnostics(
         Ok(RewriteDiagnostics {
             sql,
             warnings: rewriter.take_warnings(),
+            requested_columns: requested_columns.into_inner(),
         })
     })
 }
@@ -1748,6 +2306,25 @@ mod tests {
                 "metrics": [{"name": "revenue", "agg": "sum", "sql": "amount"}]
             }], "metrics": [], "metric_owners": {}, "metadata": {"source": "orders.yml"}
         })
+    }
+
+    #[test]
+    fn metric_inheritance_resolves_after_model_merge_without_mutating_source() {
+        let mut source = input();
+        source["models"][0]["metrics"][0]["filters"] = json!(["amount > 0"]);
+        source["models"].as_array_mut().unwrap().push(json!({
+            "name":"sales", "extends":"orders",
+            "metrics":[{"name":"paid","extends":"revenue","filters":["status = 'paid'"]}]
+        }));
+        let raw = source.to_string();
+        let decoded = SemanticInput::from_json(&raw).unwrap();
+        assert_eq!(decoded.source, source);
+        let sql = compile_with_semantic_input(&raw, r#"{"metrics":["sales.paid"]}"#).unwrap();
+        for fragment in ["SUM(", "amount", "> 0", "'paid'"] {
+            assert!(sql.contains(fragment), "{sql}");
+        }
+        source["models"][1]["metrics"][0]["extends"] = json!("paid");
+        assert!(SemanticInput::from_json(&source.to_string()).is_err());
     }
 
     #[test]
@@ -1862,6 +2439,114 @@ mod tests {
         assert!(validate_with_semantic_input(&source.to_string(), query)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn imported_relationship_without_keys_is_not_a_join_path() {
+        let mut source = input();
+        source["models"][0]["relationships"] = json!([{"name":"customers","type":"many_to_one"}]);
+        source["models"].as_array_mut().unwrap().push(json!({
+            "name":"customers","table":"customers","primary_key":"id",
+            "dimensions":[{"name":"region","type":"categorical"}]
+        }));
+        let raw = source.to_string();
+        assert!(SemanticInput::from_json(&raw).is_err());
+        assert!(
+            compile_with_semantic_input(&raw, r#"{"dimensions":["customers.region"]}"#).is_ok()
+        );
+        assert!(matches!(
+            compile_with_semantic_input(
+                &raw,
+                r#"{"metrics":["orders.revenue"],"dimensions":["customers.region"]}"#
+            ),
+            Err(SqlctxError::NoJoinPath { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_imported_dependencies_only_block_their_consumers() {
+        for (metric, expected) in [
+            (
+                json!({"name":"broken", "type":"derived", "sql":"missing.total + 1"}),
+                "unknown model",
+            ),
+            (
+                json!({"name":"broken", "type":"derived", "sql":"broken + 1"}),
+                "Circular dependency",
+            ),
+            (
+                json!({"name":"broken", "type":"cumulative", "sql":"orders.revenue", "window":"7d"}),
+                "Invalid temporal interval",
+            ),
+            (
+                json!({"name":"broken", "agg":"sum", "sql":"SUM("}),
+                "SQL parse error",
+            ),
+        ] {
+            let mut source = input();
+            source["models"][0]["metrics"]
+                .as_array_mut()
+                .unwrap()
+                .push(metric);
+            source["metrics"] =
+                json!([{"name":"indirect", "type":"derived", "sql":"orders.broken + 1"}]);
+            let raw = source.to_string();
+            assert!(SemanticInput::from_json(&raw).is_err());
+            let valid = r#"{"metrics":["orders.revenue"]}"#;
+            assert!(validate_with_semantic_input(&raw, valid)
+                .unwrap()
+                .is_empty());
+            assert!(compile_with_semantic_input(&raw, valid)
+                .unwrap()
+                .contains("SUM("));
+            for reference in ["orders.broken", "indirect"] {
+                let query = json!({"metrics":[reference]}).to_string();
+                for result in [
+                    validate_with_semantic_input(&raw, &query).map(|_| ()),
+                    compile_with_semantic_input(&raw, &query).map(|_| ()),
+                ] {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(expected), "{reference}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn imported_views_and_rollups_are_checked_when_used() {
+        let mut source = input();
+        source["models"].as_array_mut().unwrap().push(json!({
+            "name":"unbound", "dimensions":[{"name":"label","type":"categorical"}],
+            "metrics":[{"name":"n","agg":"count"}]
+        }));
+        let raw = source.to_string();
+        assert!(SemanticInput::from_json(&raw).is_err());
+        assert!(compile_with_semantic_input(&raw, r#"{"metrics":["orders.revenue"]}"#).is_ok());
+        assert!(rewrite_with_semantic_input(&raw, "SELECT orders.revenue FROM orders").is_ok());
+        assert!(validate_with_semantic_input(&raw, r#"{"metrics":["unbound.n"]}"#).is_err());
+        for result in [
+            compile_with_semantic_input(&raw, r#"{"metrics":["unbound.n"]}"#),
+            rewrite_with_semantic_input(&raw, "SELECT unbound.n FROM unbound"),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Model 'unbound' must have"), "{error}");
+        }
+        source["models"].as_array_mut().unwrap().pop();
+        source["models"][0]["pre_aggregations"] = json!([{
+            "name":"unroutable", "measures":["revenue"], "dimensions":["unknown"]
+        }]);
+        let raw = source.to_string();
+        assert!(SemanticInput::from_json(&raw).is_err());
+        assert!(compile_with_semantic_input(&raw, r#"{"metrics":["orders.revenue"]}"#).is_ok());
+        let error = compile_with_semantic_input(
+            &raw,
+            r#"{"metrics":["orders.revenue"],"use_preaggregations":true}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown dimension 'unknown'"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2096,7 +2781,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_definitions_are_query_inert_but_full_handoff_remains_strict() {
+    fn catalog_definitions_are_inert_until_selected() {
         let mut source = input();
         source["table_calculations"] =
             json!([{"name":"double","type":"formula","expression":"${revenue} * 2"}]);
@@ -2109,10 +2794,8 @@ mod tests {
             "graph.saved_queries"
         ]);
         let json = source.to_string();
-        assert!(matches!(
-            SemanticInput::from_json(&json),
-            Err(SqlctxError::UnsupportedSemanticFeatures { .. })
-        ));
+        let decoded = SemanticInput::from_json(&json).unwrap();
+        assert!(decoded.graph.get_table_calculation("double").is_some());
         let scoped = SemanticInput::decode_scoped(&json, true).unwrap();
         assert_eq!(scoped.source, source);
         assert!(
@@ -2141,8 +2824,9 @@ mod tests {
             {"name":"selected", "sql":template},
             {"name":"unused", "sql":"{% if missing"}
         ]);
-        let mut input = SemanticInput::decode_scoped(&source.to_string(), true).unwrap();
-        let query = query_input(r#"{"metrics":["orders.revenue"],"segments":["orders.selected"],"parameter_values":{"minimum":20}}"#).unwrap();
+        let mut input =
+            Cow::Owned(SemanticInput::decode_scoped(&source.to_string(), true).unwrap());
+        let query = catalogs::resolve(r#"{"metrics":["orders.revenue"],"segments":["orders.selected"],"parameter_values":{"minimum":20}}"#, &input).unwrap();
         let prepared = prepare_query_input(query, &mut input).unwrap();
         assert!(prepared.filters.is_empty());
         assert_eq!(prepared.segments, vec!["orders.selected"]);
@@ -2207,7 +2891,8 @@ mod tests {
             {"name":"Order Status", "type":"categorical", "sql":"status"},
             {"name":"Rank DESC", "type":"categorical", "sql":"status"}
         ]);
-        let mut input = SemanticInput::decode_scoped(&source.to_string(), true).unwrap();
+        let mut input =
+            Cow::Owned(SemanticInput::decode_scoped(&source.to_string(), true).unwrap());
         for (order, expected) in [
             ("orders.Order Status DESC", "orders.Order Status DESC"),
             ("orders.Rank DESC", "orders.Rank DESC"),
@@ -2220,7 +2905,9 @@ mod tests {
                 "order_by":[order]
             })
             .to_string();
-            let query = prepare_query_input(query_input(&request).unwrap(), &mut input).unwrap();
+            let query =
+                prepare_query_input(catalogs::resolve(&request, &input).unwrap(), &mut input)
+                    .unwrap();
             assert_eq!(query.order_by, vec![expected]);
             // Exercise policy dependency parsing and final output binding too.
             let sql = compile_with_semantic_input(&source.to_string(), &request).unwrap();
@@ -2539,7 +3226,7 @@ mod tests {
             "select orders.revenue from metrics union all select orders.revenue from metrics",
             "with recursive x as (select orders.revenue from metrics) select * from x",
             "with x as (select orders.revenue from metrics) select * from orders",
-            "select orders.revenue from metrics where orders.status in (select status from orders)",
+            "with x as (select status from orders) select orders.revenue from metrics where orders.status in (select status from x)",
             "select orders.revenue + 1 from metrics",
         ] {
             let rewritten =
@@ -2551,6 +3238,16 @@ mod tests {
             );
             assert!(rewritten.contains("SUM("), "{rewritten}");
         }
+        let error = rewrite_with_semantic_input_context(
+            &input,
+            "select orders.revenue from metrics where orders.status in (select status from orders)",
+            r#"{"user_attributes":{}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("physical data sources"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3065,6 +3762,29 @@ mod tests {
     }
 
     #[test]
+    fn complete_filter_validation_is_deferred_only_for_unselected_queries() {
+        let mut source = input();
+        source["models"][0]["metrics"].as_array_mut().unwrap().push(json!({
+            "name":"invalid", "sql":"SUM(", "sql_is_complete":true, "filters":["status = 'paid'"]
+        }));
+        let raw = source.to_string();
+        assert!(SemanticInput::from_json(&raw).is_err());
+        let scoped = SemanticInput::decode_scoped(&raw, true).unwrap();
+        assert_eq!(scoped.source, source);
+        let valid = r#"{"metrics":["orders.revenue"]}"#;
+        assert!(compile_with_semantic_input(&raw, valid).is_ok());
+        let invalid = r#"{"metrics":["orders.invalid"]}"#;
+        assert!(matches!(
+            compile_with_semantic_input(&raw, invalid),
+            Err(SqlctxError::UnsupportedSemanticFeatures { capabilities })
+                if capabilities == ["metric.complete_filters"]
+        ));
+        // Structural errors still reject the whole input.
+        source["models"][0]["metrics"][1]["unknown_field"] = json!(true);
+        assert!(compile_with_semantic_input(&source.to_string(), valid).is_err());
+    }
+
+    #[test]
     fn complete_filtered_aggregate_lowering_preserves_source() {
         let mut source = input();
         source["models"][0]["metrics"] = json!([{"name":"paid", "sql":"SUM(orders.amount)", "sql_is_complete":true, "filters":["orders.amount = 2"]}]);
@@ -3240,10 +3960,7 @@ mod tests {
             "COUNT(*) OVER ()",
             "COUNT(other.*)",
             "COUNT(ALL *)",
-            "COUNT(2)",
-            "COUNT(DISTINCT 1)",
-            "COUNT(DISTINCT NULL)",
-            "SUM(1)",
+            "SUM(amount) + COUNT(*) OVER ()",
             "SUM(COALESCE(other.amount, amount))",
             "SUM(CASE WHEN amount > 0 THEN other.amount ELSE 0 END)",
             "SUM((SELECT amount))",
@@ -3294,7 +4011,7 @@ mod tests {
             Err(SqlctxError::ValidationIssue { .. })
         ));
         source = input();
-        source["models"][0]["metrics"] = json!([{"name":"paid", "sql":"COUNT(2)", "sql_is_complete":true, "filters":["status = 'paid'"]}]);
+        source["models"][0]["metrics"] = json!([{"name":"paid", "sql":"COUNT((SELECT 2))", "sql_is_complete":true, "filters":["status = 'paid'"]}]);
         assert!(
             matches!(SemanticInput::from_json(&source.to_string()), Err(SqlctxError::UnsupportedSemanticFeatures { capabilities }) if capabilities == vec!["metric.complete_filters"])
         );

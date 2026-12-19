@@ -27,9 +27,7 @@ use nom::{
     IResult,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-use polyglot_sql::parse as polyglot_parse;
-use polyglot_sql::{DialectType, Expression};
+use crate::runtime::{infer_metric_aggregation, MetricAggregation};
 use regex::Regex;
 
 use crate::core::{
@@ -589,77 +587,23 @@ fn parse_metric_expression(name: &str, expr: &str) -> HashMap<String, String> {
     let mut props = HashMap::new();
     props.insert("name".to_string(), name.to_string());
 
-    if let Some((agg, inner_expr)) = parse_top_level_function_metric(expr) {
-        props.insert("agg".to_string(), agg);
-        if !inner_expr.is_empty() {
-            props.insert("sql".to_string(), inner_expr);
-        }
-        return props;
-    }
-
-    if let Some((agg, inner_expr)) = extract_aggregation_with_polyglot(expr) {
-        props.insert("agg".to_string(), agg);
-        if !inner_expr.is_empty() {
-            props.insert("sql".to_string(), inner_expr);
-        }
-        return props;
-    }
-
-    // Fall back to storing the whole expression as sql with "expression" type
-    // This allows complex expressions like SUM(amount) * 2
-    props.insert("agg".to_string(), "expression".to_string());
-    props.insert("sql".to_string(), expr.to_string());
-    props
-}
-
-fn extract_aggregation_with_polyglot(expr: &str) -> Option<(String, String)> {
-    let sql = format!("SELECT {expr}");
-    let statements = parse_polyglot_with_large_stack(sql)?;
-    let statement = statements.first()?;
-    let select = statement.as_select()?;
-    let parsed_expr = select.expressions.first()?;
-    extract_aggregation_polyglot_expr(parsed_expr)
-}
-
-fn parse_top_level_function_metric(expr: &str) -> Option<(String, String)> {
-    let trimmed = expr.trim();
-    let (rest, function_name) = identifier(trimmed).ok()?;
-    let rest = rest.trim_start().strip_prefix('(')?;
-    let (inner_expr, rest) = parse_balanced_parens(rest)?;
-
-    if !rest.trim().is_empty() {
-        return None;
-    }
-
-    let function_name = function_name.to_lowercase();
-    let mut inner_expr = inner_expr.trim().to_string();
-
-    let agg = match function_name.as_str() {
-        "sum" => "sum",
-        "avg" | "average" => "avg",
-        "min" => "min",
-        "max" => "max",
-        "median" => "median",
-        "stddev" => "stddev",
-        "stddev_pop" => "stddev_pop",
-        "variance" => "variance",
-        "variance_pop" | "var_pop" => "variance_pop",
-        "count_distinct" | "countdistinct" => "count_distinct",
-        "count" => {
-            if inner_expr == "*" {
-                inner_expr.clear();
-                "count"
-            } else if let Some(distinct_inner) = strip_distinct_prefix(&inner_expr) {
-                inner_expr = distinct_inner.to_string();
-                "count_distinct"
-            } else {
-                "count"
+    match infer_metric_aggregation(expr) {
+        Some(MetricAggregation::Simple(agg, input)) => {
+            props.insert("agg".into(), agg.into());
+            if let Some(input) = input.filter(|sql| sql != "*") {
+                props.insert("sql".into(), input);
             }
         }
-        _ => return Some(("expression".to_string(), trimmed.to_string())),
-    };
-
-    Some((agg.to_string(), inner_expr))
+        Some(MetricAggregation::Complete) => {
+            props.insert("sql_is_complete".into(), "true".into());
+            props.insert("sql".into(), expr.into());
+        }
+        None => {
+            props.insert("agg".into(), "expression".into());
+            props.insert("sql".into(), expr.into());
+        }
+    }
+    props
 }
 
 fn parse_balanced_parens(input: &str) -> Option<(&str, &str)> {
@@ -698,142 +642,6 @@ fn parse_balanced_parens(input: &str) -> Option<(&str, &str)> {
     }
 
     None
-}
-
-fn strip_distinct_prefix(expr: &str) -> Option<&str> {
-    let trimmed = expr.trim_start();
-    let prefix = trimmed.get(..8)?;
-
-    if prefix.eq_ignore_ascii_case("distinct") {
-        let rest = trimmed.get(8..)?;
-        if !rest.chars().next()?.is_whitespace() {
-            return None;
-        }
-        let rest = rest.trim_start();
-        if !rest.is_empty() {
-            return Some(rest);
-        }
-    }
-
-    None
-}
-
-fn parse_polyglot_with_large_stack(sql: String) -> Option<Vec<Expression>> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = sql;
-        return None;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(move || polyglot_parse(&sql, DialectType::Generic).ok()) // stack-heavy parser path
-            .ok()?
-            .join()
-            .ok()?
-    }
-}
-
-fn extract_aggregation_polyglot_expr(expr: &Expression) -> Option<(String, String)> {
-    match expr {
-        Expression::Alias(alias) => extract_aggregation_polyglot_expr(&alias.this),
-        Expression::Sum(agg) => Some((
-            "sum".to_string(),
-            extract_inner_expression_polyglot(&agg.this),
-        )),
-        Expression::Count(count) => {
-            if count.star {
-                return Some(("count".to_string(), String::new()));
-            }
-
-            let agg_name = if count.distinct {
-                "count_distinct"
-            } else {
-                "count"
-            };
-            let inner = count
-                .this
-                .as_ref()
-                .map(extract_inner_expression_polyglot)
-                .unwrap_or_default();
-            Some((agg_name.to_string(), inner))
-        }
-        Expression::Avg(agg) => Some((
-            "avg".to_string(),
-            extract_inner_expression_polyglot(&agg.this),
-        )),
-        Expression::Min(agg) => Some((
-            "min".to_string(),
-            extract_inner_expression_polyglot(&agg.this),
-        )),
-        Expression::Max(agg) => Some((
-            "max".to_string(),
-            extract_inner_expression_polyglot(&agg.this),
-        )),
-        Expression::AggregateFunction(func) => {
-            extract_aggregation_from_function_name_polyglot(&func.name, func.args.first())
-        }
-        Expression::Function(func) => {
-            extract_aggregation_from_function_name_polyglot(&func.name, func.args.first())
-        }
-        _ => None,
-    }
-}
-
-fn extract_aggregation_from_function_name_polyglot(
-    function_name: &str,
-    first_arg: Option<&Expression>,
-) -> Option<(String, String)> {
-    let agg = match function_name.to_lowercase().as_str() {
-        "sum" => "sum",
-        "count" => "count",
-        "avg" | "average" => "avg",
-        "min" => "min",
-        "max" => "max",
-        "median" => "median",
-        "stddev" => "stddev",
-        "stddev_pop" => "stddev_pop",
-        "variance" => "variance",
-        "variance_pop" | "var_pop" => "variance_pop",
-        "count_distinct" => "count_distinct",
-        _ => return None,
-    };
-
-    let inner = match first_arg {
-        Some(Expression::Star(_)) | None => String::new(),
-        Some(arg) => extract_inner_expression_polyglot(arg),
-    };
-
-    Some((agg.to_string(), inner))
-}
-
-fn extract_inner_expression_polyglot(expr: &Expression) -> String {
-    match expr {
-        Expression::Column(column) => {
-            if let Some(table) = &column.table {
-                format!("{}.{}", table.name, column.name.name)
-            } else {
-                column.name.name.clone()
-            }
-        }
-        Expression::Identifier(ident) => ident.name.clone(),
-        Expression::Star(_) => String::new(),
-        _ => generate_expr_str(expr),
-    }
-}
-
-fn generate_expr_str(expr: &Expression) -> String {
-    match expr {
-        Expression::Column(_)
-        | Expression::Identifier(_)
-        | Expression::Star(_)
-        | Expression::Literal(_) => expr.to_string(),
-        _ => {
-            polyglot_sql::generate(expr, DialectType::Generic).unwrap_or_else(|_| expr.to_string())
-        }
-    }
 }
 
 /// Infer dimension type from expression
@@ -1429,9 +1237,10 @@ fn build_compact_model(
     let mut parsed_fields: Vec<(usize, bool, Dimension, Option<Metric>)> = Vec::new();
     for (idx, field_name, expression, dimension_type, granularity) in field_declarations {
         let metric_props = parse_metric_expression(&field_name, &expression);
-        if metric_props
-            .get("agg")
-            .is_some_and(|agg| agg != "expression")
+        if metric_props.contains_key("sql_is_complete")
+            || metric_props
+                .get("agg")
+                .is_some_and(|agg| agg != "expression")
         {
             if dimension_type.is_some() {
                 return Err(SqlctxError::Validation(format!(
@@ -1969,17 +1778,24 @@ fn build_metric(props: &HashMap<String, String>) -> Option<Metric> {
     metric.agg = parse_metric_aggregation(props.get("agg"));
 
     let explicit_metric_type = props.get("type").map(|value| value.to_ascii_lowercase());
-    if metric.agg.is_none() && matches!(explicit_metric_type.as_deref(), None | Some("simple")) {
-        if let Some(sql) = metric.sql.as_deref() {
-            if let Some((agg, inner_expr)) = extract_aggregation_with_polyglot(sql) {
-                metric.agg = parse_metric_aggregation(Some(&agg));
-                metric.sql = if inner_expr.is_empty() {
-                    Some("*".to_string())
-                } else {
-                    Some(inner_expr)
-                };
+    metric.sql_is_complete = props
+        .get("sql_is_complete")
+        .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+    if !metric.sql_is_complete
+        && metric.agg.is_none()
+        && matches!(explicit_metric_type.as_deref(), None | Some("simple"))
+    {
+        match metric.sql.as_deref().and_then(infer_metric_aggregation) {
+            Some(MetricAggregation::Simple(agg, input)) => {
+                metric.agg = parse_metric_aggregation(Some(&agg.to_string()));
+                metric.sql = input;
             }
+            Some(MetricAggregation::Complete) => metric.sql_is_complete = true,
+            None => {}
         }
+    }
+    if metric.sql_is_complete {
+        metric.r#type = MetricType::Derived;
     }
 
     if matches!(metric.r#type, MetricType::Simple)

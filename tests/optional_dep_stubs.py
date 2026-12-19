@@ -2,8 +2,33 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import types
+
+
+class NativeTransportStub:
+    """A single-table SELECT supplied by dispatch tests without the Rust extension."""
+
+    def __init__(self, table, column, *, yardstick=False):
+        self.statement = json.dumps(
+            {
+                "tables": [[table, None, None]],
+                "columns": [column],
+                "selects": 1,
+                "root_select": True,
+                "non_read": False,
+                "expression_subquery": False,
+                "unknown_source": False,
+                "yardstick": yardstick,
+                "ossie": False,
+                "measure_definition": False,
+                "describe": False,
+            }
+        )
+
+    def inspect_transport_sql(self, sql, dialect):
+        return self.statement
 
 
 def ensure_fake_mcp() -> None:

@@ -39,6 +39,7 @@ def test_rollup_preference_reaches_native_compiler(monkeypatch, method, sql):
         return "SELECT 42 AS revenue"
 
     monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    monkeypatch.setattr("sqlctx.sql.native_rewrite.rewrite_semantic_input", rewrite)
     rewriter = QueryRewriter(graph(), use_rust_rewriter=True, rust_no_fallback=True, use_preaggregations=True)
     result = getattr(rewriter, method)(sql)
     assert (result if method == "rewrite" else result.rewritten_sql) == "SELECT 42 AS revenue"

@@ -25,14 +25,16 @@ from sqlctx.adapters.snowflake import SnowflakeAdapter
 from sqlctx.adapters.superset import SupersetAdapter
 from sqlctx.adapters.tableau import TableauAdapter
 from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
-from sqlctx.sql.generator import SQLGenerator
 from tests.adapters.test_added_fixture_coverage import (
+    EXPECTED_COMPILE_FAILURES,
+    _assert_compile_failures,
     _assert_compiled_query_contract,
     _assert_execution_result_contract,
     _materialize_execution_table,
     _pick_execution_query,
     _prepare_graph_for_execution,
 )
+from tests.engine_helpers import compile_graph
 
 
 def test_execution_candidate_materializes_invariant_filter_columns():
@@ -82,8 +84,6 @@ EXPECTED_PARSE_FAILURES = {
     "tests/fixtures/metricflow/sub_daily_grain_to_date_hour.yml": ValidationError,
     "tests/fixtures/metricflow/sub_daily_millisecond.yml": ValidationError,
 }
-
-EXPECTED_COMPILE_FAILURES = {}
 
 EXPECTED_EMPTY_GRAPH_FIXTURES = {
     "tests/fixtures/atscale_sml/catalog.yml",
@@ -421,7 +421,8 @@ def _execute_query_spec(graph, query_spec: dict) -> tuple[list[str], list[tuple]
     try:
         _materialize_execution_table(conn, query_spec)
         graph_for_query = _prepare_graph_for_execution(graph, query_spec)
-        sql = SQLGenerator(graph_for_query).generate(
+        sql = compile_graph(
+            graph_for_query,
             metrics=query_spec["metrics"],
             dimensions=query_spec["dimensions"],
             limit=5,
@@ -528,7 +529,8 @@ def test_fixture_query_compilation_coverage():
         attempted_queries += 1
         adapters_with_compile_candidates.add(adapter_cls.__name__)
         try:
-            sql = SQLGenerator(graph).generate(
+            sql = compile_graph(
+                graph,
                 metrics=query["metrics"],
                 dimensions=query["dimensions"],
                 limit=5,
@@ -540,19 +542,7 @@ def test_fixture_query_compilation_coverage():
 
     assert attempted_queries > 0, "No fixture produced a compileable query candidate"
 
-    expected_failure_paths = set(EXPECTED_COMPILE_FAILURES)
-    actual_failure_paths = set(compile_failures)
-    assert actual_failure_paths == expected_failure_paths, (
-        "Unexpected fixture compile failures.\n"
-        f"Expected: {sorted(expected_failure_paths)}\n"
-        f"Actual: {sorted(actual_failure_paths)}"
-    )
-
-    for fixture_path, expected_exception in EXPECTED_COMPILE_FAILURES.items():
-        assert isinstance(compile_failures[fixture_path], expected_exception), (
-            f"{fixture_path} raised {type(compile_failures[fixture_path]).__name__}, "
-            f"expected {expected_exception.__name__}"
-        )
+    _assert_compile_failures(compile_failures)
 
     all_adapters = {adapter_cls.__name__ for adapter_cls, _ in PARSEABLE_FIXTURE_CASES}
     adapters_without_compile_candidates = all_adapters - adapters_with_compile_candidates

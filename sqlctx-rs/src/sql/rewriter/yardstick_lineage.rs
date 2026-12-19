@@ -656,8 +656,8 @@ mod tests {
             .args
             .iter()
             .map(|argument| {
-                let Expression::Literal(polyglot_sql::expressions::Literal::String(value)) =
-                    argument
+                let Some(polyglot_sql::expressions::Literal::String(value)) =
+                    crate::core::literal(argument)
                 else {
                     panic!("{rewritten}")
                 };

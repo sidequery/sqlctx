@@ -1,8 +1,11 @@
 """Caller filter obligations shared by structured and SQL query entrypoints."""
 
-from sqlglot import exp, parse_one
-from sqlglot.errors import SqlglotError
-from sqlglot.optimizer.scope import traverse_scope
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sqlglot import exp
 
 
 def has_required_filters(graph) -> bool:
@@ -10,6 +13,9 @@ def has_required_filters(graph) -> bool:
 
 
 def _parse(expression: str, dialect: str) -> exp.Expression:
+    from sqlglot import parse_one
+    from sqlglot.errors import SqlglotError
+
     try:
         return parse_one(expression, dialect=dialect)
     except SqlglotError as error:
@@ -29,6 +35,8 @@ def _field(graph, model_name: str, name: str) -> str:
 
 def _references(graph, expression, models, aliases=None) -> set[str]:
     """Bind outer columns only; subquery columns belong to a separate query."""
+    from sqlglot import exp
+
     references = set()
     aliases = aliases or {}
     for node in expression.walk(prune=lambda node: isinstance(node, (exp.Select, exp.Subquery))):
@@ -113,6 +121,9 @@ def validate_required_filters_sql(graph, sql, *, dialect="duckdb"):
     """
     if not has_required_filters(graph):
         return
+    from sqlglot import exp
+    from sqlglot.optimizer.scope import traverse_scope
+
     from sqlctx.sql.generator import SQLGenerator
 
     parsed = _parse(sql, dialect)

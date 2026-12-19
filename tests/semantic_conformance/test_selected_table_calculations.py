@@ -7,7 +7,6 @@ import pytest
 
 from sqlctx import Dimension, Metric, Model, SemanticLayer
 from sqlctx.core.table_calculation import TableCalculation
-from sqlctx.sql.selected_table_calculations import wrap_table_calculations
 from sqlctx.sql.table_calc_processor import TableCalculationProcessor
 
 FIXTURE = Path(__file__).parents[2] / "sqlctx-rs/tests/fixtures/selected_calculations.json"
@@ -162,6 +161,8 @@ def test_helper_names_do_not_shadow_physical_tables(layer):
 
 
 def test_python_wrapper_has_no_hidden_columns_or_numeric_identifier_injection():
+    from sqlctx.sql.selected_table_calculations import wrap_table_calculations
+
     calc = TableCalculation(name="n", type="formula", expression="${value} + _ref0")
     with pytest.raises(ValueError, match="formulas"):
         wrap_table_calculations("select 2 as value", {"n": calc}, ["n"], [], "duckdb")

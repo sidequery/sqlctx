@@ -6,6 +6,13 @@ from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 from sqlctx.sql.query_rewriter import QueryRewriter
+from tests.optional_dep_stubs import NativeTransportStub
+
+
+def _mock_compiler(monkeypatch, rewrite):
+    # Both the native transport and legacy extension dispatch use this bridge.
+    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    monkeypatch.setattr("sqlctx.sql.native_rewrite.rewrite_semantic_input", rewrite)
 
 
 def _graph() -> SemanticGraph:
@@ -31,11 +38,14 @@ def test_query_rewriter_passes_unexpanded_graph_metric_to_rust(monkeypatch):
         calls.append((graph_input, sql, kwargs))
         return "SELECT 1 AS from_rust"
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    _mock_compiler(monkeypatch, rewrite)
     rewriter = QueryRewriter(graph, use_rust_rewriter=True, rust_no_fallback=True)
     sql = "SELECT total_revenue FROM metrics"
     assert rewriter.rewrite(sql) == "SELECT 1 AS from_rust"
-    assert calls == [(graph, sql, {"input_dialect": "duckdb", "user_attributes": None, "enforce_visibility": False})]
+    assert len(calls) == 1 and calls[0][:2] == (graph, sql)
+    options = calls[0][2]
+    assert options["input_dialect"] == "duckdb"
+    assert options["user_attributes"] is None and options["enforce_visibility"] is False
     assert rewriter.last_engine_selection["engine"] == "rust"
 
 
@@ -46,7 +56,7 @@ def test_unexpected_compiler_errors_propagate(monkeypatch, error, no_fallback, m
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", fail)
+    _mock_compiler(monkeypatch, fail)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=no_fallback)
     with pytest.raises(type(error), match=str(error)):
         getattr(rewriter, method)("SELECT revenue FROM orders")
@@ -60,7 +70,7 @@ def test_only_typed_failures_allow_fallback(monkeypatch, error, no_fallback):
     def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", fail)
+    _mock_compiler(monkeypatch, fail)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=no_fallback)
     if no_fallback:
         with pytest.raises(type(error)):
@@ -79,7 +89,7 @@ def test_strict_rust_passes_yardstick_sql_to_rust(monkeypatch, method):
         calls.append(sql)
         return "SELECT 1 AS revenue"
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    _mock_compiler(monkeypatch, rewrite)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=True)
     getattr(rewriter, method)("SEMANTIC SELECT revenue FROM orders")
     assert calls == ["SEMANTIC SELECT revenue FROM orders"]
@@ -94,7 +104,7 @@ def test_rust_route_validates_empty_projection_and_source(monkeypatch, sql, mess
     def reject(*args, **kwargs):
         raise AssertionError("Invalid query framing must be rejected before native compilation")
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", reject)
+    _mock_compiler(monkeypatch, reject)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=True)
     with pytest.raises(ValueError, match=message):
         rewriter.rewrite(sql)
@@ -105,7 +115,7 @@ def test_nonstrict_yardstick_validation_returns_original_sql(monkeypatch):
     def invalid(*args, **kwargs):
         raise ValueError("Unknown Yardstick measure revenue")
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", invalid)
+    _mock_compiler(monkeypatch, invalid)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=True)
     sql = "SELECT AGGREGATE(revenue) FROM orders"
     assert rewriter.rewrite(sql, strict=False) == sql
@@ -121,8 +131,9 @@ def test_secured_transport_rejects_yardstick_before_native_compilation(monkeypat
     def reject(*args, **kwargs):
         raise AssertionError("Secured Yardstick queries must not reach the compiler")
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", reject)
-    monkeypatch.setattr("sqlctx.core.semantic_layer.get_rust_module", lambda: object())
+    _mock_compiler(monkeypatch, reject)
+    native = NativeTransportStub("orders", "revenue", yardstick="AGGREGATE" in query)
+    monkeypatch.setattr("sqlctx.core.semantic_layer.get_rust_module", lambda: native)
     layer = SemanticLayer(engine=engine, fallback=False, auto_register=False)
     model = _graph().models["orders"]
     model.metadata = {"yardstick": {}}
@@ -142,7 +153,7 @@ def test_caller_context_reaches_rust_without_fallback(monkeypatch):
         calls.append(kwargs)
         return "SELECT 7"
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    _mock_compiler(monkeypatch, rewrite)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=False, enforce_visibility=True)
     attributes = {"subject": "O'Reilly"}
     assert rewriter.rewrite("SELECT orders.revenue FROM metrics", user_attributes=attributes) == "SELECT 7"
@@ -157,7 +168,7 @@ def test_security_errors_never_fall_back(monkeypatch, no_fallback):
     def deny(*args, **kwargs):
         raise SecurityError("Access denied")
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", deny)
+    _mock_compiler(monkeypatch, deny)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=no_fallback)
     with pytest.raises(SecurityError, match="Access denied"):
         rewriter.rewrite("SELECT orders.revenue FROM metrics", user_attributes={})
@@ -186,7 +197,7 @@ def test_set_operations_reach_rust_before_python_rewrite(monkeypatch, method):
         calls.append(query)
         return "SELECT 42"
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    _mock_compiler(monkeypatch, rewrite)
     rewriter = QueryRewriter(_graph(), use_rust_rewriter=True, rust_no_fallback=True)
     result = getattr(rewriter, method)(sql)
     assert (result if method == "rewrite" else result.rewritten_sql) == "SELECT 42"
@@ -217,6 +228,9 @@ def test_old_extension_cannot_silently_drop_caller_context():
 def test_cte_collision_binding_belongs_to_contextual_rust(monkeypatch, context):
     from sqlctx.core.security import SecurityPolicy
 
+    # Only older backends without native transport inspection need this
+    # Python preflight. The current native binder renames colliding CTEs.
+    monkeypatch.setattr("sqlctx.rust_bridge.get_rust_module", lambda: object())
     graph = _graph()
     if context == "security":
         graph.models["orders"].security = SecurityPolicy(access=True)
@@ -228,7 +242,7 @@ def test_cte_collision_binding_belongs_to_contextual_rust(monkeypatch, context):
         calls.append(query)
         return "SELECT 42"
 
-    monkeypatch.setattr("sqlctx.sql.query_rewriter.rewrite_semantic_input", rewrite)
+    _mock_compiler(monkeypatch, rewrite)
     rewriter = QueryRewriter(
         graph, use_rust_rewriter=True, rust_no_fallback=True, enforce_visibility=context == "visibility"
     )

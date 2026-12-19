@@ -1800,14 +1800,27 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "polyglot-sql"
-version = "0.1.15"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2182e70eca8ef9207889597fec219bfa64efa2ec6ae8ead9a02bf95899fc6a4"
+checksum = "1ab2d7866809210b13c4bce29010723937965806453503d51922d23193565f96"
 dependencies = [
+ "polyglot-sql-ast-derive",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "unicode-segmentation",
+ "yoke",
+]
+
+[[package]]
+name = "polyglot-sql-ast-derive"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffd578d2e0bf1f8423e17d7dab8149641cb28b7525ee940f18244c058d7c05d6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2476,6 +2489,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "stacker",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

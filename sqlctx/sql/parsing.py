@@ -31,6 +31,59 @@ def parse_fragment(sql: str, dialect: str) -> exp.Expression:
     return _parse_fragment_cached(sql, dialect).copy()
 
 
+def parse_policy_fragment(sql: str, dialect: str) -> exp.Expression:
+    """Preserve the DuckDB date_diff contract when a policy runs on PostgreSQL."""
+    parsed = parse_fragment(sql, dialect)
+    if dialect != "postgres" or not parsed.find(exp.DateDiff):
+        return parsed
+
+    # SQLGlot's PostgreSQL reader interprets the arguments as (end, start,
+    # unit). Check the actual first argument before the DuckDB reader turns
+    # bare identifiers into units, then bind the dates in DuckDB order.
+    if any(not diff.this.is_string for diff in parsed.find_all(exp.DateDiff)):
+        raise ValueError("PostgreSQL date_diff policies require a literal unit")
+    parsed = parse_fragment(sql, "duckdb")
+    for diff in reversed(list(parsed.find_all(exp.DateDiff))):
+        part = diff.unit.name.lower()
+        unit = part.removesuffix("s")
+        # A date boundary is observable even if only one microsecond elapsed.
+        # Weeks are complete seven-day intervals between the two dates.
+        years = "(extract(year from finish) - extract(year from begin_at))"
+        days = "(cast(finish as date) - cast(begin_at as date))"
+        if unit == "year":
+            formula = years
+        elif unit in {"month", "quarter"}:
+            factor = 12 if unit == "month" else 4
+            formula = f"{years} * {factor} + extract({unit} from finish) - extract({unit} from begin_at)"
+        elif unit == "day":
+            formula = days
+        elif unit == "week":
+            formula = f"trunc({days} / 7.0)"
+        else:
+            scales = {
+                "hour": "/ 3600",
+                "minute": "/ 60",
+                "second": "",
+                "millisecond": "* 1000",
+                "microsecond": "* 1000000",
+            }
+            if unit not in scales:
+                raise ValueError(f"Unsupported PostgreSQL date_diff policy unit: {part}")
+            grain = unit + "s" if unit in {"millisecond", "microsecond"} else unit
+            formula = (
+                f"extract(epoch from (date_trunc('{grain}', cast(finish as timestamp))"
+                f" - date_trunc('{grain}', cast(begin_at as timestamp)))) {scales[unit]}"
+            )
+        replacement = parse_fragment(f"cast({formula} as bigint)", "postgres")
+        for column in list(replacement.find_all(exp.Column)):
+            column.replace((diff.expression if column.name == "begin_at" else diff.this).copy())
+        if diff is parsed:
+            parsed = replacement
+        else:
+            diff.replace(replacement)
+    return parsed
+
+
 def try_parse_fragment(sql: str, dialect: str) -> exp.Expression | None:
     """Best-effort parse for optional analysis.
 

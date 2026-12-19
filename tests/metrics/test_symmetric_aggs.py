@@ -1,13 +1,12 @@
 """Tests for symmetric aggregates (fan-out join handling)."""
 
 import duckdb
-import pytest
 
 from sqlctx.core.model import Dimension, Metric, Model, Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.core.semantic_layer import UnsupportedMetricError
 from sqlctx.core.symmetric_aggregate import build_symmetric_aggregate_sql
 from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 from tests.utils import fetch_rows
 
 
@@ -215,10 +214,9 @@ def test_symmetric_aggregates_in_sql_generation():
     graph.add_model(order_items)
     graph.add_model(shipments)
 
-    generator = SQLGenerator(graph)
-
     # Query with measures from all three models
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue", "order_items.quantity", "shipments.shipment_count"],
         dimensions=["orders.order_date"],
     )
@@ -303,8 +301,8 @@ def test_symmetric_aggregates_with_data():
     graph.add_model(shipments)
 
     # Generate SQL - query all three models to create fan-out
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue", "order_items.quantity", "shipments.shipment_count"],
         dimensions=["orders.order_date"],
     )
@@ -362,7 +360,8 @@ def test_fanout_isolates_typed_entity_rows_for_double_sum_avg_and_nulls():
         )
     )
 
-    sql = SQLGenerator(graph).generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue", "orders.average_order_value"],
         dimensions=["items.category"],
         order_by=["items.category"],
@@ -407,7 +406,8 @@ def test_fanout_evaluates_complete_sql_over_deduplicated_entity_rows():
         )
     )
 
-    sql = SQLGenerator(graph).generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.average_order_value", "orders.opaque_order_count"],
         dimensions=["items.category"],
     )
@@ -415,7 +415,7 @@ def test_fanout_evaluates_complete_sql_over_deduplicated_entity_rows():
     assert conn.execute(sql).fetchall() == [("all", 150.0, 2)]
 
 
-def test_fanout_rejects_filtered_unqualified_constant_complete_sql():
+def test_fanout_counts_filtered_constant_once_per_order():
     graph = SemanticGraph()
     graph.add_model(
         Model(
@@ -443,8 +443,14 @@ def test_fanout_rejects_filtered_unqualified_constant_complete_sql():
         )
     )
 
-    with pytest.raises(UnsupportedMetricError, match="cannot be evaluated safely"):
-        SQLGenerator(graph).generate(metrics=["orders.completed_count"], dimensions=["items.category"])
+    sql = compile_graph(graph, metrics=["orders.completed_count"], dimensions=["items.category"])
+    with duckdb.connect(":memory:") as conn:
+        conn.execute("""
+            create table raw_orders as select * from (values (1,'completed'), (2,'open')) t(id,status);
+            create table raw_items as select * from (values
+                (1,1,'a'), (2,1,'a'), (3,2,'a'), (4,2,'b')) t(id,order_id,category)
+        """)
+        assert sorted(conn.execute(sql).fetchall()) == [("a", 1), ("b", 0)]
 
 
 def test_fanout_typed_composite_keys_do_not_collide_on_delimiters():
@@ -483,7 +489,7 @@ def test_fanout_typed_composite_keys_do_not_collide_on_delimiters():
         )
     )
 
-    sql = SQLGenerator(graph).generate(metrics=["orders.revenue"], dimensions=["items.category"])
+    sql = compile_graph(graph, metrics=["orders.revenue"], dimensions=["items.category"])
     assert conn.execute(sql).fetchall() == [("all", 300.0)]
     assert "CONCAT(" not in sql
 
@@ -529,7 +535,8 @@ def test_filter_only_sibling_fanout_is_deduplicated_for_non_base_metric():
         )
     )
 
-    sql = SQLGenerator(graph).generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue"],
         dimensions=["customers.region"],
         filters=["tickets.kind = 'open'"],
@@ -578,7 +585,8 @@ def test_derived_and_ratio_metrics_reuse_fanout_safe_leaf_aggregates():
         )
     )
 
-    sql = SQLGenerator(graph).generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue", "orders.order_count", "orders.double_revenue", "average_order_value"],
         dimensions=["items.category"],
     )
@@ -646,11 +654,10 @@ def test_preagg_grain_preserved_with_filters():
     graph.add_model(orders)
     graph.add_model(items)
 
-    generator = SQLGenerator(graph)
-
     # Query with a filter on orders.status: preagg should still produce one
     # row per order_date, not one row per (order_date, status).
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue", "items.total_qty"],
         dimensions=["orders.order_date"],
         filters=["orders.status = 'shipped'"],
@@ -737,10 +744,9 @@ def test_filtered_count_under_fanout():
     graph.add_model(orders)
     graph.add_model(order_items)
 
-    generator = SQLGenerator(graph)
-
     # Grouping by an order_items dimension forces the symmetric-aggregate path.
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.completed_count", "orders.order_count"],
         dimensions=["order_items.region"],
     )
@@ -781,7 +787,7 @@ def test_model_measure_null_fill_under_fanout():
             dimensions=[Dimension(name="region", type="categorical")],
         )
     )
-    sql = SQLGenerator(graph).generate(metrics=["orders.average"], dimensions=["items.region"])
+    sql = compile_graph(graph, metrics=["orders.average"], dimensions=["items.region"])
 
     with duckdb.connect(":memory:") as conn:
         assert conn.execute(sql).fetchall() == [("X", 10)]

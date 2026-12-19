@@ -1,10 +1,5 @@
 //! Qualification boundary for the existing two-event conversion algorithm.
 use super::*;
-use crate::core::{replace_semantic_columns, validate_row_expression};
-
-fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
 
 fn unsupported(shape: &str) -> SqlctxError {
     SqlctxError::UnsupportedSemanticFeatures {
@@ -14,29 +9,7 @@ fn unsupported(shape: &str) -> SqlctxError {
 
 impl SqlGenerator<'_> {
     fn conversion_source_expression(&self, model: &Model, expression: &str) -> Result<String> {
-        let expression = bind_population_owner(expression, model)?;
-        let parsed = parse_semantic_expression(&expression)?;
-        validate_row_expression(&parsed, "metric.conversion_non_row_expression")?;
-        let mut replacements = HashMap::new();
-        for column in semantic_column_references(&expression)? {
-            if column
-                .model
-                .as_ref()
-                .is_some_and(|owner| owner != &model.name && owner != "t")
-            {
-                return Err(unsupported("joined_expression"));
-            }
-            let source = if let Some(dimension) = model.get_dimension(&column.field) {
-                if dimension.window.is_some() {
-                    return Err(unsupported("non_row_expression"));
-                }
-                self.population_physical_expression(model, dimension.sql_expr(), "conversion")?
-            } else {
-                quote(&column.field)
-            };
-            replacements.insert((column.model, column.field), format!("({source})"));
-        }
-        self.emit_expression(&replace_semantic_columns(parsed, &replacements)?)
+        self.population_source_expression(model, expression, "conversion")
     }
 
     fn generate_scoped_multistep_conversion(
@@ -82,10 +55,11 @@ impl SqlGenerator<'_> {
         // its legacy filter normalization never rewrites caller expressions.
         secured.dimensions = vec![crate::core::Dimension::time("__funnel_time")];
         secured.default_time_dimension = Some("__funnel_time".into());
+        let step_names: Vec<_> = (1..=steps.len())
+            .map(|index| format!("step_{index}_count"))
+            .collect();
         let mut output_names = HashSet::from(["total_entities".to_string()]);
-        for index in 1..=steps.len() {
-            output_names.insert(format!("step_{index}_count"));
-        }
+        output_names.extend(step_names.iter().cloned());
         if !output_names.insert(metric.name.to_ascii_lowercase()) {
             return Err(unsupported("output_alias"));
         }
@@ -115,7 +89,10 @@ impl SqlGenerator<'_> {
                 alias: internal.clone(),
                 granularity: None,
             });
-            output.push(format!("{internal} AS {}", quote(&dimension.alias)));
+            output.push(format!(
+                "{internal} AS {}",
+                self.population_identifier(&dimension.alias)
+            ));
         }
         // Step predicates refer to physical source columns in the Python contract.
         // Resolve only owner qualifiers, preserving literals and guarding row scope.
@@ -182,26 +159,24 @@ impl SqlGenerator<'_> {
             None,
         )?;
         output.push("total_entities".into());
-        output.extend((1..=steps.len()).map(|index| format!("step_{index}_count")));
-        output.push(format!("__funnel_result AS {}", quote(&metric.name)));
+        output.extend(step_names.iter().cloned());
+        output.push(format!(
+            "__funnel_result AS {}",
+            self.population_identifier(&metric.name)
+        ));
         let mut sql = format!(
             "SELECT {} FROM ({inner}) AS funnel_result",
             output.join(", ")
         );
-        let mut order = Vec::new();
-        let names: Vec<_> = output_names.iter().map(String::as_str).collect();
-        for item in &query.order_by {
-            let (field, direction) = crate::sql::split_order_field(item, &names);
-            let name = field
-                .strip_prefix(&format!("{}.", model.name))
-                .unwrap_or(field);
-            if !output_names.contains(&name.to_ascii_lowercase()) {
-                return Err(unsupported("order_by"));
-            }
-            order.push(format!("{} {direction}", quote(name)));
-        }
+        let names: Vec<_> = dimensions
+            .iter()
+            .map(|dimension| dimension.alias.as_str())
+            .chain(["total_entities", metric.name.as_str()])
+            .chain(step_names.iter().map(String::as_str))
+            .collect();
+        let order = self.population_order(&query.order_by, &names, "conversion")?;
         if !order.is_empty() {
-            sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
+            sql.push_str(&format!(" ORDER BY {order}"));
         }
         if let Some(limit) = query.limit {
             sql.push_str(&format!(" LIMIT {limit}"));
@@ -218,7 +193,7 @@ impl SqlGenerator<'_> {
         reference: &MetricRef,
         dimensions: &[DimensionRef],
     ) -> Result<String> {
-        if query.ungrouped || !query.table_calculations.is_empty() || query.use_preaggregations {
+        if !query.table_calculations.is_empty() {
             return Err(unsupported("query_shape"));
         }
         let model = self
@@ -226,6 +201,9 @@ impl SqlGenerator<'_> {
             .get_model(&reference.model)
             .ok_or_else(|| unsupported("owner"))?;
         let metric = self.metric_for_ref(reference)?;
+        if let Some(entity) = &metric.entity {
+            self.validate_identifier(entity, "entity")?;
+        }
         if metric.steps.is_some() {
             return self
                 .generate_scoped_multistep_conversion(query, reference, dimensions, model, metric);
@@ -306,37 +284,24 @@ impl SqlGenerator<'_> {
                 }
             }
         }
-        let mut ordering = Vec::new();
         let names: Vec<_> = dimensions
             .iter()
             .map(|dimension| dimension.alias.as_str())
             .chain(std::iter::once(metric.name.as_str()))
             .collect();
-        for item in &query.order_by {
-            let (field, direction) = crate::sql::split_order_field(item, &names);
-            let alias =
-                if field == metric.name || field == format!("{}.{}", model.name, metric.name) {
-                    &metric.name
-                } else {
-                    dimensions
-                        .iter()
-                        .find(|dimension| {
-                            field == dimension.alias
-                                || field == format!("{}.{}", model.name, dimension.alias)
-                        })
-                        .map(|dimension| &dimension.alias)
-                        .ok_or_else(|| unsupported("order_by"))?
-                };
-            ordering.push(format!("{} {direction}", quote(alias)));
-        }
-        let window = metric.conversion_window.as_deref().unwrap_or("7 days");
+        let ordering = self.population_order(&query.order_by, &names, "conversion")?;
+        let window = metric
+            .conversion_window
+            .as_deref()
+            .filter(|window| !window.is_empty())
+            .unwrap_or("7 days");
         let parts: Vec<_> = window.split_whitespace().collect();
-        if parts.len() != 2 {
+        if !(1..=2).contains(&parts.len()) {
             return Err(SqlctxError::Validation(
-                "conversion_window requires a number and unit".into(),
+                "conversion_window requires a number and optional unit".into(),
             ));
         }
-        self.validate_interval_parts(parts[0], parts[1])?;
+        self.validate_interval_parts(parts[0], parts.get(1).copied().unwrap_or("days"))?;
 
         // Resolve caller/metric filters once, preserving SQL literals. The legacy
         // filter helper rewrites text, so it must never see these physical predicates.
@@ -377,7 +342,10 @@ impl SqlGenerator<'_> {
                 alias: name.clone(),
                 granularity: None,
             });
-            output.push(format!("{name} AS {}", quote(&dimension.alias)));
+            output.push(format!(
+                "{name} AS {}",
+                self.population_identifier(&dimension.alias)
+            ));
         }
         let restriction = if predicates.is_empty() {
             String::new()
@@ -396,6 +364,9 @@ impl SqlGenerator<'_> {
         inner_metric.filters.clear();
         inner_metric.fill_nulls_with = None;
         secured.metrics = vec![inner_metric];
+        // This inner projection exposes only the funnel columns. Source
+        // rollups reference measures that no longer exist on this model.
+        secured.pre_aggregations.clear();
         let mut graph = self.graph.clone();
         graph.replace_model(secured)?;
         let inner_reference = MetricRef {
@@ -408,13 +379,16 @@ impl SqlGenerator<'_> {
             .with_dialect(self.dialect)
             .with_timezone(self.timezone.clone())
             .generate_conversion_query(&inner_reference, &inner_dimensions, &[], &[], None, None)?;
-        output.push(format!("__funnel_result AS {}", quote(&metric.name)));
+        output.push(format!(
+            "__funnel_result AS {}",
+            self.population_identifier(&metric.name)
+        ));
         let mut sql = format!(
             "SELECT {} FROM ({inner}) AS funnel_result",
             output.join(", ")
         );
         if !ordering.is_empty() {
-            sql.push_str(&format!(" ORDER BY {}", ordering.join(", ")));
+            sql.push_str(&format!(" ORDER BY {ordering}"));
         }
         if let Some(limit) = query.limit {
             sql.push_str(&format!(" LIMIT {limit}"));

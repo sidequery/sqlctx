@@ -4,13 +4,27 @@
 //! remain unchanged in `SemanticInput::source`. This is syntax translation, not
 //! a second resolver for metric names, policies, or query populations.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use polyglot_sql::expressions::Select;
 use polyglot_sql::{Dialect, DialectType, Expression};
 use serde_json::Value;
 
 use crate::error::{Result, SqlctxError};
+
+/// Share the configured transformer and tokenizer across calls,
+/// never the parser state or SQL supplied by a caller.
+pub(crate) fn configured(kind: DialectType) -> Arc<Dialect> {
+    static DIALECTS: LazyLock<RwLock<HashMap<DialectType, Arc<Dialect>>>> =
+        LazyLock::new(RwLock::default);
+    if let Some(dialect) = DIALECTS.read().unwrap().get(&kind) {
+        return Arc::clone(dialect);
+    }
+    let dialect = Arc::new(Dialect::get(kind));
+    Arc::clone(DIALECTS.write().unwrap().entry(kind).or_insert(dialect))
+}
 
 pub(crate) fn parse_dialect(name: &str) -> Result<DialectType> {
     name.parse()
@@ -21,35 +35,7 @@ pub(crate) fn tokenize(
     sql: &str,
     dialect: DialectType,
 ) -> polyglot_sql::Result<Vec<polyglot_sql::tokens::Token>> {
-    use polyglot_sql::dialects::{DialectImpl, DuckDBDialect};
-    use polyglot_sql::tokens::{TokenType, Tokenizer};
-    if dialect == DialectType::DuckDB {
-        let mut config = DuckDBDialect.tokenizer_config();
-        // DuckDB's doubled identifier quotes are not Python-style strings:
-        // """surrounded""" names the identifier `"surrounded"`.
-        config.quotes.remove("\"\"\"");
-        let tokens = Tokenizer::new(config).tokenize(sql)?;
-        let mut normalized = Vec::with_capacity(tokens.len());
-        let mut tokens = tokens.into_iter().peekable();
-        while let Some(mut token) = tokens.next() {
-            // The pinned generator emits DuckDB's //, but its parser accepts
-            // integer division only as DIV. Keep the original source span.
-            if token.token_type == TokenType::Slash
-                && tokens.peek().is_some_and(|next| {
-                    next.token_type == TokenType::Slash && token.span.end == next.span.start
-                })
-            {
-                let next = tokens.next().unwrap();
-                token.token_type = TokenType::Div;
-                token.text = "DIV".into();
-                token.span.end = next.span.end;
-            }
-            normalized.push(token);
-        }
-        Ok(normalized)
-    } else {
-        Dialect::get(dialect).tokenize(sql)
-    }
+    configured(dialect).tokenize(sql)
 }
 
 /// The pinned transpiler preserves bracket text instead of translating array
@@ -69,18 +55,21 @@ pub(crate) fn ossie_index_offsets(
         return Ok(expression);
     }
     fn number(value: i64) -> Expression {
-        Expression::Literal(Literal::Number(value.to_string()))
+        Expression::number(value)
     }
     fn adjust_node(node: Expression, source: DialectType) -> Expression {
         let Expression::Subscript(mut subscript) = node else {
             return node;
         };
         // String subscripts select object/map keys, not array positions.
-        if matches!(&subscript.index, Expression::Literal(Literal::String(_))) {
+        if matches!(
+            crate::core::literal(&subscript.index),
+            Some(Literal::String(_))
+        ) {
             return Expression::Subscript(subscript);
         }
-        let literal = match &subscript.index {
-            Expression::Literal(Literal::Number(value)) => value.parse::<i64>().ok(),
+        let literal = match crate::core::literal(&subscript.index) {
+            Some(Literal::Number(value)) => value.parse::<i64>().ok(),
             _ => None,
         };
         if let Some(index) = literal.filter(|index| *index >= 0) {
@@ -121,34 +110,8 @@ pub(crate) fn ossie_index_offsets(
         }
         Expression::Subscript(subscript)
     }
-    fn visit(value: &mut Value, source: DialectType) -> Result<()> {
-        match value {
-            Value::Object(fields) => {
-                for child in fields.values_mut() {
-                    visit(child, source)?;
-                }
-                if fields.contains_key("subscript") {
-                    let expression = serde_json::from_value(value.clone())
-                        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                    *value = serde_json::to_value(adjust_node(expression, source))
-                        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                }
-            }
-            Value::Array(children) => {
-                for child in children {
-                    visit(child, source)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    // Walk every typed function payload; the dependency's visitor skips some
-    // aggregate/scalar arguments, including SUM and ABS subscripts.
-    let mut value = serde_json::to_value(expression)
-        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-    visit(&mut value, source)?;
-    serde_json::from_value(value).map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+    polyglot_sql::traversal::transform_all(expression, &|node| Ok(adjust_node(node, source)))
+        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
 fn ossie_adjust_sql(sql: &str, source: DialectType, kind: Option<Fragment>) -> Result<String> {
@@ -159,6 +122,7 @@ fn ossie_adjust_sql(sql: &str, source: DialectType, kind: Option<Fragment>) -> R
         Some(kind) => {
             let wrapper = match kind {
                 Fragment::Scalar => format!("SELECT {sql}"),
+                Fragment::Predicate => format!("SELECT 1 WHERE {sql}"),
                 Fragment::Order => format!("SELECT 1 ORDER BY {sql}"),
                 Fragment::Table => format!("SELECT * FROM {sql}"),
             };
@@ -237,11 +201,10 @@ fn emit_transformed(
     source: DialectType,
     target: DialectType,
 ) -> Result<String> {
-    let expression = super::literals::target_expression(expression, target)?;
     // Generated ASTs can contain target SQL leaves. Keep them as ASTs instead
     // of reparsing target-quoted identifiers as source SQL. Authored input uses
     // the complete transpile pipeline below before reaching this boundary.
-    let dialect = Dialect::get(target);
+    let dialect = configured(target);
     let expression = dialect
         .transform(expression)
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
@@ -270,7 +233,7 @@ pub(crate) fn generate_preserving_null_order(
                     if let Some(nulls_first) = fields.get("nulls_first").and_then(Value::as_bool) {
                         let expression: Expression = serde_json::from_value(fields["this"].clone())
                             .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                        let sql = Dialect::get(target)
+                        let sql = configured(target)
                             .generate_with_source(&expression, source)
                             .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
                         let direction = if fields["desc"].as_bool() == Some(true) {
@@ -305,7 +268,7 @@ pub(crate) fn generate_preserving_null_order(
     // These targets have mutable NULL defaults. Other target generators retain
     // their existing support/emulation rules.
     if !matches!(target, DialectType::DuckDB | DialectType::Snowflake) {
-        return Dialect::get(target)
+        return configured(target)
             .generate_with_source(expression, source)
             .map_err(|error| SqlctxError::SqlGeneration(error.to_string()));
     }
@@ -314,18 +277,17 @@ pub(crate) fn generate_preserving_null_order(
     preserve(&mut value, target, source)?;
     let expression = serde_json::from_value(value)
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-    Dialect::get(target)
+    configured(target)
         .generate_with_source(&expression, source)
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
 fn transpile(sql: &str, source: DialectType, target: DialectType) -> Result<String> {
     let sql = super::literals::source_sql(sql, source)?;
-    let sql = explicit_seed_aliases(&sql, source)?;
     #[cfg(target_arch = "wasm32")]
     crate::wasm_sql_guard::check(&sql, source)?;
     let mut statements = Dialect::get(source)
-        .transpile_to(&sql, target)
+        .transpile(&sql, target)
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
     if statements.len() != 1 {
         return Err(SqlctxError::SqlParse("Expected one SQL statement".into()));
@@ -335,7 +297,6 @@ fn transpile(sql: &str, source: DialectType, target: DialectType) -> Result<Stri
 
 pub(crate) fn parse(sql: &str, source: DialectType) -> Result<Expression> {
     let sql = super::literals::source_sql(sql, source)?;
-    let sql = explicit_seed_aliases(&sql, source)?;
     #[cfg(target_arch = "wasm32")]
     crate::wasm_sql_guard::check(&sql, source)?;
     let mut statements = parse_many(&sql, source)?;
@@ -345,64 +306,8 @@ pub(crate) fn parse(sql: &str, source: DialectType) -> Result<Expression> {
     Ok(statements.remove(0))
 }
 
-/// The pinned parser treats SEED after a derived table as a sampling clause,
-/// even where the warehouse accepts it as an implicit alias. Insert only the
-/// optional AS token in that exact lexer-confirmed relation context. Strings,
-/// quoted identifiers, comments, and actual sampling clauses remain untouched.
-fn explicit_seed_aliases(sql: &str, dialect: DialectType) -> Result<String> {
-    use polyglot_sql::tokens::TokenType;
-    if !sql.to_ascii_uppercase().contains("SEED") {
-        return Ok(sql.to_owned());
-    }
-    let tokens = Dialect::get(dialect)
-        .tokenize(sql)
-        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    let offsets = sql
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain([sql.len()])
-        .collect::<Vec<_>>();
-    let mut opens = Vec::new();
-    let mut closes = HashMap::new();
-    let mut insertions = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        match token.token_type {
-            TokenType::LParen => opens.push(index),
-            TokenType::RParen => {
-                if let Some(open) = opens.pop() {
-                    closes.insert(index, open);
-                }
-            }
-            TokenType::Seed if index > 0 => {
-                let Some(&open) = closes.get(&(index - 1)) else {
-                    continue;
-                };
-                if open == 0 {
-                    continue;
-                }
-                let relation = matches!(
-                    tokens[open - 1].token_type,
-                    TokenType::From | TokenType::Join | TokenType::Comma | TokenType::Lateral
-                );
-                let query = matches!(
-                    tokens[open + 1].token_type,
-                    TokenType::Select | TokenType::With | TokenType::Values
-                );
-                if relation && query {
-                    insertions.push(offsets[token.span.start]);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut output = sql.to_owned();
-    for offset in insertions.into_iter().rev() {
-        output.insert_str(offset, "AS ");
-    }
-    Ok(output)
-}
-
-/// QUANTILE_CONT/DISC are absent from the pinned parser's aggregate registry.
+/// QUANTILE_CONT/DISC and DuckDB's ordered LISTAGG need the generic aggregate
+/// grammar in the pinned parser. Yardstick imports STRING_AGG as LISTAGG.
 /// Parse their argument lists with its generic aggregate grammar, then restore
 /// the actual name in the AST. ORDER BY, DISTINCT, FILTER and window clauses
 /// must survive; deleting the aggregate ordering changes percentile semantics.
@@ -411,8 +316,11 @@ pub(crate) fn parse_many(sql: &str, dialect: DialectType) -> Result<Vec<Expressi
     use polyglot_sql::tokens::TokenType;
 
     let mut replacements: HashMap<String, AggregateFunction> = HashMap::new();
-    let mut prepared = sql.to_owned();
-    if sql.to_ascii_uppercase().contains("QUANTILE_") {
+    let mut prepared = Cow::Borrowed(sql);
+    let upper = sql.to_ascii_uppercase();
+    let ordered_listagg =
+        dialect == DialectType::DuckDB && upper.contains("LISTAGG") && upper.contains("ORDER");
+    if upper.contains("QUANTILE_") || ordered_listagg {
         let stream = Dialect::get(dialect)
             .tokenize(sql)
             .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
@@ -421,18 +329,19 @@ pub(crate) fn parse_many(sql: &str, dialect: DialectType) -> Result<Vec<Expressi
             .map(|(index, _)| index)
             .chain([sql.len()])
             .collect::<Vec<_>>();
-        let mut prefix = "__sqlctx_quantile_".to_owned();
+        let mut prefix = "__sqlctx_aggregate_".to_owned();
         while sql.to_ascii_lowercase().contains(&prefix) {
             prefix.push('_');
         }
-        prepared.clear();
+        let mut rewritten = String::with_capacity(sql.len());
         let mut cursor = 0;
         let mut index = 0;
         while index + 1 < stream.len() {
             let token = &stream[index];
+            let aggregate_name = token.text.to_ascii_uppercase();
             if token.token_type == TokenType::Identifier
-                || !["QUANTILE_CONT", "QUANTILE_DISC"]
-                    .contains(&token.text.to_ascii_uppercase().as_str())
+                || !(matches!(aggregate_name.as_str(), "QUANTILE_CONT" | "QUANTILE_DISC")
+                    || (ordered_listagg && aggregate_name == "LISTAGG"))
                 || stream[index + 1].token_type != TokenType::LParen
                 || index > 0 && stream[index - 1].token_type == TokenType::Dot
             {
@@ -454,7 +363,9 @@ pub(crate) fn parse_many(sql: &str, dialect: DialectType) -> Result<Vec<Expressi
                 end += 1;
             }
             if end == stream.len() {
-                return Err(SqlctxError::SqlParse("Unclosed quantile aggregate".into()));
+                return Err(SqlctxError::SqlParse(format!(
+                    "Unclosed {aggregate_name} aggregate"
+                )));
             }
             let body = &sql[offsets[stream[open].span.end]..offsets[stream[end].span.start]];
             // RESERVOIR_SAMPLE uses the generic aggregate grammar without a
@@ -465,104 +376,56 @@ pub(crate) fn parse_many(sql: &str, dialect: DialectType) -> Result<Vec<Expressi
                 unreachable!()
             };
             let Expression::AggregateFunction(mut aggregate) = select.expressions[0].clone() else {
-                return Err(SqlctxError::SqlParse(
-                    "Expected quantile aggregate arguments".into(),
-                ));
+                return Err(SqlctxError::SqlParse(format!(
+                    "Expected {aggregate_name} aggregate arguments"
+                )));
             };
-            aggregate.name = token.text.to_ascii_uppercase();
+            aggregate.name = aggregate_name;
             let placeholder = format!("{prefix}{}", replacements.len());
             replacements.insert(placeholder.clone(), *aggregate);
-            prepared.push_str(&sql[cursor..offsets[token.span.start]]);
-            prepared.push_str(&format!("{placeholder}()"));
+            rewritten.push_str(&sql[cursor..offsets[token.span.start]]);
+            rewritten.push_str(&format!("{placeholder}()"));
             cursor = offsets[stream[end].span.end];
             index = end + 1;
         }
-        prepared.push_str(&sql[cursor..]);
+        rewritten.push_str(&sql[cursor..]);
+        prepared = Cow::Owned(rewritten);
     }
-    let prepared = explicit_seed_aliases(&prepared, dialect)?;
-    let statements = if dialect == DialectType::DuckDB {
-        let tokens = tokenize(&prepared, dialect)
-            .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-        polyglot_sql::parser::Parser::with_source(
-            tokens,
-            polyglot_sql::parser::ParserConfig {
-                dialect: Some(dialect),
-                ..Default::default()
-            },
-            prepared.clone(),
-        )
-        .parse()
-    } else {
-        polyglot_sql::parse(&prepared, dialect)
-    }
-    .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    let complete_conditionals =
-        dialect == DialectType::DuckDB && prepared.to_ascii_uppercase().contains("IF");
+    let statements = configured(dialect)
+        .parse(&prepared)
+        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+    let complete_conditionals = dialect == DialectType::DuckDB && upper.contains("IF");
     if replacements.is_empty() && !complete_conditionals {
         return Ok(statements);
     }
-    fn restore(
-        value: &mut Value,
-        replacements: &HashMap<String, AggregateFunction>,
-        complete_conditionals: bool,
-    ) -> Result<()> {
-        match value {
-            Value::Object(fields) => {
-                for child in fields.values_mut() {
-                    restore(child, replacements, complete_conditionals)?;
-                }
-                if complete_conditionals {
-                    if let Some(function) = fields.get_mut("if_func").and_then(Value::as_object_mut)
-                    {
-                        if function.get("false_value").is_none_or(Value::is_null) {
-                            // The parser accepts IF(condition, value), but the
-                            // DuckDB emitter preserves that invalid two-argument
-                            // call. Its omitted false branch has NULL semantics.
-                            function.insert(
-                                "false_value".into(),
-                                serde_json::to_value(Expression::null())
-                                    .map_err(|error| SqlctxError::SqlParse(error.to_string()))?,
-                            );
-                        }
-                    }
-                }
-                for kind in ["function", "aggregate_function"] {
-                    let Some(function) = fields.get(kind) else {
-                        continue;
-                    };
-                    let Some(name) = function.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(saved) = replacements.get(&name.to_ascii_lowercase()) else {
-                        continue;
-                    };
-                    let mut aggregate = saved.clone();
-                    if kind == "aggregate_function" {
-                        let wrapper: AggregateFunction =
-                            serde_json::from_value(function.clone())
-                                .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-                        aggregate.filter = wrapper.filter;
-                        aggregate.ignore_nulls = wrapper.ignore_nulls.or(aggregate.ignore_nulls);
-                    }
-                    *value =
-                        serde_json::to_value(Expression::AggregateFunction(Box::new(aggregate)))
-                            .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-                    break;
-                }
+    let restore = |mut node: Expression| {
+        let name = match &mut node {
+            Expression::IfFunc(function) if complete_conditionals => {
+                // DuckDB requires an explicit false branch.
+                function.false_value.get_or_insert_with(Expression::null);
+                return Ok(node);
             }
-            Value::Array(children) => {
-                for child in children {
-                    restore(child, replacements, complete_conditionals)?;
-                }
-            }
-            _ => {}
+            Expression::Function(function) => &function.name,
+            Expression::AggregateFunction(function) => &function.name,
+            _ => return Ok(node),
+        };
+        let Some(saved) = replacements.get(&name.to_ascii_lowercase()) else {
+            return Ok(node);
+        };
+        let mut aggregate = saved.clone();
+        if let Expression::AggregateFunction(wrapper) = node {
+            aggregate.filter = wrapper.filter;
+            aggregate.ignore_nulls = wrapper.ignore_nulls.or(aggregate.ignore_nulls);
         }
-        Ok(())
-    }
-    let mut value = serde_json::to_value(statements)
-        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    restore(&mut value, &replacements, complete_conditionals)?;
-    serde_json::from_value(value).map_err(|error| SqlctxError::SqlParse(error.to_string()))
+        Ok(Expression::AggregateFunction(Box::new(aggregate)))
+    };
+    statements
+        .into_iter()
+        .map(|statement| {
+            polyglot_sql::traversal::transform_all(statement, &restore)
+                .map_err(|error| SqlctxError::SqlParse(error.to_string()))
+        })
+        .collect()
 }
 
 pub(crate) fn query(sql: &str, source: DialectType) -> Result<String> {
@@ -580,11 +443,10 @@ pub(crate) fn query_batch(sql: &str, source: DialectType) -> Result<String> {
         return Ok(sql.to_owned());
     }
     let sql = super::literals::source_sql(sql, source)?;
-    let sql = explicit_seed_aliases(&sql, source)?;
     #[cfg(target_arch = "wasm32")]
     crate::wasm_sql_guard::check(&sql, source)?;
     Dialect::get(source)
-        .transpile_to(&sql, DialectType::DuckDB)
+        .transpile(&sql, DialectType::DuckDB)
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?
         .iter()
         .map(|statement| super::dates::normalize_transpiled(statement, source, DialectType::DuckDB))
@@ -595,6 +457,7 @@ pub(crate) fn query_batch(sql: &str, source: DialectType) -> Result<String> {
 #[derive(Clone, Copy)]
 pub(crate) enum Fragment {
     Scalar,
+    Predicate,
     Order,
     Table,
 }
@@ -607,6 +470,9 @@ pub(crate) fn fragment(sql: &str, source: DialectType, kind: Fragment) -> Result
     }
     let wrapper = match kind {
         Fragment::Scalar => format!("SELECT {sql}"),
+        // In T-SQL, SELECT [status] = 'paid' assigns an output alias. Keep
+        // predicates in their clause so equality never becomes an alias.
+        Fragment::Predicate => format!("SELECT 1 WHERE {sql}"),
         Fragment::Order => format!("SELECT 1 ORDER BY {sql}"),
         Fragment::Table => format!("SELECT * FROM {sql}"),
     };
@@ -621,13 +487,24 @@ pub(crate) fn fragment(sql: &str, source: DialectType, kind: Fragment) -> Result
     })
 }
 
-fn extract_fragment(wrapper: &str, source: DialectType, kind: Fragment) -> Result<Expression> {
+pub(crate) fn extract_fragment(
+    wrapper: &str,
+    source: DialectType,
+    kind: Fragment,
+) -> Result<Expression> {
     let Expression::Select(mut select) = parse(wrapper, source)? else {
         return Err(SqlctxError::SqlParse("Expected a SQL fragment".into()));
     };
     let expressions = std::mem::take(&mut select.expressions);
     let result = match kind {
         Fragment::Scalar if expressions.len() == 1 => expressions.into_iter().next().unwrap(),
+        Fragment::Predicate => {
+            select
+                .where_clause
+                .take()
+                .ok_or_else(|| SqlctxError::SqlParse("Expected one predicate".into()))?
+                .this
+        }
         Fragment::Order => {
             Expression::OrderBy(Box::new(select.order_by.take().ok_or_else(|| {
                 SqlctxError::SqlParse("Expected an ordering expression".into())
@@ -672,7 +549,7 @@ fn fields(definition: &mut Value, name: &str, dialect: DialectType) -> Result<()
     if let Some(Value::Array(values)) = definition.get_mut(name) {
         for value in values {
             if let Value::String(sql) = value {
-                *sql = template_sql(sql, dialect, Some(Fragment::Scalar))?;
+                *sql = template_sql(sql, dialect, Some(Fragment::Predicate))?;
             }
         }
     }
@@ -734,20 +611,55 @@ fn definition_dialect(definition: &mut Value, fallback: DialectType) -> Result<D
     Ok(dialect)
 }
 
-fn metric(definition: &mut Value, source: DialectType, ossie_latest: bool) -> Result<()> {
+fn metric(
+    definition: &mut Value,
+    source: DialectType,
+    ossie_latest: bool,
+    query_scoped: bool,
+) -> Result<()> {
     let source = definition_dialect(definition, source)?;
     if ossie_latest {
         ossie_adjust_definition(definition, source, false)?;
     }
-    for name in [
-        "sql",
-        "entity",
-        "window_expression",
-        "having",
-        "cohort_event",
-        "activity_event",
-    ] {
+    let complete = super::filtered_complete(definition);
+    // The TSQL parser lowers COUNT_BIG to COUNT and drops DISTINCT.
+    // Normalize its arguments as COUNT, then restore the authored width.
+    let mut count_big = false;
+    if complete && source == DialectType::TSQL {
+        if let Some((name, args)) = definition["sql"]
+            .as_str()
+            .and_then(|sql| sql.split_once('('))
+        {
+            if name.trim().eq_ignore_ascii_case("count_big") {
+                definition["sql"] = Value::String(format!("COUNT({args}"));
+                count_big = true;
+            }
+        }
+    }
+    let result = field(definition, "sql", source, Fragment::Scalar)
+        .and_then(|()| fields(definition, "filters", source));
+    match result {
+        Err(SqlctxError::SqlParse(_)) if query_scoped && complete => {
+            // Retain the binding, but do not execute a partially translated definition.
+            definition["sql"] = Value::Null;
+        }
+        Err(error) => return Err(error),
+        Ok(()) if count_big => {
+            if let Some(Value::String(sql)) = definition.get_mut("sql") {
+                if let Some((name, args)) = sql.split_once('(') {
+                    if name.trim().eq_ignore_ascii_case("count") {
+                        *sql = format!("COUNT_BIG({args}");
+                    }
+                }
+            }
+        }
+        Ok(()) => {}
+    }
+    for name in ["entity", "window_expression"] {
         field(definition, name, source, Fragment::Scalar)?;
+    }
+    for name in ["having", "cohort_event", "activity_event"] {
+        field(definition, name, source, Fragment::Predicate)?;
     }
     for name in ["base_event", "conversion_event"] {
         // Bare names are event values, not expressions. Predicate-shaped
@@ -757,13 +669,11 @@ fn metric(definition: &mut Value, source: DialectType, ossie_latest: bool) -> Re
             .and_then(Value::as_str)
             .is_some_and(|sql| sql.contains(['=', '<', '>', '(', ')']))
         {
-            field(definition, name, source, Fragment::Scalar)?;
+            field(definition, name, source, Fragment::Predicate)?;
         }
     }
     field(definition, "window_order", source, Fragment::Order)?;
-    for name in ["filters", "steps"] {
-        fields(definition, name, source)?;
-    }
+    fields(definition, "steps", source)?;
     if let Some(Value::Array(inner)) = definition.get_mut("inner_metrics") {
         for item in inner {
             field(item, "sql", source, Fragment::Scalar)?;
@@ -774,9 +684,47 @@ fn metric(definition: &mut Value, source: DialectType, ossie_latest: bool) -> Re
 
 pub(super) type SegmentDialects = HashMap<(String, String), DialectType>;
 
+/// Importers can supply bare physical names rather than SQL fragments. Quote
+/// those names before either dependency binding or SQL generation sees them.
+/// Preserve explicit quoting, table functions and authored aliases.
+pub(crate) fn duckdb_table(table: &str) -> String {
+    if table.contains('/')
+        && !table.contains([':', '(', ')', '"', '`'])
+        && !table.starts_with('\'')
+        && table.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "parquet" | "csv" | "json" | "jsonl" | "ndjson"
+            )
+        })
+    {
+        format!("'{}'", table.replace('\'', "''"))
+    } else if table.contains(['-', ' '])
+        && table
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | ' '))
+        && !table.to_ascii_lowercase().contains(" as ")
+    {
+        table
+            .split('.')
+            .map(|part| {
+                if part.contains(['-', ' ']) {
+                    format!("\"{part}\"")
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        table.to_owned()
+    }
+}
+
 pub(super) fn normalize(
     envelope: &mut super::Envelope,
     source: DialectType,
+    query_scoped: bool,
 ) -> Result<SegmentDialects> {
     let mut deferred_segments = HashMap::new();
     let latest_models: std::collections::HashSet<String> = envelope
@@ -849,13 +797,18 @@ pub(super) fn normalize(
                         deferred_segments.insert((model_name.clone(), name.to_owned()), dialect);
                         continue;
                     }
-                    field(value, "sql", dialect, Fragment::Scalar)?;
+                    let kind = if collection == "dimensions" {
+                        Fragment::Scalar
+                    } else {
+                        Fragment::Predicate
+                    };
+                    field(value, "sql", dialect, kind)?;
                 }
             }
         }
         if let Some(Value::Array(metrics)) = model.get_mut("metrics") {
             for value in metrics {
-                metric(value, source, latest)?;
+                metric(value, source, latest, query_scoped)?;
             }
         }
         if let Some(Value::Array(preaggregations)) = model.get_mut("pre_aggregations") {
@@ -873,7 +826,7 @@ pub(super) fn normalize(
                 .and_then(Value::as_str)
                 .and_then(|name| envelope.metric_owners.get(name))
                 .is_some_and(|owner| latest_models.contains(owner));
-        metric(value, source, latest)?;
+        metric(value, source, latest, query_scoped)?;
     }
     Ok(deferred_segments)
 }
@@ -881,6 +834,18 @@ pub(super) fn normalize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tsql_filtered_big_count_keeps_distinct_through_normalization() {
+        let mut definition = serde_json::json!({
+            "name": "paid", "sql": "COUNT_BIG(DISTINCT [amount])",
+            "sql_is_complete": true, "filters": ["[status] = 'paid'"]
+        });
+        metric(&mut definition, DialectType::TSQL, false, true).unwrap();
+        let sql = definition["sql"].as_str().unwrap();
+        assert!(sql.starts_with("COUNT_BIG(DISTINCT "), "{sql}");
+        assert!(sql.contains("amount"), "{sql}");
+    }
 
     #[test]
     fn authored_full_join_conditions_are_emitted_as_written() {
@@ -934,20 +899,41 @@ mod tests {
             "WITH x AS (SELECT 1 AS amount) SELECT amount FROM (SELECT * FROM x) seed",
             "SELECT seed.amount FROM (VALUES (1)) seed(amount)",
         ] {
-            let rewritten = explicit_seed_aliases(sql, DialectType::DuckDB).unwrap();
-            assert!(rewritten.contains("AS seed"), "{rewritten}");
-            assert!(parse_many(sql, DialectType::DuckDB).is_ok(), "{sql}");
+            let Expression::Select(select) = parse(sql, DialectType::DuckDB).unwrap() else {
+                panic!("expected SELECT");
+            };
+            let from = select.from.as_ref().unwrap();
+            let (alias, columns) = match &from.expressions[0] {
+                Expression::Subquery(query) => (&query.alias, &query.column_aliases),
+                Expression::Values(values) => (&values.alias, &values.column_aliases),
+                other => panic!("expected derived table, got {other:?}"),
+            };
+            assert_eq!(alias.as_ref().unwrap().name, "seed", "{sql}");
+            if sql.ends_with("seed(amount)") {
+                assert_eq!(columns[0].name, "amount");
+            }
         }
+        let quoted = r#"SELECT 'seed' FROM (SELECT 1) AS "seed""#;
+        let parsed = parse(quoted, DialectType::DuckDB).unwrap();
+        let generated = configured(DialectType::DuckDB).generate(&parsed).unwrap();
+        assert!(generated.contains("'seed'"), "{generated}");
+        assert!(generated.contains("\"seed\""), "{generated}");
         for sql in [
-            "SELECT 'seed' FROM (SELECT 1) AS seed",
-            "SELECT * FROM (SELECT 1) \"seed\"",
             "SELECT * FROM t USING SAMPLE 10 PERCENT (bernoulli, 42)",
             "SELECT * FROM t TABLESAMPLE BERNOULLI (10) SEED (42)",
         ] {
-            assert_eq!(
-                explicit_seed_aliases(sql, DialectType::DuckDB).unwrap(),
-                sql
-            );
+            let Expression::Select(select) = parse(sql, DialectType::DuckDB).unwrap() else {
+                panic!("expected SELECT");
+            };
+            let Expression::Table(table) = &select.from.as_ref().unwrap().expressions[0] else {
+                panic!("expected table");
+            };
+            let sample = select
+                .sample
+                .as_ref()
+                .or(table.table_sample.as_deref())
+                .unwrap();
+            assert_eq!(sample.seed, Some(Expression::number(42)), "{sql}");
         }
     }
 
@@ -982,7 +968,7 @@ mod tests {
                     "metrics": [{"name": "total", "sql": format!("SUM({field_sql})")}]
                 }]
             })).unwrap();
-            normalize(&mut envelope, DialectType::DuckDB).unwrap();
+            normalize(&mut envelope, DialectType::DuckDB, false).unwrap();
             let canonical = envelope.models.clone();
             let model = &canonical[0];
             assert_eq!(model["metadata"]["ossie_source_dialect"], "duckdb");
@@ -992,7 +978,7 @@ mod tests {
             assert!(!source_sql.contains("[2]"), "{source_sql}");
             assert_eq!(model["dimensions"][0]["sql"], "xs[1]");
             assert_eq!(model["metrics"][0]["sql"], "SUM(xs[1])");
-            normalize(&mut envelope, DialectType::DuckDB).unwrap();
+            normalize(&mut envelope, DialectType::DuckDB, false).unwrap();
             assert_eq!(
                 envelope.models, canonical,
                 "canonicalization must be idempotent"

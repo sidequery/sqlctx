@@ -29,6 +29,21 @@ impl SemanticColumnReference {
 /// Parse one scalar expression in the handoff's declared DuckDB dialect.
 /// Unlike legacy helpers, failure never falls back to scanning source text.
 pub fn parse_semantic_expression(sql: &str) -> crate::error::Result<Expression> {
+    // Keep only short column references that the real parser has classified.
+    // Never infer a column from spelling (e.g. CURRENT_DATE is an expression).
+    thread_local! {
+        static COLUMNS: std::cell::RefCell<std::collections::HashMap<String, polyglot_sql::expressions::Column>> =
+            std::cell::RefCell::default();
+    }
+    let candidate = sql.len() <= 128
+        && sql
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
+    if candidate {
+        if let Some(column) = COLUMNS.with_borrow(|cache| cache.get(sql).cloned()) {
+            return Ok(Expression::Column(Box::new(column)));
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     crate::wasm_sql_guard::check(sql, DialectType::DuckDB)?;
     let statement =
@@ -48,7 +63,18 @@ pub fn parse_semantic_expression(sql: &str) -> crate::error::Result<Expression> 
             "expected one scalar expression".into(),
         ));
     }
-    Ok(select.expressions.remove(0))
+    let expression = select.expressions.remove(0);
+    if let Expression::Column(column) = &expression {
+        if candidate {
+            COLUMNS.with_borrow_mut(|cache| {
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(sql.to_owned(), column.as_ref().clone());
+            });
+        }
+    }
+    Ok(expression)
 }
 
 pub fn semantic_column_references(sql: &str) -> crate::error::Result<Vec<SemanticColumnReference>> {
@@ -68,72 +94,57 @@ fn column_references(
     allow_subqueries: bool,
 ) -> crate::error::Result<Vec<SemanticColumnReference>> {
     let expression = parse_semantic_expression(sql)?;
-    // polyglot 0.1.15's public traversal omits typed aggregate/scalar children
-    // (including Sum.this). Its serialized AST covers those children faithfully.
-    // Walk that structure; strings/comments are never parsed as references.
-    let ast = serde_json::to_value(expression)
-        .map_err(|error| crate::error::SqlctxError::SqlParse(error.to_string()))?;
+    if let Expression::Column(column) = expression {
+        return Ok(vec![SemanticColumnReference {
+            model: column.table.map(|table| table.name),
+            field: column.name.name,
+            aggregate_input: false,
+        }]);
+    }
+    // Walk the typed children directly: aggregate arguments, lambda bodies
+    // and nested queries have different binding scopes.
+    use polyglot_sql::traversal::ExpressionWalk;
     let mut references = Vec::new();
-    let mut stack = vec![(&ast, false, HashSet::<String>::new())];
-    while let Some((node, aggregate_input, bindings)) = stack.pop() {
+    let mut stack = vec![(&expression, false, HashSet::<&str>::new())];
+    while let Some((node, aggregate_input, mut bindings)) = stack.pop() {
         match node {
-            serde_json::Value::Object(fields) => {
-                let kind = (fields.len() == 1).then(|| fields.keys().next().unwrap().as_str());
-                if kind == Some("lambda") {
-                    let lambda = &fields["lambda"];
-                    let mut bindings = bindings;
-                    bindings.extend(lambda_parameter_names(lambda));
-                    stack.push((&lambda["body"], aggregate_input, bindings));
-                    continue;
-                }
-                if allow_subqueries
-                    && matches!(
-                        kind,
-                        Some("select" | "subquery" | "union" | "intersect" | "except")
-                    )
-                {
-                    continue;
-                }
-                if matches!(kind, Some("select" | "subquery" | "raw")) {
-                    return Err(crate::error::SqlctxError::UnsupportedSemanticFeatures {
-                        capabilities: vec!["expression.subquery_or_raw_scope".into()],
-                    });
-                }
-                let aggregate_input = aggregate_input
-                    || is_aggregate_ast_node(node)
-                    || matches!(kind, Some("window" | "window_function"));
-                if kind == Some("column") {
-                    let column: polyglot_sql::expressions::Column =
-                        serde_json::from_value(fields["column"].clone()).map_err(|error| {
-                            crate::error::SqlctxError::SqlParse(error.to_string())
-                        })?;
-                    if bindings.contains(
-                        column
-                            .table
-                            .as_ref()
-                            .map_or(column.name.name.as_str(), |table| table.name.as_str()),
-                    ) {
-                        continue;
-                    }
+            Expression::Lambda(lambda) => {
+                bindings.extend(lambda.parameters.iter().map(|param| param.name.as_str()));
+                stack.push((&lambda.body, aggregate_input, bindings));
+            }
+            Expression::Select(_)
+            | Expression::Subquery(_)
+            | Expression::Union(_)
+            | Expression::Intersect(_)
+            | Expression::Except(_)
+                if allow_subqueries => {}
+            Expression::Select(_) | Expression::Subquery(_) | Expression::Raw(_) => {
+                return Err(crate::error::SqlctxError::UnsupportedSemanticFeatures {
+                    capabilities: vec!["expression.subquery_or_raw_scope".into()],
+                });
+            }
+            Expression::Column(column) => {
+                let model = column.table.as_ref().map(|table| table.name.as_str());
+                if !bindings.contains(model.unwrap_or(&column.name.name)) {
                     references.push(SemanticColumnReference {
-                        model: column.table.map(|table| table.name),
-                        field: column.name.name,
+                        model: model.map(str::to_owned),
+                        field: column.name.name.clone(),
                         aggregate_input,
                     });
-                } else {
-                    stack.extend(
-                        fields
-                            .values()
-                            .map(|child| (child, aggregate_input, bindings.clone())),
-                    );
                 }
             }
-            serde_json::Value::Array(children) => stack.extend(
-                children
-                    .iter()
-                    .map(|child| (child, aggregate_input, bindings.clone())),
-            ),
-            _ => {}
+            _ => {
+                let kind = node.variant_name();
+                let aggregate_input = aggregate_input
+                    || is_aggregate_ast_kind(kind)
+                    || matches!(kind, "window" | "window_function")
+                    || matches!(node, Expression::Function(f) if !f.quoted && generic_aggregate(&f.name));
+                stack.extend(
+                    node.children()
+                        .into_iter()
+                        .map(|child| (child, aggregate_input, bindings.clone())),
+                );
+            }
         }
     }
     Ok(references)
@@ -157,6 +168,9 @@ pub(crate) fn is_aggregate_ast_kind(kind: &str) -> bool {
             | "var_pop"
             | "var_samp"
             | "aggregate_function"
+            // The row input of an ordered-set aggregate lives in ORDER BY.
+            // Its direct arguments (e.g. a percentile fraction) can be constants.
+            | "within_group"
             | "group_concat"
             | "string_agg"
             | "list_agg"
@@ -190,14 +204,22 @@ pub(crate) fn is_aggregate_ast_node(node: &serde_json::Value) -> bool {
     };
     let (kind, value) = fields.iter().next().unwrap();
     is_aggregate_ast_kind(kind)
-        // polyglot 0.1.15 leaves some bare DuckDB aggregates as generic
-        // functions; their modified forms can instead be AggregateFunction.
+        // Bare DuckDB aggregates can also be parsed as generic functions.
         || (kind == "function"
             && value["quoted"].as_bool() != Some(true)
-            && value["name"].as_str().is_some_and(|name| {
-                ["LIST", "PRODUCT", "APPROX_QUANTILE", "APPROX_QUANTILES", "APPROX_PERCENTILE"]
-                    .iter().any(|aggregate| name.eq_ignore_ascii_case(aggregate))
-            }))
+            && value["name"].as_str().is_some_and(generic_aggregate))
+}
+
+fn generic_aggregate(name: &str) -> bool {
+    [
+        "LIST",
+        "PRODUCT",
+        "APPROX_QUANTILE",
+        "APPROX_QUANTILES",
+        "APPROX_PERCENTILE",
+    ]
+    .iter()
+    .any(|aggregate| name.eq_ignore_ascii_case(aggregate))
 }
 
 fn lambda_parameter_names(lambda: &serde_json::Value) -> Vec<String> {
@@ -209,8 +231,7 @@ fn lambda_parameter_names(lambda: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// Replace column nodes in every AST child, including typed functions that the
-/// pinned polyglot transform visitor does not descend into.
+/// Replace column nodes throughout the AST while respecting lambda bindings.
 pub fn replace_semantic_columns(
     expression: Expression,
     replacements: &std::collections::HashMap<(Option<String>, String), String>,

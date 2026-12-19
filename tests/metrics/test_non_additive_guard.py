@@ -19,7 +19,7 @@ from sqlctx import Dimension, Metric, Model, Relationship, SemanticLayer
 from sqlctx.adapters.sqlctx import SqlctxAdapter
 from sqlctx.core.semantic_layer import UnsupportedMetricError
 from sqlctx.semantic_handoff import UnsupportedSemanticFeaturesError
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 
 def _model(non_additive: bool, window: str = "max"):
@@ -197,8 +197,7 @@ def test_semi_additive_compiles_without_qualify_on_postgres():
     """The portable nested-window shape works on dialects without QUALIFY."""
     layer = SemanticLayer()
     layer.add_model(_model(non_additive=True))
-    gen = SQLGenerator(layer.graph, dialect="postgres")
-    sql = gen.generate(metrics=["accounts.balance"], dimensions=["accounts.region"])
+    sql = compile_graph(layer.graph, dialect="postgres", metrics=["accounts.balance"], dimensions=["accounts.region"])
 
     assert "OVER (PARTITION BY" in sql
     assert "QUALIFY" not in sql

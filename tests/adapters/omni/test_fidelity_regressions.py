@@ -6,7 +6,6 @@ import yaml
 
 from sqlctx import SemanticLayer
 from sqlctx.adapters.omni import OmniAdapter
-from sqlctx.semantic_handoff import UnsupportedSemanticFeaturesError
 
 
 @pytest.mark.parametrize("engine", ["python", "rust"])
@@ -41,11 +40,6 @@ def test_native_layout_topics_and_non_equi_join_roundtrip(tmp_path, engine):
     for candidate in (graph, adapter.parse(destination)):
         layer = SemanticLayer(engine=engine, fallback=False, auto_register=False)
         layer.graph = candidate
-        if engine == "rust":
-            with pytest.raises(UnsupportedSemanticFeaturesError, match=r"relationship\.forward_only"):
-                layer.compile(metrics=["orders.revenue"], dimensions=["orders.id", "tiers.id"])
-            layer.adapter.close()
-            continue
         with duckdb.connect() as connection:
             connection.execute(
                 "CREATE TABLE orders AS SELECT * FROM (VALUES (1,5,'e'),(2,15,'e'),(3,30,'w'),(4,25,'e')) t(id,amount,region)"

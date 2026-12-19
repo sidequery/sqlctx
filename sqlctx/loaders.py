@@ -199,21 +199,31 @@ def load_from_directory(
         >>> load_from_directory(layer, "semantic_models/")
         >>> # All models loaded and ready to query
     """
-    from sqlctx.adapters.bsl import BSLAdapter
-    from sqlctx.adapters.cube import CubeAdapter
-    from sqlctx.adapters.gooddata import GoodDataAdapter
-    from sqlctx.adapters.hex import HexAdapter
-    from sqlctx.adapters.lookml import LookMLAdapter
-    from sqlctx.adapters.metricflow import MetricFlowAdapter
-    from sqlctx.adapters.omni import OmniAdapter
-    from sqlctx.adapters.ossie import OssieAdapter
-    from sqlctx.adapters.rill import RillAdapter
-    from sqlctx.adapters.snowflake import SnowflakeAdapter
+    from sqlctx.runtime import authoring_engine
+
+    with authoring_engine(layer._authoring_engine):
+        _load_from_directory(
+            layer,
+            Path(directory),
+            strict=strict,
+            only_file=only_file,
+            ossie_scope_id=ossie_scope_id,
+            ossie_adapter_options=ossie_adapter_options,
+        )
+
+
+def _load_from_directory(
+    layer: "SemanticLayer",
+    directory: Path,
+    *,
+    strict: bool,
+    only_file: Path | None,
+    ossie_scope_id: str | None,
+    ossie_adapter_options: Mapping[str, object] | None,
+) -> None:
+    # Native projects need only the native adapter. Import each external
+    # parser when its file format has actually been selected.
     from sqlctx.adapters.sqlctx import SqlctxAdapter
-    from sqlctx.adapters.superset import SupersetAdapter
-    from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
-    from sqlctx.adapters.tmdl import TMDLAdapter
-    from sqlctx.adapters.yardstick import YardstickAdapter
 
     ossie_options = dict(ossie_adapter_options or {})
     unknown_options = ossie_options.keys() - {
@@ -233,10 +243,11 @@ def load_from_directory(
         ossie_options["scope_id"] = ossie_scope_id
     ossie_options.setdefault("target_dialect", layer.dialect or "duckdb")
 
-    def ossie_adapter(consumer_profile: str = "ossie-core") -> OssieAdapter:
+    def ossie_adapter(consumer_profile: str = "ossie-core"):
+        from sqlctx.adapters.ossie import OssieAdapter
+
         return OssieAdapter(**{"consumer_profile": consumer_profile, **ossie_options})
 
-    directory = Path(directory)
     if not directory.exists():
         raise ValueError(f"Directory {directory} does not exist")
 
@@ -287,6 +298,8 @@ def load_from_directory(
             tmdl_root = directory
 
     if tmdl_root:
+        from sqlctx.adapters.tmdl import TMDLAdapter
+
         try:
             graph = TMDLAdapter().parse(tmdl_root)
             _collect_consumption_catalogs(consumption_catalogs, graph, layer.graph)
@@ -321,6 +334,8 @@ def load_from_directory(
         lookml_root = directory
 
     if lookml_root:
+        from sqlctx.adapters.lookml import LookMLAdapter
+
         try:
             graph = _run_without_auto_registration(LookMLAdapter().parse, str(lookml_root))
             _collect_consumption_catalogs(consumption_catalogs, graph, layer.graph)
@@ -469,10 +484,14 @@ def load_from_directory(
         if suffix == ".tmdl":
             if tmdl_root:
                 continue
+            from sqlctx.adapters.tmdl import TMDLAdapter
+
             adapter = TMDLAdapter()
         elif suffix == ".lkml":
             if lookml_root:
                 continue  # already parsed as one project above (cross-file refinements)
+            from sqlctx.adapters.lookml import LookMLAdapter
+
             adapter = LookMLAdapter()
         elif suffix == ".malloy":
             # Parsed once as a project/module graph above.
@@ -482,6 +501,8 @@ def load_from_directory(
         elif suffix == ".sql":
             content = file_path.read_text()
             if _looks_like_yardstick_sql(content):
+                from sqlctx.adapters.yardstick import YardstickAdapter
+
                 adapter = YardstickAdapter(dialect=layer.dialect or "duckdb")
             else:
                 # sqlctx SQL files (pure SQL or with YAML frontmatter)
@@ -501,13 +522,19 @@ def load_from_directory(
             adapter = ossie_adapter(consumer_profile)
         elif suffix == ".json":
             content = file_path.read_text()
-            if '"ldm"' in content and '"datasets"' in content:
-                adapter = GoodDataAdapter()
-            elif '"projectModel"' in content:
-                adapter = GoodDataAdapter()
-            elif '"dateInstances"' in content or '"date_instances"' in content or '"dateDimensions"' in content:
-                adapter = GoodDataAdapter()
-            elif '"datasets"' in content and ('"dataSourceTableId"' in content or '"data_source_table_id"' in content):
+            if (
+                ('"ldm"' in content and '"datasets"' in content)
+                or '"projectModel"' in content
+                or '"dateInstances"' in content
+                or '"date_instances"' in content
+                or '"dateDimensions"' in content
+                or (
+                    '"datasets"' in content
+                    and ('"dataSourceTableId"' in content or '"data_source_table_id"' in content)
+                )
+            ):
+                from sqlctx.adapters.gooddata import GoodDataAdapter
+
                 adapter = GoodDataAdapter()
             elif (
                 '"datasets"' in content
@@ -551,6 +578,8 @@ def load_from_directory(
                 continue  # already parsed as one project above
             adapter = HolisticsAdapter()
         elif suffix == ".tml":
+            from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
+
             adapter = ThoughtSpotAdapter()
         elif suffix in (".tds", ".twb", ".tdsx", ".twbx"):
             from sqlctx.adapters.tableau import TableauAdapter
@@ -567,6 +596,8 @@ def load_from_directory(
                 # those before any single-document detection runs, so check for
                 # Hex explicitly here before treating the file as unparseable.
                 if _looks_like_hex_yaml(content):
+                    from sqlctx.adapters.hex import HexAdapter
+
                     adapter = HexAdapter()
                 elif _looks_like_semantic_yaml_text(content):
                     _handle_parse_error(file_path, e, strict=strict)
@@ -580,6 +611,8 @@ def load_from_directory(
                 # Format already resolved on the multi-document fallback path.
                 pass
             elif _yaml_has_top_level_key(yaml_data, "semantic_models"):
+                from sqlctx.adapters.metricflow import MetricFlowAdapter
+
                 adapter = MetricFlowAdapter()
             elif _looks_like_ossie_mapping(yaml_data):
                 consumer_profile = "dbt-1.12" if yaml_data.get("version") == "0.1.0" else "ossie-core"
@@ -587,6 +620,8 @@ def load_from_directory(
             elif _yaml_has_top_level_key(yaml_data, "cubes") or (
                 _yaml_has_top_level_key(yaml_data, "views") and _contains_yaml_key(yaml_data, "measures")
             ):
+                from sqlctx.adapters.cube import CubeAdapter
+
                 adapter = CubeAdapter()
             # Check for sqlctx native format (explicit models: key)
             elif _yaml_has_top_level_key(yaml_data, "models"):
@@ -598,25 +633,37 @@ def load_from_directory(
                 # MetricFlow `metrics:` + `type:` heuristic because a Cortex file may
                 # carry top-level `metrics:` and `data_type:` while `base_table` is a
                 # Snowflake-only signal MetricFlow never has.
+                from sqlctx.adapters.snowflake import SnowflakeAdapter
+
                 adapter = SnowflakeAdapter()
             elif _looks_like_snowflake_metrics_file(yaml_data):
                 # Cortex top-level metrics split into their own file (table + expr,
                 # no tables section). Route to Snowflake so the metrics defer and
                 # attach to tables defined in sibling files.
+                from sqlctx.adapters.snowflake import SnowflakeAdapter
+
                 adapter = SnowflakeAdapter()
             elif _yaml_has_top_level_key(yaml_data, "metrics") and "type: " in content:
+                from sqlctx.adapters.metricflow import MetricFlowAdapter
+
                 adapter = MetricFlowAdapter()
             elif _is_hex_resource_mapping(yaml_data):
                 # Single-document Hex (legacy ``base_sql_table``/``measures`` form
                 # or a current typed ``type: model``/``type: view`` resource).
+                from sqlctx.adapters.hex import HexAdapter
+
                 adapter = HexAdapter()
             elif (
                 _contains_yaml_key(yaml_data, "table")
                 and _contains_yaml_key(yaml_data, "db_table")
                 and _contains_yaml_key(yaml_data, "columns")
             ):
+                from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
+
                 adapter = ThoughtSpotAdapter()
             elif _contains_yaml_key(yaml_data, "worksheet") and _contains_yaml_key(yaml_data, "worksheet_columns"):
+                from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
+
                 adapter = ThoughtSpotAdapter()
             elif (
                 _contains_yaml_key(yaml_data, "model")
@@ -624,17 +671,25 @@ def load_from_directory(
                 and _contains_yaml_key(yaml_data, "columns")
             ):
                 # ThoughtSpot TML Model object (export_schema_version v2)
+                from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
+
                 adapter = ThoughtSpotAdapter()
             elif _looks_like_bsl_yaml(yaml_data):
                 # BSL format uses _.column syntax for expressions
+                from sqlctx.adapters.bsl import BSLAdapter
+
                 adapter = BSLAdapter()
             elif "type: metrics_view" in content:
+                from sqlctx.adapters.rill import RillAdapter
+
                 adapter = RillAdapter()
             elif (
                 _contains_yaml_key(yaml_data, "table_name")
                 and _contains_yaml_key(yaml_data, "columns")
                 and _contains_yaml_key(yaml_data, "metrics")
             ):
+                from sqlctx.adapters.superset import SupersetAdapter
+
                 adapter = SupersetAdapter()
             elif (
                 _contains_yaml_key(yaml_data, "measures")
@@ -645,6 +700,8 @@ def load_from_directory(
                     or _contains_yaml_key(yaml_data, "schema")
                 )
             ):
+                from sqlctx.adapters.omni import OmniAdapter
+
                 adapter = OmniAdapter()
 
         if adapter:
@@ -796,10 +853,10 @@ def _load_graphene_project(
     strict: bool,
 ) -> None:
     """Parse Graphene `.gsql` files together so project-level links resolve."""
-    from sqlctx.adapters.graphene import GrapheneAdapter
-
     if not any(file.suffix.lower() == ".gsql" for file in project_files):
         return
+
+    from sqlctx.adapters.graphene import GrapheneAdapter
 
     adapter = GrapheneAdapter()
     try:
@@ -843,7 +900,11 @@ def _load_sml_directory(layer: "SemanticLayer", directory: Path, all_models: dic
 
 def _finalize_bsl_join_aliases(all_models: dict) -> None:
     """Add BSL join alias models once directory-level loading has all models."""
-    if not all_models:
+    if not any(
+        (model.metadata or {}).get("bsl_alias_of")
+        or any((rel.metadata or {}).get("bsl_alias") for rel in model.relationships)
+        for model in all_models.values()
+    ):
         return
 
     from sqlctx.adapters.bsl import BSLAdapter
@@ -1838,6 +1899,13 @@ def _looks_like_yardstick_sql(content: str) -> bool:
     """Return True when SQL contains Yardstick `AS MEASURE <alias>` syntax."""
     if "measure" not in content.lower():
         return False
+
+    from sqlctx.runtime import native_authoring
+
+    if native_authoring():
+        from sqlctx.rust_bridge import get_rust_module
+
+        return get_rust_module().looks_like_yardstick_sql(content)
 
     from sqlglot import tokenize
     from sqlglot.tokens import TokenType

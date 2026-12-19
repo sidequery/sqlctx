@@ -51,7 +51,7 @@ def test_latest_dataset_metrics_preserve_fields_source_columns_and_count_rows():
     lowered = lower(document())
     assert lowered.valid, lowered.diagnostics
     assert lowered.parse_result.profile.schema_revision == LATEST_OSSIE_SCHEMA_COMMIT
-    layer = SemanticLayer.from_catalog(lowered.catalog, engine="python", fallback=False, auto_register=False)
+    layer = SemanticLayer.from_catalog(lowered.catalog, fallback=False, auto_register=False)
     try:
         layer.adapter.execute("CREATE TABLE orders(amount INT); INSERT INTO orders VALUES (10),(20),(NULL)")
         assert layer.query(metrics=["orders.total", "orders.raw", "orders.count"]).fetchall() == [(60, 30, 3)]
@@ -68,7 +68,7 @@ def test_dataset_metric_names_are_local_and_can_repeat_across_datasets():
     data["datasets"].append(second)
     lowered = lower(data)
     assert lowered.valid, lowered.diagnostics
-    layer = SemanticLayer.from_catalog(lowered.catalog, engine="python", fallback=False, auto_register=False)
+    layer = SemanticLayer.from_catalog(lowered.catalog, fallback=False, auto_register=False)
     try:
         layer.adapter.execute(
             "CREATE TABLE orders(amount INT); INSERT INTO orders VALUES (10),(20);"

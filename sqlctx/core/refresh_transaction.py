@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from sqlctx.runtime import native_authoring
+
 
 @dataclass(frozen=True)
 class DuckDBTarget:
@@ -13,21 +15,20 @@ class DuckDBTarget:
     name: str
 
     def sql(self, suffix: str = "") -> str:
-        from sqlglot import exp
+        from sqlctx.db.duckdb import _quote_identifier
 
-        return exp.table_(self.name + suffix, db=self.schema, catalog=self.catalog, quoted=True).sql("duckdb")
+        return ".".join(_quote_identifier(part) for part in (self.catalog, self.schema, self.name + suffix))
 
     def exists(self, connection: Any) -> bool:
-        from sqlglot import exp
+        from sqlctx.db.duckdb import DuckDBAdapter
 
-        catalog, schema, name = (
-            exp.Literal.string(value).sql("duckdb") for value in (self.catalog, self.schema, self.name)
-        )
+        db = connection.raw_connection if isinstance(connection, DuckDBAdapter) else connection
         return (
-            connection.execute(
+            db.execute(
                 "SELECT 1 FROM information_schema.tables "
-                f"WHERE lower(table_catalog) = lower({catalog}) AND lower(table_schema) = lower({schema}) "
-                f"AND lower(table_name) = lower({name})"
+                "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
+                "AND lower(table_name) = lower(?)",
+                [self.catalog, self.schema, self.name],
             ).fetchone()
             is not None
         )
@@ -35,6 +36,11 @@ class DuckDBTarget:
 
 def strict_watermark_predicate(source_sql: str, column: str) -> bool:
     """Recognize an exclusive start in a direct, single-boundary template."""
+    if native_authoring():
+        from sqlctx_rs import rollup_strict_watermark
+
+        return rollup_strict_watermark(source_sql, column)
+
     import sqlglot
     from sqlglot import exp
 
@@ -70,28 +76,36 @@ def strict_watermark_predicate(source_sql: str, column: str) -> bool:
 
 
 def _resolve_target(db: Any, table_name: str) -> DuckDBTarget:
-    from sqlglot import exp
+    if native_authoring():
+        from sqlctx_rs import duckdb_table_parts
 
-    target = exp.to_table(table_name, dialect="duckdb")
+        target_catalog, target_schema, name = duckdb_table_parts(table_name)
+    else:
+        from sqlglot import exp
+
+        target = exp.to_table(table_name, dialect="duckdb")
+        target_catalog, target_schema, name = target.catalog, target.db, target.name
     catalog, schema = db.execute("SELECT current_database(), current_schema()").fetchone()
-    if target.catalog:
-        catalog, schema = target.catalog, target.db
-    elif target.db:
+    if target_catalog:
+        catalog, schema = target_catalog, target_schema
+    elif target_schema:
         # A two-part DuckDB name may specify either a database or a schema.
-        if db.execute("SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower(?)", [target.db]).fetchone():
+        if db.execute(
+            "SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower(?)", [target_schema]
+        ).fetchone():
             if db.execute(
                 "SELECT 1 FROM duckdb_schemas() WHERE database_name = current_database() AND lower(schema_name) = lower(?)",
-                [target.db],
+                [target_schema],
             ).fetchone():
                 raise ValueError(
-                    f"Ambiguous database or schema '{target.db}'. Qualify the target as database.schema.table."
+                    f"Ambiguous database or schema '{target_schema}'. Qualify the target as database.schema.table."
                 )
-            catalog, schema = target.db, "main"
+            catalog, schema = target_schema, "main"
         else:
-            schema = target.db
+            schema = target_schema
     # Use one resolution for the guard, watermark, publication and pruning.
     # Otherwise DROP can destroy a temporary table or another search-path entry.
-    return DuckDBTarget(catalog, schema, target.name)
+    return DuckDBTarget(catalog, schema, name)
 
 
 @contextmanager

@@ -22,8 +22,8 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.loaders import load_from_directory
 from sqlctx.semantic_handoff import UnsupportedSemanticFeaturesError
-from sqlctx.sql.generator import SQLGenerator
 from sqlctx.validation import QueryValidationError
+from tests.engine_helpers import compile_graph
 
 # =============================================================================
 # BASIC PARSING TESTS
@@ -143,8 +143,8 @@ def test_tmdl_untranslated_dax_dimension_is_not_compiled_as_sql():
     else:
         assert "DAX expression but has no SQL translation" in str(exc_info.value)
 
-    with pytest.raises(ValueError, match="DAX expression but has no SQL translation"):
-        SQLGenerator(layer.graph).generate(metrics=["Sales.Total Sales"], dimensions=["Sales.Amount x2"])
+    with pytest.raises(ValueError, match=r"DAX expression but has no SQL translation|dimension\.dax"):
+        compile_graph(layer.graph, metrics=["Sales.Total Sales"], dimensions=["Sales.Amount x2"])
 
 
 def test_tmdl_dax_only_calculated_table_is_not_compiled_as_sql():
@@ -177,8 +177,8 @@ def test_tmdl_dax_only_calculated_table_is_not_compiled_as_sql():
         else:
             assert "DAX table expression but has no SQL/table translation" in str(exc_info.value)
 
-        with pytest.raises(ValueError, match="DAX table expression but has no SQL/table translation"):
-            SQLGenerator(graph).generate(metrics=["SalesByCategory.Revenue"], dimensions=["SalesByCategory.Category"])
+        with pytest.raises(ValueError, match=r"DAX table expression but has no SQL/table translation|model\.dax"):
+            compile_graph(graph, metrics=["SalesByCategory.Revenue"], dimensions=["SalesByCategory.Category"])
     finally:
         temp_path.unlink()
 

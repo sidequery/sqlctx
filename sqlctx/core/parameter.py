@@ -62,6 +62,13 @@ class Parameter(BaseModel):
             value = self.default_value
 
         if self.type in {"string", "date"}:
+            from sqlctx.runtime import native_authoring
+
+            if native_authoring():
+                from sqlctx.rust_bridge import get_rust_module
+
+                return get_rust_module().catalog_literal(str(value), dialect or "duckdb")
+
             from sqlglot import exp
 
             # Dialects differ on backslash escaping; let their literal generator

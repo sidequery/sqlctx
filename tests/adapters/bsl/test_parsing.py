@@ -1018,7 +1018,7 @@ class TestBSLCurrentSyntaxSupport:
         import tempfile
         from pathlib import Path
 
-        from sqlctx.sql.generator import SQLGenerator
+        from tests.engine_helpers import compile_graph
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as f:
             f.write("""
@@ -1040,7 +1040,8 @@ test:
             assert ratio.type == "derived"
             assert ratio.sql == "total_a / total_b"
 
-            sql = SQLGenerator(graph).generate(
+            sql = compile_graph(
+                graph,
                 metrics=["test.ratio"],
                 dimensions=["test.category"],
                 skip_default_time_dimensions=True,
@@ -1055,7 +1056,9 @@ test:
         import tempfile
         from pathlib import Path
 
-        from sqlctx.sql.generator import SQLGenerator
+        import duckdb
+
+        from tests.engine_helpers import compile_graph
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as f:
             f.write("""
@@ -1075,13 +1078,17 @@ flights:
             pct = graph.models["flights"].get_metric("pct_of_total")
             assert pct.sql == "(total_distance / __bsl_all(total_distance)) * 100"
 
-            sql = SQLGenerator(graph).generate(
+            sql = compile_graph(
+                graph,
                 metrics=["flights.pct_of_total"],
                 dimensions=["flights.carrier"],
                 skip_default_time_dimensions=True,
             )
             assert "_.all" not in sql
-            assert "SUM(SUM(flights_cte.total_distance_raw)) OVER ()" in sql
+            with duckdb.connect() as conn:
+                conn.execute("create table flights_tbl(carrier varchar, distance integer)")
+                conn.execute("insert into flights_tbl values ('A', 5), ('B', 30), ('A', 5)")
+                assert sorted(conn.execute(sql).fetchall()) == [("A", 25), ("B", 75)]
         finally:
             temp_path.unlink(missing_ok=True)
 
@@ -1091,7 +1098,7 @@ flights:
 
         import duckdb
 
-        from sqlctx.sql.generator import SQLGenerator
+        from tests.engine_helpers import compile_graph
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as f:
             f.write("""
@@ -1129,7 +1136,8 @@ customers:
             metric = graph.models["orders"].get_metric("customer_order_ratio")
             assert metric.sql == "customers.count / count"
 
-            sql = SQLGenerator(graph).generate(
+            sql = compile_graph(
+                graph,
                 metrics=["orders.customer_order_ratio"],
                 dimensions=["orders.customer_id"],
                 order_by=["orders.customer_id"],
@@ -1225,7 +1233,7 @@ events:
 
         import yaml
 
-        from sqlctx.sql.generator import SQLGenerator
+        from tests.engine_helpers import compile_graph
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as f:
             f.write("""
@@ -1272,7 +1280,8 @@ flights:
             assert origin_rel.metadata["bsl_model"] == "airports"
             assert origin_rel.metadata["bsl_how"] == "inner"
 
-            sql = SQLGenerator(graph).generate(
+            sql = compile_graph(
+                graph,
                 metrics=["flights.flight_count"],
                 dimensions=["origin_airport.city", "destination_airport.city"],
                 skip_default_time_dimensions=True,
@@ -1303,7 +1312,7 @@ flights:
         import duckdb
         import yaml
 
-        from sqlctx.sql.generator import SQLGenerator
+        from tests.engine_helpers import compile_graph
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as f:
             f.write("""
@@ -1390,7 +1399,8 @@ accounts:
             assert orders_metric.sql == "orders_user.count / count"
             assert events_metric.sql == "events_user.count / count"
 
-            orders_sql = SQLGenerator(graph).generate(
+            orders_sql = compile_graph(
+                graph,
                 metrics=["orders.user_count_ratio"],
                 dimensions=["orders.order_id"],
                 skip_default_time_dimensions=True,
@@ -1399,7 +1409,8 @@ accounts:
             assert "events_user_cte" not in orders_sql
             assert "FROM customers" in orders_sql
 
-            events_sql = SQLGenerator(graph).generate(
+            events_sql = compile_graph(
+                graph,
                 metrics=["events.user_count_ratio"],
                 dimensions=["events.event_id"],
                 skip_default_time_dimensions=True,
@@ -1437,7 +1448,7 @@ accounts:
 
         import duckdb
 
-        from sqlctx.sql.generator import SQLGenerator
+        from tests.engine_helpers import compile_graph
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as f:
             f.write("""
@@ -1463,20 +1474,23 @@ facts:
             graph = BSLAdapter().parse(temp_path)
             rel = graph.models["facts"].relationships[0]
             assert rel.type == "cross"
-            sql = SQLGenerator(graph).generate(
+            sql = compile_graph(
+                graph,
                 metrics=["facts.fact_count"],
                 dimensions=["calendar.day"],
                 skip_default_time_dimensions=True,
             )
             assert "CROSS JOIN calendar_cte" in sql
-            assert "id AS id" in sql
 
             conn = duckdb.connect(":memory:")
             conn.execute("CREATE TABLE calendar(day DATE)")
-            conn.execute("INSERT INTO calendar VALUES (DATE '2024-01-01')")
+            conn.execute("INSERT INTO calendar VALUES (DATE '2024-01-01'), (DATE '2024-01-02')")
             conn.execute("CREATE TABLE facts(id INTEGER)")
-            conn.execute("INSERT INTO facts VALUES (1)")
-            assert len(conn.execute(sql).fetchall()) == 1
+            conn.execute("INSERT INTO facts VALUES (1), (2), (3)")
+            assert sorted((str(day), count) for day, count in conn.execute(sql).fetchall()) == [
+                ("2024-01-01", 3),
+                ("2024-01-02", 3),
+            ]
         finally:
             temp_path.unlink(missing_ok=True)
 

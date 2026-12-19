@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from sqlctx.core.refresh_transaction import DuckDBTarget, refresh_transaction
+from sqlctx.runtime import native_authoring
 
 # Dialects with standard CREATE INDEX support for pre-aggregation tables.
 # Snowflake/BigQuery/ClickHouse manage data layout via clustering/sort keys
@@ -137,6 +138,11 @@ class PreAggregation(BaseModel):
     @staticmethod
     def _bind_source_expression(model: Any, expression: str) -> str:
         """Resolve model placeholders without rewriting SQL literals or comments."""
+        if native_authoring():
+            from sqlctx_rs import rollup_bind_source
+
+            return rollup_bind_source(expression, "t" if model.sql else model.table, not model.sql)
+
         from sqlctx.sql.fragment import replace_outside_sql_protected
 
         # Placeholders are protected tokens, so resolve the token before removing
@@ -186,33 +192,38 @@ class PreAggregation(BaseModel):
         # materialized base instead of re-running it. They are not aggregation
         # rollups, so the matcher never routes metric queries to them directly.
         if self.type == "original_sql":
-            if self.sql:
-                # self.sql may carry {model} placeholders (e.g. normalized from Cube's ${CUBE}),
-                # used both as a FROM source and as a column qualifier ({model}.col). A custom
-                # query with no placeholder is staged verbatim.
-                if "{model}" not in self.sql:
-                    if invariant_filters:
-                        raise ValueError(
-                            f"Pre-aggregation '{self.name}' has custom original_sql without a {{model}} "
-                            "source placeholder, so model invariant filters cannot be proven to apply"
-                        )
-                    return self.sql
-                if not invariant_filters:
-                    if getattr(model, "sql", None):
-                        alias = f"{model.name}__base"
-                        return f"WITH {alias} AS (\n{model.sql}\n)\n{self.sql.replace('{model}', alias)}"
-                    return self.sql.replace("{model}", model.table)
-                source = f"({model.sql}) AS t" if getattr(model, "sql", None) else model.table
-                where = " AND ".join(f"({predicate})" for predicate in invariant_filters)
-                scoped_source = f"SELECT * FROM {source}" + (f"\nWHERE {where}" if where else "")
-                alias = f"{model.name}__base"
-                return f"WITH {alias} AS (\n{scoped_source}\n)\n{self.sql.replace('{model}', alias)}"
+            if self.sql and "{model}" not in self.sql and not invariant_filters:
+                return self.sql
             base_sql = getattr(model, "sql", None)
-            if base_sql and not invariant_filters:
+            scoped = bool(base_sql or invariant_filters)
+            if not base_sql or invariant_filters:
+                source = f"({base_sql}) AS t" if base_sql else model.table
+                where = " AND ".join(f"({predicate})" for predicate in invariant_filters)
+                base_sql = f"SELECT * FROM {source}" + (f"\nWHERE {where}" if where else "")
+            if not self.sql:
                 return base_sql
-            source = f"({base_sql}) AS t" if base_sql else model.table
-            where = " AND ".join(f"({predicate})" for predicate in invariant_filters)
-            return f"SELECT * FROM {source}" + (f"\nWHERE {where}" if where else "")
+
+            # Cube's {model} can be both a source and a qualifier. A quoted
+            # literal or comment is neither and cannot establish filter scope.
+            owner = f"{model.name}__base" if scoped else model.table or ""
+            if native_authoring():
+                from sqlctx_rs import rollup_bind_source
+
+                bound = rollup_bind_source(self.sql, owner, False)
+            else:
+                from sqlctx.sql.fragment import replace_outside_sql_protected
+
+                bound = replace_outside_sql_protected(self.sql, "{model}", owner)
+            if bound != self.sql and not owner:
+                raise ValueError(f"Pre-aggregation '{self.name}' needs a table or SQL source for {{model}}")
+            if bound == self.sql and invariant_filters:
+                raise ValueError(
+                    f"Pre-aggregation '{self.name}' has custom original_sql without a {{model}} "
+                    "source placeholder, so model invariant filters cannot be proven to apply"
+                )
+            if scoped and bound != self.sql:
+                return f"WITH {owner} AS (\n{base_sql}\n)\n{bound}"
+            return bound
 
         output_columns = list(self.dimensions or [])
         if self.time_dimension and self.granularity:
@@ -945,6 +956,11 @@ FROM {from_clause}{where_clause}"""
         Returns:
             (is_valid, error_message)
         """
+        if native_authoring():
+            from sqlctx_rs import validate_engine_refresh_sql_compatibility
+
+            return validate_engine_refresh_sql_compatibility(source_sql, dialect)
+
         import sqlglot
 
         # Parse SQL to check for unsupported features

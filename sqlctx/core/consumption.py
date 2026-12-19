@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import ConfigDict, Field, model_validator
 
 from sqlctx.core.governance import GovernedObject
+from sqlctx.runtime import native_authoring
 
 
 def expression_field_references(
@@ -14,8 +15,14 @@ def expression_field_references(
     *,
     graph_metrics: Collection[str] = (),
     graph_models: Collection[str] = (),
+    order: bool = False,
 ) -> set[str]:
     """Extract and qualify semantic field references from SQL-like expressions."""
+    if native_authoring():
+        from sqlctx.core.native_consumption import bind_fields
+
+        return bind_fields(expressions, base_model, graph_metrics, graph_models, order=order)[1]
+
     from sqlglot import exp, parse_one
 
     references: set[str] = set()
@@ -50,6 +57,11 @@ def qualify_expression_fields(
     graph_metrics: Collection[str] = (),
 ) -> list[str]:
     """Qualify bare semantic fields in SQL-like contract expressions."""
+    if native_authoring():
+        from sqlctx.core.native_consumption import bind_fields
+
+        return bind_fields(expressions, base_model, graph_metrics)[0]
+
     from sqlglot import exp, parse_one
 
     qualified: list[str] = []
@@ -79,6 +91,11 @@ def qualify_order_by_fields(
     graph_metrics: Collection[str] = (),
 ) -> list[str]:
     """Qualify bare semantic fields while preserving ORDER BY direction."""
+    if native_authoring():
+        from sqlctx.core.native_consumption import bind_fields
+
+        return bind_fields(expressions, base_model, graph_metrics, order=True)[0]
+
     from sqlglot import exp, parse_one
 
     qualified: list[str] = []
@@ -153,7 +170,7 @@ class Explore(GovernedObject):
                 raise ValueError(f"default_filters reference fields that are not allowed: {', '.join(outside)}")
         if self.allowed_order_by is not None:
             allowed = {qualify(value) for value in self.allowed_order_by}
-            outside = sorted(expression_field_references(self.default_order_by, self.model) - allowed)
+            outside = sorted(expression_field_references(self.default_order_by, self.model, order=True) - allowed)
             if outside:
                 raise ValueError(f"default_order_by references fields that are not allowed: {', '.join(outside)}")
         if self.default_limit is not None and self.max_limit is not None and self.default_limit > self.max_limit:

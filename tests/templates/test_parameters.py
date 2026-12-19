@@ -6,7 +6,7 @@ import pytest
 from sqlctx.core.model import Dimension, Metric, Model
 from sqlctx.core.parameter import Parameter, ParameterSet
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 from tests.utils import fetch_rows
 
 
@@ -210,8 +210,8 @@ def test_sql_generator_with_parameters():
     graph.add_model(orders)
 
     # Generate SQL with parameter
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue"],
         dimensions=["orders.order_date"],
         filters=["orders.status = {{ status }}"],
@@ -247,8 +247,8 @@ def test_sql_generator_with_default_parameter():
     graph.add_model(orders)
 
     # Generate SQL without providing parameter value
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue"],
         dimensions=["orders.order_date"],
         filters=["orders.status = {{ status }}"],
@@ -284,8 +284,8 @@ def test_sql_generator_with_multiple_parameters():
     graph.add_model(orders)
 
     # Generate SQL with multiple parameters
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue"],
         dimensions=["orders.order_date"],
         filters=[
@@ -339,8 +339,8 @@ def test_parameters_with_actual_data():
     graph.add_model(orders)
 
     # Generate SQL with parameter
-    generator = SQLGenerator(graph)
-    sql = generator.generate(
+    sql = compile_graph(
+        graph,
         metrics=["orders.revenue"],
         dimensions=["orders.order_date"],
         filters=["orders.status = {{ status }}"],

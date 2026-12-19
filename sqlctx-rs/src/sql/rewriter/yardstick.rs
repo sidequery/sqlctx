@@ -11,8 +11,9 @@ use crate::core::MetricType;
 use crate::error::{Result, SqlctxError};
 use crate::semantic_input::dialects;
 use polyglot_sql::dialects::{DialectImpl, SnowflakeDialect};
-use polyglot_sql::expressions::{Alias, GroupBy, Identifier, Select, Where};
+use polyglot_sql::expressions::{Alias, GroupBy, Identifier, JoinKind, Select, Where};
 use polyglot_sql::tokens::{Token, TokenType, Tokenizer};
+use polyglot_sql::traversal::ExpressionWalk;
 use polyglot_sql::{generate as polyglot_generate, DialectType, Expression};
 use serde_json::Value;
 
@@ -41,6 +42,11 @@ struct ContextFilter {
     removed: HashSet<String>,
     position: usize,
     current_bindings: HashMap<String, Expression>,
+}
+
+enum JoinedVisibility {
+    Native(String),
+    Imported(Box<Select>),
 }
 
 struct Lowerer<'a, 'g> {
@@ -74,7 +80,7 @@ fn tokens(sql: &str, dialect: DialectType) -> Result<Vec<Token>> {
         dialects::tokenize(sql, dialect)
     }
     .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    // Polyglot 0.1.x spans count Unicode scalars; Rust string slices use bytes.
+    // Polyglot spans count Unicode scalars; Rust string slices use bytes.
     let offsets = sql
         .char_indices()
         .map(|(offset, _)| offset)
@@ -148,6 +154,12 @@ fn reference(expression: &Expression) -> Option<(Option<String>, String)> {
     }
 }
 
+// A source span also has a numeric "column" field. Only the single-key
+// expression variants are SQL references.
+fn is_reference_node(fields: &serde_json::Map<String, Value>) -> bool {
+    fields.len() == 1 && (fields.contains_key("column") || fields.contains_key("identifier"))
+}
+
 fn output_identifier(expression: &Expression) -> Option<Identifier> {
     match expression {
         Expression::Column(column) => Some(column.name.clone()),
@@ -156,8 +168,7 @@ fn output_identifier(expression: &Expression) -> Option<Identifier> {
     }
 }
 
-/// Walk the complete serialized AST: the pinned Polyglot public walker omits
-/// some typed aggregate children. SELECT boundaries must remain scope-local.
+/// Walk serialized expressions in the current SELECT, respecting lambda bindings.
 fn map_columns(
     value: &mut Value,
     callback: &mut impl FnMut(Expression) -> Result<Expression>,
@@ -224,9 +235,7 @@ fn map_columns_with_bindings(
             }
             // Polyglot represents bare type-keyword column names such as DATE
             // as Identifier expressions, including when originally quoted.
-            if fields.len() == 1
-                && (fields.contains_key("column") || fields.contains_key("identifier"))
-            {
+            if is_reference_node(fields) {
                 let column: Expression = decode(value.clone())?;
                 if reference(&column).is_some_and(|(qualifier, name)| {
                     bindings.contains(&qualifier.unwrap_or(name).to_ascii_lowercase())
@@ -329,7 +338,7 @@ fn map_free_columns(
             );
             return visit(&mut lambda["body"], aliases, &names, local_rows, callback);
         }
-        if value.get("column").is_some() || value.get("identifier").is_some() {
+        if value.as_object().is_some_and(is_reference_node) {
             let column: Expression = decode(value.clone())?;
             let Some((qualifier, name)) = reference(&column) else {
                 unreachable!()
@@ -395,7 +404,7 @@ impl Lowerer<'_, '_> {
         )?)
     }
 
-    fn has_wildcard_source(&self, model_name: &str) -> Result<bool> {
+    fn view_definition(&self, model_name: &str) -> Result<Option<Box<Select>>> {
         let view_sql = self
             .rewriter
             .graph
@@ -405,14 +414,58 @@ impl Lowerer<'_, '_> {
             .and_then(|metadata| metadata.get("view_sql"))
             .and_then(Value::as_str);
         let Some(view_sql) = view_sql else {
-            return Ok(false);
+            return Ok(None);
         };
-        let statements = parse_sql_with_dialect(view_sql, self.source_dialect)?;
-        Ok(
-            matches!(statements.as_slice(), [Expression::Select(select)] if select.expressions.iter().any(|projection| {
-                matches!(projection, Expression::Star(_)) || reference(projection).is_some_and(|(_, name)| name == "*")
-            })),
-        )
+        let mut statements = parse_sql_with_dialect(view_sql, self.source_dialect)?;
+        Ok(match statements.pop() {
+            Some(Expression::Select(select)) if statements.is_empty() => Some(select),
+            _ => None,
+        })
+    }
+
+    fn has_wildcard_source(&self, model_name: &str) -> Result<bool> {
+        Ok(self.view_definition(model_name)?.is_some_and(|select| {
+            select.expressions.iter().any(|projection| {
+                matches!(projection, Expression::Star(_))
+                    || reference(projection).is_some_and(|(_, name)| name == "*")
+            })
+        }))
+    }
+
+    /// A scalar measure reads its base population, but a grouped view must
+    /// produce at least one visible row. Global views survive empty input.
+    fn scalar_view_visibility(&self, model_name: &str, select: &Select) -> Result<Option<String>> {
+        let Some(view) = self.view_definition(model_name)? else {
+            return Ok(None);
+        };
+        if view.having.is_some() {
+            return Ok(Some(format!(
+                "EXISTS ({})",
+                self.sql(&Expression::Select(view))?
+            )));
+        }
+        let model = self.rewriter.graph.get_model(model_name).unwrap();
+        if model.dimensions.is_empty() {
+            return Ok(None);
+        }
+        if let Some(Expression::Table(source)) = select
+            .from
+            .as_ref()
+            .and_then(|from| from.expressions.first())
+        {
+            if let (Some(schema), Some(table)) = (
+                &source.schema,
+                model.table.as_deref().filter(|name| !name.contains('.')),
+            ) {
+                let mut path = Vec::new();
+                for part in source.catalog.iter().chain([schema]) {
+                    path.push(self.sql(&Expression::Identifier(part.clone()))?);
+                }
+                path.push(self.sql(&Expression::Identifier(Identifier::quoted(table)))?);
+                return Ok(Some(format!("EXISTS (SELECT 1 FROM {})", path.join("."))));
+            }
+        }
+        Ok(Some("COUNT(*) > 0".into()))
     }
 
     fn register(&mut self, mut call: Call) -> String {
@@ -986,6 +1039,75 @@ impl Lowerer<'_, '_> {
         Ok(())
     }
 
+    // DuckDB cannot bind an EXCLUDE list containing logical measures
+    // against the physical table. Expand the declared dimensions before
+    // GROUP BY ALL infers its grain. Wildcard views keep their live schema.
+    fn excluded_measure_star(
+        &self,
+        projection: &Expression,
+        model_name: &str,
+        alias: &str,
+    ) -> Result<Option<Vec<Expression>>> {
+        let Expression::Star(star) = projection else {
+            return Ok(None);
+        };
+        let Some(except) = &star.except else {
+            return Ok(None);
+        };
+        if star.replace.is_some()
+            || star.rename.is_some()
+            || star.table.as_ref().is_some_and(|table| table.name != alias)
+        {
+            return Ok(None);
+        }
+        let model = self.rewriter.graph.get_model(model_name).unwrap();
+        let excluded: HashSet<_> = except
+            .iter()
+            .map(|name| name.name.to_ascii_lowercase())
+            .collect();
+        if model.metrics.is_empty()
+            || excluded.len() != except.len()
+            || model
+                .metrics
+                .iter()
+                .any(|metric| !excluded.contains(&metric.name.to_ascii_lowercase()))
+            || self.view_definition(model_name)?.is_none()
+            || self.has_wildcard_source(model_name)?
+        {
+            return Ok(None);
+        }
+        for field in except {
+            if !model
+                .dimensions
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case(&field.name))
+                && !model
+                    .metrics
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&field.name))
+            {
+                return Err(invalid(format!(
+                    "Column '{}' in EXCLUDE list not found in {alias}",
+                    field.name
+                )));
+            }
+        }
+        let visible: Vec<_> = model
+            .dimensions
+            .iter()
+            .filter(|dimension| !excluded.contains(&dimension.name.to_ascii_lowercase()))
+            .map(|dimension| {
+                let mut field = Expression::qualified_column(alias, &dimension.name);
+                if let Expression::Column(column) = &mut field {
+                    column.name = Identifier::quoted(&dimension.name);
+                    column.table = Some(Identifier::quoted(alias));
+                }
+                field
+            })
+            .collect();
+        Ok((!visible.is_empty()).then_some(visible))
+    }
+
     fn select(&mut self, mut select: Select) -> Result<Select> {
         if let Some(from) = &mut select.from {
             for source in &mut from.expressions {
@@ -1078,6 +1200,14 @@ impl Lowerer<'_, '_> {
                     projections.push(column);
                 }
             } else {
+                if single && self.source_dialect == DialectType::DuckDB {
+                    if let Some(fields) =
+                        self.excluded_measure_star(&projection, &sources[0].0, &sources[0].1)?
+                    {
+                        projections.extend(fields);
+                        continue;
+                    }
+                }
                 projections.push(projection);
             }
         }
@@ -1288,15 +1418,24 @@ impl Lowerer<'_, '_> {
         let wildcard_source = single
             && self.source_dialect == DialectType::DuckDB
             && self.has_wildcard_source(&sources[0].0)?;
+        let physical_column = |name: &str| {
+            self.rewriter
+                .wildcard_column
+                .is_none_or(|lookup| lookup(&sources[0].0, name))
+        };
         if wildcard_source {
             // Wildcard imports leave physical columns undeclared. In projection
             // expressions they take precedence over same-named output aliases.
             // Keep ORDER BY/HAVING aliases outside this qualification pass.
+            let mut aliases = HashSet::new();
             for projection in &mut select.expressions {
                 let mut expression = encode(&*projection)?;
                 map_columns(&mut expression, &mut |node| {
                     if reference(&node).is_some_and(|(table, name)| {
-                        table.is_none() && !scope_calls.contains(&name)
+                        table.is_none()
+                            && !scope_calls.contains(&name)
+                            && (!aliases.contains(&name.to_ascii_lowercase())
+                                || physical_column(&name))
                     }) {
                         self.remap(node, &[], &sources[0].1, true)
                     } else {
@@ -1304,6 +1443,9 @@ impl Lowerer<'_, '_> {
                     }
                 })?;
                 *projection = decode(expression)?;
+                if let Expression::Alias(alias) = projection {
+                    aliases.insert(alias.alias.name.to_ascii_lowercase());
+                }
             }
         }
         self.expand_dimensions(&mut select, &sources, single, &scope_calls, &output_aliases)?;
@@ -1331,7 +1473,7 @@ impl Lowerer<'_, '_> {
                             .is_some_and(|model| model.get_dimension(&name).is_some())
                     });
                     if !input_dimension {
-                        if let Some(expression) = earlier_aliases.get(&name) {
+                        if let Some(expression) = earlier_aliases.get(&name.to_ascii_lowercase()) {
                             return Ok(expression.clone());
                         }
                     }
@@ -1340,7 +1482,7 @@ impl Lowerer<'_, '_> {
             })?;
             *projection = decode(value)?;
             if let Expression::Alias(alias) = projection {
-                earlier_aliases.insert(alias.alias.name.clone(), alias.this.clone());
+                earlier_aliases.insert(alias.alias.name.to_ascii_lowercase(), alias.this.clone());
             }
         }
         let mut scalar_aggregate = false;
@@ -1427,7 +1569,7 @@ impl Lowerer<'_, '_> {
                         }
                     } else if let Some((None, name)) = reference(&expression) {
                         if let Some(Expression::Alias(alias)) = select.expressions.iter().find(|projection| matches!(projection, Expression::Alias(alias) if alias.alias.name == name)) {
-                        expression = if wildcard_source && contains_call(&alias.this)? {
+                        expression = if wildcard_source && contains_call(&alias.this)? && physical_column(&name) {
                             // A wildcard input column wins over a measure alias
                             // with the same name, just as it does in SELECT.
                             self.remap(expression.clone(), &[], &sources[0].1, true)?
@@ -1440,11 +1582,29 @@ impl Lowerer<'_, '_> {
                 })?;
             }
         }
-        let groups = select
+        let mut groups = select
             .group_by
             .as_ref()
             .map(|group| group.expressions.clone())
             .unwrap_or_default();
+        let joined_outputs = self.joined_outputs(&select, &sources)?;
+        if let Some(rhs) = &joined_outputs {
+            // SELECT * views have no declared dimensions. The right side's
+            // known outputs identify unqualified keys owned by the left.
+            for group in &mut groups {
+                let mut value = encode(&*group)?;
+                map_columns(&mut value, &mut |node| {
+                    if let Some((None, name)) = reference(&node) {
+                        let name = name.to_ascii_lowercase();
+                        if !rhs.contains(&name) && !output_aliases.contains(&name) {
+                            return self.remap(node, &[], &sources[0].1, true);
+                        }
+                    }
+                    Ok(node)
+                })?;
+                *group = decode(value)?;
+            }
+        }
         let mut context_aliases = HashMap::new();
         for projection in &mut select.expressions {
             if !matches!(
@@ -1487,6 +1647,15 @@ impl Lowerer<'_, '_> {
             })?;
         }
         let no_aliases = HashMap::new();
+        let visible_rows = if scalar_aggregate
+            && single
+            && select.where_clause.is_none()
+            && self.source_dialect == DialectType::DuckDB
+        {
+            self.scalar_view_visibility(&sources[0].0, &select)?
+        } else {
+            None
+        };
         let mut replacements = HashMap::new();
         for name in &scope_calls {
             let call = &self.calls[name];
@@ -1499,7 +1668,8 @@ impl Lowerer<'_, '_> {
                     ))
                 })?;
             let mut correlated = false;
-            let joined_visibility = self.joined_visibility(&select, &model, &alias, single)?;
+            let joined_visibility =
+                self.joined_visibility(&select, &model, &alias, single, joined_outputs.is_some())?;
             let mut expression = self.measure(
                 &model,
                 &alias,
@@ -1507,7 +1677,7 @@ impl Lowerer<'_, '_> {
                 call,
                 &groups,
                 select.where_clause.as_ref(),
-                joined_visibility.as_deref(),
+                joined_visibility.as_ref(),
                 single,
                 if having_calls.contains(name) {
                     &no_aliases
@@ -1522,6 +1692,13 @@ impl Lowerer<'_, '_> {
                 // including LIST values that MAX(subquery) cannot bind in 2.0.
                 expression =
                     self.expression(&format!("LIST_MAX(LIST({}))", self.sql(&expression)?))?;
+            } else if let Some(predicate) =
+                visible_rows.as_ref().filter(|_| call.modifiers.is_empty())
+            {
+                expression = self.expression(&format!(
+                    "CASE WHEN {predicate} THEN {} END",
+                    self.sql(&expression)?
+                ))?;
             }
             replacements.insert(name.clone(), expression);
         }
@@ -1595,13 +1772,144 @@ impl Lowerer<'_, '_> {
         Ok(select)
     }
 
+    /// Resolve unqualified keys only when the other side of a DuckDB join
+    /// has a known projection. USING keys belong to the measure source too.
+    fn joined_outputs(
+        &self,
+        select: &Select,
+        sources: &[(String, String)],
+    ) -> Result<Option<HashSet<String>>> {
+        let ([(model, alias)], [join], Some(from)) =
+            (sources, select.joins.as_slice(), select.from.as_ref())
+        else {
+            return Ok(None);
+        };
+        let [Expression::Table(source)] = from.expressions.as_slice() else {
+            return Ok(None);
+        };
+        if self.source_dialect != DialectType::DuckDB
+            || source.schema.is_some()
+            || source.catalog.is_some()
+            || source.name.name != *model
+            || !matches!(join.kind, JoinKind::Inner | JoinKind::Left)
+            || (join.on.is_none() && join.using.is_empty())
+            || !self
+                .rewriter
+                .graph
+                .get_model(model)
+                .and_then(|model| model.metadata.as_ref())
+                .is_some_and(|metadata| {
+                    metadata.get("yardstick").is_some()
+                        && metadata.get("sqlctx_measure_view").is_none()
+                })
+        {
+            return Ok(None);
+        }
+        let (rhs, aliases) = match &join.this {
+            Expression::Table(table)
+                if table.schema.is_none()
+                    && table.catalog.is_none()
+                    && table.column_aliases.is_empty() =>
+            {
+                let Some(cte) = select
+                    .with
+                    .as_ref()
+                    .filter(|with| !with.recursive)
+                    .and_then(|with| {
+                        with.ctes
+                            .iter()
+                            .find(|cte| cte.alias.name == table.name.name && cte.columns.is_empty())
+                    })
+                else {
+                    return Ok(None);
+                };
+                (&cte.this, &cte.columns)
+            }
+            Expression::Subquery(query) if !query.lateral => (&query.this, &query.column_aliases),
+            Expression::Values(values) => (&join.this, &values.column_aliases),
+            _ => return Ok(None),
+        };
+        let mut outputs = HashSet::new();
+        match rhs {
+            Expression::Select(rhs) if aliases.is_empty() => {
+                let mut correlated = false;
+                map_columns(&mut encode(rhs)?, &mut |node| {
+                    correlated |= reference(&node).is_some_and(|(table, _)| {
+                        table
+                            .as_ref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(alias))
+                    });
+                    Ok(node)
+                })?;
+                if correlated {
+                    return Ok(None);
+                }
+                for projection in &rhs.expressions {
+                    let name = match projection {
+                        Expression::Alias(column) => &column.alias.name,
+                        Expression::Column(column) => &column.name.name,
+                        _ => return Ok(None),
+                    };
+                    if name == "*" || !outputs.insert(name.to_ascii_lowercase()) {
+                        return Ok(None);
+                    }
+                }
+            }
+            Expression::Values(_) if !aliases.is_empty() => {
+                if rhs
+                    .dfs()
+                    .any(|node| matches!(node, Expression::Column(_) | Expression::Select(_)))
+                {
+                    return Ok(None);
+                }
+                for column in aliases {
+                    if !outputs.insert(column.name.to_ascii_lowercase()) {
+                        return Ok(None);
+                    }
+                }
+            }
+            _ => return Ok(None),
+        }
+        for key in &join.using {
+            if !outputs.remove(&key.name.to_ascii_lowercase()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(outputs))
+    }
+
     fn joined_visibility(
         &self,
         select: &Select,
         model_name: &str,
         alias: &str,
         single: bool,
-    ) -> Result<Option<String>> {
+        imported: bool,
+    ) -> Result<Option<JoinedVisibility>> {
+        if imported {
+            let Some(predicate) = &select.where_clause else {
+                return Ok(None);
+            };
+            if contains_kind(&encode(&predicate.this)?, "select") {
+                return Ok(None);
+            }
+            // A join alone cannot discard measure rows. Use LEFT only for
+            // this membership test, and add the surviving WHERE after SET
+            // projection. Whole-row comparison preserves wildcard views and
+            // duplicate matches cannot multiply an input row.
+            let mut probe = Select::new();
+            probe.expressions.push(self.expression(&format!(
+                "ROW(*COLUMNS(\"{}\".*))",
+                alias.replace('"', "\"\"")
+            ))?);
+            probe.from = select.from.clone();
+            self.source(&mut probe.from.as_mut().unwrap().expressions[0])?;
+            let mut join = select.joins[0].clone();
+            join.kind = JoinKind::Left;
+            join.use_inner_keyword = false;
+            probe.joins.push(join);
+            return Ok(Some(JoinedVisibility::Imported(Box::new(probe))));
+        }
         let model = self.rewriter.graph.get_model(model_name).unwrap();
         if single
             || !model
@@ -1660,7 +1968,9 @@ impl Lowerer<'_, '_> {
         for join in &mut visible.joins {
             self.source(&mut join.this)?;
         }
-        self.sql(&Expression::Select(Box::new(visible))).map(Some)
+        self.sql(&Expression::Select(Box::new(visible)))
+            .map(JoinedVisibility::Native)
+            .map(Some)
     }
 
     fn source(&self, source: &mut Expression) -> Result<()> {
@@ -1733,9 +2043,12 @@ impl Lowerer<'_, '_> {
                 "yardstick() is not supported while semantic security controls are active".into(),
             ));
         }
-        let sql = match function.args.as_slice() {
-            [Expression::Literal(polyglot_sql::expressions::Literal::String(sql))] => sql.clone(),
-            [Expression::Literal(polyglot_sql::expressions::Literal::DollarString(sql))] => {
+        let [argument] = function.args.as_slice() else {
+            return Err(invalid("yardstick() requires one literal SQL query"));
+        };
+        let sql = match crate::core::literal(argument) {
+            Some(polyglot_sql::expressions::Literal::String(sql)) => sql.clone(),
+            Some(polyglot_sql::expressions::Literal::DollarString(sql)) => {
                 polyglot_sql::tokens::parse_dollar_string_token(sql).1
             }
             _ => return Err(invalid("yardstick() requires one literal SQL query")),
@@ -1798,7 +2111,7 @@ impl Lowerer<'_, '_> {
         call: &Call,
         groups: &[Expression],
         outer_where: Option<&Where>,
-        joined_visibility: Option<&str>,
+        joined_visibility: Option<&JoinedVisibility>,
         single: bool,
         context_aliases: &HashMap<String, String>,
         visiting: &mut HashSet<String>,
@@ -2247,7 +2560,9 @@ impl Lowerer<'_, '_> {
         }
         let mut base = Vec::new();
         for filter in filters {
-            if filter.joined_visibility {
+            if let Some(JoinedVisibility::Native(probe)) =
+                joined_visibility.filter(|_| filter.joined_visibility)
+            {
                 if !filter.removed.is_empty()
                     && declaration.is_some_and(|declaration| {
                         declaration["wildcard_projection"].as_bool() == Some(true)
@@ -2258,7 +2573,7 @@ impl Lowerer<'_, '_> {
                 self.require_native_measure_helpers("Joined visible measure contexts")?;
                 let mut removed = filter.removed.into_iter().collect::<Vec<_>>();
                 removed.sort();
-                let args = [alias, joined_visibility.unwrap()]
+                let args = [alias, probe.as_str()]
                     .into_iter()
                     .chain(removed.iter().map(String::as_str))
                     .map(|value| format!("'{}'", value.replace('\'', "''")))
@@ -2271,7 +2586,20 @@ impl Lowerer<'_, '_> {
                 self.project_at_filter(filter.predicate, &filter.removed, &filter.current_bindings)?
             {
                 let predicate = self.replace_current(predicate, &filter.current_bindings)?;
-                base.push(self.sql(&predicate)?);
+                if let Some(JoinedVisibility::Imported(probe)) =
+                    joined_visibility.filter(|_| filter.joined_visibility)
+                {
+                    let mut probe = probe.clone();
+                    probe.where_clause = Some(Where {
+                        this: self.remap(predicate, &["_inner"], alias, false)?,
+                    });
+                    base.push(format!(
+                        "ROW(*COLUMNS(_inner.*)) IN ({})",
+                        self.sql(&Expression::Select(probe))?
+                    ));
+                } else {
+                    base.push(self.sql(&predicate)?);
+                }
             }
         }
         let no_replacements = std::collections::BTreeMap::new();
@@ -2933,42 +3261,23 @@ fn contains_kind(value: &Value, kind: &str) -> bool {
 }
 
 fn has_aggregate_semantics(value: &Value) -> bool {
-    // These are Polyglot AST variants, not text matches: an aggregate name in a
-    // string, comment, or column cannot change the measure's evaluation grain.
-    const AGGREGATES: &[&str] = &[
-        "aggregate_function",
-        "count",
-        "sum",
-        "avg",
-        "min",
-        "max",
-        "median",
-        "mode",
-        "stddev",
-        "stddev_pop",
-        "stddev_samp",
-        "variance",
-        "var_pop",
-        "var_samp",
-        "approx_distinct",
-        "array_agg",
-        "group_concat",
-        "string_agg",
-        "list_agg",
-        "percentile",
+    // In addition to the shared aggregate registry, ordered-set and
+    // window expressions require independent measure evaluation.
+    const CONTEXT_EXPRESSIONS: &[&str] = &[
         "percentile_cont",
         "percentile_disc",
-        "approx_percentile",
         "quantile",
-        "approx_quantile",
-        "approx_quantiles",
         "within_group",
         "window",
         "window_function",
     ];
     match value {
         Value::Object(fields) => {
-            (fields.len() == 1 && fields.keys().any(|key| AGGREGATES.contains(&key.as_str())))
+            crate::core::is_aggregate_ast_node(value)
+                || (fields.len() == 1
+                    && fields
+                        .keys()
+                        .any(|key| CONTEXT_EXPRESSIONS.contains(&key.as_str())))
                 || fields.values().any(has_aggregate_semantics)
         }
         Value::Array(children) => children.iter().any(has_aggregate_semantics),
@@ -3439,6 +3748,24 @@ mod tests {
         let sql = rewriter.rewrite("SELECT year, AGGREGATE(revenue) AT (VISIBLE SET year=year-1) FROM orders_v JOIN (VALUES ('N')) regions(region) USING(region) WHERE year=2024").unwrap();
         assert!(sql.contains("GROUP BY orders_v.year"), "{sql}");
         assert!(sql.contains("orders_v.year - 1"), "{sql}");
+    }
+
+    #[test]
+    fn imported_join_with_literal_values_preserves_grain_and_visible_rows() {
+        let graph = at_graph();
+        let sql = QueryRewriter::new(&graph)
+            .rewrite_with_dialect(
+                "SELECT year, AGGREGATE(revenue) FROM orders_v o \
+                 JOIN (VALUES ('N',1), ('S',0)) regions(region,keep) USING(region) \
+                 WHERE keep=1 GROUP BY year",
+                DialectType::DuckDB,
+            )
+            .unwrap();
+        assert!(
+            sql.contains("(_inner.year) IS NOT DISTINCT FROM (o.year)"),
+            "{sql}"
+        );
+        assert!(sql.contains(" IN (SELECT ROW("), "{sql}");
     }
 
     #[test]

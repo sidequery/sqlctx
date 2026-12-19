@@ -139,6 +139,25 @@ fn id_normal(id: &Identifier) -> String {
         id.name.to_uppercase()
     }
 }
+
+/// Structured sorting binds unquoted names case-insensitively, including
+/// their dataset qualifiers. Keep validation and output lookup in sync.
+pub(super) fn selected_order_field<'a>(query: &'a SemanticQuery, name: &str) -> Option<&'a str> {
+    let ordered = parse_reference(name)?;
+    query
+        .metrics
+        .iter()
+        .chain(&query.dimensions)
+        .find(|reference| {
+            parse_reference(reference).is_some_and(|selected| {
+                id_normal(&selected.name) == id_normal(&ordered.name)
+                    && selected.table.as_ref().map(id_normal)
+                        == ordered.table.as_ref().map(id_normal)
+            })
+        })
+        .map(String::as_str)
+}
+
 #[derive(Clone)]
 enum Reference {
     Field(String, String),
@@ -170,6 +189,14 @@ struct Planner<'a, 'g> {
 impl SqlGenerator<'_> {
     /// Strict JSON binding for Apache Ossie Layer 3 (wide-table semantics §3.7).
     pub fn generate_ossie_wide(&self, query: &Value) -> Result<String> {
+        if crate::semantic_input::required_filters::active(self.graph)
+            || crate::semantic_input::policies::active(self.graph)
+        {
+            return Err(fail(
+                "E_INVALID_QUERY",
+                "Wide-table queries over native security/filter policies are not supported",
+            ));
+        }
         self.compile_ossie_wide(query)
             .map(|sql| self.finish_ossie_wide(sql))
     }
@@ -270,22 +297,7 @@ impl SqlGenerator<'_> {
                 .collect::<Vec<_>>();
             for order in &query.order_by {
                 let (name, suffix) = crate::sql::split_order_field(order, &known_names);
-                let selected =
-                    query
-                        .metrics
-                        .iter()
-                        .chain(&query.dimensions)
-                        .find(|reference| {
-                            match (parse_reference(reference), parse_reference(name)) {
-                                (Some(selected), Some(ordered)) => {
-                                    id_normal(&selected.name) == id_normal(&ordered.name)
-                                        && selected.table.as_ref().map(id_normal)
-                                            == ordered.table.as_ref().map(id_normal)
-                                }
-                                _ => false,
-                            }
-                        });
-                let output = output_name(selected.map(String::as_str).unwrap_or(name));
+                let output = output_name(selected_order_field(query, name).unwrap_or(name));
                 let rendered = self.quote_identifier(&output);
                 orders.push(if suffix.is_empty() {
                     rendered

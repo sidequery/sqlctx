@@ -17,24 +17,9 @@ silently rendering an empty (and therefore unscoped) predicate.
 from __future__ import annotations
 
 import re
+from functools import cache
 
-from jinja2 import Environment, StrictUndefined, TemplateError, Undefined, UndefinedError
 from pydantic import BaseModel, Field
-
-# A dedicated environment for security templates. It uses StrictUndefined so any
-# reference to an undefined `user` attribute raises instead of rendering empty
-# (an empty row filter would silently widen access). Uses the same delimiters as
-# the SQL template renderer to stay consistent with the rest of the codebase.
-_security_env = Environment(
-    variable_start_string="{{",
-    variable_end_string="}}",
-    block_start_string="{%",
-    block_end_string="%}",
-    comment_start_string="{#",
-    comment_end_string="#}",
-    autoescape=False,
-    undefined=StrictUndefined,
-)
 
 
 class SecurityPolicy(BaseModel):
@@ -72,8 +57,6 @@ def enforce_field_visibility(
     ``public: false`` cannot be bypassed by switching protocols or by using a
     hidden field only as a filter/order oracle.
     """
-    from sqlglot import exp, parse_one
-
     from sqlctx.core.semantic_layer import SecurityError
 
     def check_field_visibility(model_name: str, field_name: str) -> None:
@@ -134,6 +117,10 @@ def enforce_field_visibility(
         if segment is not None and not getattr(segment, "public", True):
             raise SecurityError(f"Segment '{model_name}.{segment_name}' is not public")
 
+    if not filters and not order_by:
+        return
+    from sqlglot import exp, parse_one
+
     ref_pattern = re.compile(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b")
     expression_refs = [*(filters or []), *(order_by or [])]
     candidate_models = {
@@ -172,6 +159,8 @@ def _sql_literal(value, dialect: str | None = None) -> str:
     ints/floats render bare; None becomes NULL. Unsupported types raise so a caller
     cannot smuggle an object whose ``repr``/``str`` is attacker-controlled SQL.
     """
+    from jinja2 import Undefined
+
     if isinstance(value, Undefined):
         # A missing attribute under StrictUndefined: force it to raise its UndefinedError
         # (deny) rather than falling through to the unsupported-type branch below.
@@ -191,22 +180,16 @@ def _sql_literal(value, dialect: str | None = None) -> str:
     raise TypeError(f"unsupported user-attribute type for a row filter: {type(value).__name__}")
 
 
-# Dedicated environment for rendering row filters. ``finalize`` converts the value of each
-# ``{{ ... }}`` OUTPUT expression to a SQL literal, so interpolated attributes are always safely
-# quoted -- but control-flow expressions (``{% if user.is_admin %}``, ``user.role == 'admin'``)
-# still see the RAW Python values, preserving truthiness and comparisons. This is why we pass
-# raw user_attributes to render() rather than pre-wrapping them.
-_row_filter_env = Environment(
-    variable_start_string="{{",
-    variable_end_string="}}",
-    block_start_string="{%",
-    block_end_string="%}",
-    comment_start_string="{#",
-    comment_end_string="#}",
-    autoescape=False,
-    undefined=StrictUndefined,
-    finalize=_sql_literal,
-)
+@cache
+def policy_environments():
+    """Initialize the Python policy renderers once, independently of the native engine."""
+    from jinja2 import Environment, StrictUndefined
+
+    # Missing attributes must raise, never render an empty predicate. Quote
+    # only row-filter outputs so access gates and conditionals see raw values.
+    access = Environment(autoescape=False, undefined=StrictUndefined)
+    row_filter = Environment(autoescape=False, undefined=StrictUndefined, finalize=_sql_literal)
+    return access, row_filter
 
 
 # Matches a single- or double-quote pair immediately hugging a ``{{ ... }}`` placeholder,
@@ -239,16 +222,16 @@ def render_row_filter(filter_template: str, user_attributes: dict, *, dialect: s
         SecurityError: If the template references an undefined ``user`` attribute,
             is otherwise malformed, or an attribute has an unsupported type.
     """
+    from jinja2 import TemplateError, UndefinedError
+
     # Imported lazily to avoid a circular import (semantic_layer imports this module).
     from sqlctx.core.semantic_layer import SecurityError
 
     try:
         normalized = _HUGGING_QUOTES.sub(r"\2", filter_template)
-        environment = (
-            _row_filter_env.overlay(finalize=lambda value: _sql_literal(value, dialect))
-            if dialect is not None
-            else _row_filter_env
-        )
+        _, environment = policy_environments()
+        if dialect is not None:
+            environment = environment.overlay(finalize=lambda value: _sql_literal(value, dialect))
         template = environment.from_string(normalized)
         # Pass RAW attributes: the environment's finalize quotes each {{ }} output into a SQL
         # literal, while {% if %}/comparisons see real values (so booleans and equality work).
@@ -284,6 +267,8 @@ def evaluate_access(access: str | bool, user_attributes: dict | None) -> bool:
     if isinstance(access, bool):
         return access
 
+    from jinja2 import TemplateError, UndefinedError
+
     from sqlctx.core.semantic_layer import SecurityError
 
     # Accept both a bare Jinja expression ("user.role == 'admin'") and a fully wrapped
@@ -296,7 +281,8 @@ def evaluate_access(access: str | bool, user_attributes: dict | None) -> bool:
     try:
         # compile_expression evaluates a single Jinja expression and returns its
         # native Python value, so `user.role == 'admin'` yields a real bool.
-        expr = _security_env.compile_expression(expr_source)
+        environment, _ = policy_environments()
+        expr = environment.compile_expression(expr_source)
         return bool(expr(user=user_attributes if user_attributes is not None else {}))
     except UndefinedError as exc:
         raise SecurityError(

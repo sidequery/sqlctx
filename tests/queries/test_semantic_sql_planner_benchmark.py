@@ -1,6 +1,31 @@
 from scripts.benchmark_semantic_sql_planner import run_benchmarks
 
 
+def test_semantic_engine_comparison():
+    import pytest
+
+    pytest.importorskip("sqlctx_rs")
+    pytest.importorskip("resource")
+    from scripts.benchmark_semantic_engines import run_benchmarks as compare_engines
+
+    results = compare_engines(rows=1000, iterations=2)["engines"]
+    for name in ("python", "rust"):
+        result = results[name]
+        assert result["compile_peak_mib"] >= result["layer_peak_mib"] >= result["baseline_mib"] > 0
+        # Each worker starts fresh. No structured case needs both compilers.
+        assert result["sqlglot_loaded"] is (name == "python")
+        # The policy workload renders a real row filter. Only the Python
+        # compiler should need to initialize Jinja to do that.
+        assert result["jinja2_loaded"] is (name == "python")
+        plans = result["plans"]
+        assert set(plans) == {"grouped", "joined", "fanout", "cumulative", "policy", "rollup"}
+        for plan in plans.values():
+            assert plan["rows_returned"] > 0
+            assert plan["p95_ms"] >= plan["median_ms"] > 0
+            assert plan["varying_limit"]["p95_ms"] >= plan["varying_limit"]["median_ms"] > 0
+            assert plan["execution"]["p95_ms"] >= plan["execution"]["median_ms"] > 0
+
+
 def test_semantic_sql_planner_benchmark_proof_fields():
     results = run_benchmarks(row_count=10_000, iterations=1)
 

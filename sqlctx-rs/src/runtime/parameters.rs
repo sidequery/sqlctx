@@ -10,10 +10,9 @@ use std::sync::{Arc, Mutex};
 use minijinja::machinery::{tokenize, Token as TemplateToken};
 use minijinja::value::{Value, ValueKind};
 use minijinja::{Environment, Error, ErrorKind};
-use polyglot_sql::dialects::{DialectImpl, SnowflakeDialect};
 use polyglot_sql::expressions::Literal;
-use polyglot_sql::tokens::{TokenType, Tokenizer};
-use polyglot_sql::{Dialect, DialectType, Expression};
+use polyglot_sql::tokens::TokenType;
+use polyglot_sql::{DialectType, Expression};
 
 use crate::core::{Parameter, ParameterType};
 use crate::semantic_input::dialects;
@@ -83,12 +82,8 @@ fn capture(
 }
 
 fn string_literal(value: &str, dialect: DialectType) -> std::result::Result<String, String> {
-    dialects::emit(
-        Expression::Literal(Literal::String(value.to_owned())),
-        DialectType::DuckDB,
-        dialect,
-    )
-    .map_err(|error| error.to_string())
+    dialects::emit(Expression::string(value), DialectType::DuckDB, dialect)
+        .map_err(|error| error.to_string())
 }
 
 /// Polyglot marks E-strings separately and preserves their backslash sequences
@@ -214,16 +209,8 @@ fn replace_outputs(
     outputs: &[Captured],
     dialect: DialectType,
 ) -> std::result::Result<String, String> {
-    let tokens = if dialect == DialectType::Snowflake {
-        // 0.1.x omits this Snowflake lexer setting; escaped quotes still need to
-        // be recognized before replacing outputs in an authored string literal.
-        let mut config = SnowflakeDialect.tokenizer_config();
-        config.string_escapes.push('\\');
-        Tokenizer::new(config).tokenize(sql)
-    } else {
-        Dialect::get(dialect).tokenize(sql)
-    }
-    .map_err(|error| format!("Invalid SQL quoting in parameter template: {error}"))?;
+    let tokens = dialects::tokenize(sql, dialect)
+        .map_err(|error| format!("Invalid SQL quoting in parameter template: {error}"))?;
     // The pinned SQL tokenizer uses character offsets, not UTF-8 byte offsets.
     let offsets: Vec<usize> = sql
         .char_indices()
@@ -295,10 +282,10 @@ fn replace_outputs(
                                 .map_err(|error| error.to_string())?;
                         let expression = crate::core::parse_semantic_expression(&normalized)
                             .map_err(|error| error.to_string())?;
-                        let text = match expression {
-                            Expression::Literal(Literal::String(text)) => text,
-                            Expression::Literal(Literal::DollarString(text)) => {
-                                polyglot_sql::tokens::parse_dollar_string_token(&text).1
+                        let text = match crate::core::literal(&expression) {
+                            Some(Literal::String(text)) => text.clone(),
+                            Some(Literal::DollarString(text)) => {
+                                polyglot_sql::tokens::parse_dollar_string_token(text).1
                             }
                             _ => {
                                 return Err(
@@ -362,7 +349,7 @@ mod tests {
                         let rendered = render(template, &definitions, &values, dialect).unwrap();
                         assert_eq!(rendered, string_literal(&expected, dialect).unwrap());
                         let expression = crate::core::parse_semantic_expression(&rendered).unwrap();
-                        assert_eq!(expression, Expression::Literal(Literal::String(expected)));
+                        assert_eq!(expression, Expression::string(expected));
                     }
                 }
                 let values =
@@ -401,7 +388,7 @@ mod tests {
                         dialects::fragment(&rendered, dialect, dialects::Fragment::Scalar).unwrap();
                     assert_eq!(
                         crate::core::parse_semantic_expression(&normalized).unwrap(),
-                        Expression::Literal(Literal::String(expected))
+                        Expression::string(expected)
                     );
                 }
             }

@@ -1,4 +1,4 @@
-//! Query-local inputs for cumulative measures with their own row filters.
+//! Query-local window inputs and filters over their finished results.
 use super::*;
 
 fn contains_aggregate(node: &serde_json::Value) -> bool {
@@ -11,6 +11,77 @@ fn contains_aggregate(node: &serde_json::Value) -> bool {
 }
 
 impl SqlGenerator<'_> {
+    pub(super) fn split_window_filters(
+        &self,
+        filters: &[String],
+        windows: &HashMap<String, String>,
+    ) -> Result<(Vec<String>, Vec<Expression>)> {
+        let mut inputs = Vec::new();
+        let mut results = Vec::new();
+        for filter in filters {
+            if !crate::core::outer_semantic_column_references(filter)?
+                .iter()
+                .any(|column| windows.contains_key(&column.name()))
+            {
+                inputs.push(filter.clone());
+                continue;
+            }
+            // Keep disjunctions intact. A predicate mixing a selected window
+            // with a dimension must evaluate both against the same output row.
+            let mut parts = Vec::new();
+            aggregate_plan::conjuncts(parse_semantic_expression(filter)?, &mut parts);
+            for part in parts {
+                let sql = polyglot_sql::generate(&part, SOURCE_DIALECT)
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+                if crate::core::outer_semantic_column_references(&sql)?
+                    .iter()
+                    .any(|column| windows.contains_key(&column.name()))
+                {
+                    results.push(part);
+                } else {
+                    inputs.push(format!("({sql})"));
+                }
+            }
+        }
+        Ok((inputs, results))
+    }
+
+    pub(super) fn filter_window_results(
+        &self,
+        sql: String,
+        filters: Vec<Expression>,
+        outputs: &[String],
+        bindings: &HashMap<String, String>,
+    ) -> Result<String> {
+        let mut predicates = Vec::new();
+        for predicate in filters {
+            let source = polyglot_sql::generate(&predicate, SOURCE_DIALECT)
+                .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+            let mut replacements = HashMap::new();
+            for column in crate::core::outer_semantic_column_references(&source)? {
+                let reference = column.name();
+                let name = bindings.get(&reference).unwrap_or(&reference);
+                if !outputs.contains(name) {
+                    return Err(SqlctxError::Validation(
+                        "Window-result filters must reference selected output fields".into(),
+                    ));
+                }
+                replacements.insert((column.model, column.field), self.quote_identifier(name));
+            }
+            let bound = crate::core::replace_outer_semantic_columns(predicate, &replacements)?;
+            predicates.push(format!("({})", self.emit_expression(&bound)?));
+        }
+        let projection = outputs
+            .iter()
+            .map(|name| self.quote_identifier(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "SELECT {projection} FROM (\n{sql}\n) AS window_results WHERE {}",
+            predicates.join(" AND ")
+        ))
+    }
+
     pub(super) fn filtered_window_input(
         &self,
         reference: &str,
@@ -231,7 +302,7 @@ impl SqlGenerator<'_> {
             let mut child = inner.clone();
             child.metrics = vec![scoped.reference.clone()];
             child.filters.extend(scoped.filters.clone());
-            let mut sql = self.generate(&child)?;
+            let mut sql = self.generate_prechecked(&child)?;
             let child_outputs = self.selected_output_names(&child)?;
             let input = format!(
                 "{alias}.{}",
@@ -247,7 +318,7 @@ impl SqlGenerator<'_> {
                 empty.dimensions.clear();
                 empty.skip_default_time_dimensions = true;
                 empty.filters.push("FALSE".into());
-                let empty_sql = self.generate(&empty)?;
+                let empty_sql = self.generate_prechecked(&empty)?;
                 let empty_outputs = self.selected_output_names(&empty)?;
                 let empty_column = self.quote_identifier(&empty_outputs[&scoped.reference]);
                 ctes.push(format!("{empty_alias} AS ({empty_sql})"));

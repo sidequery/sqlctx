@@ -21,11 +21,11 @@ from sqlctx.core.consumption import (
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.runtime import default_engine
-from sqlctx.rust_bridge import get_rust_module
+from sqlctx.runtime import authoring_engine, default_engine
+from sqlctx.rust_bridge import PreparedGraph, get_rust_module
 from sqlctx.rust_parity import is_strict_for
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
-from sqlctx.sql.generator import SQLGenerator
+from sqlctx.sql.time_patterns import uses_current_time
 
 
 class PreaggregationStrictError(RuntimeError):
@@ -186,6 +186,11 @@ class SemanticLayer:
         self._strict_rust_sql_generator_entrypoint = is_strict_for("sql_generator_entrypoint")
         self._strict_rust_query_validation = is_strict_for("semantic_core_query_validation")
         if engine == "python":
+            # Keep template initialization off the first Python query and
+            # out of native-only processes.
+            from sqlctx.core.security import policy_environments
+
+            policy_environments()
             self._use_rust_sql_generator = False
             self._use_rust_query_validation = False
             self._rust_sql_verify = False
@@ -215,6 +220,7 @@ class SemanticLayer:
         self.last_engine_selection: dict[str, str | None] | None = None
         self._rust_unavailable_reason: str | None = None
         self._rust_module = None
+        self._prepared_rust_input: PreparedGraph | None = None
         if self._use_rust_sql_generator:
             try:
                 self._rust_module = get_rust_module()
@@ -310,6 +316,15 @@ class SemanticLayer:
             from .registry import set_current_layer
 
             self._registration_token = set_current_layer(self)
+
+    @property
+    def _native_only(self) -> bool:
+        return self._use_rust_sql_generator and self._rust_no_fallback
+
+    @property
+    def _authoring_engine(self) -> str:
+        # Fallback must work even if the native extension is unavailable at definition time.
+        return "rust" if self._native_only else "python"
 
     def __enter__(self):
         """Context manager entry - set as current layer."""
@@ -463,7 +478,8 @@ class SemanticLayer:
         if model.auto_dimensions:
             self._introspect_dimensions(model)
 
-        errors = validate_model(model)
+        with authoring_engine(self._authoring_engine):
+            errors = validate_model(model)
         if errors:
             raise ModelValidationError(
                 f"Model '{model.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
@@ -495,6 +511,21 @@ class SemanticLayer:
 
     def _normalize_duckdb_table_reference(self, table: str) -> str:
         """Drop unattached catalog qualifiers for DuckDB."""
+        if table.count(".") < 2:
+            return table
+
+        if self._native_only:
+            from sqlctx_rs import duckdb_drop_catalog, duckdb_table_parts
+
+            try:
+                catalog, _, _ = duckdb_table_parts(table)
+                if catalog and catalog not in self._duckdb_catalogs():
+                    return duckdb_drop_catalog(table)
+            except ValueError:
+                # Non-table expressions are left to the source validator.
+                return table
+            return table
+
         import sqlglot
         from sqlglot import exp
 
@@ -708,7 +739,8 @@ class SemanticLayer:
             if existing.model_dump() == measure.model_dump():
                 return
 
-        errors = validate_metric(measure, self.graph)
+        with authoring_engine(self._authoring_engine):
+            errors = validate_metric(measure, self.graph)
         if errors:
             raise MetricValidationError(
                 f"Measure '{measure.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
@@ -722,7 +754,8 @@ class SemanticLayer:
         """Validate and add a curated Explore/View contract."""
         from sqlctx.validation import validate_explore
 
-        errors, _warnings = validate_explore(explore, self.graph)
+        with authoring_engine(self._authoring_engine):
+            errors, _warnings = validate_explore(explore, self.graph)
         if errors:
             raise ValueError(f"Explore '{explore.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
         self.graph.add_explore(explore)
@@ -732,7 +765,8 @@ class SemanticLayer:
         """Validate and add an immutable SavedQuery contract."""
         from sqlctx.validation import validate_saved_query
 
-        errors, _warnings = validate_saved_query(saved_query, self.graph)
+        with authoring_engine(self._authoring_engine):
+            errors, _warnings = validate_saved_query(saved_query, self.graph)
         if errors:
             raise ValueError(
                 f"Saved query '{saved_query.name}' validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
@@ -904,6 +938,10 @@ class SemanticLayer:
         # comments (e.g. UNION). Check which rollup reads the rewrite introduced.
         if "_preagg_" not in sql.lower():
             return False
+        if self._native_only:
+            from sqlctx.sql.native_rewrite import uses_native_preagg
+
+            return uses_native_preagg(self, sql, source_sql)
         import sqlglot
         from sqlglot import exp
         from sqlglot.errors import SqlglotError
@@ -1191,6 +1229,7 @@ class SemanticLayer:
             order_references = expression_field_references(
                 order_by,
                 contract.model,
+                order=True,
                 graph_metrics=graph_metrics,
                 graph_models=self.graph.models.keys(),
             )
@@ -1201,6 +1240,7 @@ class SemanticLayer:
             order_references = expression_field_references(
                 order_by,
                 contract.model,
+                order=True,
                 graph_metrics=graph_metrics,
                 graph_models=self.graph.models.keys(),
             )
@@ -1280,45 +1320,68 @@ class SemanticLayer:
         from sqlctx.validation import QueryValidationError, validate_query
 
         self.last_engine_selection = None
-        (
-            metrics,
-            dimensions,
-            filters,
-            segments,
-            order_by,
-            limit,
-            parameters,
-            consumption_base_model,
-        ) = self._resolve_consumption_contract(
-            explore_name=explore,
-            saved_query_name=saved_query,
-            metrics=metrics,
-            dimensions=dimensions,
-            filters=filters,
-            segments=segments,
-            order_by=order_by,
-            limit=limit,
-            offset=offset,
-            ungrouped=ungrouped,
-            parameters=parameters,
-            timezone=timezone,
-        )
+        if explore or saved_query:
+            with authoring_engine(self._authoring_engine):
+                (
+                    metrics,
+                    dimensions,
+                    filters,
+                    segments,
+                    order_by,
+                    limit,
+                    parameters,
+                    consumption_base_model,
+                ) = self._resolve_consumption_contract(
+                    explore_name=explore,
+                    saved_query_name=saved_query,
+                    metrics=metrics,
+                    dimensions=dimensions,
+                    filters=filters,
+                    segments=segments,
+                    order_by=order_by,
+                    limit=limit,
+                    offset=offset,
+                    ungrouped=ungrouped,
+                    parameters=parameters,
+                    timezone=timezone,
+                )
+        else:
+            consumption_base_model = None
         metrics = metrics or []
         dimensions = dimensions or []
 
-        from sqlctx.core.required_filters import validate_required_filters
+        from sqlctx.core.required_filters import has_required_filters, validate_required_filters
 
-        validate_required_filters(
-            self.graph,
-            metrics=metrics,
-            dimensions=dimensions,
-            filters=filters,
-            segments=segments,
-            ungrouped=ungrouped,
-            base_model=consumption_base_model,
-            parameters=parameters,
-            dialect=dialect or self.dialect,
-        )
+        if not metrics and not dimensions:
+            raise QueryValidationError("Query must have at least one metric or dimension")
+        for name, value in (("limit", limit), ("offset", offset)):
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+                raise QueryValidationError(f"{name} must be a non-negative integer")
+        for reference in segments or []:
+            model_name, separator, segment_name = reference.partition(".")
+            if not separator:
+                raise QueryValidationError(f"Segment reference must be in format 'model.segment': {reference}")
+            try:
+                model = self.graph.get_model(model_name)
+            except KeyError as missing_model:
+                raise QueryValidationError(
+                    f"Model '{model_name}' not found for segment '{reference}'"
+                ) from missing_model
+            if not model.get_segment(segment_name):
+                raise QueryValidationError(f"Segment '{segment_name}' not found on model '{model_name}'")
+
+        if not self._native_only:
+            validate_required_filters(
+                self.graph,
+                metrics=metrics,
+                dimensions=dimensions,
+                filters=filters,
+                segments=segments,
+                ungrouped=ungrouped,
+                base_model=consumption_base_model,
+                parameters=parameters,
+                dialect=dialect or self.dialect,
+            )
 
         if with_totals and (limit is not None or offset is not None):
             raise ValueError(
@@ -1343,7 +1406,19 @@ class SemanticLayer:
             allow_rust = False
             self.last_engine_selection = {"engine": "python", "reason": str(error)}
 
-        errors = self._validate_query(metrics, dimensions, validate_query, allow_rust=allow_rust)
+        filter_context = None
+        if self._use_rust_query_validation and has_required_filters(self.graph):
+            filter_context = {
+                "filters": filters or [],
+                "segments": segments or [],
+                "parameter_values": parameters or {},
+                "ungrouped": ungrouped,
+                "consumption_base_model": consumption_base_model,
+                "query_dialect": dialect or self.dialect,
+            }
+        errors, prepared = self._validate_query(
+            metrics, dimensions, validate_query, allow_rust=allow_rust, filter_context=filter_context
+        )
         if errors:
             raise QueryValidationError("Query validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
         if self.last_engine_selection is not None and self.last_engine_selection["reason"] is not None:
@@ -1351,7 +1426,7 @@ class SemanticLayer:
 
         # Visibility: when enforce_visibility is set, requesting a non-public field is rejected
         # before any SQL is generated.
-        if self.enforce_visibility:
+        if self.enforce_visibility and not self._native_only:
             self._enforce_visibility_for_query(metrics, dimensions, filters, order_by, segments)
 
         # Determine if pre-aggregations should be used
@@ -1361,13 +1436,17 @@ class SemanticLayer:
         # disable pre-aggregation routing. A rollup is pre-materialized without per-user row
         # filtering, so serving a security-filtered query from it would leak unfiltered rows.
         # This is the simplest correct v1; filtered rollups would need identical filtering.
-        security_active = self._query_has_active_row_filters(metrics, dimensions, filters, user_attributes)
-        if security_active:
+        if (
+            use_preaggs
+            and not self._native_only
+            and self._query_has_active_row_filters(metrics, dimensions, filters, user_attributes)
+        ):
             use_preaggs = False
 
         inner_sql = None
         if self._use_rust_sql_generator and allow_rust:
             inner_sql = self._compile_with_rust(
+                prepared=prepared,
                 metrics=metrics,
                 dimensions=dimensions,
                 filters=filters,
@@ -1469,7 +1548,7 @@ class SemanticLayer:
         """
         from sqlctx.core.transport_security import controls_are_active
         from sqlctx.rust_bridge import compile_ossie_wide_semantic_input
-        from sqlctx.sql.ossie_wide import OssieWideQueryError, compile_ossie_wide_query
+        from sqlctx.sql.native_ossie import OssieWideQueryError
 
         if controls_are_active(self) or user_attributes is not None:
             raise OssieWideQueryError("E_INVALID_QUERY", "The strict wide-table interface has no security context")
@@ -1497,6 +1576,8 @@ class SemanticLayer:
                 return self._freeze_current_time_sql(sql, target)
         if self.last_engine_selection is None:
             self.last_engine_selection = {"engine": "python", "reason": None}
+        from sqlctx.sql.ossie_wide import compile_ossie_wide_query
+
         return self._freeze_current_time_sql(
             compile_ossie_wide_query(self.graph, query, target, input_dialect=self.dialect), target
         )
@@ -1513,9 +1594,12 @@ class SemanticLayer:
         """
         dialect = dialect or self.dialect
         enabled = self.freeze_current_time if self.freeze_current_time is not None else dialect == "duckdb"
-        if not enabled:
+        if not enabled or not uses_current_time(sql):
             return sql
-        from sqlctx.sql.frozen_time import freeze_current_time, uses_current_date
+        if self._native_only:
+            from sqlctx.sql.native_time import freeze_current_time, uses_current_date
+        else:
+            from sqlctx.sql.frozen_time import freeze_current_time, uses_current_date
 
         # CURRENT_DATE depends on the connection's TimeZone setting, which init_sql or SET can
         # change, so read it from the live DuckDB session. When it is unknown, only an explicit
@@ -1550,25 +1634,34 @@ class SemanticLayer:
         python_validate_query: Callable[[list[str], list[str], SemanticGraph], list[str]],
         *,
         allow_rust: bool = True,
-    ) -> list[str]:
+        filter_context: dict | None = None,
+    ) -> tuple[list[str], PreparedGraph | None]:
         if self._use_rust_query_validation and allow_rust:
             try:
-                from sqlctx.rust_bridge import validate_semantic_input
+                from sqlctx.rust_bridge import prepare_semantic_input, validate_semantic_input
 
-                return validate_semantic_input(
+                dialect = "duckdb" if self.dialect == "postgres" else self.dialect
+                prepared = prepare_semantic_input(self.graph, self._rust_module, dialect, self._prepared_rust_input)
+                # Keep the same snapshot for this request even when another
+                # caller replaces the layer's most recently used graph.
+                self._prepared_rust_input = prepared
+                errors = validate_semantic_input(
                     self.graph,
                     metrics,
                     dimensions,
-                    input_dialect="duckdb" if self.dialect == "postgres" else self.dialect,
+                    input_dialect=dialect,
                     rust_module=self._rust_module,
+                    **({"prepared": prepared} if prepared is not None else {}),
+                    **({"filter_context": filter_context} if filter_context else {}),
                     **({"allow_non_additive_unsafe": True} if self.allow_non_additive_unsafe else {}),
                 )
+                return errors, prepared
             except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as exc:
                 if self._strict_rust_query_validation or self._rust_no_fallback:
                     raise
                 self.last_engine_selection = {"engine": "python", "reason": str(exc)}
 
-        return python_validate_query(metrics, dimensions, self.graph)
+        return python_validate_query(metrics, dimensions, self.graph), None
 
     def _compile_with_python(
         self,
@@ -1589,6 +1682,8 @@ class SemanticLayer:
         user_attributes: dict | None = None,
         base_model: str | None = None,
     ) -> str:
+        from sqlctx.sql.generator import SQLGenerator
+
         generator = SQLGenerator(
             self.graph,
             dialect=dialect or self.dialect,
@@ -1629,6 +1724,8 @@ class SemanticLayer:
         ``_enforce_security`` iterates over. Segments are named filters on a model, so a
         ``model.segment`` reference also makes that model participate.
         """
+        from sqlctx.sql.generator import SQLGenerator
+
         generator = SQLGenerator(self.graph, dialect=self.dialect)
         model_names = list(generator._find_required_models(metrics or [], dimensions or [], filters or []))
         for segment_ref in segments or []:
@@ -1743,51 +1840,73 @@ class SemanticLayer:
         table_calculations: list[str] | None = None,
         timezone: str | None = None,
         with_totals: bool = False,
+        prepared: PreparedGraph | None = None,
     ) -> str | None:
         if not self._rust_module:
             if self._rust_no_fallback or self._strict_rust_sql_generator_entrypoint:
                 raise RustBackendUnavailableError("Rust SQL generator backend is not initialized")
             self.last_engine_selection = {"engine": "python", "reason": "Rust backend is not initialized"}
             return None
-        payload = {
-            "consumption_base_model": base_model,
-            "table_calculations": table_calculations or [],
+        # QueryInput defaults absent collections to empty and optional fields
+        # to None. Preserve explicit zero limits and empty user contexts.
+        payload: dict[str, Any] = {
             "metrics": metrics or [],
             "dimensions": dimensions or [],
-            "filters": list(filters or []),
-            "parameter_values": parameters or {},
-            "segments": segments or [],
-            "order_by": order_by or [],
-            "aliases": aliases or {},
-            "timezone": timezone,
-            "with_totals": with_totals,
-            "limit": limit,
-            "offset": offset,
-            "ungrouped": ungrouped,
             "use_preaggregations": bool(use_preaggregations),
             "preagg_database": self.preagg_database,
             "preagg_schema": self.preagg_schema,
-            "user_attributes": user_attributes,
-            "enforce_visibility": self.enforce_visibility,
-            **({"allow_non_additive_unsafe": True} if self.allow_non_additive_unsafe else {}),
+            "dialect": dialect or self.dialect,
         }
+        if base_model is not None:
+            payload["consumption_base_model"] = base_model
+        if table_calculations:
+            payload["table_calculations"] = table_calculations
+        if filters:
+            payload["filters"] = list(filters)
+        if parameters:
+            payload["parameter_values"] = parameters
+        if segments:
+            payload["segments"] = segments
+        if order_by:
+            payload["order_by"] = order_by
+        if aliases:
+            payload["aliases"] = aliases
+        if timezone is not None:
+            payload["timezone"] = timezone
+        if with_totals is not False:
+            payload["with_totals"] = with_totals
+        if limit is not None:
+            payload["limit"] = limit
+        if offset is not None:
+            payload["offset"] = offset
+        if ungrouped is not False:
+            payload["ungrouped"] = ungrouped
+        if user_attributes is not None:
+            payload["user_attributes"] = user_attributes
+        if self.enforce_visibility is not False:
+            payload["enforce_visibility"] = self.enforce_visibility
+        if self.allow_non_additive_unsafe:
+            payload["allow_non_additive_unsafe"] = True
 
         try:
             from sqlctx.rust_bridge import compile_semantic_input
 
-            payload["dialect"] = dialect or self.dialect
             # The adapter selects output/query syntax, not model-expression syntax.
             sql = compile_semantic_input(
                 self.graph,
                 payload,
                 input_dialect="duckdb" if self.dialect == "postgres" else self.dialect,
                 rust_module=self._rust_module,
+                **({"prepared": prepared} if prepared is not None else {}),
                 **({"query_dialect": "postgres"} if self.dialect == "postgres" else {}),
             )
             if not sql.strip():
                 raise ValueError("Rust SQL generator returned empty SQL")
 
             if "-- sqlctx:" not in sql:
+                # Older extensions do not emit their own query-log metadata.
+                from sqlctx.sql.generator import SQLGenerator
+
                 generator = SQLGenerator(
                     self.graph,
                     dialect=dialect or self.dialect,
@@ -1798,16 +1917,10 @@ class SemanticLayer:
                 segment_filters = generator._resolve_segments(segments or [])
                 all_filters = list(filters or []) + segment_filters
                 model_names = generator._find_required_models(metrics or [], dimensions or [], all_filters)
-                sql = (
-                    sql
-                    + "\n"
-                    + generator._generate_instrumentation_comment(
-                        model_names,
-                        metrics or [],
-                        dimensions or [],
-                        used_preagg=False,
-                    )
+                comment = generator._generate_instrumentation_comment(
+                    model_names, metrics or [], dimensions or [], used_preagg=False
                 )
+                sql = sql + "\n" + comment
 
             return sql
         except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as exc:
@@ -1865,8 +1978,27 @@ class SemanticLayer:
             )
             print(plan)
         """
+        if self._native_only:
+            from sqlctx.core.native_explain import explain_native
+
+            return explain_native(
+                self,
+                metrics=metrics,
+                dimensions=dimensions,
+                filters=filters,
+                segments=segments,
+                order_by=order_by,
+                limit=limit,
+                offset=offset,
+                dialect=dialect,
+                ungrouped=ungrouped,
+                parameters=parameters,
+                use_preaggregations=use_preaggregations,
+            )
+
         from sqlctx.core.preagg_matcher import PreAggregationMatcher
         from sqlctx.core.query_plan import QueryPlan
+        from sqlctx.sql.generator import SQLGenerator
 
         metrics = metrics or []
         dimensions = dimensions or []
@@ -2419,8 +2551,8 @@ class SemanticLayer:
             >>> layer.sql("SELECT orders.revenue, orders.status FROM orders WHERE orders.status = 'completed'")
         """
         from sqlctx.core.transport_security import rewrite_transport_sql
+        from sqlctx.sql.native_rewrite import yardstick_warnings_may_apply
         from sqlctx.sql.ossie_views import execute_ossie_view_ddl
-        from sqlctx.sql.query_rewriter import yardstick_warnings_may_apply
 
         handled, result = execute_ossie_view_ddl(self, query, user_attributes=user_attributes)
         if handled:
@@ -2496,6 +2628,11 @@ class SemanticLayer:
         Returns:
             RewriteExplanation with the chosen plan, candidate plans, and rewritten SQL.
         """
+        if self._native_only:
+            from sqlctx.sql.native_rewrite import explain_native_sql
+
+            return explain_native_sql(self, query, strict=strict)
+
         from sqlctx.sql.query_rewriter import QueryRewriter
 
         rewriter = QueryRewriter(

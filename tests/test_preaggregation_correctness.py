@@ -1,4 +1,4 @@
-"""Execution regressions for materialization and Python rollup routing."""
+"""Execution regressions for materialization and rollup routing."""
 
 from datetime import date
 
@@ -13,7 +13,7 @@ from sqlctx.core.preagg_matcher import PreAggregationMatcher
 
 
 def rollup_layer(aggregation="sum", grain="day"):
-    layer = SemanticLayer(auto_register=False, engine="python")
+    layer = SemanticLayer(auto_register=False)
     layer.conn.execute("CREATE TABLE orders (dt TIMESTAMP, region VARCHAR, amount DOUBLE)")
     layer.conn.execute(
         "INSERT INTO orders VALUES "
@@ -474,7 +474,7 @@ def test_timezone_partition_lookback_preserves_only_older_history(timezone):
 @pytest.mark.parametrize("other_grain", [None, "day", "month"])
 @pytest.mark.parametrize("requested_grain", ["day", "month"])
 def test_rollup_grain_is_bound_to_its_own_time_dimension(reverse, other_grain, requested_grain):
-    layer = SemanticLayer(auto_register=False, engine="python")
+    layer = SemanticLayer(auto_register=False)
     layer.conn.execute("CREATE TABLE orders (dt TIMESTAMP, shipped_at TIMESTAMP, amount INT)")
     layer.conn.execute("INSERT INTO orders VALUES ('2026-10-01', '2026-11-01', 10), ('2026-10-02', '2026-11-01', 20)")
     preagg = PreAggregation(
@@ -569,7 +569,7 @@ def test_rollup_must_support_every_requested_grain_of_same_dimension(coarse_refe
 
 @pytest.mark.parametrize("default_grain", [False, True])
 def test_finalized_rollup_cannot_regroup_secondary_time_dimension(default_grain):
-    layer = SemanticLayer(auto_register=False, engine="python")
+    layer = SemanticLayer(auto_register=False)
     layer.conn.execute("CREATE TABLE orders (dt TIMESTAMP, shipped_at TIMESTAMP, amount INT)")
     layer.conn.execute("INSERT INTO orders VALUES ('2026-10-01', '2026-11-01', 1), ('2026-10-01', '2026-11-02', 2)")
     preagg = PreAggregation(

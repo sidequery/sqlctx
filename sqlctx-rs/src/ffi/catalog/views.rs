@@ -556,7 +556,8 @@ fn expand_bindings(views: &HashMap<String, Binding>, sql: &str) -> CatalogResult
             }
             return Ok(());
         }
-        if let Some(column) = node.get_mut("column") {
+        // Source spans also contain a numeric column position.
+        if let Some(column) = node.get_mut("column").filter(|column| column.is_object()) {
             let field = column["name"]["name"].as_str().unwrap_or("").to_owned();
             let binding = if let Some(table) = column["table"]["name"].as_str() {
                 outer.relation(&table.to_ascii_lowercase())

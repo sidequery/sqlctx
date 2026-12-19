@@ -124,26 +124,16 @@ def test_query_error_raises_exception():
     """_handle_query should raise on errors, not return error as data rows."""
     pytest.importorskip("riffq")
     pytest.importorskip("pyarrow")
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, patch
 
-    from sqlctx.core.semantic_graph import SemanticGraph
     from sqlctx.server.connection import SemanticLayerConnection
 
-    mock_layer = MagicMock()
-    # Query work now runs on a per-request cursor obtained from the adapter.
-    mock_layer.adapter.cursor.return_value.execute.side_effect = Exception("test error")
-    mock_layer.graph = SemanticGraph()
-    mock_layer.dialect = "duckdb"
-    mock_layer.enforce_visibility = False
-    mock_layer.use_preaggregations = False
-
-    conn = SemanticLayerConnection.__new__(SemanticLayerConnection)
-    conn.layer = mock_layer
-
     callback = MagicMock()
-
-    with pytest.raises(Exception, match="test error"):
-        conn._handle_query("SELECT invalid_col FROM nonexistent", callback)
+    with SemanticLayer(auto_register=False) as layer, patch.object(layer.adapter, "cursor") as cursor:
+        cursor.return_value.execute.side_effect = RuntimeError("test error")
+        conn = SemanticLayerConnection(1, None, layer)
+        with pytest.raises(RuntimeError, match="test error"):
+            conn._handle_query("SELECT invalid_col FROM nonexistent", callback)
 
     callback.assert_not_called()
 

@@ -7,21 +7,46 @@ use serde_json::{Map, Value};
 use super::{invalid, object, DESCRIPTIVE_FIELDS};
 use crate::error::Result;
 
-pub(super) fn resolve(models: &[Value]) -> Result<Vec<Value>> {
+pub(super) fn resolve(models: &[Value], query_scoped: bool) -> Result<Vec<Value>> {
     let mut declarations = HashMap::new();
     let mut names = Vec::new();
     for (index, model) in models.iter().enumerate() {
         let path = format!("models[{index}]");
-        let raw = object(model.clone(), &path)?;
+        let mut raw = object(model.clone(), &path)?;
         let name = raw
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid(&path, "model requires a name"))?
             .to_owned();
+        super::required_filters::normalize(&mut raw, &name)?;
         if declarations.insert(name.clone(), raw).is_some() {
             return Err(invalid(&path, format!("duplicate model '{name}'")));
         }
         names.push(name);
+    }
+    if query_scoped {
+        // Imported catalogs may include unattached, sourceless templates.
+        // They cannot supply rows or be used as a source of inherited fields.
+        // Never skip a parent of a concrete model or a cycle.
+        let parents: HashSet<_> = declarations
+            .values()
+            .filter_map(|model| model.get("extends")?.as_str().map(str::to_owned))
+            .collect();
+        for name in &names {
+            let model = &declarations[name];
+            let Some(parent) = model.get("extends").and_then(Value::as_str) else {
+                continue;
+            };
+            let has_source = ["table", "sql", "source_uri"].iter().any(|key| {
+                model
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            });
+            if !has_source && !parents.contains(name) && !declarations.contains_key(parent) {
+                declarations.get_mut(name).unwrap().remove("extends");
+            }
+        }
     }
     let mut resolved = HashMap::new();
     let mut visiting = HashSet::new();
@@ -78,6 +103,8 @@ fn merge(
         "segments",
         "pre_aggregations",
         "invariant_filters",
+        "required_filters",
+        "required_filters_or_groups",
     ] {
         let path = format!("models.{name}.{field}");
         let mut items = Vec::<Value>::new();
@@ -90,7 +117,10 @@ fn merge(
                 .as_array()
                 .ok_or_else(|| invalid(&path, "expected an array"))?;
             for entry in entries {
-                if field == "invariant_filters" {
+                if matches!(
+                    field,
+                    "invariant_filters" | "required_filters" | "required_filters_or_groups"
+                ) {
                     items.push(entry.clone());
                     continue;
                 }
@@ -107,6 +137,17 @@ fn merge(
             }
         }
         parent.insert(field.to_owned(), Value::Array(items));
+    }
+    // A replacement source supersedes all parent source kinds. A lone
+    // explicit null still clears only its corresponding inherited field.
+    let sources = ["table", "sql", "source_uri"];
+    if sources
+        .iter()
+        .any(|key| child.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        for key in sources {
+            parent.remove(key);
+        }
     }
     for field in [
         "name",
@@ -157,7 +198,7 @@ mod tests {
                 "security":null, "invariant_filters":["amount > 10"],
                 "dimensions":[{"name":"amount","sql":"net_amount"},{"name":"region"}]}),
         ];
-        let output = resolve(&models).unwrap();
+        let output = resolve(&models, false).unwrap();
         let leaf = &output[0];
         assert_eq!(leaf["name"], "leaf");
         assert_eq!(leaf["table"], "sales");
@@ -186,9 +227,23 @@ mod tests {
             vec![json!({"name":"a"}), json!({"name":"a"})],
         ] {
             assert!(matches!(
-                resolve(&models),
+                resolve(&models, false),
                 Err(crate::error::SqlctxError::ValidationIssue { .. })
             ));
         }
+    }
+
+    #[test]
+    fn scoped_imports_never_guess_missing_parent_fields() {
+        let models = vec![json!({"name":"a", "extends":"missing"})];
+        let scoped = resolve(&models, true).unwrap();
+        assert!(scoped[0].get("table").is_none());
+        assert!(resolve(
+            &[json!({"name":"b", "extends":"b", "table":"orders"})],
+            true
+        )
+        .is_err());
+        let child = json!({"name":"child","extends":"a","table":"child_table"});
+        assert!(resolve(&[models[0].clone(), child], true).is_err());
     }
 }

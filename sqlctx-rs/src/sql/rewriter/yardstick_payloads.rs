@@ -84,9 +84,12 @@ impl Lowerer<'_, '_> {
                 );
             }
         }
+        if payloads.is_empty() {
+            return self.rewriter.rename_user_ctes(statement);
+        }
         let mut value = encode(statement)?;
         fn expose(value: &mut Value, payloads: &HashMap<String, Payload>) -> Result<()> {
-            if value.get("column").is_some() || value.get("identifier").is_some() {
+            if value.as_object().is_some_and(is_reference_node) {
                 if let Some((None, name)) = reference(&decode(value.clone())?) {
                     if let Some(payload) = payloads.get(&name) {
                         *value = payload.carrier.clone();

@@ -39,6 +39,18 @@ def layer(request):
         layer.adapter.close()
 
 
+@pytest.mark.parametrize("owner", [None, "events"])
+def test_graph_estimator_uses_explicit_input(layer, owner):
+    layer.graph.add_metric(
+        Metric(name="graph_users", agg="approx_count_distinct", sql="events.user_id"), model_name=owner
+    )
+    actual = layer.query(metrics=["graph_users"], dimensions=["events.category"]).fetchall()
+    expected = layer.adapter.execute(
+        "select category, approx_count_distinct(user_id) from approx_events group by category"
+    ).fetchall()
+    assert sorted(actual) == sorted(expected)
+
+
 def test_estimator_and_filtered_populations(layer):
     query = dict(metrics=["events.users", "events.paid_users", "events.no_users"], dimensions=["events.category"])
     sql = layer.compile(**query)

@@ -941,8 +941,11 @@ SELECT AGGREGATE(tally) AS year, year + 1 AS next_year FROM sales_v;
     _replay_yardstick_sql_test(path)
 
 
-def test_connected_wildcard_alias_checks_current_physical_columns():
-    layer = SemanticLayer(connection="duckdb:///:memory:", engine="python")
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_connected_wildcard_alias_checks_current_physical_columns(engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    layer = SemanticLayer(connection="duckdb:///:memory:", engine=engine, fallback=False)
     try:
         layer.adapter.execute("CREATE TABLE sales(amount INTEGER)")
         layer.adapter.execute("INSERT INTO sales VALUES (10), (20), (30)")
@@ -958,6 +961,9 @@ def test_connected_wildcard_alias_checks_current_physical_columns():
         assert layer.sql(
             "SELECT AGGREGATE(tally) AS year, year + 1 AS next_year FROM sales_v GROUP BY year ORDER BY next_year"
         ).fetchall() == [(2, 2023), (1, 2024)]
+        layer.adapter.execute("ALTER TABLE sales DROP COLUMN year")
+        assert layer.sql(query).fetchall() == [(3, 4)]
+        assert layer.last_engine_selection == {"engine": engine, "reason": None}
     finally:
         layer.adapter.close()
 

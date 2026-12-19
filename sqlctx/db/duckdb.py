@@ -101,26 +101,27 @@ class DuckDBAdapter(BaseDatabaseAdapter):
         ]
         self._session_database = self.conn.execute("SELECT current_database()").fetchone()[0]
         tables = self.conn.execute(
-            "SELECT table_name, sql FROM duckdb_tables() WHERE temporary ORDER BY table_oid"
+            "SELECT table_oid, table_name, sql FROM duckdb_tables() WHERE temporary ORDER BY table_oid"
         ).fetchall()
-        for name, ddl in tables:
-            import sqlglot
-            from sqlglot import exp
-
+        for oid, name, ddl in tables:
             table = f"temp.main.{_quote_identifier(name)}"
             # DuckDB's column catalogs expose generated expressions as defaults,
-            # without a generated-column flag. Inspect its canonical CREATE SQL
-            # to distinguish those columns from ordinary DEFAULT expressions.
-            definition = sqlglot.parse_one(ddl, dialect="duckdb")
-            columns = [
-                _quote_identifier(column.name)
-                for column in definition.this.expressions
-                if isinstance(column, exp.ColumnDef)
-                and not any(
-                    isinstance(constraint.kind, (exp.GeneratedAsIdentityColumnConstraint, exp.ComputedColumnConstraint))
-                    for constraint in column.constraints
-                )
-            ]
+            # without a generated-column flag. Ask DuckDB's own binder which
+            # of those columns accept inserts, without executing an insert.
+            columns = []
+            for column, default in self.conn.execute(
+                "SELECT column_name, column_default FROM duckdb_columns() WHERE table_oid = ? ORDER BY column_index",
+                [oid],
+            ).fetchall():
+                quoted = _quote_identifier(column)
+                if default is not None:
+                    try:
+                        self.conn.execute(f"EXPLAIN INSERT INTO {table} ({quoted}) VALUES (DEFAULT)")
+                    except duckdb.BinderException as exc:
+                        if "generated column" in str(exc).lower():
+                            continue
+                        raise
+                columns.append(quoted)
             column_sql = ", ".join(columns)
             rows = self.conn.execute(f"SELECT {column_sql} FROM {table}").fetchall()
             self._session_tables.append((table, ddl, column_sql, rows))

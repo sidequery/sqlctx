@@ -82,7 +82,8 @@ pub(super) fn try_generate(
     generator: &SqlGenerator<'_>,
     query: &SemanticQuery,
 ) -> Result<Option<String>> {
-    if query.allow_non_additive_unsafe {
+    // Ungrouped queries project the underlying rows without aggregating them.
+    if query.ungrouped || query.allow_non_additive_unsafe {
         return Ok(None);
     }
     if !generator
@@ -102,13 +103,9 @@ pub(super) fn try_generate(
             &mut HashSet::new(),
         )?;
     }
-    let filters: Vec<_> = query
-        .filters
-        .iter()
-        .cloned()
-        .chain(generator.resolve_segments(&query.segments, query.parameter_values.as_ref())?)
-        .collect();
-    for filter in &filters {
+    let segment_filters =
+        generator.resolve_segments(&query.segments, query.parameter_values.as_ref())?;
+    for filter in query.filters.iter().chain(&segment_filters) {
         for column in semantic_column_references(filter)? {
             let context = metrics.first().map_or("", |metric| metric.model.as_str());
             if let Some((model, name, graph_metric)) =
@@ -140,18 +137,7 @@ pub(super) fn try_generate(
     if !has_snapshot {
         return Ok(None);
     }
-    if query.with_totals && query.use_preaggregations {
-        // Snapshot state must be selected from live rows, including when the
-        // requested output reaches the snapshot through another calculation.
-        let mut live = query.clone();
-        live.use_preaggregations = false;
-        return try_generate(generator, &live);
-    }
-    if metrics.is_empty()
-        || query.ungrouped
-        || !query.table_calculations.is_empty()
-        || query.use_preaggregations
-    {
+    if metrics.is_empty() || !query.table_calculations.is_empty() {
         return Err(unsupported("query_shape"));
     }
     let mut leaf_keys: Vec<_> = leaves.into_iter().collect();
@@ -230,23 +216,49 @@ pub(super) fn try_generate(
             return Err(unsupported("alias_collision"));
         }
     }
-    // Aggregate predicates need a separate outer binding, never a raw-row WHERE.
-    for filter in &filters {
-        for column in semantic_column_references(filter)? {
-            let model = column.model.as_deref().unwrap_or(owner);
-            if generator
-                .graph
-                .get_model(model)
-                .and_then(|source| source.get_metric(&column.field))
-                .is_some()
-                || generator.graph.get_metric(&column.field).is_some()
+    // Apply row restrictions before selecting snapshots. Predicates on
+    // results must see the same aggregate expression as the projection.
+    let mut row_filters = Vec::new();
+    let mut aggregate_filters = Vec::new();
+    // Keep split expressions in canonical input syntax for the child compiler.
+    let source = SqlGenerator::new(generator.graph);
+    for filter in query
+        .filters
+        .iter()
+        .flat_map(|filter| source.split_conjunctive_filter(filter))
+    {
+        let columns = semantic_column_references(&filter)?;
+        let mut bindings = HashMap::new();
+        for column in &columns {
+            if let Some((model, name, graph_metric)) =
+                generator.resolve_metric_reference_location(&column.name(), owner)?
             {
+                let index = metrics
+                    .iter()
+                    .position(|reference| {
+                        reference.model == model
+                            && reference.name == name
+                            && reference.graph_metric == graph_metric
+                    })
+                    .ok_or_else(|| unsupported("aggregate_filter"))?;
+                bindings.insert((column.model.clone(), column.field.clone()), index);
+            }
+        }
+        if bindings.is_empty() {
+            row_filters.push(filter);
+        } else {
+            if columns.iter().any(|column| {
+                column.aggregate_input
+                    || !bindings.contains_key(&(column.model.clone(), column.field.clone()))
+            }) {
                 return Err(unsupported("aggregate_filter"));
             }
+            aggregate_filters.push((filter, bindings));
         }
     }
     let mut required = generator.find_required_models(&raw_refs, &leaf_refs)?;
-    required.extend(generator.find_filter_models(&filters));
+    required.extend(generator.find_filter_models(&row_filters));
+    required.extend(generator.find_filter_models(&segment_filters));
     for reference in &leaf_refs {
         generator.collect_metric_referenced_models(
             reference,
@@ -257,7 +269,10 @@ pub(super) fn try_generate(
     required.extend(query.prepared_policies.model_names().cloned());
     required.extend(query.consumption_base_model.iter().cloned());
     required.extend(query.required_population_models.iter().cloned());
-    let anchor = query.consumption_base_model.as_deref().unwrap_or(owner);
+    let anchor =
+        generator
+            .graph
+            .join_anchor(query.consumption_base_model.as_deref(), owner, &required);
     let paths = generator.build_join_paths(anchor, &required)?;
     if generator
         .detect_fan_out_risk(anchor, &paths)
@@ -277,6 +292,12 @@ pub(super) fn try_generate(
     }
     graph.replace_model(model)?;
     let mut child = query.clone();
+    // The outer projection owns user-facing aliases. Snapshot partitions and
+    // the selected metric predicates still reference the original columns.
+    child.aliases.clear();
+    // Rollups do not retain the individual rows needed by snapshot selection.
+    child.use_preaggregations = false;
+    child.filters = row_filters;
     child.metrics = leaf_refs
         .iter()
         .map(|reference| format!("{}.{}", reference.model, reference.name))
@@ -290,7 +311,8 @@ pub(super) fn try_generate(
     child.offset = None;
     let raw = SqlGenerator::new(&graph)
         .with_dialect(generator.dialect)
-        .generate(&child)?;
+        .with_timezone(generator.timezone.clone())
+        .generate_prechecked(&child)?;
     let quote = |name: &str| generator.quote_identifier(name);
     let mut marked: Vec<String> = output_dimensions
         .iter()
@@ -373,7 +395,9 @@ pub(super) fn try_generate(
         let metric = generator.metric_for_ref(reference)?;
         let value = quote(&reference.alias);
         let aggregate = match metric.agg.as_ref() {
-            Some(Aggregation::CountDistinct) => format!("COUNT(DISTINCT {value})"),
+            Some(Aggregation::CountDistinct | Aggregation::Count) => {
+                generator.count_sql(metric, &value)
+            }
             Some(aggregation) => generator.aggregate_sql(aggregation, &value)?,
             None => return Err(unsupported("aggregation")),
         };
@@ -391,6 +415,7 @@ pub(super) fn try_generate(
         .iter()
         .map(|dimension| dimension.alias.clone())
         .collect();
+    let mut results = Vec::new();
     for reference in &metrics {
         if !public_aliases.insert(reference.alias.clone()) {
             return Err(unsupported("alias_collision"));
@@ -398,6 +423,7 @@ pub(super) fn try_generate(
         let expression =
             output_expression(generator, reference, &leaf_expressions, &mut HashSet::new())?;
         selections.push(format!("{expression} AS {}", quote(&reference.alias)));
+        results.push(expression);
     }
     if query.with_totals && !output_dimensions.is_empty() {
         selections.push(format!(
@@ -411,8 +437,16 @@ pub(super) fn try_generate(
         marked.join(", ")
     );
     if !output_dimensions.is_empty() {
-        let positions = (1..=output_dimensions.len())
-            .map(|index| index.to_string())
+        let positions = output_dimensions
+            .iter()
+            .enumerate()
+            .map(|(index, dimension)| {
+                if generator.dialect == DialectType::TSQL {
+                    quote(&dimension.alias)
+                } else {
+                    (index + 1).to_string()
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         sql.push_str(&format!(
@@ -423,6 +457,19 @@ pub(super) fn try_generate(
                 positions
             }
         ));
+    }
+    let mut having = Vec::new();
+    for (filter, bindings) in aggregate_filters {
+        let replacements = bindings
+            .into_iter()
+            .map(|(column, index)| (column, format!("({})", results[index])))
+            .collect();
+        let expression =
+            replace_semantic_columns(parse_semantic_expression(&filter)?, &replacements)?;
+        having.push(format!("({})", generator.emit_expression(&expression)?));
+    }
+    if !having.is_empty() {
+        sql.push_str(&format!("\nHAVING {}", having.join(" AND ")));
     }
     let mut ordering = Vec::new();
     let names: Vec<_> = metrics

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlctx import SemanticLayer, load_from_directory
+from sqlctx.runtime import native_authoring
 from sqlctx.validation import validate_metric, validate_model, validate_model_warnings
 
 
@@ -51,7 +52,7 @@ def validate_directory(
     if authoring_mode == "ossie-portable" and not ossie_expression_dialect:
         raise ValueError("Portable authoring requires an explicit ossie_expression_dialect")
 
-    layer = SemanticLayer(engine="python")
+    layer = SemanticLayer(engine="rust" if native_authoring() else "python")
     load_from_directory(layer, str(directory), ossie_scope_id=ossie_scope_id)
 
     if not layer.graph.models:

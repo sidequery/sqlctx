@@ -6,7 +6,7 @@ import duckdb
 import pytest
 
 from sqlctx.adapters.gooddata import GoodDataAdapter, GoodDataParseError
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 
 def model_payload():
@@ -53,7 +53,7 @@ def test_compound_grain_and_reordered_targets_execute_correct_join(tmp_path):
     relationship = graph.models["orders"].relationships[0]
     assert relationship.foreign_key == ["fk_code", "fk_region"]
     assert relationship.primary_key == ["pk_code", "pk_region"]
-    sql = SQLGenerator(graph).generate(metrics=["orders.revenue"], dimensions=["customers.customer_name"])
+    sql = compile_graph(graph, metrics=["orders.revenue"], dimensions=["customers.customer_name"])
     with duckdb.connect() as conn:
         conn.execute(
             "CREATE TABLE customers AS SELECT * FROM (VALUES ('north', 1, 'Alice'), ('south', 1, 'Bob'), ('north', 2, 'Carol')) t(pk_region, pk_code, display_name)"

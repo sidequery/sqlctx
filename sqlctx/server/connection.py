@@ -1,5 +1,6 @@
 """PostgreSQL wire protocol connection handler for semantic layer."""
 
+import json
 import logging
 import re
 
@@ -7,13 +8,14 @@ import riffq
 
 from sqlctx.core.semantic_layer import SemanticLayer
 from sqlctx.core.transport_security import controls_are_active, rewrite_transport_sql
-from sqlctx.server.common import result_to_record_batch_reader, to_json_compatible
+from sqlctx.server.common import native_server_module, result_to_record_batch_reader, to_json_compatible
 from sqlctx.server.pg_catalog import (
     PG_VERSION,
     SEMANTIC_SCHEMA,
     PgCatalog,
     is_catalog_query,
     postgres_column_names,
+    wire_tokens,
 )
 
 # Transaction and session statements that clients send but that have nothing to
@@ -91,13 +93,19 @@ def error_response(exc: BaseException) -> tuple[str, str, str]:
     return ("ERROR", sqlstate, str(exc) or type(exc).__name__)
 
 
-def _parameter_literal(value, dialect: str) -> str:
+def _parameter_literal(value, dialect: str, native=None) -> str:
     """Render one bound parameter as a SQL literal in the executing dialect."""
     import math
     from datetime import date, datetime
     from decimal import Decimal
 
-    from sqlglot import exp
+    def render(text: str, target: str | None = None) -> str:
+        if native is not None:
+            return native.wire_cast(text, target, dialect) if target else native.catalog_literal(text, dialect)
+        from sqlglot import exp
+
+        literal = exp.Literal.string(text)
+        return (exp.cast(literal, target) if target else literal).sql(dialect=dialect)
 
     if value is None:
         return "NULL"
@@ -107,22 +115,22 @@ def _parameter_literal(value, dialect: str) -> str:
         # Parenthesized so "x-$1" cannot turn into a "--" comment.
         return f"({value})" if value < 0 else str(value)
     if isinstance(value, float):
-        return exp.cast(exp.Literal.string(str(value)), "double").sql(dialect=dialect)
+        return render(str(value), "double")
     if isinstance(value, datetime):
         target = "timestamptz" if value.tzinfo is not None else "timestamp"
-        return exp.cast(exp.Literal.string(value.isoformat(sep=" ")), target).sql(dialect=dialect)
+        return render(value.isoformat(sep=" "), target)
     if isinstance(value, date):
-        return exp.cast(exp.Literal.string(value.isoformat()), "date").sql(dialect=dialect)
+        return render(value.isoformat(), "date")
     if isinstance(value, str):
         if "\x00" in value:
             # Text never contains NUL: riffq handed over the raw bytes of a binary-format
             # value (date, numeric, uuid, ...) whose type it does not decode.
             raise ParameterError("A parameter was sent in a binary format this server cannot decode; send it as text")
-        return exp.Literal.string(value).sql(dialect=dialect)
+        return render(value)
     raise ParameterError(f"Unsupported parameter type: {type(value).__name__}")
 
 
-def inline_parameters(sql: str, query_args, *, dialect: str, describe: bool = False) -> str:
+def inline_parameters(sql: str, query_args, *, dialect: str, describe: bool = False, native=None) -> str:
     """Replace ``$n`` placeholders with the values a client bound to them.
 
     Extended-protocol clients (JDBC, psycopg, most BI drivers) send the statement
@@ -132,35 +140,33 @@ def inline_parameters(sql: str, query_args, *, dialect: str, describe: bool = Fa
     """
     if "$" not in sql:
         return sql
-    import sqlglot
-    from sqlglot.errors import SqlglotError
-    from sqlglot.tokens import TokenType
-
-    try:
-        tokens = sqlglot.tokenize(sql, read="postgres")
-    except SqlglotError:
-        return sql
+    tokens = wire_tokens(sql, "postgres", native)
     values = list(query_args or [])
     pieces: list[str] = []
     position = 0
-    for marker, number in zip(tokens, tokens[1:]):
-        if (
-            marker.token_type is not TokenType.PARAMETER
-            or number.token_type is not TokenType.NUMBER
-            or number.start != marker.end + 1
-            or not number.text.isdigit()
-        ):
+    for i, (kind, number, start, end) in enumerate(tokens):
+        if kind != "parameter":
             continue
-        index = int(number.text)
+        # Polyglot tokenizes $n as one parameter. SQLGlot separates the marker.
+        if native is None:
+            if i + 1 == len(tokens):
+                continue
+            following, number, offset, stop = tokens[i + 1]
+            if following != "number" or offset != end:
+                continue
+            end = stop
+        if not number.isdigit():
+            continue
+        index = int(number)
         if 1 <= index <= len(values):
-            literal = _parameter_literal(values[index - 1], dialect)
+            literal = _parameter_literal(values[index - 1], dialect, native)
         elif describe:
             literal = "NULL"
         else:
             raise ParameterError(f"No value was bound for parameter ${index}")
-        pieces.append(sql[position : marker.start])
+        pieces.append(sql[position:start])
         pieces.append(literal)
-        position = number.end + 1
+        position = end
     pieces.append(sql[position:])
     return "".join(pieces)
 
@@ -188,12 +194,38 @@ def _is_read_statement(statement) -> bool:
     return not any(isinstance(node, (exp.DML, exp.DDL, exp.Into, exp.Command)) for node in statement.walk())
 
 
-def require_read_only(sql: str, dialect: str) -> None:
+def _native_statement(sql: str, dialect: str, native, *, secured: bool) -> dict:
+    """Classify one statement before it can reach either database."""
+    from sqlctx.core.semantic_layer import SecurityError
+
+    try:
+        statement = json.loads(native.inspect_wire_sql(sql, dialect))
+    except ValueError as exc:
+        if secured:
+            raise SecurityError(
+                "PostgreSQL requires a single supported SELECT while security controls are active."
+            ) from exc
+        raise UnsupportedStatementError(str(exc)) from exc
+    if not statement["read"]:
+        if secured:
+            raise SecurityError("PostgreSQL refused a non-read query while security controls are active.")
+        keyword = sql.split(None, 1)[0].upper()
+        raise ReadOnlyError(
+            f"cannot execute {keyword}: the sqlctx PostgreSQL server is read-only and only runs SELECT queries"
+        )
+    return statement
+
+
+def require_read_only(sql: str, dialect: str, *, native=None) -> None:
     """Reject statements that could change the database behind the semantic layer.
 
     The server exposes a semantic layer for querying. Like the HTTP API it does
     not run DDL, DML, or administrative statements against the user's database.
     """
+    if native is not None:
+        _native_statement(sql, dialect, native, secured=False)
+        return
+
     import sqlglot
     from sqlglot import exp
 
@@ -214,7 +246,7 @@ def require_read_only(sql: str, dialect: str) -> None:
         )
 
 
-def split_statements(sql: str, dialect: str) -> list[str]:
+def split_statements(sql: str, dialect: str, *, native=None) -> list[str]:
     """Split one message into the statements it carries.
 
     riffq splits a simple-protocol batch and calls the handler once per
@@ -226,26 +258,19 @@ def split_statements(sql: str, dialect: str) -> list[str]:
     """
     if ";" not in sql:
         return [sql]
-    import sqlglot
-    from sqlglot.errors import SqlglotError
-    from sqlglot.tokens import TokenType
-
     best: list[str] = []
     for reading in dict.fromkeys(("postgres", dialect)):
-        try:
-            tokens = sqlglot.tokenize(sql, read=reading)
-        except SqlglotError:
-            continue
+        tokens = wire_tokens(sql, reading, native)
         statements: list[str] = []
         start = 0
         has_content = False
-        for token in tokens:
-            if token.token_type is not TokenType.SEMICOLON:
+        for kind, _, offset, stop in tokens:
+            if kind != "semicolon":
                 has_content = True
                 continue
             if has_content:
-                statements.append(sql[start : token.start])
-            start = token.end + 1
+                statements.append(sql[start:offset])
+            start = stop
             has_content = False
         if has_content:
             statements.append(sql[start:])
@@ -406,7 +431,8 @@ class SemanticLayerConnection(riffq.BaseConnection):
             # The shortcuts below match a statement by its first keyword, so they
             # apply only when the message is that one statement. Acknowledging
             # "BEGIN; SELECT 1" as BEGIN would silently drop the query.
-            statements = split_statements(sql, self.layer.dialect)
+            native = native_server_module(self.layer)
+            statements = split_statements(sql, self.layer.dialect, native=native)
             batch = len(statements) > 1
 
             # Session configuration is acknowledged without touching the database.
@@ -432,12 +458,17 @@ class SemanticLayerConnection(riffq.BaseConnection):
                     return
 
             # Only parsed single statements qualify for compatibility responses.
-            if self._try_handle_system_query(
+            if batch and controls_are_active(self.layer):
+                from sqlctx.core.semantic_layer import SecurityError
+
+                raise SecurityError("PostgreSQL requires a single statement while security controls are active.")
+            if not batch and self._try_handle_system_query(
                 sql, sql_lower, callback, cursor, query_args=query_args, describe=describe
             ):
                 return
 
-            sql = inline_parameters(sql, query_args, dialect=self.layer.dialect, describe=describe)
+            original_sql = sql
+            sql = inline_parameters(sql, query_args, dialect=self.layer.dialect, describe=describe, native=native)
 
             # Active controls already restrict the transport to one SELECT.
             if not controls_are_active(self.layer):
@@ -446,9 +477,10 @@ class SemanticLayerConnection(riffq.BaseConnection):
                     # on its own, so a batch hiding a write is reported as a write.
                     for statement in statements:
                         if not _is_session_statement(statement):
-                            require_read_only(statement, self.layer.dialect)
-                else:
-                    require_read_only(sql, self.layer.dialect)
+                            require_read_only(statement, self.layer.dialect, native=native)
+                elif native is None or sql != original_sql:
+                    # The native catalog inspection already checked the original statement.
+                    require_read_only(sql, self.layer.dialect, native=native)
 
             # One handler call returns one result, so a batch cannot be answered
             # in full; nothing of it runs. PostgreSQL likewise refuses several
@@ -513,20 +545,24 @@ class SemanticLayerConnection(riffq.BaseConnection):
     ) -> bool:
         """Answer PostgreSQL catalog queries from the session's catalog. Returns True if handled."""
 
-        import sqlglot
-        from sqlglot import exp
-
         # Dispatch on parsed references, never on strings or comments in caller SQL.
-        statements = [statement for statement in sqlglot.parse(sql, dialect=self.layer.dialect) if statement]
-        if len(statements) != 1:
-            if controls_are_active(self.layer):
-                from sqlctx.core.semantic_layer import SecurityError
+        native = native_server_module(self.layer)
+        if native is not None:
+            statement = _native_statement(sql, self.layer.dialect, native, secured=controls_are_active(self.layer))
+        else:
+            import sqlglot
+            from sqlglot import exp
 
-                raise SecurityError("PostgreSQL requires a single statement while security controls are active.")
-            return False
-        statement = statements[0]
-        if not isinstance(statement, (exp.Select, exp.SetOperation)):
-            return False
+            statements = [statement for statement in sqlglot.parse(sql, dialect=self.layer.dialect) if statement]
+            if len(statements) != 1:
+                if controls_are_active(self.layer):
+                    from sqlctx.core.semantic_layer import SecurityError
+
+                    raise SecurityError("PostgreSQL requires a single statement while security controls are active.")
+                return False
+            statement = statements[0]
+            if not isinstance(statement, (exp.Select, exp.SetOperation)):
+                return False
         semantic_names = {name.lower() for name in self.layer.graph.models}
         if not is_catalog_query(statement, semantic_names):
             return False
@@ -534,7 +570,7 @@ class SemanticLayerConnection(riffq.BaseConnection):
         # The catalog holds only what this session may discover: its accessible
         # semantic models, plus physical tables when no control is active.
         table = self._catalog().query(
-            inline_parameters(sql, query_args, dialect="duckdb", describe=describe),
+            inline_parameters(sql, query_args, dialect="duckdb", describe=describe, native=native),
             self._visible_model_names(),
             include_sources=not controls_are_active(self.layer),
         )

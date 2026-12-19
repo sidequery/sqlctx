@@ -1,8 +1,7 @@
 //! Caller expressions cannot introduce physical reads or escape their clause.
 //! Trusted segment and security definitions do not cross this request boundary.
 
-use polyglot_sql::{expressions::Select, DialectType, Expression};
-use serde_json::Value;
+use polyglot_sql::{expressions::Select, traversal::ExpressionWalk, DialectType, Expression};
 
 use crate::error::Result;
 
@@ -33,153 +32,142 @@ fn normalized_name(name: &str) -> String {
 }
 
 fn allowed_function(name: &str) -> bool {
-    let name = normalized_name(name);
-    SCALAR_FUNCTIONS
-        .split_whitespace()
-        .any(|allowed| normalized_name(allowed) == name)
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+    static ALLOWED: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        SCALAR_FUNCTIONS
+            .split_whitespace()
+            .map(normalized_name)
+            .collect()
+    });
+    ALLOWED.contains(&normalized_name(name))
 }
 
-fn validate_nodes(value: &Value, path: &str) -> Result<()> {
-    // The pinned public AST walker omits typed function children. Inspect the
-    // serialized tree, deserializing enum nodes to distinguish them from their
-    // payload objects (which can also have a single field).
-    if let Some(fields) = value.as_object().filter(|fields| fields.len() == 1) {
-        if let Ok(expression) = serde_json::from_value::<Expression>(value.clone()) {
-            let kind = fields.keys().next().unwrap().as_str();
-            match expression {
-                Expression::Table(_) => {
+fn validate_nodes(root: &Expression, path: &str) -> Result<()> {
+    // The generated walker descends into typed aggregate and window payloads
+    // without serializing and decoding every subtree separately.
+    for expression in root.dfs() {
+        let kind = expression.variant_name();
+        match expression {
+            Expression::Table(_) => {
+                return Err(super::invalid(
+                    path,
+                    "Query expressions cannot introduce physical data sources",
+                ));
+            }
+            Expression::Select(select) if select.into.is_some() => {
+                return Err(super::invalid(
+                    path,
+                    "Query expressions cannot introduce physical data sources",
+                ));
+            }
+            Expression::Function(function) => {
+                if !allowed_function(&function.name) {
                     return Err(super::invalid(
                         path,
-                        "Query expressions cannot introduce physical data sources",
+                        format!(
+                            "Function {} is not allowed in query expressions",
+                            function.name
+                        ),
                     ));
                 }
-                Expression::Select(select) if select.into.is_some() => {
+            }
+            Expression::AggregateFunction(function) => {
+                if !allowed_function(&function.name) {
                     return Err(super::invalid(
                         path,
-                        "Query expressions cannot introduce physical data sources",
+                        format!(
+                            "Function {} is not allowed in query expressions",
+                            function.name
+                        ),
                     ));
                 }
-                Expression::Function(function) => {
-                    if !allowed_function(&function.name) {
-                        return Err(super::invalid(
-                            path,
-                            format!(
-                                "Function {} is not allowed in query expressions",
-                                function.name
-                            ),
-                        ));
-                    }
-                }
-                Expression::AggregateFunction(function) => {
-                    if !allowed_function(&function.name) {
-                        return Err(super::invalid(
-                            path,
-                            format!(
-                                "Function {} is not allowed in query expressions",
-                                function.name
-                            ),
-                        ));
-                    }
-                }
-                Expression::MethodCall(_) => {
+            }
+            Expression::MethodCall(_) => {
+                return Err(super::invalid(
+                    path,
+                    "Qualified functions are not allowed in query expressions",
+                ));
+            }
+            _ => {
+                let structural = matches!(
+                    kind,
+                    "literal"
+                        | "boolean"
+                        | "null"
+                        | "identifier"
+                        | "column"
+                        | "star"
+                        | "select"
+                        | "union"
+                        | "intersect"
+                        | "except"
+                        | "subquery"
+                        | "values"
+                        | "alias"
+                        | "and"
+                        | "or"
+                        | "xor"
+                        | "add"
+                        | "sub"
+                        | "mul"
+                        | "div"
+                        | "eq"
+                        | "neq"
+                        | "lt"
+                        | "lte"
+                        | "gt"
+                        | "gte"
+                        | "like"
+                        | "i_like"
+                        | "bitwise_and"
+                        | "bitwise_or"
+                        | "bitwise_xor"
+                        | "not"
+                        | "neg"
+                        | "bitwise_not"
+                        | "in"
+                        | "between"
+                        | "is_null"
+                        | "is_true"
+                        | "is_false"
+                        | "is"
+                        | "from"
+                        | "join"
+                        | "where"
+                        | "group_by"
+                        | "having"
+                        | "order_by"
+                        | "ordered"
+                        | "limit"
+                        | "offset"
+                        | "data_type"
+                        | "tuple"
+                        | "paren"
+                        | "var"
+                        | "dot"
+                        | "bracket"
+                        | "at_time_zone"
+                        | "window"
+                        | "window_function"
+                        | "over"
+                        | "within_group"
+                        | "when"
+                        | "whens"
+                );
+                let canonical = match kind {
+                    "if_func" => "IF",
+                    "safe_cast" => "TRY_CAST",
+                    _ => kind,
+                };
+                if !structural && !allowed_function(canonical) {
                     return Err(super::invalid(
                         path,
-                        "Qualified functions are not allowed in query expressions",
+                        format!("SQL expression {kind} is not allowed in query expressions"),
                     ));
-                }
-                _ => {
-                    let structural = matches!(
-                        kind,
-                        "literal"
-                            | "boolean"
-                            | "null"
-                            | "identifier"
-                            | "column"
-                            | "star"
-                            | "select"
-                            | "union"
-                            | "intersect"
-                            | "except"
-                            | "subquery"
-                            | "values"
-                            | "alias"
-                            | "and"
-                            | "or"
-                            | "xor"
-                            | "add"
-                            | "sub"
-                            | "mul"
-                            | "div"
-                            | "eq"
-                            | "neq"
-                            | "lt"
-                            | "lte"
-                            | "gt"
-                            | "gte"
-                            | "like"
-                            | "i_like"
-                            | "bitwise_and"
-                            | "bitwise_or"
-                            | "bitwise_xor"
-                            | "not"
-                            | "neg"
-                            | "bitwise_not"
-                            | "in"
-                            | "between"
-                            | "is_null"
-                            | "is_true"
-                            | "is_false"
-                            | "is"
-                            | "from"
-                            | "join"
-                            | "where"
-                            | "group_by"
-                            | "having"
-                            | "order_by"
-                            | "ordered"
-                            | "limit"
-                            | "offset"
-                            | "data_type"
-                            | "tuple"
-                            | "paren"
-                            | "var"
-                            | "dot"
-                            | "bracket"
-                            | "at_time_zone"
-                            | "window"
-                            | "window_function"
-                            | "over"
-                            | "within_group"
-                            | "when"
-                            | "whens"
-                    );
-                    let canonical = match kind {
-                        "if_func" => "IF",
-                        "safe_cast" => "TRY_CAST",
-                        _ => kind,
-                    };
-                    if !structural && !allowed_function(canonical) {
-                        return Err(super::invalid(
-                            path,
-                            format!("SQL expression {kind} is not allowed in query expressions"),
-                        ));
-                    }
                 }
             }
         }
-    }
-    match value {
-        Value::Object(fields) => {
-            for child in fields.values() {
-                validate_nodes(child, path)?;
-            }
-        }
-        Value::Array(children) => {
-            for child in children {
-                validate_nodes(child, path)?;
-            }
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -225,8 +213,7 @@ pub(super) fn validate_request_expression(
             "Query expression contains extra clauses",
         ));
     }
-    let value = serde_json::to_value(expression).map_err(|error| super::invalid(path, error))?;
-    validate_nodes(&value, path)
+    validate_nodes(&expression, path)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ import duckdb
 import pytest
 
 from sqlctx.adapters import tmdl
-from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 
 
 @pytest.fixture(params=["native", "fallback"])
@@ -35,7 +35,7 @@ def test_aggregations_use_physical_source_column(tmp_path, parser_mode, physical
     graph = tmdl.TMDLAdapter().parse(path)
     if parser_mode == "native":
         assert graph.import_warnings == []
-    sql = SQLGenerator(graph).generate(metrics=["Sales.Total"])
+    sql = compile_graph(graph, metrics=["Sales.Total"])
     quoted = '"' + physical_name.replace('"', '""') + '"'
     with duckdb.connect() as conn:
         # A same-named logical column must not silently supply the wrong value.
@@ -71,7 +71,7 @@ def test_distinctcount_preserves_blank_and_empty_input(tmp_path, parser_mode, va
     metric = graph.models["Sales"].get_metric("Distinct")
     assert metric.sql_is_complete
     assert metric.agg is None
-    sql = SQLGenerator(graph).generate(metrics=["Sales.Distinct", "Sales.Nonblank"])
+    sql = compile_graph(graph, metrics=["Sales.Distinct", "Sales.Nonblank"])
     with duckdb.connect() as conn:
         conn.execute("CREATE TABLE Sales(source_amount DOUBLE)")
         if values:
@@ -91,7 +91,7 @@ def test_distinctcount_applies_to_each_group_and_preserves_dax_on_export(tmp_pat
     )
     adapter = tmdl.TMDLAdapter()
     graph = adapter.parse(path)
-    sql = SQLGenerator(graph).generate(metrics=["Sales.Distinct"], dimensions=["Sales.segment"])
+    sql = compile_graph(graph, metrics=["Sales.Distinct"], dimensions=["Sales.segment"])
     with duckdb.connect() as conn:
         conn.execute(
             "CREATE TABLE Sales AS SELECT * FROM (VALUES (1, 'a'), (NULL, 'a'), (NULL, 'b')) t(Amount, segment)"

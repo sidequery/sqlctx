@@ -6,7 +6,8 @@ import duckdb
 import pytest
 
 from sqlctx.interchange.ossie import OssieParseOptions, lower_ossie_document, parse_ossie_document
-from sqlctx.rust_bridge import _compiler_graph_json, get_rust_module
+from sqlctx.rust_bridge import get_rust_module
+from sqlctx.semantic_handoff import graph_to_semantic_json
 from tests.interchange.ossie.test_layer2_conformance import LATEST, model, setup
 
 
@@ -40,7 +41,7 @@ def test_direct_semantic_entrypoint_qualify_dialect_boundary(graph_dialect, quer
     catalog = lower_ossie_document(document).catalog
     graph = next(iter(catalog.scopes.values())).graph
     compiled = get_rust_module().rewrite_with_semantic_input_context(
-        _compiler_graph_json(graph, input_dialect=graph_dialect),
+        graph_to_semantic_json(graph, input_dialect=graph_dialect),
         query,
         json.dumps({"sql_dialect": query_dialect, "output_dialect": output_dialect}),
     )

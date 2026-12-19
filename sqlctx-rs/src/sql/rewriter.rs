@@ -13,12 +13,14 @@ use crate::error::{Result, SqlctxError};
 use crate::sql::SemanticQuery;
 
 type QueryPreparer<'a> = &'a dyn Fn(&SemanticGraph, &mut SemanticQuery) -> Result<()>;
+type QueryValidator<'a> = &'a dyn Fn(&SemanticQuery) -> Result<()>;
+type ColumnLookup<'a> = &'a dyn Fn(&str, &str) -> bool;
 
 mod binding;
 pub(crate) use binding::transform_nodes;
 mod ossie;
 mod ossie_discovery;
-mod ossie_relational;
+pub(crate) mod ossie_relational;
 #[cfg(not(target_arch = "wasm32"))]
 mod parser_worker;
 mod policy;
@@ -28,6 +30,9 @@ mod yardstick;
 pub struct QueryRewriter<'a> {
     graph: &'a SemanticGraph,
     query_preparer: Option<QueryPreparer<'a>>,
+    query_validator: Option<QueryValidator<'a>>,
+    wildcard_column: Option<ColumnLookup<'a>>,
+    required_filters: bool,
     policy_definitions: &'a str,
     rename_only: bool,
     security_controls: bool,
@@ -41,12 +46,16 @@ pub struct QueryRewriter<'a> {
 
 impl<'a> QueryRewriter<'a> {
     pub fn new(graph: &'a SemanticGraph) -> Self {
+        let required_filters = crate::semantic_input::required_filters::active(graph);
         Self {
             graph,
             query_preparer: None,
+            query_validator: None,
+            wildcard_column: None,
+            required_filters,
             policy_definitions: "",
             rename_only: false,
-            security_controls: false,
+            security_controls: required_filters || crate::semantic_input::policies::active(graph),
             qualified_tables_physical: false,
             native_measure_helpers: false,
             warnings: std::cell::RefCell::new(Vec::new()),
@@ -59,6 +68,24 @@ impl<'a> QueryRewriter<'a> {
         self.warnings.take()
     }
 
+    /// Check whether a wildcard source exposes a physical column that takes
+    /// precedence over a projection alias. Offline rewrites assume it does.
+    pub fn with_wildcard_column_lookup(mut self, lookup: ColumnLookup<'a>) -> Self {
+        self.wildcard_column = Some(lookup);
+        self
+    }
+
+    fn requires_semantic_sources(&self) -> bool {
+        self.security_controls || self.query_preparer.is_some()
+    }
+
+    /// Check bound semantic leaves without imposing policy-only restrictions
+    /// on unrelated physical tables or statement batches.
+    pub(crate) fn with_query_validator(mut self, validate: QueryValidator<'a>) -> Self {
+        self.query_validator = Some(validate);
+        self
+    }
+
     /// Apply request policies to each semantic leaf before retaining its
     /// relational wrappers. Synthetic aggregate inputs remain visible to policy validation.
     pub(crate) fn with_query_preparer(
@@ -69,7 +96,7 @@ impl<'a> QueryRewriter<'a> {
     ) -> Self {
         self.query_preparer = Some(prepare);
         self.policy_definitions = policy_definitions;
-        self.security_controls = security_controls;
+        self.security_controls = security_controls || self.required_filters;
         self
     }
 
@@ -158,7 +185,7 @@ impl<'a> QueryRewriter<'a> {
         if statements.is_empty() {
             return Err(SqlctxError::SqlParse("Empty SQL".into()));
         }
-        if self.query_preparer.is_some() && statements.len() != 1 {
+        if self.requires_semantic_sources() && statements.len() != 1 {
             return Err(policy::unsupported());
         }
 

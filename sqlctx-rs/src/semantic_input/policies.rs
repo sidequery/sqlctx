@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use polyglot_sql::expressions::{Column, DateTimeField, Expression, ExtractFunc, Identifier};
+use polyglot_sql::expressions::{
+    Column, DateTimeField, Expression, ExtractFunc, Identifier, Literal,
+};
 use polyglot_sql::DialectType;
 use serde_json::{Map, Value};
 
@@ -25,6 +27,29 @@ pub(crate) struct ModelPolicies {
 }
 
 use crate::core::PreparedPolicies;
+
+pub(crate) fn active(graph: &SemanticGraph) -> bool {
+    graph
+        .models()
+        .any(|model| model.security.is_some() || !model.invariant_filters.is_empty())
+}
+
+pub(crate) fn native(graph: &SemanticGraph) -> HashMap<String, ModelPolicies> {
+    graph
+        .models()
+        .filter(|model| model.security.is_some() || !model.invariant_filters.is_empty())
+        .map(|model| {
+            (
+                model.name.clone(),
+                ModelPolicies {
+                    security: model.security.clone(),
+                    invariant_filters: model.invariant_filters.clone(),
+                    source_dialect: Some(DialectType::DuckDB),
+                },
+            )
+        })
+        .collect()
+}
 
 /// Decode only policy declarations; the ordinary decoder still validates every
 /// other model field. Keep this map beside the graph, keyed by canonical model.
@@ -97,6 +122,7 @@ pub(crate) fn prepare(
         enforce_visibility,
         (output_dialect, output_dialect),
     )
+    .map(|(prepared, _)| prepared)
 }
 
 pub(crate) fn prepare_for_rewrite(
@@ -116,16 +142,17 @@ pub(crate) fn prepare_for_rewrite(
         enforce_visibility,
         (output_dialect, DialectType::DuckDB),
     )
+    .map(|(prepared, _)| prepared)
 }
 
-fn prepare_with_dialects(
-    graph: &SemanticGraph,
+/// Resolve the complete source population before authorizing or rendering
+/// policies. Reference validation uses this path without any user attributes.
+pub(super) fn resolve_population<'a>(
+    graph: &'a SemanticGraph,
     policies: &HashMap<String, ModelPolicies>,
     query: &SemanticQuery,
-    user_attributes: Option<&Map<String, Value>>,
     enforce_visibility: bool,
-    (output_dialect, emission_dialect): (DialectType, DialectType),
-) -> Result<PreparedPolicies> {
+) -> Result<Population<'a>> {
     let mut population = Population::new(graph);
     if let Some(base) = &query.consumption_base_model {
         if graph.get_model(base).is_none() {
@@ -163,8 +190,7 @@ fn prepare_with_dialects(
 
     // Include intermediate models on all required paths. Graph aggregate leaves
     // may belong to several models and must be checked together, not per child.
-    let required: Vec<_> = population.models.iter().cloned().collect();
-    let query_models = required.iter().cloned().collect();
+    let query_models = population.models.iter().cloned().collect();
     // Latest Ossie stitches independent metric populations; connectivity is
     // checked by its directed wide-table planner, not this legacy join gate.
     // Preserve the existing complete-path policy/visibility checks whenever
@@ -184,17 +210,42 @@ fn prepare_with_dialects(
             )
         });
     if !independent_ossie_populations {
-        for (index, from) in required.iter().enumerate() {
-            for to in required.iter().skip(index + 1) {
-                let path = graph.find_join_path_with_context(from, to, Some(&query_models))?;
-                for step in path.steps {
-                    population.models.insert(step.from_model);
-                    population.models.insert(step.to_model);
-                }
+        for path in
+            graph.population_paths(&query_models, query.consumption_base_model.as_deref())?
+        {
+            for step in path.steps {
+                population.models.insert(step.from_model);
+                population.models.insert(step.to_model);
             }
         }
     }
 
+    for instance in &population.models {
+        let Some(model) = graph.get_model(instance) else {
+            continue;
+        };
+        // A source-less view can be retained for import and discovery, but
+        // cannot participate in a query, even as an intermediate join.
+        SemanticGraph::validate_model_source(model)?;
+        for key in model.primary_keys() {
+            crate::core::key_expression(model, &key, None, DialectType::DuckDB)?;
+        }
+        if query.use_preaggregations {
+            SemanticGraph::validate_pre_aggregation_references(model)?;
+        }
+    }
+    Ok(population)
+}
+
+pub(super) fn prepare_with_dialects(
+    graph: &SemanticGraph,
+    policies: &HashMap<String, ModelPolicies>,
+    query: &SemanticQuery,
+    user_attributes: Option<&Map<String, Value>>,
+    enforce_visibility: bool,
+    (output_dialect, emission_dialect): (DialectType, DialectType),
+) -> Result<(PreparedPolicies, BTreeSet<String>)> {
+    let population = resolve_population(graph, policies, query, enforce_visibility)?;
     if enforce_visibility {
         check_visibility(graph, query, &population.models, &population.metric_models)?;
     }
@@ -224,7 +275,7 @@ fn prepare_with_dialects(
                             &super::dialects::fragment(
                                 &filter.replace("{model}", instance),
                                 policy.source_dialect.unwrap_or(DialectType::DuckDB),
-                                super::dialects::Fragment::Scalar,
+                                super::dialects::Fragment::Predicate,
                             )?,
                             instance,
                             model,
@@ -244,7 +295,7 @@ fn prepare_with_dialects(
                         &super::dialects::fragment(
                             &filter.replace("{model}", instance),
                             policy.source_dialect.unwrap_or(DialectType::DuckDB),
-                            super::dialects::Fragment::Scalar,
+                            super::dialects::Fragment::Predicate,
                         )?,
                         instance,
                         model,
@@ -257,18 +308,18 @@ fn prepare_with_dialects(
                 .insert(instance.clone(), qualified);
         }
     }
-    Ok(prepared)
+    Ok((prepared, population.models))
 }
 
-struct Population<'a> {
+pub(super) struct Population<'a> {
     graph: &'a SemanticGraph,
-    models: BTreeSet<String>,
+    pub(super) models: BTreeSet<String>,
     metric_models: BTreeSet<String>,
     visited: HashSet<(Option<String>, String)>,
 }
 
 impl<'a> Population<'a> {
-    fn new(graph: &'a SemanticGraph) -> Self {
+    pub(super) fn new(graph: &'a SemanticGraph) -> Self {
         Self {
             graph,
             models: BTreeSet::new(),
@@ -277,7 +328,7 @@ impl<'a> Population<'a> {
         }
     }
 
-    fn add_model(&mut self, model: &str) {
+    pub(super) fn add_model(&mut self, model: &str) {
         if self.graph.get_model(model).is_some() {
             self.models.insert(model.to_owned());
             if let Some(root) = self.graph.role_root_owner(model) {
@@ -324,20 +375,21 @@ impl<'a> Population<'a> {
                     .map(|metric| (Some(model.to_owned()), metric.clone()))
             }));
         }
-        let owners: Vec<_> = self
+        let mut owners: Vec<_> = self
             .graph
             .models()
             .filter(|model| model.get_metric(reference).is_some())
             .collect();
         if owners.len() > 1 {
-            return Err(SqlctxError::AmbiguousReference {
-                field: reference.to_owned(),
-                models: owners
+            owners.sort_by_key(|model| &model.name);
+            return Err(SqlctxError::Validation(format!(
+                "Ambiguous metric '{reference}' exists in multiple models: {}. Use model.metric syntax.",
+                owners
                     .iter()
                     .map(|model| model.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
-            });
+            )));
         }
         Ok(owners.first().map(|model| {
             (
@@ -347,7 +399,7 @@ impl<'a> Population<'a> {
         }))
     }
 
-    fn metric(&mut self, reference: &str, context: Option<&str>) -> Result<()> {
+    pub(super) fn metric(&mut self, reference: &str, context: Option<&str>) -> Result<()> {
         let Some((owner, metric)) = self.resolve_metric(reference, context)? else {
             return Ok(());
         };
@@ -392,7 +444,7 @@ impl<'a> Population<'a> {
         Ok(())
     }
 
-    fn field(&mut self, reference: &str) -> Result<()> {
+    pub(super) fn field(&mut self, reference: &str) -> Result<()> {
         if let Some((model, name)) = reference.split_once('.') {
             self.add_model(model);
             let name = base_field(name);
@@ -648,7 +700,10 @@ fn order_columns(order: &str, query: &SemanticQuery) -> Result<Vec<Column>> {
     outer_columns(expression)
 }
 
-fn outer_columns(expression: Expression) -> Result<Vec<Column>> {
+pub(super) fn outer_columns(expression: Expression) -> Result<Vec<Column>> {
+    if let Expression::Column(column) = expression {
+        return Ok(vec![*column]);
+    }
     fn visit(value: &Value, root: bool, columns: &mut Vec<Column>) -> Result<()> {
         match value {
             Value::Object(fields) => {
@@ -681,6 +736,72 @@ fn outer_columns(expression: Expression) -> Result<Vec<Column>> {
     let mut columns = Vec::new();
     visit(&ast, true, &mut columns)?;
     Ok(columns)
+}
+
+fn unsupported_predicate() -> SqlctxError {
+    SqlctxError::UnsupportedSemanticFeatures {
+        capabilities: vec!["policy.unqualified_output_expression".into()],
+    }
+}
+
+/// DuckDB counts crossings of calendar boundaries. Subtracting the timestamps
+/// first would count elapsed time instead, admitting a different population.
+/// Keep the result parseable in DuckDB for the rewrite path's intermediate SQL.
+fn postgres_date_diff(expression: Expression) -> Result<Expression> {
+    let (unit, start, end) = match &expression {
+        Expression::Function(f)
+            if !f.quoted
+                && !f.distinct
+                && (f.name.eq_ignore_ascii_case("date_diff")
+                    || f.name.eq_ignore_ascii_case("datediff")) =>
+        {
+            let [unit, start, end] = f.args.as_slice() else {
+                return Err(unsupported_predicate());
+            };
+            let Some(Literal::String(unit)) = crate::core::literal(unit) else {
+                return Err(unsupported_predicate());
+            };
+            (unit.to_ascii_lowercase(), start, end)
+        }
+        Expression::DateDiff(f) => (
+            format!("{:?}", f.unit.ok_or_else(unsupported_predicate)?).to_ascii_lowercase(),
+            &f.expression,
+            &f.this,
+        ),
+        _ => return Err(unsupported_predicate()),
+    };
+    let render = |expr: &Expression| {
+        polyglot_sql::generate(expr, DialectType::DuckDB)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+    };
+    let start = render(start)?;
+    let end = render(end)?;
+    let years = format!("(EXTRACT(YEAR FROM {end}) - EXTRACT(YEAR FROM {start}))");
+    let days = format!("(CAST({end} AS DATE) - CAST({start} AS DATE))");
+    let diff = match unit.as_str() {
+        "year" | "years" => years,
+        "quarter" | "quarters" => {
+            format!("{years} * 4 + EXTRACT(QUARTER FROM {end}) - EXTRACT(QUARTER FROM {start})")
+        }
+        "month" | "months" => {
+            format!("{years} * 12 + EXTRACT(MONTH FROM {end}) - EXTRACT(MONTH FROM {start})")
+        }
+        "day" | "days" => days,
+        // DuckDB counts full seven-day intervals between the two dates.
+        "week" | "weeks" => format!("TRUNC({days} / 7.0)"),
+        _ => {
+            let (part, scale) = match unit.as_str() {
+                "hour" | "hours" => ("hour", "/ 3600"),
+                "minute" | "minutes" => ("minute", "/ 60"),
+                "second" | "seconds" => ("second", ""),
+                "millisecond" | "milliseconds" => ("milliseconds", "* 1000"),
+                "microsecond" | "microseconds" => ("microseconds", "* 1000000"),
+                _ => return Err(unsupported_predicate()),
+            };
+            format!("EXTRACT(EPOCH FROM (DATE_TRUNC('{part}', CAST({end} AS TIMESTAMP)) - DATE_TRUNC('{part}', CAST({start} AS TIMESTAMP)))) {scale}")
+        }
+    };
+    parse_semantic_expression(&format!("CAST({diff} AS BIGINT)"))
 }
 
 /// Resolve policy fields against the source CTE without rewriting SQL text.
@@ -748,20 +869,33 @@ fn source_predicate(
     let mut ast = serde_json::to_value(parse_semantic_expression(&predicate)?)
         .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
     expand(&mut ast, instance, model, true)?;
-    // Unknown/raw SQL cannot establish target semantics. DateDiff's PostgreSQL
-    // elapsed-duration lowering does not preserve DuckDB calendar boundaries.
+    // Validate children first so a supported date operation cannot conceal
+    // unsupported SQL in either argument.
     fn prepare_target(value: &mut Value, postgres: bool) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                for child in fields.values_mut() {
+                    prepare_target(child, postgres)?;
+                }
+            }
+            Value::Array(values) => {
+                for child in values {
+                    prepare_target(child, postgres)?;
+                }
+            }
+            _ => {}
+        }
         if let Value::Object(fields) = value {
             let kind = (fields.len() == 1).then(|| fields.keys().next().unwrap().as_str());
-            if postgres
-                && matches!(
-                    kind,
-                    Some("raw" | "date_diff" | "timestamp_diff" | "function")
-                )
-            {
-                return Err(SqlctxError::UnsupportedSemanticFeatures {
-                    capabilities: vec!["policy.unqualified_output_expression".into()],
-                });
+            if postgres && matches!(kind, Some("raw" | "timestamp_diff")) {
+                return Err(unsupported_predicate());
+            }
+            if postgres && matches!(kind, Some("date_diff" | "function")) {
+                let expression = serde_json::from_value(value.clone())
+                    .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+                *value = serde_json::to_value(postgres_date_diff(expression)?)
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+                return Ok(());
             }
             if postgres && kind == Some("year") {
                 let Expression::Year(year) = serde_json::from_value(value.clone())
@@ -775,19 +909,6 @@ fn source_predicate(
                 })))
                 .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
             }
-        }
-        match value {
-            Value::Object(fields) => {
-                for child in fields.values_mut() {
-                    prepare_target(child, postgres)?;
-                }
-            }
-            Value::Array(values) => {
-                for child in values {
-                    prepare_target(child, postgres)?;
-                }
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -1081,11 +1202,11 @@ mod tests {
     }
 
     #[test]
-    fn postgres_date_diff_is_rejected_before_intermediate_emission() {
+    fn postgres_date_diff_rejects_dynamic_units_before_intermediate_emission() {
         let graph = graph();
         let policies = decode(&[json!({
             "name":"orders", "invariant_filters":[
-                "date_diff('day', TIMESTAMP '2025-01-01 23:59:00', TIMESTAMP '2025-01-02 00:01:00') = 1"
+                "date_diff(unit_name, TIMESTAMP '2025-01-01 23:59:00', TIMESTAMP '2025-01-02 00:01:00') = 1"
             ]
         })]).unwrap();
         let query = SemanticQuery::new().with_metrics(vec!["orders.revenue".into()]);

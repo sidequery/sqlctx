@@ -3,7 +3,7 @@ import pytest
 
 from sqlctx import Dimension, Metric, Model
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.sql.query_rewriter import QueryRewriter
+from tests.engine_helpers import query_rewriter
 
 
 @pytest.mark.parametrize(
@@ -40,7 +40,7 @@ def test_temporal_sql_exposes_only_requested_projection(projection, columns, ord
         )
     )
     order_field = columns[-1] if order_by_alias else "monthly.sale_date__month"
-    sql = QueryRewriter(graph).rewrite(f"select {projection} from metrics order by {order_field}")
+    sql = query_rewriter(graph).rewrite(f"select {projection} from metrics order by {order_field}")
     with duckdb.connect() as connection:
         connection.execute("create table monthly(sale_date date, amount integer)")
         connection.execute("insert into monthly values ('2024-01-01', 100), ('2024-03-01', 150)")
@@ -56,7 +56,7 @@ def test_temporal_sql_exposes_only_requested_projection(projection, columns, ord
 def test_repeated_metric_keeps_each_projection_alias(order_field):
     graph = SemanticGraph()
     graph.add_model(Model(name="orders", table="orders", metrics=[Metric(name="revenue", agg="sum", sql="amount")]))
-    sql = QueryRewriter(graph).rewrite(
+    sql = query_rewriter(graph).rewrite(
         "select orders.revenue as first_total, orders.revenue as second_total "
         f"from metrics order by {order_field} desc limit 1"
     )

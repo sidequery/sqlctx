@@ -106,8 +106,7 @@ impl SqlGenerator<'_> {
             }
             Ok(())
         }
-        // The pinned polyglot visitor skips some typed-function children. Walk
-        // complete serialized AST nodes so nesting cannot hide an aggregate.
+        // Check window restrictions before lowering nested aggregates.
         let mut value = serde_json::to_value(expression)
             .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
         lower(&mut value, self)?;
@@ -140,6 +139,7 @@ impl SqlGenerator<'_> {
             | DialectType::Databricks => Expression::ApproxCountDistinct(Box::new(aggregate)),
             DialectType::ClickHouse => Expression::AggregateFunction(Box::new(
                 polyglot_sql::expressions::AggregateFunction {
+                    source_dialect: None,
                     name: "APPROX_COUNT_DISTINCT".into(),
                     args: vec![aggregate.this],
                     distinct: aggregate.distinct,
@@ -546,10 +546,8 @@ mod tests {
                     );
                 }
                 if dialect == DialectType::Redshift {
-                    // polyglot 0.1.15 emits this native syntax but cannot parse
-                    // APPROXIMATE COUNT in nested function arguments. Compare
-                    // the entire expression; conformance tests independently
-                    // parse Redshift with SQLGlot and execute its DuckDB translation.
+                    // Compare the complete native APPROXIMATE COUNT expression.
+                    // Conformance tests also parse and execute its DuckDB translation.
                     assert_eq!(
                         sql,
                         source.replace(

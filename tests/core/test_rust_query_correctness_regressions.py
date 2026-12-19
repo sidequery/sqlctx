@@ -277,7 +277,15 @@ def test_nested_filter_aliases_do_not_add_outer_source_columns(subquery):
         )
         layer.adapter.execute("CREATE TABLE source_facts(amount INT); INSERT INTO source_facts VALUES (10), (20)")
         layer.adapter.execute("CREATE TABLE labels(extra INT); INSERT INTO labels VALUES (7)")
-        assert layer.sql(f"SELECT facts.revenue FROM facts WHERE EXISTS ({subquery})").fetchall() == [(30,)]
+        # Caller predicates may only read named CTEs. Preserve the alias
+        # shadowing exercise without treating a physical table as a CTE.
+        with pytest.raises(ValueError, match="physical data sources"):
+            layer.sql(f"SELECT facts.revenue FROM facts WHERE EXISTS ({subquery})")
+        scoped = subquery.replace("labels", "allowed")
+        result = layer.sql(
+            f"WITH allowed AS (SELECT extra FROM labels) SELECT facts.revenue FROM facts WHERE EXISTS ({scoped})"
+        )
+        assert result.fetchall() == [(30,)]
 
 
 @pytest.mark.parametrize("qualified", [False, True])

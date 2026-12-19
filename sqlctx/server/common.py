@@ -37,8 +37,27 @@ def to_json_compatible(value: Any) -> Any:
     return value
 
 
-def validate_filter_expression(filter_str: str, dialect: str | None = None) -> None:
+def native_server_module(layer: Any) -> Any:
+    """An explicit layer takes precedence over the default for standalone calls."""
+    if hasattr(layer, "_native_only"):
+        return layer._rust_module if layer._native_only else None
+
+    from sqlctx.runtime import default_engine
+
+    if default_engine() == "rust":
+        from sqlctx.rust_bridge import get_rust_module
+
+        return get_rust_module()
+    return None
+
+
+def validate_filter_expression(filter_str: str, dialect: str | None = None, *, layer=None) -> None:
     """Validate a filter string to prevent SQL injection."""
+    native = native_server_module(layer)
+    if native is not None:
+        native.validate_server_filter(filter_str, dialect or "duckdb")
+        return
+
     import sqlglot
     from sqlglot.errors import SqlglotError
 
@@ -169,12 +188,16 @@ def remaining_execution_time() -> float | None:
     return remaining
 
 
-def bounded_sql(sql: str, dialect: str) -> str:
+def bounded_sql(sql: str, dialect: str, *, layer=None) -> str:
     """Bound returned rows, including raw SQL; the extra row detects overflow."""
+    maximum = current_limits().max_rows + 1
+    native = native_server_module(layer)
+    if native is not None:
+        return native.server_query_sql(sql, dialect, True, maximum)
+
     import sqlglot
 
     query = sqlglot.parse_one(sql, dialect=dialect)
-    maximum = current_limits().max_rows + 1
     limit = query.args.get("limit")
     expression = limit.expression if limit is not None else None
     if expression is None:
@@ -232,6 +255,9 @@ async def run_query_in_worker(fn, *args, **kwargs):
         except TimeoutError:
             raise QueryConcurrencyError("Server query concurrency limit reached") from None
 
+    result: Any = None
+    error: BaseException | None = None
+
     # A direct asyncio.Task.cancel() bypasses run_sync's AnyIO cancel shield.
     # Dispatch in a child so the parent joins active work before returning the
     # shared token. Forward the original failure for HTTP error mapping and
@@ -243,7 +269,6 @@ async def run_query_in_worker(fn, *args, **kwargs):
         except BaseException as exc:
             error = exc
 
-    result = error = None
     token = _query_queue_deadline.set(deadline if timeout else None)
     try:
         # If the event loop was stalled, the limiter can notify us before
@@ -319,7 +344,7 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
         raise QueryConcurrencyError("Server query concurrency limit reached")
     started = False
     try:
-        query = bounded_sql(sql, layer.dialect)
+        query = bounded_sql(sql, layer.dialect, layer=layer)
         deadline = monotonic() + limits.timeout_seconds
         # A hung database call must not prevent interpreter shutdown. The
         # semaphore bounds these threads independently of the HTTP worker pool.

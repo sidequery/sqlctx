@@ -175,7 +175,8 @@ def test_distinct_without_expression_uses_entity_identity(layer, dimensions):
     "formula,expected",
     [
         ("median(amount)", 40.0),
-        ("sum(amount) / count(*)", 80.0 / 3),
+        # Both the numerator and denominator see only the two orders >= 20.
+        ("sum(amount) / count(*)", 80.0 / 2),
         ("sum(amount) / count(amount)", 40.0),
         ("count(distinct abs(amount))", 2),
         ("sum(amount) filter (where amount > 30)", 60.0),

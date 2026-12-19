@@ -80,6 +80,19 @@ def test_ad_hoc_aggregate_inputs_are_physical_and_do_not_mutate_model(layer):
     )
 
 
+@pytest.mark.parametrize(
+    "aggregate",
+    ["stddev_samp(amount)", "covar_pop(amount, id)", "regr_slope(amount, id)", "quantile_cont(amount, 0.5)"],
+)
+def test_statistical_aggregates_read_the_same_physical_input_as_sum(layer, aggregate):
+    # The semantic amount dimension multiplies the physical amount by ten.
+    # Compare with DuckDB reading the actual rows, independently of either planner.
+    expected = layer.adapter.execute(f"select {aggregate} from binding_orders").fetchone()[0]
+    columns, rows = result(layer, f"select {aggregate} as statistic from orders")
+    assert columns == ["statistic"]
+    assert rows == [pytest.approx((expected,))]
+
+
 def test_scalar_graph_metric_keeps_independent_populations(layer):
     assert result(layer, "select round(revenue_per_quota, 2) as ratio from metrics") == (["ratio"], [(90,)])
 
@@ -133,3 +146,67 @@ def test_expression_dependencies_do_not_escape_requested_projection(layer):
         ["status", "doubled"],
         [("done", 500), ("pending", 400)],
     )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("fetch first 1 row only", [("done", 250)]),
+        ("offset 1 row fetch next 1 row only", [("pending", 200)]),
+        ("fetch first 0 rows only", []),
+    ],
+)
+def test_fetch_limits_final_ordered_result(layer, suffix, expected):
+    query = f"select status, revenue from orders order by revenue desc {suffix}"
+    assert result(layer, query) == (["status", "revenue"], expected)
+
+
+@pytest.mark.parametrize("ordering", ["total + 1 desc", "-total", "revenue desc", "lower(label)"])
+def test_ordering_uses_projected_fields_and_aliases(layer, ordering):
+    sql = f"select orders.status as label, orders.revenue as total from metrics order by {ordering}"
+    assert result(layer, sql) == (["label", "total"], [("done", 250), ("pending", 200)])
+
+
+def test_from_metrics_filters_bind_only_selected_dimensions(layer):
+    assert result(layer, "select orders.revenue, customers.region from metrics where region = 'west'") == (
+        ["revenue", "region"],
+        [(250, "west")],
+    )
+
+
+def test_joined_star_projects_only_the_base_semantic_model(layer):
+    assert result(
+        layer,
+        "select * from orders o join customers c on c.id = o.customer_id where c.region = 'west' order by o.id",
+    ) == (["id", "status", "amount", "revenue", "count"], [(1, "done", 1000, 100, 1), (2, "done", 1500, 150, 1)])
+
+
+@pytest.mark.parametrize("group", ["2", "all"])
+def test_aggregate_expression_groups_by_original_projection(layer, group):
+    sql = f"select count(*) as n, status as label from orders group by {group} order by n desc"
+    assert result(layer, sql) == (["n", "label"], [(2, "done"), (1, "pending")])
+
+
+@pytest.mark.parametrize("group", ["1", "label", "upper(status)", "all"])
+def test_grouped_scalar_expression_keeps_dimension_dependencies(layer, group):
+    sql = f"select upper(status) as label, count(*) as n from orders group by {group} order by label"
+    assert result(layer, sql) == (["label", "n"], [("DONE", 2), ("PENDING", 1)])
+
+
+def test_simple_metric_group_by_still_requires_explicit_dimensions(layer):
+    with pytest.raises(ValueError, match="GROUP BY"):
+        layer.sql("select status, revenue from orders group by 1")
+
+
+def test_list_aggregate_preserves_duplicate_physical_rows(layer):
+    columns, rows = result(layer, "select list(status) from orders")
+    assert columns == ["arrayagg"]
+    assert len(rows) == 1
+    assert sorted(rows[0][0]) == ["done", "done", "pending"]
+
+
+def test_implicit_aggregate_aliases(layer):
+    sql = "select count_if(id > 1), var_pop(id), stddev_pop(id), approx_count_distinct(status) from orders"
+    columns, rows = result(layer, sql)
+    assert columns == ["countif", "variancepop", "stddevpop", "approxdistinct"]
+    assert rows == [pytest.approx((2, 2 / 3, (2 / 3) ** 0.5, 2))]

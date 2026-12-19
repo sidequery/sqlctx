@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::core::{ComparisonType, TimeGrain};
+use std::collections::BTreeMap;
 
 fn unsupported(feature: &str) -> SqlctxError {
     SqlctxError::UnsupportedSemanticFeatures {
@@ -161,13 +162,177 @@ fn period_interval(value: &str) -> Result<(u32, String)> {
     let unit = parts[1].to_lowercase();
     let unit = unit.trim_end_matches('s');
     match unit {
-        "day" | "week" | "month" | "year" => Ok((amount, unit.to_string())),
+        "second" | "minute" | "hour" | "day" | "week" | "month" | "year" => {
+            Ok((amount, unit.to_string()))
+        }
         "quarter" => Ok((amount.checked_mul(3).ok_or_else(invalid)?, "month".into())),
         _ => Err(invalid()),
     }
 }
 
+// Python supports sub-day rolling windows and inferred prior periods, but
+// explicit comparison and ratio offsets use its day-or-larger interval map.
+fn explicit_offset(value: Option<&str>) -> Result<Option<(u32, String)>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let (amount, unit) = period_interval(value)?;
+    Ok(match unit.as_str() {
+        "second" | "minute" | "hour" => None,
+        _ => Some((amount, unit)),
+    })
+}
+
+type PeriodInput<'a> = ((Option<String>, String), PeriodFormula<'a>);
+
+/// Formulas used by period comparisons run on grouped outputs. A cumulative
+/// input needs its own window stage before it can participate in another one.
+pub(super) enum PeriodFormula<'a> {
+    Output(String),
+    Ratio(&'a Metric, Box<Self>, Box<Self>),
+    Derived(&'a Metric, String, Vec<PeriodInput<'a>>),
+}
+
+impl PeriodFormula<'_> {
+    fn render(
+        &self,
+        generator: &SqlGenerator<'_>,
+        outputs: &HashMap<String, String>,
+    ) -> Result<String> {
+        match self {
+            Self::Output(reference) => {
+                let alias = outputs.get(reference).ok_or_else(|| {
+                    SqlctxError::Validation(format!("Unknown grouped metric output '{reference}'"))
+                })?;
+                Ok(format!("period_data.{}", generator.quote_identifier(alias)))
+            }
+            Self::Ratio(metric, numerator, denominator) => generator.fill_metric_expression(
+                metric,
+                format!(
+                    "({}) / NULLIF(({}), 0)",
+                    numerator.render(generator, outputs)?,
+                    denominator.render(generator, outputs)?
+                ),
+            ),
+            Self::Derived(metric, sql, inputs) => {
+                let mut replacements = HashMap::new();
+                for (column, input) in inputs {
+                    replacements.insert(
+                        column.clone(),
+                        format!("({})", input.render(generator, outputs)?),
+                    );
+                }
+                let expression =
+                    generator.emit_expression(&crate::core::replace_semantic_columns(
+                        parse_semantic_expression(sql)?,
+                        &replacements,
+                    )?)?;
+                generator.fill_metric_expression(metric, expression)
+            }
+        }
+    }
+}
+
 impl SqlGenerator<'_> {
+    pub(super) fn period_formula<'a>(
+        &'a self,
+        reference: &str,
+        leaves: &mut Vec<String>,
+        visiting: &mut HashSet<String>,
+    ) -> Result<PeriodFormula<'a>> {
+        if !visiting.insert(reference.to_owned()) {
+            return Err(SqlctxError::CircularDependency(reference.to_owned()));
+        }
+        let (model, name, graph_metric) = self
+            .resolve_metric_reference_location(reference, "")?
+            .ok_or_else(|| SqlctxError::Validation(format!("Metric not found: '{reference}'")))?;
+        let metric = self.metric_for_model_with_source(&model, &name, graph_metric)?;
+        let owner = if graph_metric {
+            self.graph.metric_owner(reference).unwrap_or_default()
+        } else {
+            model.as_str()
+        };
+        let mut dependency = |input: &str| {
+            let qualified = self.metric_ref_for_inner_query(input, owner);
+            self.period_formula(&qualified, leaves, visiting)
+        };
+        let mut formula = PeriodFormula::Output(reference.to_owned());
+        if !metric.sql_is_complete && metric.filters.is_empty() {
+            match metric.r#type {
+                MetricType::Ratio if metric.offset_window.is_none() => {
+                    if let (Some(numerator), Some(denominator)) =
+                        (&metric.numerator, &metric.denominator)
+                    {
+                        formula = PeriodFormula::Ratio(
+                            metric,
+                            Box::new(dependency(numerator)?),
+                            Box::new(dependency(denominator)?),
+                        );
+                    }
+                }
+                MetricType::Derived => {
+                    let sql = crate::core::replace_model_placeholder(
+                        metric.sql.as_deref().unwrap_or("0"),
+                        (!owner.is_empty()).then_some(owner),
+                    )?;
+                    let mut columns = semantic_column_references(&sql)?;
+                    // Aggregate-only expressions belong to the grouped input,
+                    // where their physical columns are still in scope.
+                    if !columns.is_empty() && columns.iter().all(|column| !column.aggregate_input) {
+                        columns.sort_by_key(|column| column.name());
+                        columns.dedup();
+                        let mut inputs = Vec::new();
+                        for column in columns {
+                            let input = dependency(&column.name())?;
+                            inputs.push(((column.model, column.field), input));
+                        }
+                        formula = PeriodFormula::Derived(metric, sql, inputs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        visiting.remove(reference);
+        if matches!(formula, PeriodFormula::Output(_)) {
+            leaves.push(reference.to_owned());
+        }
+        Ok(formula)
+    }
+
+    pub(super) fn materialize_period_formulas(
+        &self,
+        sql: String,
+        outputs: &mut HashMap<String, String>,
+        formulas: BTreeMap<String, PeriodFormula<'_>>,
+    ) -> Result<String> {
+        if formulas.is_empty() {
+            return Ok(sql);
+        }
+        let mut projections = vec!["period_data.*".to_owned()];
+        for (reference, formula) in formulas {
+            if outputs.contains_key(&reference) {
+                continue;
+            }
+            let metric = self
+                .parse_metric_refs(std::slice::from_ref(&reference))?
+                .remove(0);
+            let mut alias = metric.alias;
+            if outputs.values().any(|output| *output == alias) {
+                alias = format!("{}_{alias}", metric.model);
+            }
+            projections.push(format!(
+                "{} AS {}",
+                formula.render(self, outputs)?,
+                self.quote_identifier(&alias)
+            ));
+            outputs.insert(reference, alias);
+        }
+        Ok(format!(
+            "SELECT {} FROM (\n{sql}\n) AS period_data",
+            projections.join(", ")
+        ))
+    }
+
     /// Ossie fields can carry window SQL in the ordinary expression slot.
     /// Materialize it before grouping or filtering, just like native window
     /// dimensions, while leaving the caller's semantic graph untouched.
@@ -224,10 +389,9 @@ impl SqlGenerator<'_> {
         offset: Option<&str>,
         granularity: Option<&str>,
     ) -> Result<u64> {
-        let Some(offset) = offset else {
+        let Some((amount, unit)) = explicit_offset(offset)? else {
             return Ok(1);
         };
-        let (amount, unit) = period_interval(offset)?;
         let days = |unit: &str| match unit {
             "day" => 1_u64,
             "week" => 7,
@@ -408,12 +572,10 @@ impl SqlGenerator<'_> {
         {
             return Ok(None);
         }
-        let interval = if let Some(offset) = metric
-            .offset_window
-            .as_deref()
-            .or(metric.time_offset.as_deref())
-        {
-            Some(period_interval(offset)?)
+        let interval = if metric.r#type == MetricType::Ratio {
+            explicit_offset(metric.offset_window.as_deref())?
+        } else if let Some(interval) = explicit_offset(metric.time_offset.as_deref())? {
+            Some(interval)
         } else {
             match metric
                 .comparison_type

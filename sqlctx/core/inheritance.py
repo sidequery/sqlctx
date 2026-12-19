@@ -58,11 +58,16 @@ def merge_model(child: Model, parent: Model) -> Model:
         parent_by_name.update(child_by_name)
         merged_data[field] = list(parent_by_name.values())
 
+    # A child switching from a derived query to a physical table must not
+    # retain the parent's SQL, which takes precedence during generation.
+    sources = ("table", "sql", "source_uri")
+    if any(child_data.get(field) is not None for field in sources):
+        for field in sources:
+            merged_data.pop(field, None)
+
     # Override scalar fields with child values
     for field in [
-        "table",
-        "sql",
-        "source_uri",
+        *sources,
         "description",
         "primary_key",
         "unique_keys",

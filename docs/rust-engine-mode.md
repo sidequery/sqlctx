@@ -81,6 +81,32 @@ This permits Python fallback when the Rust extension's versioned entrypoints are
 unavailable or a required capability is unsupported. Other compiler errors
 propagate. `layer.last_engine_selection` reports the selected engine and reason.
 
+## Running without SQLGlot
+
+With a matching native extension, `--engine rust --no-fallback` can load native
+YAML and SQL models, validate, compile, explain, rewrite and execute queries
+with both `sqlglot` and `sqlglotc` absent. Polyglot parses the SQL in Rust.
+Python still handles configuration, database connections and result delivery.
+The Python engine remains the default, so a normal package install still
+includes SQLGlot. Keep it installed for Python fallback, older extension
+compatibility and external format adapters that use it.
+
+To reproduce the isolated CI environment in a fresh checkout, run
+
+```bash
+uv sync --python 3.13 --frozen --no-default-groups --extra rust --extra dev --extra postgres \
+  --no-install-package sqlglot --no-install-package sqlglotc
+.venv/bin/sqlctx query --engine rust --no-fallback --models examples/ecommerce/models \
+  --connection duckdb:///:memory: --metric orders.revenue --dry-run
+SQLCTX_ENGINE=rust .venv/bin/python -m pytest --noconftest -o addopts= -q tests/sqlglot_free
+```
+
+Use the environment's executables directly so a dependency sync cannot
+reinstall the omitted packages. Set `SQLCTX_ENGINE=rust` before creating
+standalone definitions in Python, or construct them inside a Rust layer's
+context manager. This selects the native parser even when both parsers are
+installed.
+
 ## Legacy Env Vars
 
 The older environment variables still work for CI and migration tests:

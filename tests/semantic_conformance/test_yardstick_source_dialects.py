@@ -42,6 +42,34 @@ def result(layer, source, sql):
     return layer.adapter.execute(executable).fetchall()
 
 
+def test_scalar_measure_requires_a_visible_group_but_global_count_survives_empty_input(layer, tmp_path):
+    from sqlctx.adapters.yardstick import YardstickAdapter
+
+    source = tmp_path / "views.sql"
+    source.write_text("""
+        create view grouped_sales as select year, count(*) as measure n from dialect_sales;
+        create view filtered_sales as select year, count(*) as measure n from dialect_sales
+            group by year having count(*) > 10;
+        create view global_sales as select count(*) as measure n from dialect_sales;
+    """)
+    for model in YardstickAdapter().parse(source).models.values():
+        layer.add_model(model)
+
+    def count(view):
+        return result(layer, "duckdb", f"select aggregate(n) from {view}")
+
+    assert count("grouped_sales") == [(4,)]
+    assert count("filtered_sales") == [(None,)]
+    layer.adapter.execute("create schema other")
+    layer.adapter.execute("create table other.dialect_sales as select * from dialect_sales limit 0")
+    layer.adapter.execute("set schema = 'other'")
+    assert count("main.grouped_sales") == [(0,)]
+    layer.adapter.execute("set schema = 'main'")
+    layer.adapter.execute("delete from dialect_sales")
+    assert count("grouped_sales") == [(None,)]
+    assert count("global_sales") == [(0,)]
+
+
 @pytest.mark.parametrize("source,quote,conditional", [("bigquery", "`", "IF"), ("snowflake", '"', "IFF")])
 def test_source_functions_and_quoted_all_dimensions(layer, source, quote, conditional):
     q = quote

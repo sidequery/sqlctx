@@ -78,7 +78,7 @@ class Metric(GovernedObject):
         1. Converts expr= to sql= for backwards compatibility
         2. Parses aggregation functions from SQL (e.g., SUM(amount) -> agg=sum, sql=amount)
 
-        Uses sqlglot to properly parse expressions and handle nested parentheses.
+        Uses the selected engine's SQL parser to handle nested expressions and quoting.
         Only extracts aggregation from SIMPLE expressions (single aggregation function).
         Complex expressions like SUM(x) / SUM(y) are preserved as-is.
         """
@@ -115,11 +115,28 @@ class Metric(GovernedObject):
             sql_is_complete = data.get("sql_is_complete", False)
             if (
                 sql_val
+                and isinstance(sql_val, str)
+                and "(" in sql_val
                 and not sql_is_complete
                 and language_val != "dax"
                 and not agg_val
                 and (not type_val or type_val == "cumulative")
             ):
+                from sqlctx.runtime import native_authoring
+
+                if native_authoring():
+                    from sqlctx_rs import infer_metric_aggregation
+
+                    inference = infer_metric_aggregation(sql_val)
+                    if inference is not None:
+                        agg, argument = inference
+                        if agg is None:
+                            data["sql_is_complete"] = True
+                        else:
+                            data["agg"] = agg
+                            data["sql"] = argument
+                    return data
+
                 try:
                     import sqlglot
                     from sqlglot import expressions as exp

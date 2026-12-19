@@ -10,6 +10,7 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.sql.generator import SQLGenerator
+from tests.engine_helpers import compile_graph
 from tests.utils import df_rows
 
 
@@ -72,9 +73,8 @@ def test_cohort_graph_level_metric():
     graph.add_model(events)
     graph.add_metric(metric)
 
-    gen = SQLGenerator(graph)
     # Unqualified name: should resolve via graph.get_metric, then find model by entity
-    sql = gen.generate(metrics=["multi_platform_users"], dimensions=[])
+    sql = compile_graph(graph, metrics=["multi_platform_users"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     rows = df_rows(conn.execute(sql))
@@ -90,9 +90,8 @@ def test_cohort_model_scoped_unqualified():
     graph = SemanticGraph()
     graph.add_model(events)
 
-    gen = SQLGenerator(graph)
     # Unqualified name for a model-scoped metric (not added via graph.add_metric)
-    sql = gen.generate(metrics=["multi_platform_users"], dimensions=[])
+    sql = compile_graph(graph, metrics=["multi_platform_users"], dimensions=[])
 
     conn = duckdb.connect(":memory:")
     rows = df_rows(conn.execute(sql))
@@ -191,9 +190,8 @@ def test_cohort_outer_agg_without_sql_raises():
     graph = SemanticGraph()
     graph.add_model(events)
 
-    gen = SQLGenerator(graph)
     with pytest.raises(ValueError, match="requires a 'sql' field"):
-        gen.generate(metrics=["events.bad_cohort"], dimensions=[])
+        compile_graph(graph, metrics=["events.bad_cohort"], dimensions=[])
 
 
 def test_cohort_inner_metric_agg_without_sql_raises():
@@ -244,9 +242,9 @@ def test_cohort_unknown_dimension_raises():
     graph = SemanticGraph()
     graph.add_model(events)
 
-    gen = SQLGenerator(graph)
     with pytest.raises(ValueError, match="Dimension 'nonexistent' not found"):
-        gen.generate(
+        compile_graph(
+            graph,
             metrics=["events.multi_platform_users"],
             dimensions=["events.nonexistent"],
         )
@@ -325,9 +323,8 @@ def test_cohort_ambiguous_unqualified_raises():
     graph.add_model(events1)
     graph.add_model(events2)
 
-    gen = SQLGenerator(graph)
     with pytest.raises(ValueError, match="Ambiguous metric"):
-        gen.generate(metrics=["multi_platform_users"], dimensions=[])
+        compile_graph(graph, metrics=["multi_platform_users"], dimensions=[])
 
 
 def test_cohort_reserved_word_dimension():
@@ -384,9 +381,9 @@ def test_cohort_mixed_with_conversion_raises():
     graph = SemanticGraph()
     graph.add_model(events)
 
-    gen = SQLGenerator(graph)
     with pytest.raises(ValueError, match="cannot be combined"):
-        gen.generate(
+        compile_graph(
+            graph,
             metrics=["events.multi_platform_users", "events.signup_funnel"],
             dimensions=[],
         )
