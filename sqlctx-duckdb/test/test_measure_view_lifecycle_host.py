@@ -1,7 +1,10 @@
 """Native VIEW lifecycle for models declared with standalone AS MEASURE."""
 
+import os
+from pathlib import Path
+
 import pytest
-from test_catalog_host import execute
+from test_catalog_host import execute, literal
 
 ROWS = """
 create table raw_sales(id integer, region varchar, amount integer);
@@ -9,6 +12,47 @@ insert into raw_sales values (1, 'west', 10), (2, 'west', 30), (3, 'east', 80);
 """
 VIEW = "create view sales as select region, avg(amount) as measure aov from raw_sales;"
 SETUP = ROWS + VIEW
+
+
+def test_shared_definition_store_rejects_stale_writer():
+    """Exercise the backend conflict check required by DefinitionStore.tla."""
+    duckdb = pytest.importorskip("duckdb")
+    store = "set yardstick_definition_table = 'memory.main.definitions';"
+    with duckdb.connect(config={"allow_unsigned_extensions": "true", "threads": "2"}) as first:
+        first.execute(f"load {literal(str(Path(os.environ['SQLCTX_DUCKDB_EXTENSION']).resolve()))}")
+        first.execute(ROWS + store + VIEW)
+        with first.cursor() as second:
+            second.execute(store)
+            second.begin()
+            second.execute("select * from definitions").fetchall()
+            first.execute("create view totals as select sum(amount) as measure revenue from raw_sales")
+            with pytest.raises(duckdb.TransactionException, match="(?i)conflict"):
+                second.execute("create view totals as select max(amount) as measure revenue from raw_sales")
+            second.rollback()
+            assert second.execute("select aggregate(revenue) from totals").fetchall() == [(120,)]
+
+
+def test_shared_definition_and_guard_roll_back_together_on_reopen(tmp_path):
+    database = tmp_path / "shared.duckdb"
+    store = "set yardstick_definition_table = 'shared.main.definitions';"
+    read_guard = "select definition_sql as token from definitions where view_name = '';"
+    (original,) = execute(read_guard, setup=ROWS + store + VIEW, database=database)
+    assert len(original) == 1
+    replacement = "create or replace view sales as select sum(amount) as measure revenue from raw_sales;"
+    changed, revenue, dropped = execute(
+        f"begin; {replacement} {read_guard} select aggregate(revenue) as total from sales;"
+        "drop view sales; select view_name from definitions; rollback;",
+        setup=store,
+        database=database,
+    )
+    assert len(changed) == 1 and changed != original
+    assert int(revenue[0]["total"]) == 120
+    assert dropped == [{"view_name": ""}]
+    reopened, average = execute(
+        read_guard + "select aggregate(aov) as average from sales;", setup=store, database=database
+    )
+    assert reopened == original
+    assert average == [{"average": 40}]
 
 
 def test_measure_view_aggregate_routing():
