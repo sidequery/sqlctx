@@ -120,11 +120,11 @@ def validate_directory(
     from sqlctx.validation import validate_explore, validate_saved_query
 
     for definitions, validate, kind in (
-        (layer.graph.explores, validate_explore, "Explore"),
-        (layer.graph.saved_queries, validate_saved_query, "Saved query"),
+        (graph.explores, validate_explore, "Explore"),
+        (graph.saved_queries, validate_saved_query, "Saved query"),
     ):
         for name, definition in definitions.items():
-            errors, warnings = validate(definition, layer.graph)
+            errors, warnings = validate(definition, graph)
             label = f"{kind} '{name}'"
             for error in dict.fromkeys(errors):
                 report.errors.append(error if error.startswith(label) else f"{label} has an invalid reference. {error}")
