@@ -31,7 +31,7 @@ use sqlctx::{
 };
 use sqlctx::{Metric, Model, Relationship, RelationshipType, SemanticQuery, SqlctxRuntime};
 #[cfg(feature = "runtime-server-adbc")]
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 /// The built web UI bundle, baked into the binary (synced from webapp/ by scripts/build_webapp.py).
 #[derive(RustEmbed)]
@@ -77,6 +77,8 @@ type ConnectionOption = (String, String);
 const ARROW_STREAM_MEDIA_TYPE: &str = "application/vnd.apache.arrow.stream";
 #[cfg(feature = "runtime-server-adbc")]
 const ARROW_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(feature = "runtime-server-adbc")]
+const ARROW_STREAM_CAPACITY: usize = 8;
 
 #[cfg_attr(not(feature = "runtime-server-adbc"), allow(dead_code))]
 #[derive(Debug, Clone)]
@@ -293,9 +295,34 @@ fn arrow_response(bytes: Vec<u8>, row_count: usize) -> Response {
 
 #[cfg(feature = "runtime-server-adbc")]
 fn arrow_chunked_response(
-    receiver: tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>,
+    produce: impl FnOnce(&mut ArrowChunkWriter) -> io::Result<()> + Send + 'static,
 ) -> Response {
-    let stream = ReceiverStream::new(receiver);
+    let (sender, receiver) = tokio::sync::mpsc::channel(ARROW_STREAM_CAPACITY);
+    let producer = tokio::task::spawn_blocking(move || {
+        // A disconnected request can still be queued on the blocking pool.
+        if sender.is_closed() {
+            return Err(disconnected());
+        }
+        let mut writer = ArrowChunkWriter::new(sender);
+        produce(&mut writer)?;
+        writer.flush()
+    });
+
+    // A closed channel also occurs on panic. Drain the bounded FIFO first
+    // (the writer may be blocked on space), then require a successful join
+    // before reporting clean EOF. Never expose the panic payload to clients.
+    let completion = tokio_stream::once(producer)
+        .then(|task| async move {
+            match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(Err(error)),
+                Err(_) => Some(Err(io::Error::other(
+                    "Arrow producer terminated unexpectedly",
+                ))),
+            }
+        })
+        .filter_map(std::convert::identity);
+    let stream = ReceiverStream::new(receiver).map(Ok).chain(completion);
     let mut response = Body::from_stream(stream).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -311,15 +338,20 @@ fn arrow_chunked_response(
 }
 
 #[cfg(feature = "runtime-server-adbc")]
+fn disconnected() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "HTTP client disconnected")
+}
+
+#[cfg(feature = "runtime-server-adbc")]
 struct ArrowChunkWriter {
-    sender: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+    sender: tokio::sync::mpsc::Sender<Bytes>,
     buffer: Vec<u8>,
     chunk_size: usize,
 }
 
 #[cfg(feature = "runtime-server-adbc")]
 impl ArrowChunkWriter {
-    fn new(sender: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>) -> Self {
+    fn new(sender: tokio::sync::mpsc::Sender<Bytes>) -> Self {
         Self {
             sender,
             buffer: Vec::with_capacity(ARROW_STREAM_CHUNK_BYTES),
@@ -335,14 +367,19 @@ impl ArrowChunkWriter {
         let mut chunk = Vec::with_capacity(self.chunk_size);
         std::mem::swap(&mut self.buffer, &mut chunk);
         self.sender
-            .blocking_send(Ok(Bytes::from(chunk)))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "HTTP client disconnected"))
+            .blocking_send(Bytes::from(chunk))
+            .map_err(|_| disconnected())
     }
 }
 
 #[cfg(feature = "runtime-server-adbc")]
 impl Write for ArrowChunkWriter {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        // Small IPC batches may fit entirely in the buffer. Stop fetching
+        // further batches as soon as the consumer disappears.
+        if self.sender.is_closed() {
+            return Err(disconnected());
+        }
         let bytes_written = buf.len();
         while !buf.is_empty() {
             let remaining = self.chunk_size - self.buffer.len();
@@ -992,17 +1029,11 @@ fn execute_sql_arrow_chunked(
             database_options: state.database_options.clone(),
             connection_options: state.connection_options.clone(),
         };
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        tokio::task::spawn_blocking(move || {
-            let writer = ArrowChunkWriter::new(sender.clone());
-            if let Err(err) = write_adbc_arrow_ipc(request, writer) {
-                let _ = sender.blocking_send(Err(io::Error::other(format!(
-                    "failed to execute query via ADBC: {err}"
-                ))));
-            }
-        });
-
-        Ok(arrow_chunked_response(receiver))
+        Ok(arrow_chunked_response(move |writer| {
+            write_adbc_arrow_ipc(request, writer)
+                .map(|_| ())
+                .map_err(|err| io::Error::other(format!("failed to execute query via ADBC: {err}")))
+        }))
     }
 }
 
@@ -1524,6 +1555,91 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "runtime-server-adbc"))]
+mod arrow_stream_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn chunks_survive_backpressure_and_final_partial_flush() {
+        let response = arrow_chunked_response(|writer| {
+            for index in 0..=ARROW_STREAM_CAPACITY {
+                writer.write_all(&[index as u8])?;
+                writer.flush()?;
+            }
+            writer.write_all(b"tail")
+        });
+        let mut body = response.into_body().into_data_stream();
+        for index in 0..=ARROW_STREAM_CAPACITY {
+            assert_eq!(&body.next().await.unwrap().unwrap()[..], &[index as u8]);
+        }
+        assert_eq!(&body.next().await.unwrap().unwrap()[..], b"tail");
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_or_panicked_producer_never_ends_as_clean_eof() {
+        for panic in [false, true] {
+            let response = arrow_chunked_response(move |writer| {
+                writer.write_all(b"prefix")?;
+                writer.flush()?;
+                if panic {
+                    panic!("private driver details");
+                }
+                Err(io::Error::other("batch failed"))
+            });
+            let mut body = response.into_body().into_data_stream();
+            assert_eq!(&body.next().await.unwrap().unwrap()[..], b"prefix");
+            let error = body.next().await.unwrap().unwrap_err().to_string();
+            if panic {
+                assert!(error.contains("terminated unexpectedly"));
+                assert!(!error.contains("private driver details"));
+            } else {
+                assert!(error.contains("batch failed"));
+            }
+            assert!(body.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_stops_partial_writes_before_the_next_flush() {
+        let (ready, writing) = tokio::sync::oneshot::channel();
+        let (resume, disconnected) = tokio::sync::oneshot::channel();
+        let (done, result) = tokio::sync::oneshot::channel();
+        let response = arrow_chunked_response(move |writer| {
+            writer.write_all(b"header")?;
+            ready.send(()).unwrap();
+            disconnected.blocking_recv().unwrap();
+            let error = writer.write_all(b"batch").unwrap_err();
+            done.send(error.kind()).unwrap();
+            Err(error)
+        });
+        writing.await.unwrap();
+        drop(response);
+        resume.send(()).unwrap();
+        assert_eq!(result.await.unwrap(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn disconnect_unblocks_writer_on_full_channel() {
+        let (full, ready) = tokio::sync::oneshot::channel();
+        let (done, result) = tokio::sync::oneshot::channel();
+        let response = arrow_chunked_response(move |writer| {
+            for _ in 0..ARROW_STREAM_CAPACITY {
+                writer.write_all(b"x")?;
+                writer.flush()?;
+            }
+            writer.write_all(b"blocked")?;
+            full.send(()).unwrap();
+            let error = writer.flush().unwrap_err();
+            done.send(error.kind()).unwrap();
+            Err(error)
+        });
+        ready.await.unwrap();
+        drop(response);
+        assert_eq!(result.await.unwrap(), io::ErrorKind::BrokenPipe);
+    }
 }
 
 #[cfg(test)]
