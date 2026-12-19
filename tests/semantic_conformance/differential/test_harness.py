@@ -16,8 +16,10 @@ from .generator import (
     generate_case,
     generate_interaction_case,
     generate_reference_case,
+    join_witness,
     population_cases,
     selected_join_metrics,
+    witnessed_join_metrics,
 )
 from .harness import Case, DifferentialRunner, EngineResult, InvalidCaseError, Outcome, rows_equal, validate_case
 from .minimize import minimize
@@ -62,6 +64,36 @@ def test_each_cycle_selects_all_join_metric_combinations(start):
         for family in ("dimension_join", "fanout", "multi_source", "double_fanout", "composite_join")
         for metric in ("total", "filtered", "derived", "ratio", "running", "nested")
     }
+
+
+@pytest.mark.parametrize(
+    "family,field",
+    [
+        ("dimension_join", "accounts.region"),
+        ("multi_source", "accounts.quota"),
+        ("fanout", "items.label"),
+        ("double_fanout", "refunds.label"),
+    ],
+)
+def test_join_coverage_requires_the_related_selection(family, field):
+    case = join_witness(family, "total")
+    case.query["metrics" if field == "accounts.quota" else "dimensions"].remove(field)
+    assert not selected_join_metrics(case)
+
+
+def test_composite_coverage_requires_both_key_parts():
+    case = join_witness("composite_join", "total")
+    case.models[0]["relationships"][0].update(foreign_key="account_id", primary_key="id")
+    assert not selected_join_metrics(case)
+
+
+def test_matched_coverage_requires_one_row_with_facts_related_values_and_the_metric():
+    case = join_witness("double_fanout", "ratio")
+    columns = ["items_label", "refunds_label", "ratio", "rows"]
+    rows = [("a", None, 10, 1), ("a", "b", None, 1), ("a", "b", 0, 0)]
+    assert not witnessed_join_metrics(case, columns, rows)
+    rows.append(("a", "b", 0, 1))
+    assert witnessed_join_metrics(case, columns, rows) == {"double_fanout:ratio"}
 
 
 @pytest.mark.parametrize(

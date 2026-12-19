@@ -22,8 +22,10 @@ from tests.semantic_conformance.differential.generator import (
     generate_case,
     generate_interaction_case,
     generate_reference_case,
+    join_witness,
     population_cases,
     selected_join_metrics,
+    witnessed_join_metrics,
 )
 from tests.semantic_conformance.differential.harness import Case, DifferentialRunner, outcome_dict, runtime_provenance
 from tests.semantic_conformance.differential.minimize import minimize
@@ -68,11 +70,11 @@ def write_ci_summary(report):
             f"{report['successful_executions'].get('rust_rewrite', 0)} native SQL rewrites executed.",
             file=summary,
         )
-        print("\nNonempty matching populations by join and selected metric\n", file=summary)
+        print("\nSeeded populations with matched keys and a non-null selected metric\n", file=summary)
         print("| Join | " + " | ".join(JOIN_METRICS) + " |", file=summary)
         print("|---|" + "---:|" * len(JOIN_METRICS), file=summary)
         for family in JOIN_FAMILIES:
-            counts = report["nonempty_join_metric_populations"]
+            counts = report["witnessed_join_metric_populations"]
             cells = [str(counts.get(f"{family}:{metric}", 0)) for metric in JOIN_METRICS]
             print(f"| {family} | " + " | ".join(cells) + " |", file=summary)
         print("\n| Independent reference | Inputs | Nonempty populations |\n|---|---:|---:|", file=summary)
@@ -90,6 +92,17 @@ def runner():
     instance = DifferentialRunner()
     yield instance
     instance.close()
+
+
+@pytest.mark.parametrize("family", JOIN_FAMILIES)
+@pytest.mark.parametrize("metric", JOIN_METRICS)
+def test_matched_join_metric(runner, family, metric):
+    # Sparse, filtered and unmatched populations are intentional in the rotating
+    # campaign. Guarantee each pair also has a known, non-NULL physical answer.
+    case = join_witness(family, metric)
+    outcome = runner.evaluate(case)
+    assert outcome.failure_class is None, json.dumps(outcome_dict(outcome), indent=2)
+    assert witnessed_join_metrics(case, outcome.reference.columns, outcome.reference.rows) == {f"{family}:{metric}"}
 
 
 def test_seeded_differential_campaign(runner, tmp_path, record_property):
@@ -117,6 +130,7 @@ def test_seeded_differential_campaign(runner, tmp_path, record_property):
     compile_attempts, compile_successes, cache_hits = Counter(), Counter(), Counter()
     compiler_inputs = set()
     join_inputs, nonempty_joins, rewrite_inputs = Counter(), Counter(), Counter()
+    witnessed_joins = Counter()
     reference_inputs, nonempty_references = Counter(), Counter()
     examples = []
     reduction_seconds = 0
@@ -137,6 +151,7 @@ def test_seeded_differential_campaign(runner, tmp_path, record_property):
             "unique_compiler_inputs": len(compiler_inputs),
             "join_metric_inputs": dict(join_inputs),
             "nonempty_join_metric_populations": dict(nonempty_joins),
+            "witnessed_join_metric_populations": dict(witnessed_joins),
             "rewrite_inputs": dict(rewrite_inputs),
             "actual_compile_attempts": dict(compile_attempts),
             "actual_successful_compilations": dict(compile_successes),
@@ -180,6 +195,7 @@ def test_seeded_differential_campaign(runner, tmp_path, record_property):
                         reference_inputs[case.family] += 1
                 if outcome.python.rows:
                     nonempty_joins.update(selected_join_metrics(case))
+                    witnessed_joins.update(witnessed_join_metrics(case, outcome.python.columns, outcome.python.rows))
                     if outcome.reference is not None:
                         nonempty_references[case.family] += 1
             checked += 1

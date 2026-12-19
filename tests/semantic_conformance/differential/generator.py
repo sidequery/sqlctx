@@ -54,10 +54,51 @@ CAMPAIGN_CYCLE = len(FAMILIES) * len(JOIN_METRICS)
 
 
 def selected_join_metrics(case: Case) -> set[str]:
-    """Count actual selections, excluding any metrics merely defined in the graph."""
-    if case.family not in JOIN_FAMILIES or not case.models[0].get("relationships"):
+    """Require the selected fields and relationships that define each topology."""
+    if case.family not in JOIN_FAMILIES:
         return set()
-    return {f"{case.family}:{metric}" for metric in JOIN_METRICS if f"facts.{metric}" in case.query["metrics"]}
+    relationships = {rel["name"]: rel for rel in case.models[0].get("relationships", [])}
+    dimensions = case.query["dimensions"]
+    metrics = case.query["metrics"]
+    if "facts.rows" not in metrics:
+        return set()
+    if case.family in {"fanout", "double_fanout"}:
+        children = ["items", "refunds"] if case.family == "double_fanout" else ["items"]
+        for child in children:
+            if f"{child}.label" not in dimensions or relationships.get(child, {}).get("type") != "one_to_many":
+                return set()
+    else:
+        account = relationships.get("accounts", {})
+        if "accounts.region" not in dimensions or account.get("type") != "many_to_one":
+            return set()
+        if case.family == "composite_join" and (
+            account.get("foreign_key") != ["account_id", "tenant"] or account.get("primary_key") != ["id", "tenant"]
+        ):
+            return set()
+        if case.family == "multi_source" and "accounts.quota" not in metrics:
+            return set()
+    return {f"{case.family}:{metric}" for metric in JOIN_METRICS if f"facts.{metric}" in metrics}
+
+
+def witnessed_join_metrics(case: Case, columns: list[str], rows: list) -> set[str]:
+    """Require a fact and a non-NULL metric and related fields in the same output row."""
+    selected = selected_join_metrics(case)
+    if not selected:
+        return set()
+    related = {
+        "fanout": ["label"],
+        "double_fanout": ["items_label", "refunds_label"],
+        "multi_source": ["region", "quota"],
+    }.get(case.family, ["region"])
+    count = columns.index("rows")
+    related_indices = [columns.index(field) for field in related]
+    witnessed = set()
+    for pair in selected:
+        metric = columns.index(pair.split(":")[1])
+        required = [metric, *related_indices]
+        if any(row[count] and all(row[i] is not None for i in required) for row in rows):
+            witnessed.add(pair)
+    return witnessed
 
 
 def generate_case(seed: int, index: int) -> Case:
@@ -312,6 +353,75 @@ def generate_case(seed: int, index: int) -> Case:
         features=features,
         rewrite_shape=rewrite_shape,
     )
+
+
+def join_witness(family: str, metric: str) -> Case:
+    """A fixed matched population for each join shape, independent of the rotating campaign."""
+    case = generate_case(42, FAMILIES.index(family))
+    facts = case.models[0]
+    facts["invariant_filters"] = ["quantity >= 0"]
+    facts["metrics"] = [
+        {"name": "total", "agg": "sum", "sql": "amount"},
+        {"name": "rows", "agg": "count"},
+        {"name": "filtered", "agg": "sum", "sql": "amount", "filters": ["status = 'paid'"]},
+        {"name": "derived", "type": "derived", "sql": "total + rows * 2"},
+        {"name": "ratio", "type": "ratio", "numerator": "total", "denominator": "rows"},
+        {"name": "running", "type": "cumulative", "sql": "total"},
+        {"name": "nested", "type": "derived", "sql": "derived + ratio"},
+    ]
+    case.tables[0]["rows"] = [
+        [1, "a", "paid", 10, 1, 1, "2024-01-01"],
+        [2, "a", "open", 6, 1, 1, "2024-01-01"],
+        [3, "a", "paid", 4, 1, 1, "2024-01-02"],
+        [4, "a", "paid", 500, -1, 1, "2024-01-02"],
+    ]
+    dimensions = []
+    projections = []
+    if metric == "running":
+        dimensions.append("facts.day__day")
+        projections.append("day as day__day")
+    if family in {"fanout", "double_fanout"}:
+        for table in case.tables[1:]:
+            child = table["name"].removeprefix("generated_")
+            dimensions.append(f"{child}.label")
+            alias = f"{child}_label" if family == "double_fanout" else "label"
+            projections.append(f"'{child}' as {alias}")
+            # Duplicate fact 1 on each leg, yielding four physical copies for double fanout.
+            table["rows"] = [[i, key, child, 1] for i, key in enumerate([1, 1, 2, 3, 4], start=1)]
+    else:
+        dimensions.append("accounts.region")
+        projections.append("'west' as region")
+        case.tables[1]["rows"] = [[1, "west", 40]]
+        if family == "composite_join":
+            for row in case.tables[0]["rows"]:
+                row.append(1)
+            case.tables[1]["rows"] = [[1, "west", 40, 1], [1, "east", 500, 2]]
+    metrics = [f"facts.{metric}", "facts.rows"]
+    if family == "multi_source":
+        metrics.insert(0, "accounts.quota")
+        projections.append("40 as quota")
+    # Every visible fact has exactly one distinct dimension tuple. The independent
+    # answer can aggregate raw facts, avoiding any join or deduplication algorithm.
+    if metric == "running":
+        projections.extend(
+            ["sum(amount) as total", 'count(*) as "rows"', "sum(sum(amount)) over (order by day) as running"]
+        )
+    else:
+        expression = {
+            "total": "sum(amount)",
+            "filtered": "sum(amount) filter (where status = 'paid')",
+            "derived": "sum(amount) + 2 * count(*)",
+            "ratio": "avg(amount)",
+            "nested": "sum(amount) + 2 * count(*) + avg(amount)",
+        }[metric]
+        projections.extend([f"{expression} as {metric}", 'count(*) as "rows"'])
+    case.query = {"dimensions": dimensions, "metrics": metrics}
+    case.rewrite_shape = None if metric == "running" else "direct"
+    case.features = [family, f"selected:facts.{metric}", "matched_join"]
+    case.reference_sql = f"select {', '.join(projections)} from generated_facts where quantity >= 0"
+    if metric == "running":
+        case.reference_sql += " group by day"
+    return case
 
 
 def data_variant(case: Case, variant: int) -> Case:
