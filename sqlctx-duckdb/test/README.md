@@ -66,9 +66,12 @@ SQLCTX_DUCKLAKE_POSTGRES_TEST=1 uv run --no-project --python 3.12 --with pytest 
 
 The Iceberg tests also exercise [bootstrap recovery](../../formal/DefinitionBootstrap.tla).
 An interrupted first writer can leave a visible empty table without a guard.
-SQLCtx refuses writes in this state. Before following the extension's repair
-instructions, exclude all other writers **and then recheck** the table.
-An empty read alone cannot distinguish an interrupted writer from a live one.
+A new view write on that empty table stages the guard and definition in the
+same Iceberg transaction. The REST catalog must reject a commit if the
+expected branch snapshot changed, including when another transaction
+created the first snapshot. These tests cover both commit orders with a
+live creator or two recovery writers, rollback and process loss. Manual
+guard insertion from a stale observation can still corrupt the table.
 
 The SQLCtx-specific Iceberg reopen test runs independently of the upstream suite.
 It starts an Apache Iceberg REST catalog with a disposable warehouse. One DuckDB

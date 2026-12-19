@@ -1,68 +1,59 @@
 ----------------------- MODULE DefinitionBootstrap -------------------------
 EXTENDS Naturals, FiniteSets
 
-\* Iceberg REST with STAGE_CREATE_TABLES false. A fresh CREATE exposes an
-\* empty physical table before its guard and first definition commit. An
-\* explicit rollback drops the table, but process loss leaves it behind.
-\* This model ends at the first durable definition, where DefinitionStore
-\* takes over. One initial attempt can fail. The retry eventually succeeds.
-\*
-\* An empty table looks identical to a live, uncommitted bootstrap and an
-\* abandoned one. The operator must exclude all writers before repairing it.
-\* This is an external guarantee, not something the row count establishes.
-CONSTANT ExclusiveRepair
-Operators == {"a", "b"}
-VARIABLES catalog, writer, guards, repairs, published, failed
-vars == <<catalog, writer, guards, repairs, published, failed>>
+\* Iceberg REST, STAGE_CREATE_TABLES false. A CREATE exposes an empty
+\* physical table before its first snapshot. Both the creator and a
+\* recovery writer publish the guard and view in a single transaction.
+\* The catalog validates the table identity and the expected branch head
+\* (including a missing main branch). A winner hands off to DefinitionStore.
+\* A single interruption permits a fresh retry by either writer.
+CONSTANT CheckBranch
+Writers == {"a", "b"}
+VARIABLES table, creator, staged, guards, views, interrupted
+vars == <<table, creator, staged, guards, views, interrupted>>
+None == "none"
 
 Init ==
-    /\ catalog = FALSE
-    /\ writer = "idle"
-    /\ guards = {}
-    /\ repairs = {}
-    /\ published = FALSE
-    /\ failed = FALSE
+    /\ table = 0 /\ creator = None
+    /\ staged = [w \in Writers |-> 0]
+    /\ guards = {} /\ views = {} /\ interrupted = FALSE
 
-Start ==
-    /\ writer = "idle" /\ ~published
-    /\ ~catalog \/ Cardinality(guards) = 1
-    /\ writer' = IF catalog THEN "retry" ELSE "create"
-    /\ catalog' = TRUE
-    /\ UNCHANGED <<guards, repairs, published, failed>>
+\* A new physical table has a fresh identity even after a rollback.
+Begin(w) ==
+    /\ staged[w] = 0 /\ guards = {}
+    /\ table' = IF table = 0 THEN (IF interrupted THEN 2 ELSE 1) ELSE table
+    /\ creator' = IF table = 0 THEN w ELSE creator
+    /\ staged' = [staged EXCEPT ![w] = table']
+    /\ UNCHANGED <<guards, views, interrupted>>
 
-Finish ==
-    /\ writer \in {"create", "retry"}
-    /\ guards' = IF writer = "create" THEN guards \cup {"writer"} ELSE {"writer"}
-    /\ published' = TRUE
-    /\ writer' = "idle"
-    /\ UNCHANGED <<catalog, repairs, failed>>
+\* The weak control allows a stale empty read followed by an unfenced
+\* append. The real REST commit rejects a changed snapshot with HTTP 409.
+Commit(w) ==
+    /\ staged[w] # 0
+    /\ staged' = [staged EXCEPT ![w] = 0]
+    /\ IF staged[w] = table /\ (~CheckBranch \/ guards = {})
+       THEN /\ guards' = guards \cup {w}
+            /\ views' = views \cup {w}
+       ELSE UNCHANGED <<guards, views>>
+    /\ creator' = IF creator = w THEN None ELSE creator
+    /\ UNCHANGED <<table, interrupted>>
 
-Abort ==
-    /\ writer = "create" /\ ~failed
-    /\ writer' = "idle"
-    /\ failed' = TRUE
-    /\ catalog' \in BOOLEAN  \* rollback removes the table, crash retains it
-    /\ UNCHANGED <<guards, repairs, published>>
+Abort(w) ==
+    /\ staged[w] # 0 /\ ~interrupted
+    /\ interrupted' = TRUE
+    /\ staged' = [staged EXCEPT ![w] = 0]
+    /\ creator' = IF creator = w THEN None ELSE creator
+    \* Creator rollback can remove an empty table. Process loss leaves
+    \* it behind. Neither can undo a competing committed snapshot.
+    /\ table' \in (IF creator = w /\ guards = {} THEN {0, table} ELSE {table})
+    /\ UNCHANGED <<guards, views>>
 
-Inspect(op) ==
-    /\ catalog /\ guards = {} /\ op \notin repairs
-    /\ ExclusiveRepair => (writer = "idle" /\ repairs = {})
-    /\ repairs' = repairs \cup {op}
-    /\ UNCHANGED <<catalog, writer, guards, published, failed>>
-
-\* Concurrent appenders can both insert an empty-key guard. The weak
-\* configuration assumes no uniqueness check or write conflict for inserts.
-Install(op) ==
-    /\ op \in repairs /\ catalog
-    /\ guards' = guards \cup {op}
-    /\ repairs' = repairs \ {op}
-    /\ UNCHANGED <<catalog, writer, published, failed>>
-
-Progress == Start \/ Finish \/ Abort \/ (\E op \in Operators : Inspect(op) \/ Install(op))
-Next == Progress \/ (published /\ UNCHANGED vars)
+Done == views # {} /\ (\A w \in Writers : staged[w] = 0)
+Progress == \E w \in Writers : Begin(w) \/ Commit(w) \/ Abort(w)
+Next == Progress \/ (Done /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 
 SingleGuard == Cardinality(guards) <= 1
-ReadableCommit == published => (catalog /\ guards = {"writer"})
-Recovery == <>published
+ReadableCommit == guards = views /\ (views # {} => table # 0)
+Recovery == <>Done
 ============================================================================

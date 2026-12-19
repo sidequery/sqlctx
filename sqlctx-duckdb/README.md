@@ -726,6 +726,14 @@ SQLCtx, attaches the same catalogs under the same names, sets the same definitio
 table, and queries the view. The DuckDB 2.0.1 integration tests cover DuckLake and
 a writable Iceberg REST catalog.
 
+If an Iceberg writer exits during initial table creation, retry the view DDL
+in a fresh transaction. SQLCtx initializes a completely empty definitions
+table and writes the first view together. Iceberg validates the branch head
+at commit, so concurrent first writers can conflict. Recheck the committed
+view before retrying. Do not insert a guard manually during bootstrap.
+A populated definitions table with a missing or duplicate guard still
+requires separate investigation.
+
 `sqlctx_explain(sql)` returns a JSON report from the same Rust compiler and current
 catalog snapshot used by `sqlctx_rewrite_sql`:
 

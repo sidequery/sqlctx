@@ -70,36 +70,89 @@ def bootstrap(iceberg_store):
     return setup, target, create
 
 
-def test_iceberg_concurrent_bootstrap(bootstrap):
-    setup, target, create = bootstrap
-    with open_transaction(setup, create) as proc:
-        # STAGE_CREATE_TABLES false makes the table visible before its guard
-        # and first definition commit. A competing writer must fail closed.
-        execute(create.replace("sum(", "max("), setup=setup, error="has no concurrency guard")
-        _, error = proc.communicate("commit;\n", timeout=30)
-        assert proc.returncode == 0, error
+def check_winner(setup, target, expected):
     rows, result = execute(
         f"select view_name from {target} order by view_name;select aggregate(revenue) as total from totals;",
         setup=setup,
     )
     assert rows == [{"view_name": ""}, {"view_name": "totals"}]
-    assert int(result[0]["total"]) == 120
+    assert int(result[0]["total"]) == expected
 
 
-def test_iceberg_bootstrap_writer_loss(bootstrap):
+def abandon_bootstrap(bootstrap):
     setup, target, create = bootstrap
     with open_transaction(setup, create) as proc:
         proc.kill()
         proc.wait(timeout=10)
     assert execute(f"select count(*) as n from {target};", setup=setup) == [[{"n": 0}]]
-    execute(create, setup=setup, error="has no concurrency guard")
-    # The only writer is gone. Recover under exclusive access as directed
-    # by the extension, then verify that a fresh process can use the view.
+
+
+@pytest.mark.parametrize("abandoned", [False, True], ids=["creator-vs-repair", "two-repairs"])
+@pytest.mark.parametrize("first_wins", [True, False])
+def test_iceberg_concurrent_bootstrap(bootstrap, abandoned, first_wins):
+    setup, target, create = bootstrap
+    if abandoned:
+        abandon_bootstrap(bootstrap)
+    with open_transaction(setup, create) as first, open_transaction(setup, create.replace("sum(", "max(")) as second:
+        # Both writers have staged a guard and definition against the same
+        # empty snapshot. Neither statement has published anything yet.
+        assert execute(f"select count(*) as n from {target};", setup=setup) == [[{"n": 0}]]
+        winner, loser = (first, second) if first_wins else (second, first)
+        _, error = winner.communicate("commit;\n", timeout=30)
+        assert winner.returncode == 0, error
+        _, error = loser.communicate("commit;\n", timeout=30)
+        assert loser.returncode > 0 and "Conflict_409" in error, error
+    check_winner(setup, target, 120 if first_wins else 80)
+    # A subsequent mutation can acquire the sole surviving guard.
+    execute(create.replace("create view", "create or replace view"), setup=setup)
+    check_winner(setup, target, 120)
+
+
+def test_iceberg_creator_rollback_preserves_repair(bootstrap):
+    setup, target, create = bootstrap
+    with open_transaction(setup, create) as proc:
+        execute(create.replace("sum(", "max("), setup=setup)
+        _, error = proc.communicate("rollback;\n", timeout=30)
+        assert proc.returncode == 0, error
+    check_winner(setup, target, 80)
+
+
+@pytest.mark.parametrize("outcome", ["committed", "removed", "recreated"])
+def test_iceberg_stale_repair_cannot_overwrite_current_table(bootstrap, outcome):
+    setup, target, create = bootstrap
+    with open_transaction(setup, create) as creator, open_transaction(setup, f"select * from {target};") as stale:
+        # The second writer has taken an empty snapshot but has not staged
+        # its view yet. Both a changed branch and a new table UUID fence it.
+        _, error = creator.communicate("commit;\n" if outcome == "committed" else "rollback;\n", timeout=30)
+        assert creator.returncode == 0, error
+        if outcome == "recreated":
+            execute(create, setup=setup)
+        _, error = stale.communicate(create.replace("sum(", "max(") + "commit;\n", timeout=30)
+        expected_error = "NotFound_404" if outcome == "removed" else "Conflict_409"
+        assert stale.returncode > 0 and expected_error in error, error
+    if outcome == "removed":
+        execute(create, setup=setup)
+    check_winner(setup, target, 120)
+
+
+def test_iceberg_bootstrap_writer_loss(bootstrap):
+    setup, target, create = bootstrap
+    abandon_bootstrap(bootstrap)
+    execute(f"begin; {create} rollback;", setup=setup)
+    assert execute(f"select count(*) as n from {target};", setup=setup) == [[{"n": 0}]]
+    execute(create, setup=setup)
+    check_winner(setup, target, 120)
+
+
+def test_iceberg_unguarded_nonempty_table_is_not_bootstrapped(iceberg_store):
+    setup, definitions, orders = iceberg_store
+    execute(f"delete from {definitions} where view_name = '';", setup=setup)
     execute(
-        f"insert into {target} values ('', '', '', 'yardstick_guard_v1:' || uuid()::varchar); {create}", setup=setup
+        f"create view totals as select sum(amount) as measure revenue from {orders};",
+        setup=setup,
+        error="has no concurrency guard",
     )
-    (result,) = execute("select aggregate(revenue) as total from totals;", setup=setup)
-    assert int(result[0]["total"]) == 120
+    assert execute(f"select view_name from {definitions};", setup=setup) == [[{"view_name": "sales_v"}]]
 
 
 def test_iceberg_bootstrap_rollback_and_retry(bootstrap):
@@ -113,7 +166,7 @@ def test_iceberg_bootstrap_rollback_and_retry(bootstrap):
     assert int(result[0]["total"]) == 120
 
 
-def test_iceberg_repair_requires_exclusive_access(bootstrap):
+def test_iceberg_rejects_unfenced_manual_repair(bootstrap):
     setup, target, create = bootstrap
     with open_transaction(setup, create) as proc:
         # The operator inspects an apparently abandoned table during a live bootstrap.
