@@ -47,6 +47,15 @@ fn bind_population_owner(sql: &str, model: &Model) -> Result<String> {
     crate::core::replace_model_placeholder(sql, Some(&owner))
 }
 
+fn physical_segments(model: &Model) -> bool {
+    model
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/cube/physical_segments"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 /// A semantic query definition
 #[derive(Debug, Clone, Default)]
 pub struct SemanticQuery {
@@ -856,8 +865,22 @@ impl<'a> SqlGenerator<'a> {
             let sql_expr = match metric.r#type {
                 MetricType::Simple if query.ungrouped => raw_col.clone(),
                 MetricType::Simple if use_symmetric => {
+                    // Repeated join rows skew distributions just as they skew
+                    // sums and averages. Rank before applying these aggregates.
+                    let rank_entities = matches!(
+                        metric.agg,
+                        Some(
+                            Aggregation::Sum
+                                | Aggregation::Avg
+                                | Aggregation::Median
+                                | Aggregation::Stddev
+                                | Aggregation::StddevPop
+                                | Aggregation::Variance
+                                | Aggregation::VariancePop
+                        )
+                    );
                     let guard = match metric.agg {
-                        Some(Aggregation::Sum | Aggregation::Avg) => Some("row_number_per_entity"),
+                        _ if rank_entities => Some("row_number_per_entity"),
                         Some(Aggregation::Count) => Some("count_distinct_entity"),
                         Some(Aggregation::CountDistinct) => Some("count_distinct_value"),
                         _ => None,
@@ -886,7 +909,7 @@ impl<'a> SqlGenerator<'a> {
                         });
                     }
                     match metric.agg {
-                        Some(Aggregation::Sum | Aggregation::Avg) => {
+                        Some(ref aggregation) if rank_entities => {
                             // Keep each component typed. Delimited text can collapse
                             // distinct keys such as ('a|b', 'c') and ('a', 'b|c').
                             let primary_key_expr = self
@@ -909,7 +932,7 @@ impl<'a> SqlGenerator<'a> {
                                     partition.join(", ")
                                 ),
                             ));
-                            let aggregation = metric.agg.as_ref().unwrap().as_sql();
+                            let aggregation = aggregation.as_sql();
                             let detail =
                                 format!("{aggregation}(CASE WHEN {rank} = 1 THEN {raw_col} END)");
                             if query.with_totals && !group_expressions.is_empty() {
@@ -1043,9 +1066,11 @@ impl<'a> SqlGenerator<'a> {
                 let join_condition = if let Some(custom) = &step.custom_condition {
                     // Custom predicates bind physical source columns, independently
                     // of semantic key expressions used for entity deduplication.
-                    custom
-                        .replace("{from}", &self.quote_identifier(&from_alias))
-                        .replace("{to}", &self.quote_identifier(&to_alias))
+                    crate::core::JoinStep::bind_aliases(
+                        custom,
+                        &self.quote_identifier(&from_alias),
+                        &self.quote_identifier(&to_alias),
+                    )?
                 } else {
                     self.build_default_join_condition_sql(
                         &step.from_model,
@@ -6388,6 +6413,14 @@ impl<'a> SqlGenerator<'a> {
                         capabilities: vec!["filter.computed_key_source".into()],
                     });
                 }
+                // Cube segment SQL reads the source. Keep its CTE-qualified
+                // columns physical even when a semantic field shadows them.
+                // Ordinary model.field filters still expand the dimension.
+                if column.model.as_deref() == Some(&alias) && physical_segments(model) {
+                    let source = self.quote_identifier(&column.field);
+                    replacements.insert((column.model, column.field), source);
+                    continue;
+                }
                 let (field, grain) = column
                     .field
                     .rsplit_once("__")
@@ -7317,7 +7350,28 @@ impl<'a> SqlGenerator<'a> {
 
             // Get SQL with model alias replaced
             let alias = self.model_alias(&model_name);
-            let filter_sql = segment.get_sql(&self.quote_identifier(&alias));
+            let mut filter_sql = segment.get_sql(&self.quote_identifier(&alias));
+            if physical_segments(model) {
+                // Bare Cube SQL columns also belong to the segment's source.
+                let mut replacements = HashMap::new();
+                for column in crate::core::outer_semantic_column_references(&filter_sql)? {
+                    if column.model.is_none() {
+                        let qualified = format!(
+                            "{}.{}",
+                            self.quote_identifier(&alias),
+                            self.quote_identifier(&column.field)
+                        );
+                        replacements.insert((None, column.field), qualified);
+                    }
+                }
+                if !replacements.is_empty() {
+                    filter_sql =
+                        self.emit_expression(&crate::core::replace_outer_semantic_columns(
+                            parse_semantic_expression(&filter_sql)?,
+                            &replacements,
+                        )?)?;
+                }
+            }
             filters.push(filter_sql);
         }
 
@@ -9517,6 +9571,47 @@ cubes:
         ] {
             let err = generator.generate(&query).unwrap_err();
             assert!(err.to_string().contains("has no primary key"), "{err}");
+        }
+    }
+
+    #[test]
+    fn fanout_distribution_aggregates_rank_each_entity_once() {
+        for aggregation in [
+            Aggregation::Median,
+            Aggregation::Stddev,
+            Aggregation::StddevPop,
+            Aggregation::Variance,
+            Aggregation::VariancePop,
+        ] {
+            let mut metric = Metric::sum("stat", "amount");
+            metric.agg = Some(aggregation);
+            let mut graph = SemanticGraph::new();
+            graph
+                .add_model(
+                    Model::new("orders", "id")
+                        .with_table("orders")
+                        .with_metric(metric)
+                        .with_relationship(
+                            Relationship::one_to_many("items").with_keys("order_id", "id"),
+                        ),
+                )
+                .unwrap();
+            graph
+                .add_model(
+                    Model::new("items", "id")
+                        .with_table("items")
+                        .with_dimension(Dimension::categorical("category")),
+                )
+                .unwrap();
+            let query = SemanticQuery::new()
+                .with_metrics(vec!["orders.stat".into()])
+                .with_dimensions(vec!["items.category".into()]);
+            let sql = SqlGenerator::new(&graph).generate(&query).unwrap();
+            assert!(sql.contains("CASE WHEN __fanout_rank_0 = 1 THEN"), "{sql}");
+            assert!(
+                sql.contains("PARTITION BY items_cte.category, orders_cte.id"),
+                "{sql}"
+            );
         }
     }
 

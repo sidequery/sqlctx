@@ -284,6 +284,8 @@ impl CubeDefinition {
             .collect();
 
         let self_name = self.name.clone();
+        let metadata = (!self.segments.is_empty())
+            .then(|| serde_json::json!({"cube": {"physical_segments": true}}));
         let relationships = self
             .joins
             .into_iter()
@@ -325,7 +327,7 @@ impl CubeDefinition {
             default_grain: None,
             label: None,
             description: self.description,
-            metadata: None,
+            metadata,
             meta: None,
         })
     }
@@ -495,6 +497,27 @@ fn cube_member_offsets(sql: &str) -> Result<std::collections::HashSet<usize>> {
         .collect())
 }
 
+/// The SQL emitter quotes the synthetic table name. Only unquote that
+/// qualifier, since an authored key literal may contain the same text.
+fn unquote_join_alias(sql: &str, alias: &str) -> Result<String> {
+    use polyglot_sql::{dialects::Dialect, DialectType, TokenType};
+    let tokens = Dialect::get(DialectType::DuckDB)
+        .tokenize(sql)
+        .map_err(|err| SqlctxError::SqlParse(err.to_string()))?;
+    let mut chars: Vec<_> = sql.chars().collect();
+    for window in tokens.windows(2).rev() {
+        if matches!(
+            window[0].token_type,
+            TokenType::Identifier | TokenType::QuotedIdentifier
+        ) && window[0].text == alias
+            && window[1].token_type == TokenType::Dot
+        {
+            chars.splice(window[0].span.start..window[0].span.end, alias.chars());
+        }
+    }
+    Ok(chars.into_iter().collect())
+}
+
 /// A plain equality can use structured keys, which bind semantic dimensions.
 /// A trailing column always means the physical column, even when a dimension
 /// has the same name. Custom predicates, conversely, always read raw columns
@@ -559,10 +582,7 @@ fn convert_cube_join(
                     crate::core::key_expression(model, name, Some(&alias), DialectType::DuckDB)?;
                 let expression = polyglot_sql::generate(&bound, DialectType::DuckDB)
                     .map_err(|err| SqlctxError::SqlGeneration(err.to_string()))?;
-                native.push_str(&format!(
-                    "({})",
-                    expression.replace(&format!("\"{alias}\"."), &format!("{alias}."))
-                ));
+                native.push_str(&format!("({})", unquote_join_alias(&expression, &alias)?));
             } else {
                 raw_shadow = true;
                 native.push_str(&format!("{alias}.{name}"));
@@ -782,6 +802,77 @@ cubes:
                 let sql = crate::SqlGenerator::new(&graph).generate(&query).unwrap();
                 assert!(sql.contains(expected), "{sql}");
             }
+        }
+    }
+
+    #[test]
+    fn cube_join_aliases_leave_literals_intact_in_both_directions() {
+        let graph = crate::load_from_string(
+            r#"
+cubes:
+  - name: orders
+    sql_table: orders
+    dimensions: [{name: status}]
+    measures: [{name: total, type: count}]
+    joins:
+      - name: customers
+        relationship: one_to_one
+        sql: >-
+          {CUBE}.customer_id = {customers.id}
+          AND {CUBE}.label = 'é {from} {to} __TEMP__'
+  - name: customers
+    sql_table: customers
+    dimensions:
+      - name: id
+        sql: >-
+          LOWER('"{to}".' || {CUBE}.raw_id)
+      - {name: city}
+    measures: [{name: total, type: count}]
+"#,
+        )
+        .unwrap();
+        for (metric, dimension) in [
+            ("orders.total", "customers.city"),
+            ("customers.total", "orders.status"),
+        ] {
+            let query = crate::SemanticQuery::new()
+                .with_metrics(vec![metric.into()])
+                .with_dimensions(vec![dimension.into()]);
+            let sql = crate::SqlGenerator::new(&graph).generate(&query).unwrap();
+            assert!(
+                sql.contains("orders_cte.label = 'é {from} {to} __TEMP__'"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(r#"LOWER('"{to}".' || customers_cte.raw_id)"#),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn cube_segments_read_physical_columns_even_when_a_dimension_shadows_them() {
+        let graph = crate::load_from_string(
+            r#"
+cubes:
+  - name: orders
+    sql_table: orders
+    dimensions: [{name: status, sql: "LOWER({CUBE}.real_status)"}]
+    measures: [{name: total, type: count}]
+    segments:
+      - {name: paid, sql: "{CUBE}.status = 'ok'"}
+      - {name: bare, sql: "status = 'ok'"}
+"#,
+        )
+        .unwrap();
+        for segment in ["paid", "bare"] {
+            let query = crate::SemanticQuery::new()
+                .with_metrics(vec!["orders.total".into()])
+                .with_segments(vec![format!("orders.{segment}")])
+                .with_filters(vec!["orders.status = 'active'".into()]);
+            let sql = crate::SqlGenerator::new(&graph).generate(&query).unwrap();
+            assert!(sql.contains("LOWER(real_status)"), "{sql}");
+            assert!(sql.contains("status = 'ok'"), "{sql}");
         }
     }
 

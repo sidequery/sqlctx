@@ -25,6 +25,31 @@ pub struct JoinStep {
 }
 
 impl JoinStep {
+    /// Replace both sides in one pass, leaving quoted SQL and comments intact.
+    /// Reverse edges use the same operation with the two placeholders swapped.
+    pub(crate) fn bind_aliases(sql: &str, from: &str, to: &str) -> Result<String> {
+        use polyglot_sql::{dialects::Dialect, DialectType, TokenType};
+        let tokens = Dialect::get(DialectType::DuckDB)
+            .tokenize(sql)
+            .map_err(|err| SqlctxError::SqlParse(err.to_string()))?;
+        let mut chars: Vec<_> = sql.chars().collect();
+        for window in tokens.windows(3).rev() {
+            if window[0].token_type != TokenType::LBrace
+                || window[2].token_type != TokenType::RBrace
+            {
+                continue;
+            }
+            let span = window[0].span.start..window[2].span.end;
+            let alias = match chars[span.clone()].iter().collect::<String>().as_str() {
+                "{from}" => from,
+                "{to}" => to,
+                _ => continue,
+            };
+            chars.splice(span, alias.chars());
+        }
+        Ok(chars.into_iter().collect())
+    }
+
     /// Check if this join step causes fan-out (row multiplication)
     /// Fan-out occurs when joining from "one" side to "many" side
     pub fn causes_fan_out(&self) -> bool {
@@ -1033,11 +1058,8 @@ impl SemanticGraph {
                     .as_ref()
                     .filter(|_| rel.r#type != RelationshipType::Cross)
                     .filter(|sql| sql.contains("{from}") || sql.contains("{to}"))
-                    .map(|sql| {
-                        sql.replace("{from}", "__TEMP__")
-                            .replace("{to}", "{from}")
-                            .replace("__TEMP__", "{to}")
-                    });
+                    .map(|sql| JoinStep::bind_aliases(sql, "{to}", "{from}"))
+                    .transpose()?;
 
                 let fk_keys = rel.foreign_key_columns();
                 let pk_keys = if rel.primary_key.is_some() || rel.primary_key_columns.is_some() {

@@ -68,6 +68,7 @@ fn count_aggregate(expression: &Expression) -> bool {
         | Expression::CountIf(_)
         | Expression::ApproxDistinct(_)
         | Expression::ApproxCountDistinct(_) => true,
+        Expression::Function(f) => !f.quoted && f.name.eq_ignore_ascii_case("COUNT_BIG"),
         Expression::Filter(filter) => count_aggregate(&filter.this),
         Expression::WithinGroup(group) => count_aggregate(&group.this),
         _ => false,
@@ -930,11 +931,26 @@ fn generate_populations(
         plan.resolve(reference, Some(owner))
     };
     let mut filters = Vec::new();
+    let mut hidden_filter_metric = false;
     for filter in &all_filters {
         conjuncts(parse_semantic_expression(filter)?, &mut filters);
         for column in crate::core::outer_semantic_column_references(filter)? {
             if let Some(metric) = filter_metric(&plan, &column.name())? {
-                plan.expand(&metric.reference, None)?;
+                hidden_filter_metric |= !outputs
+                    .iter()
+                    .any(|(_, output, _)| output.reference == metric.reference);
+                if let Err(error) = plan.expand(&metric.reference, None) {
+                    // A snapshot may appear only in a predicate. Its own
+                    // planner must select rows before evaluating that metric.
+                    if matches!(&error, SqlctxError::UnsupportedSemanticFeatures { capabilities }
+                        if capabilities == &["aggregation.calculation_shape"])
+                    {
+                        if let Some(sql) = super::snapshots::try_generate(generator, query)? {
+                            return Ok(Some(sql));
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
     }
@@ -1010,10 +1026,13 @@ fn generate_populations(
             fanout_models.insert(model.clone());
         }
     }
-    if ordinary_inline && fanout_models.is_empty() {
+    // The ordinary compiler binds HAVING through projected aliases only.
+    // Keep the aggregate child when a predicate needs an unselected measure.
+    if ordinary_inline && fanout_models.is_empty() && !hidden_filter_metric {
         return Ok(None);
     }
     if plan.models.len() < 2
+        && !hidden_filter_metric
         && !plan.cross_source_calculation
         && fanout_models.is_empty()
         && !plan.leaves.iter().any(|leaf| leaf.metric.sql_is_complete)

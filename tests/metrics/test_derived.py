@@ -6,6 +6,8 @@ revenue_per_order = total_revenue / total_orders
 
 import duckdb
 import pytest
+import sqlglot
+from sqlglot import exp
 
 from sqlctx import Dimension, Metric, Model, Relationship, SemanticLayer
 from tests.utils import fetch_columns, fetch_dicts
@@ -73,8 +75,11 @@ def test_simple_derived_metric(layer, orders_db):
 
 
 @pytest.mark.parametrize("path", ["simple", "fanout", "snapshot"])
-def test_derived_metric_names_inside_literals_are_data(path, orders_db):
-    layer = SemanticLayer(engine="python", auto_register=False)
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_derived_metric_names_inside_literals_are_data(path, orders_db, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    layer = SemanticLayer(engine=engine, fallback=False, auto_register=False)
     layer.conn = orders_db
     revenue = Metric(name="revenue", agg="sum", sql="order_amount")
     if path == "snapshot":
@@ -87,6 +92,7 @@ def test_derived_metric_names_inside_literals_are_data(path, orders_db):
             dimensions=[Dimension(name="created_at", type="time", granularity="day")],
             metrics=[
                 revenue,
+                Metric(name="order_count", agg="count"),
                 Metric(
                     name="checked",
                     type="derived",
@@ -107,6 +113,10 @@ def test_derived_metric_names_inside_literals_are_data(path, orders_db):
     else:
         assert rows == [(300 if path == "snapshot" else 750, 8)]
     if path == "snapshot":
+        # Hidden measures participate in snapshot selection and HAVING,
+        # while the selected sibling keeps its own row population.
+        assert layer.query(metrics=["orders.order_count"], filters=["orders.checked = 300"]).fetchall() == [(4,)]
+        assert layer.query(metrics=["orders.checked"], filters=["orders.order_count = 4"]).fetchall() == [(300,)]
         assert (
             layer.query(
                 metrics=["orders.checked"],
@@ -179,12 +189,89 @@ def test_inline_aggregates_preserve_their_source_when_paired_with_other_grains(o
     assert set(rows) == {("A", 100, 100), (None, None, 325)}
     rows = layer.query(metrics=["orders.first_order"], dimensions=["items.category"]).fetchall()
     assert dict(rows) == {"A": 100, None: None}
-    if metric_type == "derived":
-        # The first input is a lookup, but each order contributes exactly once.
-        layer.add_metric(
-            Metric(name="weighted", type="derived", sql="SUM(COALESCE(customers.id, 1) * orders.order_amount)")
+    # The first input is a lookup, but each order contributes exactly once.
+    weighted = "SUM(COALESCE(customers.id, 1) * orders.order_amount)"
+    layer.add_metric(Metric(name="weighted", type=metric_type, sql=weighted))
+    layer.add_metric(Metric(name="offset_total", type=metric_type, sql=f"{weighted} + 1"))
+    layer.add_metric(Metric(name="per_customer", type=metric_type, sql=f"{weighted} / COUNT(customers.id)"))
+    assert layer.query(metrics=["weighted", "customers.n"]).fetchall() == [(45950, 3)]
+    assert layer.query(metrics=["offset_total"]).fetchall() == [(45951,)]
+    assert layer.query(metrics=["per_customer"]).fetchall() == [(45950 / 3,)]
+    assert layer.query(metrics=["orders.revenue"], filters=["orders.first_order = 100"]).fetchall() == [(750,)]
+    assert layer.query(metrics=["orders.revenue"], filters=["orders.first_order > 100"]).fetchall() == []
+    assert layer.query(metrics=["orders.revenue"], filters=["orders.buyers = 2"]).fetchall() == [(750,)]
+    assert layer.query(
+        metrics=["orders.revenue"], dimensions=["items.category"], filters=["orders.first_order = 100"]
+    ).fetchall() == [("A", 100)]
+    with pytest.raises(ValueError, match="Cannot combine row-level fields"):
+        layer.compile(metrics=["orders.revenue"], filters=["customers.n = 1 OR customers.id IS NULL"])
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_joined_aggregate_retains_both_relationship_roles(engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    with SemanticLayer(engine=engine, fallback=False, auto_register=False) as layer:
+        layer.add_model(
+            Model(
+                name="sales",
+                table="sales",
+                primary_key="id",
+                relationships=[
+                    Relationship(name="buyer", target_model="customers", type="many_to_one", foreign_key="buyer_id"),
+                    Relationship(name="seller", target_model="customers", type="many_to_one", foreign_key="seller_id"),
+                ],
+                metrics=[Metric(name="weighted", type="derived", sql="SUM(buyer.weight * seller.weight)")],
+            )
         )
-        assert layer.query(metrics=["weighted", "customers.n"]).fetchall() == [(45950, 3)]
+        layer.add_model(
+            Model(
+                name="customers",
+                table="customers",
+                primary_key="id",
+                dimensions=[Dimension(name="weight", type="numeric", sql="qty")],
+            )
+        )
+        layer.adapter.execute("create table sales as select * from (values (1,1,2),(2,1,2)) t(id,buyer_id,seller_id)")
+        layer.adapter.execute("create table customers as select * from (values (1,5),(2,25)) t(id,qty)")
+        assert layer.query(metrics=["sales.weighted"]).fetchall() == [(250,)]
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_independent_one_to_one_aggregates_keep_unmatched_rows_and_totals(engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    with SemanticLayer(engine=engine, fallback=False, auto_register=False) as layer:
+        layer.add_model(
+            Model(
+                name="sales",
+                table="sales",
+                primary_key="id",
+                dimensions=[Dimension(name="id", type="numeric")],
+                metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+                relationships=[Relationship(name="labels", type="one_to_one", foreign_key="id")],
+            )
+        )
+        layer.add_model(
+            Model(
+                name="labels",
+                table="labels",
+                primary_key="id",
+                metrics=[Metric(name="label_cost", agg="sum", sql="cost")],
+            )
+        )
+        layer.adapter.execute("create table sales as select * from (values (1,10),(2,20)) t(id,amount)")
+        layer.adapter.execute("create table labels as select * from (values (1,10),(3,35)) t(id,cost)")
+        metrics = ["sales.revenue", "labels.label_cost"]
+        assert layer.query(metrics=metrics).fetchall() == [(30, 45)]
+        rows = layer.query(metrics=metrics, dimensions=["sales.id"], with_totals=True).fetchall()
+        assert set(rows) == {(1, 10, 10, 0), (2, 20, None, 0), (None, None, 35, 0), (None, 30, 45, 1)}
+
+        layer.add_metric(Metric(name="population", type="derived", sql="COUNT_BIG(sales.id) + COUNT(labels.id)"))
+        sql = layer.compile(metrics=["population"], dialect="tsql")
+        parsed = sqlglot.parse_one(sql, read="tsql")
+        assert sorted(node.args.get("big_int", False) for node in parsed.find_all(exp.Count)) == [False, True]
+        assert layer.adapter.execute(parsed.sql(dialect="duckdb")).fetchall() == [(4,)]
 
 
 @pytest.mark.parametrize("engine", ["python", "rust"])

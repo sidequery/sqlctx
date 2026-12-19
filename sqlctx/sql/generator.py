@@ -192,7 +192,7 @@ class SQLGenerator:
                     break
                 owners.append(next(iter(models)) if len(models) == 1 else None)
             else:
-                if not ossie and (None in owners or len(set(owners)) < 2):
+                if not ossie and (len(owners) < 2 or (None not in owners and len(set(owners)) < 2)):
                     continue
                 # Every aggregate has a known row source. A formula with no
                 # aggregate leaves (e.g. revenue * 2) uses normal dependencies.
@@ -209,9 +209,10 @@ class SQLGenerator:
                             update={
                                 "name": leaf_name,
                                 "sql": aggregate.sql(dialect=self.dialect),
-                                "type": None,
+                                "type": None if ossie else "derived",
                                 "agg": None,
-                                "metadata": {**metric.metadata, "ossie_joined_leaf": True},
+                                "fill_nulls_with": None,
+                                "metadata": {**(metric.metadata or {}), "ossie_joined_leaf": True},
                             }
                         )
                         reference = exp.column(leaf_name)
@@ -249,6 +250,9 @@ class SQLGenerator:
                         value for key, value in expression.args.items() if key not in ("this", "big_int")
                     ):
                         aggregation = None
+                    metadata = {**(metric.metadata or {}), "ossie_physical_aggregate_inputs": True}
+                    if self.dialect == "tsql" and isinstance(expression, exp.Count):
+                        metadata["tsql_count_big"] = expression.args.get("big_int", False)
                     leaf = metric.model_copy(
                         update={
                             "name": leaf_name,
@@ -259,7 +263,7 @@ class SQLGenerator:
                             if aggregation
                             else expression.sql(dialect=self.dialect),
                             "sql_is_complete": aggregation is None,
-                            "metadata": {**(metric.metadata or {}), "ossie_physical_aggregate_inputs": True},
+                            "metadata": metadata,
                         }
                     )
                     replacements[owner] = model.model_copy(update={"metrics": [*model.metrics, leaf]})
@@ -1937,12 +1941,15 @@ class SQLGenerator:
         parsed_dims = self._parse_dimension_refs(dimensions)
 
         # Find all models needed for the query
+        filter_metrics = self._filter_metric_references(filters)
+        hidden_metrics = [reference for reference in filter_metrics if reference not in metrics]
+        planned_metrics = [*metrics, *hidden_metrics]
         model_names = self._find_required_models(metrics, dimensions, filters)
 
         # Plan semi-additive handling. A non-empty plan forces the live CTE path;
         # pre-aggregation routing is skipped because rollups do not encode snapshots.
         semi_additive_plan = (
-            self._plan_semi_additive(metrics, model_names[0], model_names, parsed_dims)
+            self._plan_semi_additive(planned_metrics, model_names[0], model_names, parsed_dims)
             if model_names and not ungrouped
             else {}
         )
@@ -1951,9 +1958,13 @@ class SQLGenerator:
 
         # A filter can be the only consumer of a measure from a second grain.
         # It still needs an independent aggregate before its predicate runs.
-        filter_metrics = self._filter_metric_references(filters)
-        needs_split = self._needs_preaggregation_for_fanout([*metrics, *filter_metrics], dimensions)
-        if with_totals and (use_preaggregations or needs_split):
+        needs_split = self._needs_preaggregation_for_fanout(
+            planned_metrics, dimensions, include_one_to_one=not ungrouped
+        )
+        if with_totals and (
+            use_preaggregations
+            or self._needs_preaggregation_for_fanout(planned_metrics, dimensions, include_one_to_one=False)
+        ):
             raise NotImplementedError(
                 "with_totals is not yet supported for pre-aggregated or fanout (symmetric-aggregate) queries"
             )
@@ -1984,6 +1995,7 @@ class SQLGenerator:
                 self._generate_with_preaggregation(
                     metrics=metrics,
                     filter_metrics=filter_metrics,
+                    with_totals=with_totals,
                     dimensions=dimensions,
                     filters=filters,
                     segments=None,  # Already resolved into filters above
@@ -2066,7 +2078,7 @@ class SQLGenerator:
                 logging.debug("Failed to parse filter for model extraction: %s", filter_expr, exc_info=True)
 
         # Extract columns needed for metric-level filters (before building CTEs)
-        metric_filter_cols_by_model = self._extract_metric_filter_columns(metrics)
+        metric_filter_cols_by_model = self._extract_metric_filter_columns(planned_metrics)
         custom_join_cols_by_model = self._custom_join_columns_by_model(base_model_name, model_names[1:])
         for model_name, column_names in custom_join_cols_by_model.items():
             metric_filter_cols_by_model.setdefault(model_name, set()).update(column_names)
@@ -2098,7 +2110,7 @@ class SQLGenerator:
             cte_sql = self._build_model_cte(
                 model_name,
                 parsed_dims,
-                metrics,
+                planned_metrics,
                 model_filters if model_filters else None,
                 order_by=order_by,
                 all_models=all_models,
@@ -2114,6 +2126,7 @@ class SQLGenerator:
             other_models=model_names[1:] if len(model_names) > 1 else [],
             parsed_dims=parsed_dims,
             metrics=metrics,
+            hidden_metrics=hidden_metrics,
             filters=main_query_filters,
             models_with_filters=models_with_filters,
             order_by=order_by,
@@ -2370,6 +2383,8 @@ class SQLGenerator:
 
         # Finally, collect from filters (to support filtering on joined tables without selecting dimensions)
         if filters:
+            for reference in self._filter_metric_references(filters):
+                collect_models_from_metric(reference)
             for filter_expr in filters:
                 # Parse filter to find model references
                 try:
@@ -2420,24 +2435,23 @@ class SQLGenerator:
             sources = self._extract_models_from_sql(metric.sql)
             if len(sources) == 1:
                 owner = sources[0]
-            elif len(sources) > 1 and not metric.agg:
-                expression = parse_sql_fragment(metric.sql, self.dialect)
-                if isinstance(expression, exp.AggFunc):
-                    anchors = []
-                    for source in sources:
-                        try:
-                            paths = [
-                                self.graph.find_relationship_path(source, name) for name in sources if name != source
-                            ]
-                        except ValueError:
-                            continue
-                        if all(hop.relationship in ("many_to_one", "one_to_one") for path in paths for hop in path):
-                            anchors.append(source)
-                    if len(anchors) != 1:
-                        raise QueryValidationError(
-                            f"Ambiguous aggregate grain for {metric.sql}; declare the owning model"
-                        )
-                    owner = anchors[0]
+            elif len(sources) > 1:
+                # Inference may have extracted the aggregate's argument, or
+                # scalar arithmetic may wrap the aggregate call. Neither
+                # changes which model supplies one row per input.
+                anchors = []
+                for source in sources:
+                    try:
+                        paths = [self.graph.find_relationship_path(source, name) for name in sources if name != source]
+                    except ValueError:
+                        continue
+                    if all(hop.relationship in ("many_to_one", "one_to_one") for path in paths for hop in path):
+                        anchors.append(source)
+                # Simple graph measures resolve one-to-one ties by their
+                # first qualified input. Derived formulas require an owner.
+                if not anchors or (len(anchors) > 1 and not metric.agg):
+                    raise QueryValidationError(f"Ambiguous aggregate grain for {metric.sql}; declare the owning model")
+                owner = anchors[0]
         return owner or context
 
     def _empty_aggregate_sql(self, metric) -> str | None:
@@ -3585,7 +3599,9 @@ class SQLGenerator:
             visit(reference)
         return complete
 
-    def _needs_preaggregation_for_fanout(self, metrics: list[str], dimensions: list[str]) -> bool:
+    def _needs_preaggregation_for_fanout(
+        self, metrics: list[str], dimensions: list[str], *, include_one_to_one: bool = True
+    ) -> bool:
         """Determine if pre-aggregation is needed to avoid fan-out.
 
         Pre-aggregation is needed when:
@@ -3633,6 +3649,10 @@ class SQLGenerator:
                     # relationship may expose only its one-to-many traversal.
                     if any(hop.relationship in {"many_to_one", "one_to_many"} for hop in join_path):
                         return True
+                    # A one-to-one join can still drop unmatched rows from
+                    # the other measure's source when anchored on one side.
+                    if include_one_to_one and join_path and all(hop.relationship == "one_to_one" for hop in join_path):
+                        return True
 
         return False
 
@@ -3664,6 +3684,7 @@ class SQLGenerator:
         metrics: list[str],
         dimensions: list[str],
         filter_metrics: list[str],
+        with_totals: bool = False,
         filters: list[str] | None = None,
         segments: list[str] | None = None,
         order_by: list[str] | None = None,
@@ -3828,18 +3849,6 @@ class SQLGenerator:
                     (f"{column.table}.{column.name}" if column.table else column.name) in calculation_refs
                     for column in conjunct.find_all(exp.Column)
                 )
-                if references_calculation:
-                    for column in conjunct.find_all(exp.Column):
-                        reference = f"{column.table}.{column.name}" if column.table else column.name
-                        if reference in dimensions:
-                            continue
-                        try:
-                            self.graph.resolve_metric_reference(reference)
-                        except KeyError as exc:
-                            raise ValueError(
-                                "Cannot combine row-level fields and calculated aggregate metrics in one "
-                                "filter expression across aggregate grains; use separate AND filters"
-                            ) from exc
                 target_filters = calculation_filters if references_calculation else row_or_leaf_filters
                 conjunct_sql = conjunct.sql(dialect=self.dialect)
                 target_filters.append(f"({conjunct_sql})" if isinstance(conjunct, exp.Or) else conjunct_sql)
@@ -3861,6 +3870,19 @@ class SQLGenerator:
             else:
                 child_filters.append(filter_expr)
         shared_filters = outer_filters
+        # Only grouped dimensions and aggregates exist after the children
+        # have been combined. A raw field in the same OR cannot be pushed
+        # down without changing which rows satisfy the predicate.
+        for predicate in shared_filters:
+            for column in _parse_fragment(predicate, self.dialect).find_all(exp.Column):
+                if _column_is_bound_in_select(column, self.dialect):
+                    continue
+                reference = f"{column.table}.{column.name}" if column.table else column.name
+                if reference not in dimensions and reference not in calculations:
+                    raise QueryValidationError(
+                        "Cannot combine row-level fields and calculated aggregate metrics in one "
+                        "filter expression across aggregate grains; use separate AND filters"
+                    )
 
         # Generate a pre-aggregated CTE for each metric model
         preagg_ctes = []
@@ -3901,6 +3923,7 @@ class SQLGenerator:
             sub_query = child_generator.generate(
                 metrics=model_metrics,
                 dimensions=dimensions,
+                with_totals=with_totals,
                 _resolved_filters=tuple(model_filters),
                 segments=None,  # Already resolved
                 order_by=None,
@@ -3996,6 +4019,9 @@ class SQLGenerator:
             register_output_name(alias, metric_ref, metric.name, alias)
             metric_selects[metric_ref] = f"{calculations[metric_ref]} AS {self._quote_alias(alias)}"
         select_exprs.extend(metric_selects[metric_ref] for metric_ref in metrics)
+        if with_totals and parsed_dims:
+            flags = ", ".join(f"{cte}._is_total" for cte in cte_names)
+            select_exprs.append(f"COALESCE({flags}) AS _is_total")
 
         # Build FROM clause with FULL OUTER JOINs (or CROSS JOIN if no dimensions)
         # Start with first CTE
@@ -4021,6 +4047,10 @@ class SQLGenerator:
                     )
                     rhs = exp.Column(this=col_name, table=cte_name)
                     join_conditions.append(self._full_join_null_safe_equality(lhs, rhs))
+                if with_totals:
+                    flags = [f"{previous}._is_total" for previous in cte_names[:index]]
+                    flag = flags[0] if index == 1 else f"COALESCE({', '.join(flags)})"
+                    join_conditions.append(f"{flag} = {cte_name}._is_total")
 
                 join_clause = " AND ".join(join_conditions)
                 join_clauses.append(f"FULL OUTER JOIN {cte_name} ON {join_clause}")
@@ -4400,6 +4430,7 @@ class SQLGenerator:
         parsed_dims: list[tuple[str, str | None]],
         metric_model_name: str,
         planned_outputs: list[tuple[str, object, str | None]],
+        hidden_metrics: list[str],
         leaf_metrics: list[tuple[str, object]],
         filters: list[str] | None,
         models_with_filters: set[str],
@@ -4472,6 +4503,8 @@ class SQLGenerator:
             field_name = f"{dim_name}__{gran}" if gran else dim_name
             field_names.setdefault(field_name, []).append(dim_model_name)
         for metric_ref, metric, metric_context in planned_outputs:
+            if metric_ref in hidden_metrics:
+                continue
             owner = metric_context or (metric_ref.split(".", 1)[0] if "." in metric_ref else "")
             field_names.setdefault(metric.name, []).append(owner)
         has_collision = {name: len(owners) > 1 for name, owners in field_names.items()}
@@ -4579,17 +4612,19 @@ class SQLGenerator:
 
         having_metric_expressions: dict[str, str] = {}
         for metric_ref, metric, metric_context in planned_outputs:
+            aggregate = build_calculated_metric(metric, metric_context or metric_model_name)
+            having_metric_expressions[metric_ref] = aggregate
+            if metric_ref in hidden_metrics:
+                continue
             if metric_ref in aliases:
                 alias = aliases[metric_ref]
             elif has_collision.get(metric.name, False):
                 alias = f"{metric_model_name}_{metric.name}"
             else:
                 alias = metric.name
-            aggregate = build_calculated_metric(metric, metric_context or metric_model_name)
             outer_select_exprs.append(f"{aggregate} AS {self._quote_alias(alias)}")
             output_aliases[metric_ref] = alias
             output_aliases[metric.name] = alias
-            having_metric_expressions[metric_ref] = aggregate
             having_metric_expressions.setdefault(metric.name, aggregate)
 
         if with_totals and parsed_dims:
@@ -4644,6 +4679,7 @@ class SQLGenerator:
         other_models: list[str],
         parsed_dims: list[tuple[str, str | None]],
         metrics: list[str],
+        hidden_metrics: list[str],
         filters: list[str] | None,
         models_with_filters: set[str],
         order_by: list[str] | None,
@@ -4697,7 +4733,7 @@ class SQLGenerator:
                 dep_context, dep_metric = resolve(dependency, context)
                 collect_leaves(dep_metric, dep_context or context, stack)
 
-        for metric_ref in metrics:
+        for metric_ref in [*metrics, *hidden_metrics]:
             context, metric = resolve(metric_ref, None)
             collect_leaves(metric, context, set())
             planned_outputs.append((metric_ref, metric, context))
@@ -4831,11 +4867,13 @@ class SQLGenerator:
         metric_expressions: dict[str, str] = {}
         for metric_ref, metric, context in planned_outputs:
             value = build_metric(metric, context)
+            metric_expressions[metric_ref] = value
+            if metric_ref in hidden_metrics:
+                continue
             alias = aliases.get(metric_ref, metric.name)
             outer_selects.append(f"{value} AS {self._quote_alias(alias)}")
             output_aliases[metric_ref] = alias
             output_aliases[metric.name] = alias
-            metric_expressions[metric_ref] = value
             metric_expressions.setdefault(metric.name, value)
 
         if with_totals and parsed_dims:
@@ -4876,6 +4914,7 @@ class SQLGenerator:
         other_models: list[str],
         parsed_dims: list[tuple[str, str | None]],
         metrics: list[str],
+        hidden_metrics: list[str],
         filters: list[str] | None,
         models_with_filters: set[str],
         order_by: list[str] | None,
@@ -4912,6 +4951,7 @@ class SQLGenerator:
                 other_models,
                 parsed_dims,
                 metrics,
+                hidden_metrics,
                 filters,
                 models_with_filters,
                 order_by,
@@ -4924,7 +4964,7 @@ class SQLGenerator:
         # Detect if symmetric aggregates are needed
         symmetric_agg_needed = self._has_fanout_joins(base_model_name, other_models)
 
-        fanout_safe_plan = self._fanout_safe_metric_plan(metrics, symmetric_agg_needed)
+        fanout_safe_plan = self._fanout_safe_metric_plan([*metrics, *hidden_metrics], symmetric_agg_needed)
         if fanout_safe_plan is not None and not ungrouped:
             metric_model_name, planned_outputs, leaf_metrics = fanout_safe_plan
             return self._build_fanout_safe_select(
@@ -4933,6 +4973,7 @@ class SQLGenerator:
                 parsed_dims=parsed_dims,
                 metric_model_name=metric_model_name,
                 planned_outputs=planned_outputs,
+                hidden_metrics=hidden_metrics,
                 leaf_metrics=leaf_metrics,
                 filters=filters,
                 models_with_filters=models_with_filters,
@@ -5186,6 +5227,15 @@ class SQLGenerator:
 
             def projected_alias(column: exp.Column, _source: str) -> str | None:
                 reference = f"{column.table}.{column.name}" if column.table else column.name
+                if reference in hidden_metrics:
+                    owner, metric = self.graph.resolve_metric_reference(reference)
+                    if owner and metric.agg:
+                        return f"({self._build_measure_aggregation_sql(owner, metric)})"
+                    if owner and metric.sql_is_complete:
+                        value = self._build_complete_sql_expr(metric, owner, grouped=bool(parsed_dims))
+                    else:
+                        value = self._build_metric_sql(metric, owner)
+                    return f"({self._wrap_with_fill_nulls(value, metric)})"
                 if reference in output_aliases:
                     return self._quote_alias(output_aliases[reference])
                 return None
