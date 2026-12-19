@@ -9,6 +9,8 @@
 namespace duckdb {
 class BaseTableRef;
 #if SQLCTX_GRAMMAR_EXTENSION
+unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const string &sql,
+                                                  bool explicit_semantic, bool report_warnings);
 string NormalizeNativeMeasureShorthand(const string &sql);
 string ExpandStaticQuerySources(const string &sql, bool preflight = false);
 void RetainSemanticMacro(BoundStatement &bound, SQLStatement &original, const string &sql);

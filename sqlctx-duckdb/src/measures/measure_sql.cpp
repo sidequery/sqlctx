@@ -1,5 +1,6 @@
 #include "sqlctx_parser.hpp"
 #include "sqlctx_measure_catalog.hpp"
+#include "sqlctx_metric_explain.hpp"
 #include "yardstick_parser_compat.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -2353,6 +2354,24 @@ static vector<unique_ptr<SQLStatement>> ExtractModelStatements(SqlctxParserInfo 
     return models;
 }
 
+string SqlctxExplainSelectBody(const string &sql) {
+    auto pos = SkipWhitespaceAndComments(sql, 0);
+    if (!ConsumeKeyword(sql, pos, "EXPLAIN")) return "";
+    pos = SkipWhitespaceAndComments(sql, pos);
+    if (ConsumeKeyword(sql, pos, "ANALYZE") || ConsumeKeyword(sql, pos, "ANALYSE")) {
+        pos = SkipWhitespaceAndComments(sql, pos);
+    }
+    if (pos < sql.size() && sql[pos] == '(') {
+        auto end = FindMatchingParen(sql, pos);
+        if (end == string::npos) return "";
+        pos = SkipWhitespaceAndComments(sql, end + 1);
+    }
+    auto body = pos;
+    if (ConsumeKeyword(sql, pos, "SEMANTIC")) pos = SkipWhitespaceAndComments(sql, pos);
+    if (!ConsumeKeyword(sql, pos, "SELECT") && !ConsumeKeyword(sql, pos, "WITH")) return "";
+    return sql.substr(body);
+}
+
 static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &query, SqlctxParserInfo *info,
                                                                     const ParserOptions &caller_options) {
     if (CurrentNativeYardstickClientContext()) {
@@ -3551,6 +3570,7 @@ shared_ptr<ParserExtensionInfo> RegisterMeasureSQL(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     auto &config = DBConfig::GetConfig(db);
     RegisterYardstickDefinitionStore(config);
+    RegisterSqlctxMetricExplain(config);
 
     OptimizerExtension optimizer;
     optimizer.pre_optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) {

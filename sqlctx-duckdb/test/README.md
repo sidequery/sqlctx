@@ -93,7 +93,7 @@ sqlctx-duckdb/test/iceberg/run-with-catalog.sh \
 
 ## Unchanged upstream Yardstick gate
 
-DuckDB 2.0.1 CI runs the entire [Yardstick measure suite](https://github.com/sidequery/yardstick/tree/afa1d9d2257e9d1132fcf3a68e9442b4897bc933/test)
+DuckDB 2.0.1 CI runs the entire [Yardstick measure suite](https://github.com/sidequery/yardstick/tree/d81ac62cbf101b2dffb025279ffdeec5edea3764/test)
 against the same extension build used for semantic models. The 125 SQLLogicTest
 files contain 2,200 statements and 2,245 queries. Two Python modules add 19
 unittest cases. CI reads the checkout revision from [the inventory](yardstick_upstream.json),

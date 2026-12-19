@@ -5,6 +5,7 @@
 #include "sqlctx_catalog.hpp"
 #include "sqlctx_measure_view.hpp"
 #include "sqlctx_measure_catalog.hpp"
+#include "sqlctx_metric_explain.hpp"
 #include "sqlctx_definition_store.hpp"
 #include "sqlctx_api.hpp"
 #include "sqlctx_compiler_api.hpp"
@@ -2868,6 +2869,14 @@ public:
 
 } // namespace
 
+void QualifySqlctxPhysicalSources(ClientContext &context, QueryNode &query, const SqlctxCatalogSnapshot &snapshot,
+                                  bool explicit_semantic) {
+    ModelListOwner models(snapshot.payload);
+    unordered_set<const TableRef *> compiled;
+    SemanticReferences references(context, models.list, snapshot, explicit_semantic, compiled);
+    references.Query(query);
+}
+
 bool HasSqlctxModelSource(ClientContext &context, SQLStatement &statement, SqlctxDefinitionStore *definitions,
                           bool explicit_semantic) {
     auto query = QueryInStatement(statement);
@@ -2902,6 +2911,13 @@ unique_ptr<SQLStatement> CompileSqlctxModelStatement(ClientContext &context, SQL
                                                    bool explicit_semantic) {
     auto state = context.registered_state->GetOrCreate<SqlctxRoutingState>(ROUTING_STATE, context);
     if (!source_sql.empty() && QueryInStatement(statement)) {
+#if SQLCTX_GRAMMAR_EXTENSION
+        if (statement.type == StatementType::SELECT_STATEMENT) {
+            if (auto native = CompileModelMeasureQuery(context, source_sql, explicit_semantic, report_warnings)) {
+                return native;
+            }
+        }
+#endif
         // The PEG capture nodes retain modifier values outside the AST.
         // Reparse the complete statement, including a surrounding CREATE or
         // INSERT, when crossing into the model compiler.
@@ -2943,6 +2959,116 @@ ParserOptions SqlctxContextParserOptions(ClientContext &context) {
 #endif
 }
 
+namespace {
+struct MetricUse {
+    string field;
+    string form;
+    string population;
+};
+
+// Inspect the caller's projection before rewriting erases the measure names.
+// Only report fields attributable to a unique relation in the current scope.
+vector<MetricUse> MetricUses(ClientContext &context, const SqlctxCatalogSnapshot &snapshot, SQLStatement &statement,
+                             bool explicit_semantic) {
+    vector<MetricUse> uses;
+    auto query = QueryInStatement(statement);
+    if (!query || query->node->type != QueryNodeType::SELECT_NODE || snapshot.payload.empty()) return uses;
+    auto copy = query->node->Copy();
+    QualifySqlctxPhysicalSources(context, *copy, snapshot, explicit_semantic);
+    auto &select = copy->Cast<SelectNode>();
+    if (!select.from_table) return uses;
+    struct Source {
+        string alias;
+        string model;
+        string display;
+        bool measure;
+    };
+    vector<Source> sources;
+    std::function<void(TableRef &)> collect = [&](TableRef &ref) {
+        if (ref.type == TableReferenceType::JOIN) {
+            auto &join = ref.Cast<JoinRef>();
+            collect(*join.left);
+            collect(*join.right);
+            return;
+        }
+        if (ref.type != TableReferenceType::BASE_TABLE) return;
+        auto &base = ref.Cast<BaseTableRef>();
+#if SQLCTX_QUALIFIED_TABLE_API
+        auto name = SqlctxName(base.Table());
+        auto schema = SqlctxName(base.GetQualifiedName().Schema());
+        auto catalog = SqlctxName(base.GetQualifiedName().Catalog());
+#else
+        auto name = base.table_name;
+        auto schema = base.schema_name;
+        auto catalog = base.catalog_name;
+#endif
+        if (schema.empty() && catalog.empty()) {
+            for (auto &cte : select.cte_map.map) {
+                if (StringUtil::CIEquals(SqlctxName(cte.first), name)) return;
+            }
+        }
+        string qualified = (catalog.empty() ? "" : QuoteName(catalog) + ".") +
+                           (schema.empty() ? "" : QuoteName(schema) + ".") + QuoteName(name);
+        auto key = ResolveSqlctxCatalogModel(context, snapshot, qualified);
+        auto view = snapshot.measure_names.find(key);
+        auto display = view == snapshot.measure_names.end() ? name : view->second;
+        sources.push_back({ref.alias.empty() ? name : SqlctxName(ref.alias), key, display,
+                           view != snapshot.measure_names.end()});
+    };
+    collect(*select.from_table);
+    if (sources.empty()) return uses;
+    CatalogFieldsOwner fields(snapshot.payload);
+    case_insensitive_set_t seen;
+    std::function<void(ParsedExpression &, bool)> inspect = [&](ParsedExpression &expr, bool aggregate) {
+        if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) return;
+        if (expr.GetExpressionClass() == ExpressionClass::FUNCTION && FunctionName(expr) == "aggregate") {
+            aggregate = true;
+        }
+        if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+#if SQLCTX_NEW_EXPRESSION_API
+            auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+#else
+            auto &parts = expr.Cast<ColumnRefExpression>().column_names;
+#endif
+            auto name = SqlctxName(parts.back());
+            const Source *owner = nullptr;
+            for (auto &source : sources) {
+                if (parts.size() > 1 && !StringUtil::CIEquals(source.alias, SqlctxName(parts[parts.size() - 2]))) continue;
+                for (idx_t i = 0; i < fields.result.count; ++i) {
+                    auto &field = fields.result.entries[i];
+                    if (!field.model_name || !StringUtil::CIEquals(source.model, field.model_name) ||
+                        !StringUtil::CIEquals(field.name, name) || string(field.kind) != "metric") continue;
+                    if (owner) return;
+                    owner = &source;
+                }
+            }
+            if (!owner) return;
+            auto field = owner->display + "." + name;
+            string form = aggregate ? "aggregate" : "bare";
+            if (seen.insert(field + "." + form).second) {
+                uses.push_back({field, form, SqlctxFilterContext(owner->measure, aggregate)});
+            }
+            return;
+        }
+        ParsedExpressionIterator::EnumerateChildren(expr, [&](unique_ptr<ParsedExpression> &child) {
+            inspect(*child, aggregate);
+        });
+    };
+    for (auto &expression : select.select_list) inspect(*expression, false);
+    return uses;
+}
+} // namespace
+
+string SqlctxMetricFilterSummary(ClientContext &context, const string &sql) {
+    auto tokens = Tokens(sql);
+    bool explicit_semantic = Keyword(tokens, 0, "SEMANTIC");
+    auto statement = ParseModelSource(context, explicit_semantic ? sql.substr(tokens[0].end) : sql, "");
+    auto uses = MetricUses(context, ReadSqlctxCatalog(context), *statement, explicit_semantic);
+    vector<string> lines;
+    for (auto &use : uses) lines.push_back(use.field + " (" + use.form + ") = " + use.population);
+    return lines.empty() ? "" : "SQLCtx filter context: " + StringUtil::Join(lines, "; ");
+}
+
 SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string &sql, bool explain) {
     if (sql.find('\0') != string::npos) throw InvalidInputException("sqlctx SQL contains a NUL byte");
     auto tokens = Tokens(sql);
@@ -2974,8 +3100,27 @@ SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string
     };
     auto snapshot = ReadSqlctxCatalog(context);
     unique_ptr<SQLStatement> rewritten;
+    if (explain) {
+        for (auto &use : MetricUses(context, snapshot, *parser.statements[0], explicit_semantic)) {
+            reports.push_back("{\"events\":[{\"kind\":\"metric_filter_context\",\"metric\":" + JsonString(use.field) +
+                              ",\"form\":" + JsonString(use.form) + ",\"filter_context\":" + JsonString(use.population) +
+                              "}],\"warnings\":[],\"rollup_candidates\":[]}");
+        }
+    }
 #if SQLCTX_GRAMMAR_EXTENSION
-    if (!explicit_semantic && snapshot.definitions) {
+    if (HasSqlctxModelSource(context, *parser.statements[0], snapshot.definitions.get(), explicit_semantic)) {
+        for (auto &extension : DBConfig::GetConfig(context).GetCallbackManager().ParserExtensions()) {
+            if (extension.plan_function != sqlctx_plan) continue;
+            auto &info = static_cast<SqlctxParserInfo &>(*extension.parser_info);
+            NativeYardstickBindScope binding(context);
+            NativeYardstickParseScope scope(info.measures.get(), SqlctxContextParserOptions(context));
+            NativeCatalogBinding catalog(context);
+            rewritten = CompileModelMeasureQuery(context, explicit_semantic ? sql.substr(tokens[0].end) : sql,
+                                                 explicit_semantic, false);
+            break;
+        }
+    }
+    if (!rewritten && !explicit_semantic && snapshot.definitions) {
         // Inherited measures and shadowed builtins can require the native
         // binder. Inspect the same SQL used at execution in that case.
         RoutingReferences refs;

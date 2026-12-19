@@ -119,6 +119,37 @@ and evaluates the measure over its declared source. In a dashboard, removing
 `region` from a West-only table to make a single KPI changes bare `aov` from 20
 to 40. `AGGREGATE(aov)` stays at 20 in both layouts.
 
+### Filter context across models and measure views
+
+Use `AGGREGATE(metric)` on either kind of definition to include the caller's
+filters. `SHOW METRICS` reports the default population for each form.
+
+| Definition | `bare_filter_context` | `aggregate_filter_context` |
+| --- | --- | --- |
+| `MODEL` metric | `caller` | `caller` |
+| `AS MEASURE` view | `declared` | `caller` |
+
+On DuckDB 2, a model whose metrics can be expressed over its input rows can
+join a measure view directly. For example, with one row per order in the
+model and one row per item in the view, this counts each matching order
+once, even when several items match.
+
+```sql
+SELECT AGGREGATE(o.revenue), AGGREGATE(l.sales)
+FROM orders o JOIN lines l ON o.id = l.order_id
+WHERE l.sku = 'A';
+```
+
+The measure compiler determines membership separately for each source.
+Grouping by the join key partitions both sides. Grouping by an unrelated
+field such as `l.sku` partitions line sales and repeats the matching order
+total for each SKU. A `WHERE` filter on SKU changes which orders match.
+To inspect the filter context, use `EXPLAIN SELECT` or read the
+`metric_filter_context` events in `sqlctx_explain(sql)`. Context modifiers
+such as `AT (ALL)` can change the starting population shown there.
+
+### Reaggregating measure results
+
 Query a measure view by its ordinary name. For a measure declared as
 `SUM(amount) AS MEASURE revenue`, use `SELECT AGGREGATE(revenue) FROM sales`.
 Yardstick rejects `SUM(revenue)` because a measure has no per-row value to sum.

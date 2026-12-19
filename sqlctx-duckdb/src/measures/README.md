@@ -2,8 +2,8 @@
 
 This directory and [the Rust measure compiler](../../../sqlctx-rs/src/duckdb_measures)
 adapt the C++ frontend and Rust implementation from
-[sidequery/yardstick at afa1d9d](https://github.com/sidequery/yardstick/tree/afa1d9d2257e9d1132fcf3a68e9442b4897bc933).
-The [upstream README](https://github.com/sidequery/yardstick/blob/afa1d9d2257e9d1132fcf3a68e9442b4897bc933/README.md#license)
+[sidequery/yardstick at d81ac62](https://github.com/sidequery/yardstick/tree/d81ac62cbf101b2dffb025279ffdeec5edea3764).
+The [upstream README](https://github.com/sidequery/yardstick/blob/d81ac62cbf101b2dffb025279ffdeec5edea3764/README.md#license)
 identifies the license as MIT.
 
 On DuckDB 2, SQLCtx registers one parser and routes measure statements to
