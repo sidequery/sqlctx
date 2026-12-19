@@ -66,11 +66,13 @@ def test_limit_and_sort_preserved():
     assert common.execute_bounded(SemanticLayer(), "select * from range(10) limit 0") == []
 
 
-@pytest.mark.parametrize("raise_when_idle", [False, True])
-def test_deadline_retries_interrupt_that_races_before_execute(monkeypatch, raise_when_idle):
+@pytest.mark.parametrize("idle_error", [None, "runtime", "duckdb"])
+def test_deadline_retries_interrupt_that_races_before_execute(monkeypatch, idle_error):
     import threading
     import time
     from types import SimpleNamespace
+
+    import duckdb
 
     class Cursor:
         active = False
@@ -79,8 +81,10 @@ def test_deadline_retries_interrupt_that_races_before_execute(monkeypatch, raise
         def interrupt(self):
             if self.active:
                 self.cancelled.set()
-            elif raise_when_idle:
+            elif idle_error == "runtime":
                 raise RuntimeError("driver not ready")
+            elif idle_error == "duckdb":
+                raise duckdb.ConnectionException("driver not ready")
 
         def execute(self, sql):
             time.sleep(0.02)  # Driver has not entered execution at the deadline.

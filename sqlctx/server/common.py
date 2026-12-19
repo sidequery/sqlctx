@@ -284,7 +284,7 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
     DuckDB's independent cursor supports interrupt. Other adapters still need
     backend statement timeouts configured by the operator.
     """
-    import threading
+    import duckdb
 
     limits = current_limits()
     cursor = None
@@ -309,7 +309,7 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
                 try:
                     cursor.interrupt()
                     interrupt_error = None
-                except Exception as exc:
+                except (duckdb.Error, RuntimeError, OSError) as exc:
                     interrupt_error = exc
                 finished.wait(0.01)
 
