@@ -370,10 +370,13 @@ class MetricFlowAdapter(BaseAdapter):
 
         # A filter on one operand must not modify the sibling or the original
         # aggregate. Bind each affected reference to a private, owned aggregate.
+        dependents: dict[str, set[str]] = {}
         for metric in list(graph.metrics.values()):
+            metadata = metric.metadata or {}
+            if metric.type == "cumulative" and metadata.get("metricflow_cumulative_input_key") == "metric":
+                dependents.setdefault(metric.sql, set()).add(metric.name)
             if metric.type not in ("ratio", "derived"):
                 continue
-            metadata = metric.metadata or {}
             if metric.type == "ratio":
                 inputs = metadata["metricflow_ratio_inputs"]
             else:
@@ -387,10 +390,14 @@ class MetricFlowAdapter(BaseAdapter):
                     inputs[alias] = descriptor
                 if metric.filters and not inputs:
                     raise ValueError(f"Filtered derived metric '{metric.name}' requires explicit inputs")
+                if not inputs:
+                    for ref in metric.get_dependencies(graph):
+                        dependents.setdefault(ref, set()).add(metric.name)
             scoped = metric.filters or any(d.get("filter") for d in inputs.values())
             bindings = {}
             for role, descriptor in inputs.items():
                 ref = descriptor["name"]
+                dependents.setdefault(ref, set()).add(metric.name)
                 filters = list(metric.filters or [])
                 if descriptor.get("filter"):
                     filters.append(descriptor["filter"])
@@ -401,9 +408,9 @@ class MetricFlowAdapter(BaseAdapter):
                         severity="unsupported",
                         source="MetricFlow",
                     )
-                    # A ratio or unaliased derived operand would resolve directly
-                    # to the current value, ignoring its offset and any filters.
-                    if graph.models and (metric.type == "ratio" or role == ref):
+                    # Even an alias can resolve to an unrelated current metric
+                    # or make its enclosing calculation reference itself.
+                    if graph.models:
                         unbound.add(metric.name)
                     continue
                 base = graph.metrics.get(ref)
@@ -471,6 +478,22 @@ class MetricFlowAdapter(BaseAdapter):
             elif inputs:
                 metric.sql = self._rewrite_input_aliases(metadata["metricflow_source_expression"], bindings)
                 metadata["metricflow_imported_expression"] = metric.sql
+            if inputs and graph.models:
+                # Predicates now live on the individual aggregates. Leaving the
+                # source templates on the calculation would expose Jinja to SQL.
+                metadata["metricflow_source_filters"] = metric.filters
+                metric.filters = None
+
+        # A calculation that depends on a source-only definition is itself
+        # source-only. A dangling reference can invalidate the entire graph
+        # or resolve to an unrelated model measure with the same name.
+        pending = list(unbound)
+        while pending:
+            ref = pending.pop()
+            for name in dependents.get(ref, ()):
+                if name not in unbound:
+                    unbound.add(name)
+                    pending.append(name)
 
         # The planner does not apply a calculation's filters after aggregation.
         # Publishing a partially bound calculation would return unfiltered data.
@@ -1883,7 +1906,13 @@ class MetricFlowAdapter(BaseAdapter):
             result["type_params"] = type_params
 
         filters = measure.filters
-        if filters == metadata.get("metricflow_bound_filters"):
+        if measure.type in ("ratio", "derived") and "metricflow_source_filters" in metadata:
+            if filters:
+                raise ValueError(
+                    f"Reconcile edited filters on '{measure.name}' with its MetricFlow inputs before export"
+                )
+            filters = metadata["metricflow_source_filters"]
+        elif filters == metadata.get("metricflow_bound_filters"):
             filters = metadata.get("metricflow_source_filters")
         if filters:
             result["filter"] = (

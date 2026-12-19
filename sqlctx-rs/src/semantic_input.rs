@@ -1752,7 +1752,37 @@ impl SemanticInput {
         metrics: &[String],
         dimensions: &[String],
     ) -> Vec<String> {
+        if let Some(message) = self.source_only_metric_error(metrics) {
+            return vec![message];
+        }
         validate_query_references(&self.graph, metrics, dimensions, &self.validation_context)
+    }
+
+    // Rust accepts a bare model measure when it has exactly one owner. A
+    // retained MetricFlow definition still owns its name even when it cannot
+    // execute. Never substitute a current value for an offset calculation.
+    fn source_only_metric_error(&self, metrics: &[String]) -> Option<String> {
+        let metadata = self.graph.metadata()?;
+        for name in metrics {
+            if name.contains('.') || self.graph.get_metric(name).is_some() {
+                continue;
+            }
+            for key in [
+                "metricflow_unbound_metrics",
+                "metricflow_conversion_metrics",
+            ] {
+                if metadata
+                    .get(key)
+                    .and_then(|values| values.get(name))
+                    .is_some()
+                {
+                    return Some(format!(
+                        "MetricFlow metric '{name}' is retained for export only. Qualify a model measure with its model name."
+                    ));
+                }
+            }
+        }
+        None
     }
 
     fn needs_source_checks(&self) -> bool {
@@ -1839,6 +1869,9 @@ fn prepare_query_input(
 ) -> Result<QueryInput> {
     prepare_query_expressions(&mut query, &input.graph, input.input_dialect)?;
     catalogs::qualify(&mut query, &input.graph)?;
+    if let Some(message) = input.source_only_metric_error(&query.metrics) {
+        return Err(SqlctxError::Validation(message));
+    }
     input.check_deferred_metrics(
         &query.metrics,
         &query.dimensions,

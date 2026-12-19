@@ -934,13 +934,10 @@ def test_metricflow_latest_spec_models():
     assert rpo.numerator == "order_total"
     assert rpo.denominator == "order_count"
 
-    # Derived with promoted expr + input_metrics offset modifiers. The plain
-    # alias (current_total) is rewritten to its input metric (order_total); the
-    # offset alias (total_7_days_ago) is preserved because it is time-shifted.
-    growth = graph.get_metric("order_total_growth")
-    assert growth.type == "derived"
-    assert growth.sql == "order_total - total_7_days_ago"
-    inputs = growth.metadata["input_metrics"]
+    # Preserve the complete calculation, including both aliases, for export.
+    growth = graph.metadata["metricflow_unbound_metrics"]["order_total_growth"]
+    assert growth["type"] == "derived"
+    inputs = growth["type_params"]["metrics"]
     offset_input = next(i for i in inputs if i.get("alias") == "total_7_days_ago")
     assert offset_input["offset_window"] == "7 days"
 
@@ -1155,9 +1152,9 @@ def test_metricflow_derived_offset_alias_preserved():
     adapter = MetricFlowAdapter()
     graph = adapter.parse(Path("tests/fixtures/metricflow/latest_spec_models.yml"))
 
-    growth = graph.get_metric("order_total_growth")
-    # Non-offset alias (current_total) rewritten; offset alias (total_7_days_ago) kept.
-    assert growth.sql == "order_total - total_7_days_ago"
+    assert "order_total_growth" not in graph.metrics
+    growth = graph.metadata["metricflow_unbound_metrics"]["order_total_growth"]
+    assert growth["type_params"]["expr"] == "current_total - total_7_days_ago"
 
 
 def test_metricflow_conversion_metrics_not_queryable_metadata_only():

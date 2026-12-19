@@ -322,6 +322,60 @@ def test_offsets_do_not_resolve_to_current_values_or_discard_filters(tmp_path):
     assert set(_parse(tmp_path, exported).metrics) == {"revenue"}
 
 
+def test_enclosing_templates_apply_to_each_aggregate_and_roundtrip(tmp_path):
+    predicate = "{{ Dimension('order__region') }} = 'EU'"
+    revenue = {"name": "revenue", "agg": "sum", "expr": "amount"}
+    count = {"name": "orders_count", "agg": "count"}
+    ratio = {
+        "name": "average_order",
+        "type": "ratio",
+        "numerator": "revenue",
+        "denominator": "orders_count",
+        "filter": predicate,
+    }
+    twice = {
+        "name": "twice",
+        "type": "derived",
+        "expr": "revenue * 2",
+        "input_metrics": ["revenue"],
+        "filter": predicate,
+    }
+    graph = _parse(tmp_path, {"models": [_orders([revenue, count])], "metrics": [ratio, twice]})
+    exported = _export(tmp_path, graph)
+    assert [m["filter"] for m in exported["metrics"][-2:]] == [predicate, predicate]
+    with duckdb.connect() as conn:
+        conn.execute("create table orders as select * from (values ('EU',20), ('US',80)) t(sales_region,amount)")
+        for candidate in (graph, _parse(tmp_path, exported)):
+            sql = compile_graph(candidate, metrics=["average_order", "twice", "revenue"])
+            assert conn.execute(sql).fetchone() == (20, 40, 100)
+    for name in ("average_order", "twice"):
+        graph.metrics[name].filters = ["sales_region = 'US'"]
+        with pytest.raises(ValueError, match="Reconcile edited filters"):
+            _export(tmp_path, graph)
+        graph.metrics[name].filters = None
+
+
+def test_offset_alias_collision_and_transitive_dependents_are_source_only(tmp_path):
+    revenue = {"name": "revenue", "agg": "sum", "expr": "amount"}
+    previous = {"name": "previous", "agg": "count"}
+    offset = {"name": "revenue", "alias": "previous", "offset_window": "7 days"}
+    metrics = [
+        {"name": "rolling", "type": "cumulative", "input_metric": "share", "window": "7 days"},
+        {"name": "share", "type": "ratio", "numerator": "growth", "denominator": "revenue"},
+        {"name": "growth", "type": "derived", "expr": "revenue - previous", "input_metrics": ["revenue", offset]},
+    ]
+    graph = _parse(tmp_path, {"models": [_orders([revenue, previous])], "metrics": metrics})
+    exported = _export(tmp_path, graph)
+    with duckdb.connect() as conn:
+        conn.execute("create table orders as select * from (values (20), (80)) t(amount)")
+        for candidate in (graph, _parse(tmp_path, exported)):
+            assert set(candidate.metrics) == {"revenue", "previous"}
+            retained = candidate.metadata["metricflow_unbound_metrics"]
+            assert set(retained) == {"growth", "share", "rolling"}
+            assert retained["growth"]["type_params"]["metrics"][1] == offset
+            assert conn.execute(compile_graph(candidate, metrics=["revenue", "previous"])).fetchone() == (100, 2)
+
+
 def test_legacy_conversion_combines_input_filters_and_preserves_time_override(tmp_path):
     predicate = "{{ Dimension('order__region') }} = 'EU'"
     revenue = {"name": "revenue", "agg": "sum", "expr": "amount", "filter": predicate, "agg_time_dimension": "paid_at"}

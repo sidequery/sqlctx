@@ -757,9 +757,8 @@ class TestSimpleManifestMetrics:
 
     def test_derived_with_offset_window(self, graph):
         """Derived metric with offset_window on input parses."""
-        growth = graph.get_metric("bookings_growth_2_weeks")
-        assert growth is not None
-        assert growth.type == "derived"
+        growth = graph.metadata["metricflow_unbound_metrics"]["bookings_growth_2_weeks"]
+        assert growth["type_params"]["metrics"][1]["offset_window"] == "14 days"
 
     def test_derived_offset_to_grain(self, graph):
         """Derived metric with offset_to_grain parses."""
@@ -792,13 +791,10 @@ class TestSimpleManifestMetrics:
 
     def test_derived_mom_yoy(self, graph):
         """Month-over-month and year-over-year derived metrics parse."""
-        mom = graph.get_metric("bookings_mom")
-        assert mom is not None
-        assert mom.type == "derived"
-
-        yoy = graph.get_metric("bookings_yoy")
-        assert yoy is not None
-        assert yoy.type == "derived"
+        retained = graph.metadata["metricflow_unbound_metrics"]
+        for name, window in [("bookings_mom", "1 month"), ("bookings_yoy", "1 year")]:
+            assert name not in graph.metrics
+            assert retained[name]["type_params"]["metrics"][0]["offset_window"] == window
 
     def test_derived_offset_once_twice(self, graph):
         """Nested offset (offset_once -> offset_twice) parses."""
@@ -825,9 +821,8 @@ class TestSimpleManifestMetrics:
 
     def test_derived_fill_nulls(self, graph):
         """Derived metrics with fill_nulls inputs parse."""
-        metric = graph.get_metric("bookings_growth_2_weeks_fill_nulls_with_0")
-        assert metric is not None
-        assert metric.type == "derived"
+        metric = graph.metadata["metricflow_unbound_metrics"]["bookings_growth_2_weeks_fill_nulls_with_0"]
+        assert metric["type_params"]["metrics"][1]["name"] == "bookings_fill_nulls_with_0"
 
     def test_ratio_basic(self, graph):
         """Basic ratio metric parses with numerator and denominator."""
@@ -1246,8 +1241,9 @@ class TestExtendedDateManifest:
 
     def test_derived_offset_on_monthly(self, graph):
         """Derived metric with offset_window on monthly measure."""
-        metric = graph.get_metric("bookings_last_month")
-        assert metric.type == "derived"
+        assert "bookings_last_month" not in graph.metrics
+        metric = graph.metadata["metricflow_unbound_metrics"]["bookings_last_month"]
+        assert metric["type_params"]["metrics"][0]["offset_window"] == "1 month"
 
     def test_cumulative_monthly_window(self, graph):
         """Cumulative metric with 3-month window on monthly measure."""
