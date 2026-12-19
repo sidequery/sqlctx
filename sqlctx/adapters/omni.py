@@ -25,6 +25,29 @@ _DISTINCT_ON = {"sum_distinct_on", "average_distinct_on", "median_distinct_on", 
 _GRAPH_TAG = "sqlctx_graph_metric"
 
 
+def validate_omni_dimensions(
+    graph: SemanticGraph, dimensions: list[str], filters: list[str] | None, order_by: list[str] | None
+) -> None:
+    """Catch retained cross-view dimensions before either engine emits row-level SQL."""
+    from sqlctx.validation import QueryValidationError
+
+    fields = set(dimensions)
+    for sql in [*(filters or []), *(f"SELECT 1 ORDER BY {item}" for item in order_by or [])]:
+        expr = parse_sql_fragment(sql)
+        if expr is not None:
+            fields.update(f"{column.table}.{column.name}" for column in expr.find_all(exp.Column) if column.table)
+    for ref in sorted(fields):
+        owner, _, name = ref.partition(".")
+        try:
+            model = graph.get_model(owner)
+        except KeyError:
+            continue
+        dim = model.get_dimension(name) or model.get_dimension(name.rsplit("__", 1)[0])
+        metadata = (dim.metadata or {}) if dim else {}
+        if metadata.get("omni_cross_view_dimension") and dim.sql == metadata.get("omni_lowered_sql"):
+            raise QueryValidationError(f"Omni cross-view dimension {ref} is retained for native export only")
+
+
 def _rewrite_references(sql: str, replace: Callable[[str], str] | None = None) -> str:
     """Translate Omni references on import or sqlctx's model placeholder on export."""
     result = []
@@ -123,7 +146,6 @@ def _lower_sql(
     dimensions: dict,
     *,
     stack: tuple[str, ...] = (),
-    window_measures: dict[str, Metric] | None = None,
     remote: set[str] | None = None,
 ) -> str:
     """Expand local calculated fields and retain other views' qualifiers."""
@@ -138,17 +160,6 @@ def _lower_sql(
             if remote is not None:
                 remote.add(field)
             return field
-        if window_measures and field in window_measures:
-            base = window_measures[field]
-            if not base.agg or base.filters or (not base.sql and base.agg != "count"):
-                raise ValueError(f"Unsupported Omni window measure reference {field!r}")
-            if base.agg == "count_distinct":
-                return f"COUNT(DISTINCT {base.sql})"
-            return f"{base.agg.upper()}({base.sql or '*'})"
-        if window_measures is not None and field in dimensions:
-            # Window arguments are grouped dimensions. Expanding the physical
-            # expression here can bind it to a same-named measure's raw input.
-            return field
         definition = dimensions.get(field) or {}
         expr = definition.get("sql")
         if not expr or expr == field or expr == "${TABLE}." + field:
@@ -161,8 +172,34 @@ def _lower_sql(
     return _rewrite_references(sql, replace)
 
 
-def _window_sql(metric: Metric, definition: dict, owner: str, measures: dict[str, Metric], dimensions: dict) -> str:
+def _projected_sql(sql: str, owner: str, dimensions: dict) -> str:
+    """Aggregate expressions see projected dimensions, unlike row-level operands."""
+    # A bare column or ${TABLE}.column denotes a physical input. A same-named
+    # calculated dimension would shadow that input in the projected relation.
+    raw = _rewrite_references(sql, lambda ref: owner if ref == "TABLE" else "0")
+    expression = parse_sql_fragment(raw)
+    if expression is not None:
+        for column in expression.find_all(exp.Column):
+            if column.table not in ("", owner):
+                continue
+            definition = dimensions.get(column.name) or {}
+            if definition.get("sql") not in (None, column.name, "${TABLE}." + column.name):
+                raise ValueError(f"Omni calculated dimension shadows physical input {owner}.{column.name}")
+
+    def projected(ref: str) -> str:
+        # A local dimension containing a remote field cannot be projected in
+        # the source CTE. Inline it into the joined aggregate instead.
+        remote = set()
+        reference = "${" + ref + "}"
+        expanded = _lower_sql(reference, owner, dimensions, remote=remote)
+        return expanded if remote else _lower_sql(reference, owner, {})
+
+    return _rewrite_references(sql, projected)
+
+
+def _window_sql(metric: Metric, definitions: dict, owner: str, measures: dict[str, Metric], dimensions: dict) -> str:
     """Render a window over grouped measures, including the measures' inner aggregates."""
+    definition = definitions[metric.name]
     window = definition["window"]
     if not isinstance(window, dict) or set(window) - {
         "partition_by",
@@ -172,10 +209,6 @@ def _window_sql(metric: Metric, definition: dict, owner: str, measures: dict[str
         "offset_type",
     }:
         raise ValueError(f"Unsupported Omni window for {metric.name}")
-    body = _lower_sql(definition.get("sql") or "", owner, dimensions, window_measures=measures)
-    expr = parse_sql_fragment(body, mask_kinds={"placeholder"}) if body else None
-    if metric.agg or metric.filters or not isinstance(expr, (exp.AggFunc, exp.RowNumber)):
-        raise ValueError(f"Omni window {metric.name} requires a single SQL function")
 
     def field_sql(ref: str) -> str:
         if not isinstance(ref, str):
@@ -186,7 +219,30 @@ def _window_sql(metric: Metric, definition: dict, owner: str, measures: dict[str
         field = ref.removeprefix(f"{owner}.")
         if not re.fullmatch(r"\w+", field):
             raise ValueError(f"Unsupported Omni window field {ref!r}")
-        return _lower_sql("${" + field + "}", owner, dimensions, window_measures=measures)
+        base = measures.get(field)
+        if not base:
+            if field in dimensions:
+                remote = set()
+                _lower_sql("${" + field + "}", owner, dimensions, remote=remote)
+                if remote:
+                    raise ValueError(f"Unsupported Omni cross-view window dimension {field!r}")
+            return field
+        if not base.agg or base.filters or (not base.sql and base.agg != "count"):
+            raise ValueError(f"Unsupported Omni window measure reference {field!r}")
+        operand = base.sql or "*"
+        original = (definitions.get(field) or {}).get("sql")
+        if original and _lower_sql(original, owner, dimensions) == operand:
+            # The inner aggregate runs over the dimension already projected
+            # into the CTE. Expanding its SQL again applies calculations twice.
+            operand = _projected_sql(original, owner, dimensions)
+        if base.agg == "count_distinct":
+            return f"COUNT(DISTINCT {operand})"
+        return f"{base.agg.upper()}({operand})"
+
+    body = _rewrite_references(definition.get("sql") or "", field_sql)
+    expr = parse_sql_fragment(body, mask_kinds={"placeholder"}) if body else None
+    if metric.agg or metric.filters or not isinstance(expr, (exp.AggFunc, exp.RowNumber)):
+        raise ValueError(f"Omni window {metric.name} requires a single SQL function")
 
     def bound(value: int) -> str:
         if type(value) is not int:
@@ -525,7 +581,7 @@ class OmniAdapter(BaseAdapter):
         for metric in metrics:
             definition = view["measures"][metric.name] or {}
             if "window" in definition:
-                metric.sql = _window_sql(metric, definition, name, by_name, fields)
+                metric.sql = _window_sql(metric, view["measures"], name, by_name, fields)
             if definition.get("sql") != metric.sql:
                 metric.metadata = {**(metric.metadata or {}), "omni_lowered_sql": metric.sql}
 
@@ -568,8 +624,16 @@ class OmniAdapter(BaseAdapter):
         dim_type = type_mapping.get(dim_type_str, "categorical")
 
         sql = dim_def.get("sql", name)
+        remote = set()
         if sql:
-            sql = _lower_sql(sql, owner, fields, stack=(name,))
+            sql = _lower_sql(sql, owner, fields, stack=(name,), remote=remote)
+            if remote:
+                record_import_note(
+                    "cross_view_dimension",
+                    f"{owner}.{name} references another view and is retained for Omni export only.",
+                    severity="unsupported",
+                    source="omni",
+                )
 
         # Handle timeframes for time dimensions. Omni allows multiple timeframes per
         # time dimension; map the first to the base granularity and keep the full
@@ -599,6 +663,8 @@ class OmniAdapter(BaseAdapter):
 
         # Preserve Omni-specific dimension metadata that has no first-class field.
         metadata: dict[str, Any] = {}
+        if remote:
+            metadata["omni_cross_view_dimension"] = True
         if dim_def.get("sql") and sql != dim_def["sql"]:
             metadata["omni_lowered_sql"] = sql
         for key in ("synonyms", "all_values", "sample_values", "suggestion_list", "bin_boundaries"):
@@ -716,6 +782,8 @@ class OmniAdapter(BaseAdapter):
         # remote fields inside a full derived expression at the joined grain.
         if remote and filter_defs:
             raise ValueError(f"Unsupported Omni filter on cross-view aggregate {owner}.{name}")
+        if sql and (remote or (not agg and not filter_defs and agg_type_str not in _DISTINCT_ON)):
+            sql = _projected_sql(measure_def["sql"], owner, fields)
         if agg and sql and remote:
             sql = f"COUNT(DISTINCT {sql})" if agg == "count_distinct" else f"{agg.upper()}({sql})"
             agg = None
@@ -1001,13 +1069,19 @@ class OmniAdapter(BaseAdapter):
             foreign_key, primary_key = self._join_keys(predicate, from_view, role, rel_type)
             if rel_type == "many_to_many" and not foreign_key:
                 raise ValueError("Omni many-to-many relationships require equality keys")
+            join_sql = None
+            if not foreign_key:
+                sources = {from_view: graph.models[from_view], role: graph.models.get(to_view)}
+                join_sql = self._join_sql(predicate, from_view, role, sources)
+                if join_sql != self._join_sql(predicate, from_view, role):
+                    metadata["omni_join_predicate"] = predicate.sql()
             relationship = Relationship(
                 name=role,
                 target_model=to_view if role != to_view else None,
                 type=rel_type,
                 foreign_key=foreign_key,
                 primary_key=primary_key,
-                sql=None if foreign_key else self._join_sql(predicate, from_view, role),
+                sql=join_sql,
                 metadata=metadata or None,
             )
             graph.models[from_view].relationships.append(relationship)
@@ -1048,14 +1122,34 @@ class OmniAdapter(BaseAdapter):
         return source_keys, target_keys
 
     @staticmethod
-    def _join_sql(predicate: exp.Expression, from_view: str, to_view: str) -> str:
+    def _join_sql(
+        predicate: exp.Expression, from_view: str, to_view: str, sources: dict[str, Model | None] | None = None
+    ) -> str:
         """Translate the full predicate, including non-equi and compound joins."""
+
+        def calculated(model: Model | None, name: str) -> str | None:
+            dim = model.get_dimension(name) if model else None
+            if dim and (sql := strip_model_qualifier(dim.sql_expr)) != name:
+                return sql
+            return None
 
         def rewrite(node):
             if isinstance(node, exp.Column):
                 if len(node.parts) != 2 or node.table not in (from_view, to_view):
                     raise ValueError(f"Unsupported Omni join reference {node.sql()!r}")
                 side = "{from}" if node.table == from_view else "{to}"
+                # Custom join predicates read physical inputs in the native
+                # engine. Translate each calculated field on its own side.
+                model = sources.get(node.table) if sources else None
+                if sql := calculated(model, node.name):
+                    expression = parse_sql_fragment(sql)
+                    if expression is None:
+                        raise ValueError(f"Invalid Omni join dimension {node.sql()!r}")
+                    for column in expression.find_all(exp.Column):
+                        if column.table or calculated(model, column.name):
+                            raise ValueError(f"Ambiguous physical input in Omni join dimension {node.sql()!r}")
+                        column.set("table", exp.Var(this=side))
+                    return expression if isinstance(expression, exp.Column) else exp.Paren(this=expression)
                 return exp.Var(this=f"{side}.{node.this.sql()}")
             return node
 
@@ -1493,7 +1587,7 @@ class OmniAdapter(BaseAdapter):
                 and unchanged(original["sql"])
                 and (
                     "window" not in original
-                    or metric.sql == _window_sql(metric, original, model.name, by_name, current)
+                    or metric.sql == _window_sql(metric, original_measures, model.name, by_name, current)
                 )
             ):
                 measure_def["sql"] = original["sql"]
@@ -1504,8 +1598,22 @@ class OmniAdapter(BaseAdapter):
                 if not metric.agg and "window" in original:
                     measure_def["window"] = original["window"]
             elif metric.sql:
-                # Convert {model} references
-                measure_def["sql"] = _rewrite_references(metric.sql)
+                sql = metric.sql
+                if (
+                    metric.type == "derived"
+                    and not metric.agg
+                    and measure_def.get("aggregate_type") not in _DISTINCT_ON
+                ):
+                    # Edited derived expressions run over projected fields.
+                    # Restore their logical references, even if the original
+                    # structured window is no longer valid after a base edit.
+                    def projected_ref(column, source):
+                        if not column.table and column.name in current and not column.this.quoted:
+                            return "${" + column.name + "}"
+                        return None
+
+                    sql = rewrite_sql_column_spans(sql, projected_ref, mask_kinds={"placeholder"}) or sql
+                measure_def["sql"] = _rewrite_references(sql)
 
             if metric.label:
                 measure_def["label"] = metric.label
@@ -1674,10 +1782,16 @@ class OmniAdapter(BaseAdapter):
                     from_key = rel.foreign_key or f"{rel.name}_id"
                     to_key = rel.primary_key or (target.primary_key if target else None) or "id"
                 if rel.sql:
+                    join_sql = rel.sql
+                    if "omni_join_predicate" in metadata:
+                        original = parse_sql_fragment(metadata["omni_join_predicate"])
+                        sources = {model.name: model, rel.name: target}
+                        if original is not None and self._join_sql(original, model.name, rel.name, sources) == join_sql:
+                            join_sql = self._join_sql(original, model.name, rel.name)
                     normalized = re.sub(
                         r"('(?:''|[^'])*')|\{(from|to)\}",
                         lambda match: match[0] if match[1] else f"__omni_{match[2]}",
-                        rel.sql,
+                        join_sql,
                     )
                     predicate = parse_sql_fragment(normalized)
                     if predicate is None:

@@ -175,14 +175,58 @@ def test_cross_model_placement_preserves_root_and_qualifies_local_dimensions(tmp
         assert db.execute(layer.compile(metrics=["product"])).fetchone() == (10,)
         layer.graph = adapter.parse(tmp_path / "output")
         assert db.execute(layer.compile(metrics=["orders.product"])).fetchone() == (10,)
+        graph.add_metric(Metric(name="difference", type="derived", sql="SUM(orders.amount) - SUM(customers.qty)"))
+        layer.graph = graph
+        assert db.execute(layer.compile(metrics=["difference"])).fetchone() == (-20,)
+        with pytest.raises(ValueError, match="no hex model placement: difference"):
+            adapter.export(graph, tmp_path / "independent")
+        assert not (tmp_path / "independent").exists()
         graph.add_metric(Metric(name="rate", type="derived", sql="SUM(customers.qty) - SUM(orders.amount)"))
         layer.graph = graph
         # Each SUM reads its own population. Joining the two order rows first
         # would count customer 1 twice and change (5 + 25) - (4 + 6) to 25.
         assert db.execute(layer.compile(metrics=["rate"])).fetchone() == (20,)
-    with pytest.raises(ValueError, match="no hex model placement: rate"):
+    with pytest.raises(ValueError, match="no hex model placement: difference, rate"):
         adapter.export(graph, tmp_path / "reversed")
     assert not (tmp_path / "reversed").exists()
+
+
+def test_one_to_many_join_cannot_repeat_an_independent_owner_aggregate(project, tmp_path):
+    project.models["orders"].relationships.clear()
+    project.models["customers"].relationships.append(
+        Relationship(name="orders", type="one_to_many", foreign_key="buyer_fk", primary_key="pk")
+    )
+    project.add_metric(
+        Metric(name="value", type="derived", sql="SUM(customers.weight) + SUM(customers.weight * orders.net)")
+    )
+    with pytest.raises(ValueError, match="no hex model placement: value"):
+        HexAdapter().export(project, tmp_path / "output")
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_physical_aggregate_does_not_bind_to_calculated_dimension_with_same_name(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    graph = SemanticGraph()
+    orders = Model(
+        name="orders",
+        table="orders",
+        dimensions=[Dimension(name="cents", type="numeric", sql="cents * 2")],
+        metrics=[Metric(name="total", agg="sum", sql="cents")],
+    )
+    graph.add_model(orders)
+    adapter = HexAdapter()
+    destination = tmp_path / "output"
+    assert _result(graph, "total", engine) == (800,)
+    with pytest.raises(ValueError, match="shadowed column 'cents'"):
+        adapter.export(graph, destination)
+    assert not destination.exists()
+
+    orders.dimensions.append(Dimension(name="raw_cents", type="numeric", sql="cents"))
+    adapter.export(graph, destination)
+    assert yaml.safe_load((destination / "orders.yml").read_text())["measures"][0]["of"] == "raw_cents"
+    assert _result(adapter.parse(destination), "total", engine) == (800,)
 
 
 def test_filter_uses_semantic_dimension_and_custom_filter_cannot_disappear(tmp_path):
@@ -308,6 +352,65 @@ measures:
     assert result["measures"][0]["func_sql"] == "MIN(sold)"
     assert "func_calc" not in result["measures"][0]
     assert result["dimensions"][0]["expr_sql"] == "DATE(paid_at)"
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_mixed_aggregate_expands_forward_measure_reference(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    source = tmp_path / "source.yml"
+    source.write_text("""
+id: orders
+base_sql_table: orders
+dimensions:
+  - {id: amount, type: number, expr_sql: 'cents / 100'}
+measures:
+  - {id: average, func_sql: '${total} / COUNT(*)'}
+  - {id: total, func: sum, of: amount}
+""")
+    adapter = HexAdapter()
+    graph = adapter.parse(source)
+    destination = tmp_path / "out"
+    adapter.export(graph, destination)
+    assert yaml.safe_load((destination / "orders.yml").read_text())["measures"][0]["func_sql"] == "${total} / COUNT(*)"
+    for candidate in (graph, adapter.parse(destination)):
+        assert _result(candidate, "average", engine) == (4,)
+
+    graph.models["orders"].get_metric("total").agg = "max"
+    adapter.export(graph, destination)
+    assert _result(adapter.parse(destination), "average", engine) == (4,)
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_edits_to_source_dimensions_do_not_rebind_physical_expressions(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    source = tmp_path / "source.yml"
+    source.write_text("""
+id: orders
+base_sql_table: orders
+dimensions:
+  - {id: amount, type: number, expr_sql: cents}
+  - {id: net, type: number, expr_calc: '${amount} - 1'}
+  - {id: large, type: boolean, expr_sql: 'cents > 400'}
+measures:
+  - {id: total, func: sum, of: amount}
+  - {id: net_total, func_sql: 'SUM(${net})'}
+  - {id: count_large, func: count, filters: [large]}
+  - {id: inline_count, func: count, filters: [{expr_calc: '${amount} > 400'}]}
+""")
+    adapter = HexAdapter()
+    graph = adapter.parse(source)
+    orders = graph.models["orders"]
+    orders.get_dimension("amount").sql = "buyer_fk"
+    orders.get_dimension("large").sql = "buyer_fk > 400"
+    destination = tmp_path / "out"
+    adapter.export(graph, destination)
+    for candidate in (graph, adapter.parse(destination)):
+        assert _result(candidate, "total", engine) == (800,)
+        assert _result(candidate, "net_total", engine) == (798,)
+        assert _result(candidate, "count_large", engine) == (1,)
+        assert _result(candidate, "inline_count", engine) == (1,)
 
 
 @pytest.mark.parametrize("expr", ["${unknown}", "${amount} + 1"])

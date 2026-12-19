@@ -15,6 +15,7 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_feature, record_export_note, record_import_note
 from sqlctx.paths import output_child
+from sqlctx.sql.aggregation_detection import sql_has_aggregate
 from sqlctx.sql.fragment import parse_sql_fragment, protected_sql_spans
 from sqlctx.yaml_compat import safe_load_all as _yaml_safe_load_all
 
@@ -104,16 +105,25 @@ def _place_metric(metric: Metric, models: dict[str, Model], owner_name: str | No
         owner = models[next(iter(datasets))]
     elif len(datasets) == 2:
         edges = [
-            (models[name], rel.name)
+            (models[name], rel)
             for name in datasets
             for rel in models[name].relationships
             if rel.active and rel.related_model in datasets - {name}
         ]
         if len(edges) != 1:
             return None
-        owner, role = edges[0]
+        owner, relation = edges[0]
+        role = relation.name
         if owner.name != (owner_name or columns[0].table):
             return None
+        # A graph-level aggregate over the target alone reads the entire
+        # target population. Moving it onto the owner repeats or omits rows
+        # even when a different aggregate references the owner first. A
+        # one-to-many join can also repeat an owner-only aggregate.
+        for aggregate in expr.find_all(exp.AggFunc):
+            inputs = {column.table for column in aggregate.find_all(exp.Column)}
+            if (inputs and owner.name not in inputs) or (relation.type == "one_to_many" and inputs != datasets):
+                return None
     else:
         return None
     if not expr.find(exp.AggFunc):
@@ -185,40 +195,92 @@ def _bind_dimensions(model: Model) -> None:
         resolve(dimension.name)
 
 
-def _bind_measures(model: Model, graph: SemanticGraph) -> None:
-    def resolve(ref: str, *, qualify: bool = False) -> str:
-        role, dot, field = ref.partition(".")
-        if dot:
-            relation = next((rel for rel in model.relationships if rel.name == role), None)
-            target = graph.models.get(relation.related_model) if relation else None
-            valid = target and target.get_dimension(field)
-        else:
-            valid = model.get_dimension(ref) or model.get_metric(ref)
-            if qualify and model.get_dimension(ref):
-                return f"{model.name}.{ref}"
-        if not valid:
-            raise ValueError(f"Unknown Hex measure reference {ref!r} in {model.name}")
-        return ref
+def _inline_dimensions(model: Model, source: str | dict) -> str:
+    """Bind Hex dimension references using the model's current physical expressions."""
 
-    def filter_dimension(ref: str) -> str:
+    def resolve(ref: str) -> str:
         dim = model.get_dimension(ref)
         if not dim:
             raise ValueError(f"Unknown or non-local Hex filter dimension {ref!r} in {model.name}")
         return f"({dim.sql or dim.name})"
 
-    for metric in model.metrics:
+    if isinstance(source, str):
+        return resolve(source)
+    return _resolve_references(source.get("expr_sql") or source["expr_calc"], resolve)
+
+
+def _can_restore_expression(model: Model, source: str | dict, sql: str) -> bool:
+    # A native edit to an input leaves already-inlined expressions untouched.
+    # Restoring a stale reference would change their values on reimport.
+    try:
+        return _inline_dimensions(model, source) == sql
+    except ValueError:
+        return False
+
+
+def _can_restore_of(model: Model, metric: Metric) -> bool:
+    meta = metric.meta or {}
+    if not metric.sql or metric.sql != meta.get("hex_bound_sql") or not meta.get("hex_of"):
+        return False
+    field = _resolve_references(meta["hex_of"], lambda ref: ref)
+    dim = model.get_dimension(field)
+    return bool(dim and (dim.sql or dim.name) == metric.sql)
+
+
+def _bind_measure_sql(model: Model, graph: SemanticGraph, source: str, *, derived: bool) -> str:
+    # A complete aggregate expression treats bare measure names as raw inputs.
+    # Expand simple measures in mixed formulas such as ${sales} / COUNT(*).
+    inline = derived and "${" in source and sql_has_aggregate(_resolve_references(source, lambda _: "x"))
+
+    def resolve(ref: str) -> str:
+        role, dot, field = ref.partition(".")
+        if dot:
+            relation = next((rel for rel in model.relationships if rel.name == role), None)
+            target = graph.models.get(relation.related_model) if relation else None
+            if target and target.get_dimension(field):
+                return ref
+        elif model.get_dimension(ref):
+            return f"{model.name}.{ref}" if derived else ref
+        elif derived and (measure := model.get_metric(ref)):
+            if not inline:
+                return ref
+            if measure.agg and not measure.filters and not measure.non_additive_dimension:
+                if measure.agg == "count" and not measure.sql:
+                    return "COUNT(*)"
+                if measure.sql and (field := _key_dimension(model, measure.sql)):
+                    return measure.model_copy(update={"sql": f"{model.name}.{field}"}).to_sql()
+            raise ValueError(f"Cannot inline Hex measure {model.name}.{ref} into an aggregate expression")
+        raise ValueError(f"Unknown Hex measure reference {ref!r} in {model.name}")
+
+    return _resolve_references(source, resolve)
+
+
+def _can_restore_formula(model: Model, graph: SemanticGraph, metric: Metric) -> bool:
+    meta = metric.meta or {}
+    if not metric.sql or metric.sql != meta.get("hex_bound_sql") or "hex_func_sql" not in meta:
+        return False
+    try:
+        return _bind_measure_sql(model, graph, meta["hex_func_sql"], derived=True) == metric.sql
+    except ValueError:
+        return False
+
+
+def _bind_measures(model: Model, graph: SemanticGraph) -> None:
+    # Bind aggregate arguments before formulas, including forward references.
+    for metric in sorted(model.metrics, key=lambda item: item.type == "derived"):
         if metric.sql:
             original = metric.sql
-            metric.sql = _resolve_references(original, lambda ref: resolve(ref, qualify=metric.type == "derived"))
+            metric.sql = _bind_measure_sql(model, graph, original, derived=metric.type == "derived")
             # Simple aggregates read physical expressions, while derived
             # measures use the planner's semantic member resolution.
             if metric.agg and (dim := model.get_dimension(metric.sql)):
                 metric.sql = dim.sql or dim.name
             elif metric.agg and re.fullmatch(r"\w+\.\w+", metric.sql):
-                role = metric.sql.split(".")[0]
+                role, field = metric.sql.split(".")
                 relation = next((rel for rel in model.relationships if rel.name == role), None)
                 if relation and relation.related_model in graph.models:
-                    resolve(metric.sql)
+                    if not graph.models[relation.related_model].get_dimension(field):
+                        raise ValueError(f"Unknown Hex measure reference {metric.sql!r} in {model.name}")
                     if metric.filters or metric.non_additive_dimension:
                         raise ValueError(f"Cannot scope related Hex measure {model.name}.{metric.name} before its join")
                     # A simple aggregate projects its argument before joins.
@@ -234,10 +296,7 @@ def _bind_measures(model: Model, graph: SemanticGraph) -> None:
             if not metric.agg:
                 raise ValueError(f"Cannot apply Hex filters to custom measure {model.name}.{metric.name}")
             source_filters = (metric.meta or {})["hex_filters"]
-            metric.filters = [
-                filter_dimension(item) if isinstance(source, str) else _resolve_references(item, filter_dimension)
-                for source, item in zip(source_filters, metric.filters, strict=True)
-            ]
+            metric.filters = [_inline_dimensions(model, source) for source in source_filters]
             metric.meta = {**(metric.meta or {}), "hex_bound_filters": list(metric.filters)}
 
 
@@ -923,7 +982,12 @@ class HexAdapter(BaseAdapter):
 
             # Only add expr_sql if it's different from id
             source_meta = dim.meta or {}
-            if dim.sql and dim.sql == source_meta.get("hex_bound_sql") and "hex_expr_sql" in source_meta:
+            if (
+                dim.sql
+                and dim.sql == source_meta.get("hex_bound_sql")
+                and "hex_expr_sql" in source_meta
+                and _can_restore_expression(model, {"expr_sql": source_meta["hex_expr_sql"]}, dim.sql)
+            ):
                 key = "expr_calc" if "hex_expr_calc" in source_meta else "expr_sql"
                 dim_def[key] = source_meta["hex_expr_sql"]
             elif dim.sql and dim.sql == source_meta.get("hex_expr_calc"):
@@ -976,7 +1040,7 @@ class HexAdapter(BaseAdapter):
                 if metric.sql and metric.sql == metric_meta.get("hex_bound_sql") and "hex_func" in metric_meta:
                     measure_def["func"] = metric_meta["hex_func"]
                     measure_def["of"] = metric_meta["hex_of"]
-                elif metric.sql and metric.sql == metric_meta.get("hex_bound_sql") and "hex_func_sql" in metric_meta:
+                elif _can_restore_formula(model, graph, metric):
                     key = "func_calc" if "hex_func_calc" in metric_meta else "func_sql"
                     measure_def[key] = metric_meta["hex_func_sql"]
                 elif metric.sql and metric.sql == metric_meta.get("hex_func_calc"):
@@ -1015,16 +1079,27 @@ class HexAdapter(BaseAdapter):
                     measure_def["func"] = type_mapping[metric.agg]
 
                     # Add 'of' dimension if specified
-                    if metric.sql and metric.sql == metric_meta.get("hex_bound_sql") and "hex_of" in metric_meta:
+                    if _can_restore_of(model, metric):
                         measure_def["of"] = metric_meta["hex_of"]
                     elif metric.sql:
-                        measure_def["of"] = metric.sql
+                        # Native simple measures take physical SQL, but Hex
+                        # resolves "of" against the model's dimension IDs.
+                        dimension_id = _key_dimension(model, metric.sql)
+                        if not dimension_id and model.get_dimension(metric.sql):
+                            raise ValueError(
+                                f"Hex measure {model.name}.{metric.name} uses shadowed column {metric.sql!r}"
+                            )
+                        measure_def["of"] = dimension_id or metric.sql
 
             # Add filters
             if (
                 metric.filters
                 and metric.filters == metric_meta.get("hex_bound_filters")
                 and "hex_filters" in metric_meta
+                and all(
+                    _can_restore_expression(model, source, sql)
+                    for source, sql in zip(metric_meta["hex_filters"], metric.filters, strict=True)
+                )
             ):
                 measure_def["filters"] = metric_meta["hex_filters"]
             elif metric.filters:

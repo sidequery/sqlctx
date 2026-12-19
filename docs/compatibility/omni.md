@@ -12,7 +12,11 @@ The adapter preserves the target role ([`join_to_view_as`](https://docs.omni.co/
 
 ## Expressions and measures
 
-Local `${field}` references expand calculated dimensions. Cross-view references keep their qualifiers. [Structured measure filters](https://docs.omni.co/modeling/measures/parameters/filters) use the dimension's SQL, including when a physical column shares its logical name. Equality filters accept lists of non-null values. Cross-view measure filters, unknown aggregation types and unsupported filter operators are rejected.
+Local `${field}` references use the calculated dimension once. For example, if `amount` doubles a raw column named `amount`, both `SUM(${amount})` and a rolling sum of that measure use the doubled value. In a derived aggregate, a bare physical column that a calculated dimension shadows is ambiguous and rejected.
+
+Cross-view measure references keep their qualifiers. Dimensions that reference another view are retained for native export and produce an unsupported-feature diagnostic. To group or filter by a joined field, reference the joined view or role directly.
+
+[Structured measure filters](https://docs.omni.co/modeling/measures/parameters/filters) use the dimension's SQL, including when a physical column shares its logical name. Equality filters accept lists of non-null values. Cross-view measure filters, unknown aggregation types and unsupported filter operators are rejected.
 
 [`aggregate_type: percentile`](https://docs.omni.co/modeling/measures/parameters/aggregate-type) requires an explicit percentile between 0 and 100. Percentiles use continuous quantiles and lists use comma-separated aggregation. Check dialect support for these functions on your warehouse. Distinct-on measures retain their original metadata for native export and produce an unsupported-feature diagnostic because sqlctx cannot execute their key-based deduplication.
 

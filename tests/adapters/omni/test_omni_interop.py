@@ -7,6 +7,8 @@ import yaml
 from sqlctx import Metric, Model, Relationship, SemanticLayer
 from sqlctx.adapters.omni import OmniAdapter
 from sqlctx.core.semantic_graph import SemanticGraph
+from sqlctx.fidelity import capture_import_report
+from sqlctx.validation import QueryValidationError
 
 
 def test_native_view_identity_sources_and_keys(tmp_path):
@@ -243,6 +245,95 @@ measures:
                 metrics=["orders.prior_plan", "orders.rolling"], dimensions=["orders.seq", "orders.plan"]
             )
             assert sorted(db.execute(sql).fetchall()) == [(1, "A", None, 7), (2, "B", "A", 14)]
+    layer.adapter.close()
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_projected_aggregates_apply_calculated_dimension_once(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    src = tmp_path / "orders.view"
+    src.write_text(
+        """dimensions:
+  seq: {}
+  amount: {sql: 'amount * 2'}
+measures:
+  revenue: {aggregate_type: sum, sql: '${amount}'}
+  total: {sql: 'SUM(${orders.amount})'}
+  median_price: {aggregate_type: percentile, percentile: 50, sql: '${amount}'}
+  running:
+    sql: SUM(${revenue})
+    window: {order_by: [seq]}
+"""
+    )
+    adapter = OmniAdapter()
+    graph = adapter.parse(src)
+    out = tmp_path / "out"
+    adapter.export(graph, out)
+    layer = SemanticLayer(auto_register=False, engine=engine, fallback=False)
+    with duckdb.connect() as db:
+        db.execute("create table orders as select * from (values (1,4),(2,8),(3,16)) t(seq,amount)")
+        for candidate in (graph, adapter.parse(out)):
+            layer.graph = candidate
+            sql = layer.compile(
+                metrics=["orders.revenue", "orders.total", "orders.median_price", "orders.running"],
+                dimensions=["orders.seq"],
+            )
+            assert sorted(db.execute(sql).fetchall()) == [(1, 8, 8, 8, 8), (2, 16, 16, 16, 24), (3, 32, 32, 32, 56)]
+        graph.models["orders"].get_metric("revenue").agg = "max"
+        adapter.export(graph, out)
+        layer.graph = adapter.parse(out)
+        sql = layer.compile(metrics=["orders.running"], dimensions=["orders.seq"])
+        assert sorted(db.execute(sql).fetchall()) == [(1, 8), (2, 24), (3, 56)]
+    layer.adapter.close()
+    src.write_text(src.read_text().replace("SUM(${orders.amount})", "SUM(${TABLE}.amount)"))
+    with pytest.raises(ValueError, match="shadows physical input"):
+        adapter.parse(src)
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_custom_role_predicate_resolves_dimensions_and_preserves_cross_view_fields(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "orders.view").write_text(
+        """dimensions:
+  seq: {}
+  buyer_id: {sql: raw_id}
+  label: {sql: '${buyer.region}'}
+"""
+    )
+    (src / "users.view").write_text("dimensions: {id: {sql: raw_id}, region: {}}")
+    predicate = "${orders.buyer_id} = ${buyer.id} AND ${buyer.region} <> 'B'"
+    (src / "relationships.yaml").write_text(
+        f"- join_from_view: orders\n  join_to_view: users\n  join_to_view_as: buyer\n  on_sql: {predicate}\n"
+    )
+    adapter = OmniAdapter()
+    with capture_import_report() as report:
+        graph = adapter.parse(src)
+    assert report.is_blocked
+    assert [note.construct for note in report.notes] == ["cross_view_dimension"]
+    out = tmp_path / "out"
+    adapter.export(graph, out)
+    assert yaml.safe_load((out / "relationships.yaml").read_text())[0]["on_sql"] == predicate
+    assert yaml.safe_load((out / "orders.view").read_text())["dimensions"]["label"]["sql"] == "${buyer.region}"
+    layer = SemanticLayer(auto_register=False, engine=engine, fallback=False)
+    with duckdb.connect() as db:
+        db.execute("create table orders as select * from (values (1,1,2),(2,1,3),(3,1,1)) t(seq,buyer_id,raw_id)")
+        db.execute("create table users as select * from (values (1,'A',3),(2,'B',1),(3,'C',2)) t(id,region,raw_id)")
+        for candidate in (graph, adapter.parse(out)):
+            layer.graph = candidate
+            sql = layer.compile(dimensions=["orders.seq", "buyer.region"])
+            assert sorted(db.execute(sql).fetchall()) == [(1, "C"), (2, "A"), (3, None)]
+            with pytest.raises(QueryValidationError, match="Omni cross-view dimension orders.label"):
+                layer.compile(dimensions=["orders.label"])
+            with pytest.raises(QueryValidationError, match="Omni cross-view dimension orders.label"):
+                layer.compile(dimensions=["orders.seq"], filters=["orders.label = 'A'"])
+            with pytest.raises(QueryValidationError, match="Omni cross-view dimension orders.label"):
+                layer.compile(dimensions=["orders.seq"], order_by=["orders.label DESC"])
+            candidate.models["orders"].get_dimension("label").sql = "seq"
+            assert sorted(db.execute(layer.compile(dimensions=["orders.label"])).fetchall()) == [(1,), (2,), (3,)]
     layer.adapter.close()
 
 
