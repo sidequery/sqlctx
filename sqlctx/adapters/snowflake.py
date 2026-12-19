@@ -1,7 +1,7 @@
 """Snowflake Cortex Semantic Model adapter for importing/exporting semantic models."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import sqlglot
@@ -60,11 +60,109 @@ _SIMPLE_AGGREGATES = {
 _FACT_AGGREGATES = {*_SIMPLE_AGGREGATES.values(), "count_distinct"}
 
 
+def _find_field(model: Model, column: exp.Column) -> Dimension | Metric | None:
+    field = model.get_dimension(column.name) or model.get_metric(column.name)
+    if field is None and not column.this.args.get("quoted"):
+        return next(
+            (f for f in [*model.dimensions, *model.metrics] if f.name.casefold() == column.name.casefold()),
+            None,
+        )
+    return field
+
+
+def _find_table(models: dict[str, Model], name: str) -> Model | None:
+    return models.get(name) or next((m for m in models.values() if m.name.casefold() == name.casefold()), None)
+
+
+def _bind_sql(field: Dimension | Metric, expanded: str, inputs: list[dict], *, qualified: bool) -> None:
+    """Keep the vendor expression only while its native interpretation is unchanged."""
+    if not field.sql or (expanded == field.sql and not qualified and not inputs):
+        return
+    field.metadata = field.metadata or {}
+    field.metadata.setdefault("snowflake", {})["binding"] = {
+        "source": field.sql,
+        "expanded": expanded,
+        "inputs": inputs,
+    }
+    field.sql = expanded
+
+
+def _source_sql(field: Dimension | Metric, models: dict[str, Model]) -> str | None:
+    binding = (field.metadata or {}).get("snowflake", {}).get("binding")
+    if not binding or binding["expanded"] != field.sql:
+        return None
+    unchanged = True
+    for item in binding["inputs"]:
+        model = models.get(item["table"])
+        if not model:
+            return None
+        source = model.get_dimension(item["name"]) or model.get_metric(item["name"])
+        if not source:
+            unchanged = False
+            continue
+        if source.sql != item["sql"]:
+            unchanged = False
+            # An expanded physical input cannot bypass a newly shadowing
+            # logical field in Cortex. Re-emitting it would change results.
+            tree = parse_sql_fragment(field.sql, "snowflake", mask_kinds={"placeholder"})
+            if tree is not None and any(c.name.casefold() == source.name.casefold() for c in tree.find_all(exp.Column)):
+                raise ValueError(
+                    f"Snowflake field {field.name} would rebind the edited input {model.name}.{source.name}"
+                )
+        if "agg" in item and (not isinstance(source, Metric) or source.agg != item["agg"] or source.filters):
+            unchanged = False
+    return binding["source"] if unchanged else None
+
+
+def _resolve_row_definitions(model: Model) -> None:
+    """Resolve local fact and dimension chains in dependency order, including forward references."""
+    resolved = set()
+    visiting = set()
+
+    def expand(field: Dimension | Metric) -> None:
+        if not field.sql or field.name in resolved:
+            return
+        if field.name in visiting:
+            raise ValueError(f"Cyclic Snowflake row expression at {model.name}.{field.name}")
+        visiting.add(field.name)
+        inputs = []
+        qualified = False
+
+        def resolve(column: exp.Column, source: str) -> str | None:
+            nonlocal qualified
+            if column.table:
+                qualified = True
+            if column.table and column.table.casefold() != model.name.casefold():
+                return None
+            dependency = _find_field(model, column)
+            # Snowflake resolves a field's reference to itself to its base column.
+            if dependency is None or dependency is field:
+                return None
+            expand(dependency)
+            inputs.append({"table": model.name, "name": dependency.name, "sql": dependency.sql})
+            if not dependency.sql or dependency.sql == dependency.name:
+                return None
+            return f"({dependency.sql})"
+
+        expanded = rewrite_sql_column_spans(field.sql, resolve, dialect="snowflake")
+        _bind_sql(field, expanded or field.sql, inputs, qualified=qualified)
+        visiting.remove(field.name)
+        resolved.add(field.name)
+
+    for field in [*model.dimensions, *model.metrics]:
+        expand(field)
+
+
 def _simple_aggregate(sql_expr: str) -> tuple[str, str] | None:
     """Return an outer aggregate and its source argument, if the whole expression is one."""
     tree = parse_sql_fragment(sql_expr, "snowflake")
     if tree is None:
         return None
+    for count in tree.find_all(exp.Count):
+        # COUNT(t.*) skips rows with any null column. COUNT(*) includes them.
+        # Without the physical schema we cannot lower that distinction safely.
+        if any(isinstance(column.this, exp.Star) and column.table for column in count.find_all(exp.Column)):
+            raise ValueError("Snowflake COUNT with a qualified wildcard requires explicit input columns")
     agg = next((name for node_type, name in _SIMPLE_AGGREGATES.items() if isinstance(tree, node_type)), None)
     if agg is None:
         return None
@@ -158,7 +256,9 @@ class SnowflakeAdapter(BaseAdapter):
         return graph
 
     @staticmethod
-    def resolve_pending_table_metrics(models: dict, pending_metrics: list) -> None:
+    def resolve_pending_table_metrics(
+        models: dict, pending_metrics: list, *, on_error: Callable[[Metric, ValueError], None] | None = None
+    ) -> None:
         """Attach pending metrics that reference a now-loaded table.
 
         A top-level metric with ``table: orders`` can reference a table from
@@ -166,63 +266,103 @@ class SnowflakeAdapter(BaseAdapter):
         every file's models are loaded, attach each to its table and re-qualify its
         expression with the ``{model}`` placeholder. Pending entries are a list (not
         a name-keyed map) so same-named scoped metrics on different tables do not
-        overwrite one another. Unresolved entries are left in place.
+        overwrite one another. Unresolved entries are left in place. A best-effort
+        loader can report individual failures via on_error and retain valid siblings.
         """
         remaining = []
+        attached = []
         for table_name, metric in pending_metrics:
-            model = models.get(table_name)
+            model = _find_table(models, table_name)
             if model is None:
                 remaining.append((table_name, metric))
                 continue
             if metric.type == "derived" and metric.sql:
                 metric.sql = _qualify_columns(metric.sql)
-            SnowflakeAdapter._add_table_metric(model, metric)
+            try:
+                SnowflakeAdapter._add_table_metric(model, metric)
+            except ValueError as error:
+                if on_error is None:
+                    raise
+                on_error(metric, error)
+                continue
+            attached.append((model, metric))
+        for model, metric in sorted(attached, key=lambda item: not item[1].agg):
+            try:
+                SnowflakeAdapter._bind_row_fields(metric, owner=model)
+            except ValueError as error:
+                if on_error is None:
+                    raise
+                model.metrics.remove(metric)
+                on_error(metric, error)
         pending_metrics[:] = remaining
 
     @staticmethod
     def _add_view_metric(graph: SemanticGraph, metric: Metric) -> None:
-        if metric.name in graph.metrics:
+        if any(name.casefold() == metric.name.casefold() for name in graph.metrics):
             raise ValueError(f"Duplicate Snowflake view metric {metric.name!r}")
-        SnowflakeAdapter._bind_row_fields(metric, models=graph.models)
-        graph.metrics[metric.name] = metric
+        owner = SnowflakeAdapter._bind_row_fields(metric, models=graph.models)
+        graph.add_metric(metric, model_name=owner)
 
     @staticmethod
     def _add_table_metric(model: Model, metric: Metric) -> None:
-        if model.get_metric(metric.name) is not None:
+        if any(existing.name.casefold() == metric.name.casefold() for existing in model.metrics):
             raise ValueError(f"Duplicate Snowflake table metric {model.name}.{metric.name}")
-        SnowflakeAdapter._bind_row_fields(metric, owner=model)
         model.metrics.append(metric)
 
     @staticmethod
-    def _bind_row_fields(metric: Metric, *, owner: Model | None = None, models: dict[str, Model] | None = None) -> None:
+    def _bind_row_fields(
+        metric: Metric, *, owner: Model | None = None, models: dict[str, Model] | None = None
+    ) -> str | None:
         """Resolve logical fields inside aggregates against their physical row expressions."""
         if not metric.sql:
-            return
+            return None
+        inputs = []
+        referenced = set()
+        foreign = False
+        formula = False
+        qualified = False
 
         def resolve(column: exp.Column, source: str) -> str | None:
-            # A reference outside the aggregate refers to a metric result.
-            if not metric.agg and not column.find_ancestor(exp.AggFunc):
-                return None
-            model = owner or (models or {}).get(column.table)
-            if model is None and models and column.table and not column.parts[-2].quoted:
-                model = next((m for m in models.values() if m.name.casefold() == column.table.casefold()), None)
+            nonlocal foreign, formula, qualified
+            if column.table and not source.startswith("{model}."):
+                qualified = True
+            model = owner
+            if model is None and models and column.table:
+                model = models.get(column.table) if column.parts[-2].quoted else _find_table(models, column.table)
             if model is None or len(column.parts) > 2:
+                foreign = True
                 return None
             if column.table and not source.startswith("{model}.") and column.table.casefold() != model.name.casefold():
+                foreign = True
                 return None
-            field = model.get_dimension(column.name) or model.get_metric(column.name)
-            if field is None and not column.this.args.get("quoted"):
-                field = next(
-                    (f for f in [*model.dimensions, *model.metrics] if f.name.casefold() == column.name.casefold()),
-                    None,
-                )
-            if field is None or not field.sql or field.sql == field.name:
-                if column.table and not source.startswith("{model}.") and column.table != model.name:
-                    return exp.column(column.this, table=model.name).sql(dialect="snowflake")
-                return None
+            field = _find_field(model, column)
+            if not metric.agg and not column.find_ancestor(exp.AggFunc):
+                # Formula dependencies use real model names, never the physical
+                # row placeholder. This also handles a forward reference.
+                if owner and isinstance(field, Metric) and column.root().find(exp.AggFunc):
+                    # Native inline aggregates already contain complete SQL.
+                    # A referenced measure must contribute its aggregate here,
+                    # not the underlying row value.
+                    if not field.agg or field.filters:
+                        raise ValueError(
+                            f"Cannot combine Snowflake metric {model.name}.{field.name} with inline aggregates"
+                        )
+                    inputs.append({"table": model.name, "name": field.name, "sql": field.sql, "agg": field.agg})
+                    referenced.add(model.name)
+                    return f"({_qualify_columns(field.to_sql())})"
+                formula = True
+                name = field.name if isinstance(field, Metric) else column.this
+                return exp.column(name, table=model.name).sql(dialect="snowflake")
+            referenced.add(model.name)
             if isinstance(field, Metric) and (
                 field.type or (field.metadata or {}).get("snowflake", {}).get("source_metric")
             ):
+                return None
+            if field:
+                inputs.append({"table": model.name, "name": field.name, "sql": field.sql})
+            if field is None or not field.sql or field.sql == field.name:
+                if column.table and not source.startswith("{model}.") and column.table != model.name:
+                    return exp.column(column.this, table=model.name).sql(dialect="snowflake")
                 return None
             if owner is None:
                 expression = _qualify_columns(field.sql, exp.to_identifier(model.name).sql(dialect="snowflake"))
@@ -231,27 +371,43 @@ class SnowflakeAdapter(BaseAdapter):
             return f"({expression})"
 
         expanded = rewrite_sql_column_spans(metric.sql, resolve, dialect="snowflake", mask_kinds={"placeholder"})
-        if expanded and expanded != metric.sql:
-            metric.metadata["snowflake"].update(source_sql=metric.sql, expanded_sql=expanded)
-            metric.sql = expanded
+        _bind_sql(metric, expanded or metric.sql, inputs, qualified=qualified)
+        if inputs and not foreign and not formula and len(referenced) == 1:
+            # Once expanded, these are physical rows. Do not apply an identically
+            # named logical calculation a second time in the query planner.
+            if not metric.agg:
+                metric.sql_is_complete = True
+            return next(iter(referenced))
+        return None
 
     def _apply_top_level_metrics(self, metric_defs: list[tuple[Path, dict]], graph: SemanticGraph) -> None:
         """Attach collected top-level metrics once all tables are loaded."""
+        view_metrics = []
         for path, metric_def in metric_defs:
             table_name = metric_def.get("table")
+            owner = _find_table(graph.models, table_name) if table_name else None
             # Only resolved table metrics can qualify bare references right away.
-            metric = self._parse_metric(metric_def, qualify=table_name in graph.models)
+            metric = self._parse_metric(metric_def, qualify=owner is not None)
             if metric is None:
                 continue
             metric._source_file = str(path)
-            if table_name in graph.models:
-                self._add_table_metric(graph.models[table_name], metric)
+            if owner:
+                self._add_table_metric(owner, metric)
             elif table_name:
                 if not hasattr(graph, "_pending_table_metrics"):
                     graph._pending_table_metrics = []
                 graph._pending_table_metrics.append((table_name, metric))
             else:
-                self._add_view_metric(graph, metric)
+                view_metrics.append(metric)
+
+        # A formula can reference a metric later in its table or a sidecar.
+        # Bind simple inputs before formulas that may inline their aggregates.
+        for model in graph.models.values():
+            for metric in sorted(model.metrics, key=lambda item: not item.agg):
+                if (metric.metadata or {}).get("snowflake", {}).get("source_metric"):
+                    self._bind_row_fields(metric, owner=model)
+        for metric in view_metrics:
+            self._add_view_metric(graph, metric)
 
     def _parse_file(
         self,
@@ -354,9 +510,9 @@ class SnowflakeAdapter(BaseAdapter):
 
         seen_names = set()
         for metric in metrics:
-            if metric.name in seen_names:
+            if metric.name.casefold() in seen_names:
                 raise ValueError(f"Duplicate Snowflake table metric {name}.{metric.name}")
-            seen_names.add(metric.name)
+            seen_names.add(metric.name.casefold())
 
         # Parse filters as segments
         segments = []
@@ -387,6 +543,7 @@ class SnowflakeAdapter(BaseAdapter):
             metrics=metrics,
             segments=segments,
         )
+        _resolve_row_definitions(model)
         for metric_def in table_def.get("metrics") or []:
             metric = self._parse_metric(metric_def)
             if metric:
@@ -925,7 +1082,7 @@ class SnowflakeAdapter(BaseAdapter):
         top_level_metrics = []
         for name in graph_only_metric_names(graph, resolved_models):
             metric = graph.metrics[name]
-            metric_def = self._export_metric(metric, top_level=True)
+            metric_def = self._export_metric(metric, top_level=True, source_sql=_source_sql(metric, resolved_models))
             # Skip metric types Snowflake cannot represent (no `expr`) rather than
             # emitting an invalid stub that would fail to re-parse.
             if "expr" not in metric_def:
@@ -1008,7 +1165,10 @@ class SnowflakeAdapter(BaseAdapter):
         dimensions = []
         time_dimensions = []
 
+        local_models = {model.name: model}
         for dim in model.dimensions:
+            if source_sql := _source_sql(dim, local_models):
+                dim = dim.model_copy(update={"sql": source_sql})
             if (
                 dim.type == "time"
                 and (dim.metadata or {}).get("snowflake", {}).get("dimension_section") != "dimensions"
@@ -1032,6 +1192,7 @@ class SnowflakeAdapter(BaseAdapter):
         # row-level fact. A row count also has no fact expression to emit.
         metric_only_keys = ("source_metric", "using_relationships")
         for metric in model.metrics:
+            source_sql = _source_sql(metric, local_models)
             snowflake_meta = (metric.metadata or {}).get("snowflake", {})
             has_metric_only_key = any(key in snowflake_meta for key in metric_only_keys)
             if (
@@ -1042,7 +1203,7 @@ class SnowflakeAdapter(BaseAdapter):
                 and not metric.sql_expr.rstrip().endswith("*")
             ):
                 # Simple aggregation -> fact
-                fact = self._export_fact(metric, model.name)
+                fact = self._export_fact(metric, model.name, source_sql)
                 facts.append(fact)
             else:
                 # Complex metric or derived -> metric. Snowflake has no
@@ -1063,7 +1224,7 @@ class SnowflakeAdapter(BaseAdapter):
                         source="snowflake",
                     )
                     continue
-                metric_def = self._export_metric(metric, model_name=model.name)
+                metric_def = self._export_metric(metric, model_name=model.name, source_sql=source_sql)
                 if "expr" not in metric_def and metric.filters:
                     record_export_note(
                         "metric_filter",
@@ -1169,6 +1330,7 @@ class SnowflakeAdapter(BaseAdapter):
         if dim.sample_values:
             dim_def["sample_values"] = dim.sample_values
         snowflake_meta = dict((dim.metadata or {}).get("snowflake", {}))
+        snowflake_meta.pop("binding", None)
         snowflake_meta.pop("dimension_section", None)
         if snowflake_meta.pop("implicit_data_type", None) == dim.type and not dim.logical_data_type:
             dim_def.pop("data_type", None)
@@ -1197,12 +1359,13 @@ class SnowflakeAdapter(BaseAdapter):
             # ``public`` back to true actually unhides the field on export.
             del dim_def["access_modifier"]
 
-    def _export_fact(self, metric: Metric, model_name: str) -> dict:
+    def _export_fact(self, metric: Metric, model_name: str, source_sql: str | None) -> dict:
         """Export metric as Snowflake fact.
 
         Args:
             metric: Metric to export
             model_name: Owning table name for local column resolution
+            source_sql: Original fact expression if its inputs are unchanged
 
         Returns:
             Fact definition dictionary
@@ -1212,8 +1375,11 @@ class SnowflakeAdapter(BaseAdapter):
         if metric.description:
             fact["description"] = metric.description
 
-        fact["expr"] = self._local_metric_sql(metric.sql_expr, model_name, metric)
+        fact["expr"] = self._local_metric_sql(
+            source_sql or metric.sql_expr, model_name, metric, authored=bool(source_sql)
+        )
         snowflake_meta = dict((metric.metadata or {}).get("snowflake", {}))
+        snowflake_meta.pop("binding", None)
         implicit = snowflake_meta.pop("implicit_default_aggregation", False)
         if not implicit or metric.agg != "sum":
             fact["default_aggregation"] = metric.agg
@@ -1235,7 +1401,7 @@ class SnowflakeAdapter(BaseAdapter):
         return fact
 
     @staticmethod
-    def _local_metric_sql(sql: str, model_name: str, metric: Metric) -> str:
+    def _local_metric_sql(sql: str, model_name: str, metric: Metric, *, authored: bool = False) -> str:
         """Unqualify local references without rebinding another table's columns."""
         sql = strip_model_qualifier(sql, dialect="snowflake")
         if "." not in sql:
@@ -1244,16 +1410,23 @@ class SnowflakeAdapter(BaseAdapter):
         def local(column: exp.Column, source: str) -> str | None:
             if not column.table:
                 return None
-            if len(column.parts) == 2 and column.table.casefold() == model_name.casefold():
-                return source[column.this.meta["start"] - column.parts[0].meta["start"] :]
-            if (metric.metadata or {}).get("snowflake", {}).get("using_relationships"):
-                return None
+            if len(column.parts) == 2:
+                # Cortex can refer to related fields without using_relationships
+                # when there is only one join path. Keep those authored references.
+                if authored:
+                    return None
+                if column.table.casefold() == model_name.casefold():
+                    return source[column.this.meta["start"] - column.parts[0].meta["start"] :]
+                if (metric.metadata or {}).get("snowflake", {}).get("using_relationships"):
+                    return None
             raise ValueError(f"Snowflake table metric {model_name}.{metric.name} references {source} outside its table")
 
         rewritten = rewrite_sql_column_spans(sql, local, dialect="snowflake")
         return sql if rewritten is None else rewritten
 
-    def _export_metric(self, metric: Metric, *, top_level: bool = False, model_name: str | None = None) -> dict:
+    def _export_metric(
+        self, metric: Metric, *, top_level: bool = False, model_name: str | None = None, source_sql: str | None = None
+    ) -> dict:
         """Export metric to Snowflake metric format.
 
         Args:
@@ -1265,15 +1438,15 @@ class SnowflakeAdapter(BaseAdapter):
                 are stripped to bare column references.
             model_name: Owning table of a table-scoped metric. Row filters are
                 folded into the aggregated expression against this table's rows.
+            source_sql: Original expression if its inputs are unchanged
 
         Returns:
             Metric definition dictionary
         """
         metric_def = {"name": metric.name}
         snowflake_meta = dict((metric.metadata or {}).get("snowflake", {}))
-        source_sql = snowflake_meta.pop("source_sql", None)
-        expanded_sql = snowflake_meta.pop("expanded_sql", None)
-        if source_sql and metric.sql == expanded_sql:
+        snowflake_meta.pop("binding", None)
+        if source_sql:
             metric = metric.model_copy(update={"sql": source_sql})
 
         if metric.description:
@@ -1305,9 +1478,9 @@ class SnowflakeAdapter(BaseAdapter):
         elif metric.type in {None, "derived"} and (metric.agg or metric.sql):
             expression = metric.to_sql() if metric.agg and not metric.type else metric.sql
             if expression:
-                metric_def["expr"] = (
-                    self._local_metric_sql(expression, model_name, metric) if model_name else expression
-                )
+                if model_name:
+                    expression = self._local_metric_sql(expression, model_name, metric, authored=bool(source_sql))
+                metric_def["expr"] = expression
 
         if metric.synonyms:
             metric_def["synonyms"] = metric.synonyms

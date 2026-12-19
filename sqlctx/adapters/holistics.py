@@ -329,6 +329,7 @@ class HolisticsAdapter(BaseAdapter):
         # A declaration is not another active use of a named dataset edge.
         # Standalone relationship files may also have no dataset at all.
         active_datasets: dict[str, set[str]] = {}
+        inactive_datasets: dict[str, set[str]] = {}
         for ref in pending_relationship_refs:
             name = ref.name
             if name not in declarations and ref.dataset and "." in ref.dataset:
@@ -337,9 +338,13 @@ class HolisticsAdapter(BaseAdapter):
             datasets = active_datasets.setdefault(name, set())
             if ref.active and ref.dataset:
                 datasets.add(ref.dataset)
+            elif ref.dataset:
+                inactive_datasets.setdefault(name, set()).add(ref.dataset)
         for name, (block, context) in declarations.items():
             if name in active_datasets and not active_datasets[name]:
                 continue
+            if inactive_datasets.get(name, set()) - active_datasets.get(name, set()):
+                raise ValueError(f"Conflicting Holistics dataset activation for relationship {name}")
             if rel := _parse_relationship_block(block, context):
                 rel.name = name
                 rel.datasets = active_datasets.get(name, set())
@@ -350,11 +355,23 @@ class HolisticsAdapter(BaseAdapter):
         return graph
 
     def _attach_relationships(self, graph: SemanticGraph, relationships: list[_AmlRelationship]) -> None:
+        # Every query uses the same graph. A different active edge for the
+        # same pair in another dataset would silently use the first join.
+        scopes: dict[frozenset[str], _AmlRelationship] = {}
         for rel in relationships:
             if rel.from_model not in graph.models or rel.to_model not in graph.models:
                 continue
 
             model = graph.models[rel.from_model]
+            endpoints = frozenset((rel.from_model, rel.to_model))
+            other = scopes.setdefault(endpoints, rel)
+            if other.datasets != rel.datasets:
+                # A reverse declaration of the same equality is harmless.
+                pairs = {(other.from_field, other.to_field), *other.extra_pairs}
+                if other.from_model != rel.from_model:
+                    pairs = {(right, left) for left, right in pairs}
+                if pairs != {(rel.from_field, rel.to_field), *rel.extra_pairs}:
+                    raise ValueError(f"Conflicting Holistics dataset joins between {rel.from_model} and {rel.to_model}")
             left = [rel.from_field, *(pair[0] for pair in rel.extra_pairs)]
             right = [rel.to_field, *(pair[1] for pair in rel.extra_pairs)]
             foreign, primary = (left, right) if rel.rel_type == "many_to_one" else (right, left)
@@ -489,7 +506,7 @@ class HolisticsAdapter(BaseAdapter):
             for source in models.values():
                 for dimension in source.dimensions:
                     if _native(dimension).get("dataset") == model.name:
-                        lines.extend(_export_dimension(dimension, None, owner=source.name))
+                        lines.extend(_export_dimension(dimension, source, dataset=True))
         else:
             lines.append("  type: 'query'" if model.sql else "  type: 'table'")
 
@@ -503,7 +520,7 @@ class HolisticsAdapter(BaseAdapter):
 
         for dimension in model.dimensions:
             if "dataset" not in _native(dimension):
-                lines.extend(_export_dimension(dimension, model.primary_key))
+                lines.extend(_export_dimension(dimension, model, dataset=dataset))
 
         # AML marks the key on a dimension. Declare a key column that is not
         # already a dimension so import does not fall back to an assumed `id`.
@@ -522,7 +539,7 @@ class HolisticsAdapter(BaseAdapter):
             )
 
         for metric in model.metrics:
-            lines.extend(_export_measure(metric, model.name, dataset=dataset))
+            lines.extend(_export_measure(metric, model, dataset=dataset))
 
         lines.append("}")
         return "\n".join(lines) + "\n"
@@ -1306,9 +1323,10 @@ def _iter_blocks(items: Iterable[AmlItem], kind: str) -> Iterable[AmlBlock]:
 
 def _model_metadata(block: AmlBlock, constants: dict[str, AmlValue], context: _FileContext) -> dict:
     properties = _properties_from_items(block.items)
+    contexts = _property_contexts_from_items(block.items)
     native: dict = {}
     for key in ("label", "owner", "data_source_name"):
-        value = _value_as_string(properties.get(key), constants, context)
+        value = _value_as_string(properties.get(key), constants, contexts.get(key) or context)
         if value:
             native[key] = value
     declarations = [item.source for item in block.items if isinstance(item, (AmlBlock, AmlProperty)) and item.source]
@@ -1318,7 +1336,7 @@ def _model_metadata(block: AmlBlock, constants: dict[str, AmlValue], context: _F
         members = properties.get("models")
         native["models"] = (
             [
-                _qualify_name(_expression_to_string(member), context)
+                _qualify_name(_expression_to_string(member), contexts.get("models") or context)
                 for member in members
                 if isinstance(member, (Reference, Identifier))
             ]
@@ -1330,6 +1348,19 @@ def _model_metadata(block: AmlBlock, constants: dict[str, AmlValue], context: _F
 
 def _definition_state(field: Dimension | Metric) -> dict:
     return field.model_dump(include={"name", "sql", "type", "agg", "filters", "numerator", "denominator"})
+
+
+def _can_replay_definition(field: Dimension | Metric, model: Model) -> bool:
+    native = _native(field)
+    if native.get("state") != _definition_state(field):
+        return False
+    # Interpolated sibling expressions are inlined during import. Replaying
+    # the original reference after a sibling edit would change the result.
+    for name, sql in native.get("inlined", {}).items():
+        sibling = model.get_dimension(name)
+        if not sibling or sibling.sql != sql:
+            return False
+    return True
 
 
 def _remember_field(
@@ -1383,6 +1414,7 @@ def _bind_model_fields(model: Model) -> None:
             if not sibling or sibling is field:
                 return name
             bind(sibling)
+            native.setdefault("inlined", {})[name] = sibling.sql
             if not sibling.sql:
                 return name
             return f"({sibling.sql})"
@@ -1682,6 +1714,7 @@ def _resolve_dataset_artifacts(
         metric = _parse_measure_block(metric_block, constants, context)
         if metric:
             metric.name = name
+            _bind_aql_models(metric, metric_block, context, existing_models)
             standalone_metrics[name] = metric
 
     dataset_models: dict[str, Model] = {}
@@ -1750,6 +1783,43 @@ def _resolve_standalone_metric_reference(
             resolved.name = item.key
             return resolved
     return None
+
+
+def _bind_aql_models(
+    field: Dimension | Metric,
+    block: AmlBlock,
+    context: _FileContext,
+    models: dict[str, Model],
+    output_module: str | None = None,
+) -> None:
+    """Treat a module-qualified AML model as one SQL identifier, even if a root model shares its name."""
+    native = _native(field)
+    if not field.sql or native.get("tag", "").lower() != "aql":
+        return
+    context = _property_contexts_from_items(block.items).get("definition") or context
+
+    def qualify(column, _: str, *, aml: bool = False) -> str | None:
+        if not column.table:
+            return None
+        name = ".".join(part.name for part in column.parts[:-1])
+        qualified = _qualify_name(name, context)
+        if qualified not in models or "." not in qualified:
+            return None
+        if aml and _qualify_declared_name(name, output_module) == qualified:
+            return None
+        model = qualified if aml else f'"{qualified}"'
+        return f"{model}.{column.this.sql()}"
+
+    sql = rewrite_sql_column_spans(field.sql, qualify)
+    if sql and sql != field.sql:
+        field.sql = sql
+        native["state"] = _definition_state(field)
+        # Exported datasets are standalone files without the original use
+        # declarations, and may include fields from other modules.
+        body = rewrite_sql_column_spans(native["body"], lambda col, text: qualify(col, text, aml=True))
+        if body is None:
+            raise ValueError(f"Cannot qualify Holistics AQL references in {field.name}")
+        native["body"] = body
 
 
 def _parse_dataset_block(
@@ -1826,10 +1896,13 @@ def _parse_dataset_block(
                     )
                 )
                 _remember_field(metrics[-1], item, constants, item_context)
+                _bind_aql_models(metrics[-1], item, item_context, existing_models, context.module_prefix)
             else:
+                _bind_aql_models(dimension, item, item_context, existing_models, context.module_prefix)
                 owner = _properties_from_items(item.items).get("model")
                 if isinstance(owner, (Identifier, Reference)):
-                    name = _qualify_name(_expression_to_string(owner), item_context)
+                    owner_context = _property_contexts_from_items(item.items).get("model") or item_context
+                    name = _qualify_name(_expression_to_string(owner), owner_context)
                     target = existing_models.get(name)
                     if not target or target.get_dimension(dimension.name) or target.get_metric(dimension.name):
                         raise ValueError(f"Cannot bind Holistics dataset dimension {name}.{dimension.name}")
@@ -1841,6 +1914,7 @@ def _parse_dataset_block(
         elif item.kind in {"measure", "metric"}:
             metric = _parse_measure_block(item, constants, item_context)
             if metric:
+                _bind_aql_models(metric, item, item_context, existing_models, context.module_prefix)
                 metrics.append(metric)
 
     metadata = _model_metadata(block, constants, context)
@@ -1876,11 +1950,11 @@ def _bind_dataset_fields(
     def expand(sql: str, visiting: set[tuple[str, str]], owners: set[str] | None = None) -> str:
         def resolve(column, _: str) -> str | None:
             key = (column.table, column.name)
-            if owners is not None and column.table:
-                owners.add(column.table)
             if key in visiting:
                 raise ValueError(f"Cyclic Holistics dataset dimension reference {column.sql()}")
             if key in expressions:
+                if owners is not None:
+                    owners.add(column.table)
                 return f"({expand(expressions[key], visiting | {key})})"
             return None
 
@@ -1897,10 +1971,13 @@ def _bind_dataset_fields(
                 native["requires_join"] = True
                 return None
             local = owner.get_dimension(column.name)
+            if local:
+                native.setdefault("inlined", {})[column.name] = local.sql
             return f"({local.sql})" if local and local.sql else column.this.sql()
 
         physical = rewrite_sql_column_spans(expanded, physical_column)
         if native.get("requires_join"):
+            native.pop("inlined", None)
             # The dimension can only be evaluated after the join. Expand
             # its expression at aggregate sites and block direct grouping.
             record_import_note(
@@ -1922,6 +1999,8 @@ def _bind_dataset_fields(
             owners = set()
             expanded = expand(metric.sql, set(), owners)
             if expanded != metric.sql:
+                if len(owners) > 1:
+                    raise ValueError(f"Holistics metric {metric.name} combines dataset dimensions at different grains")
                 metric.sql = expanded
                 native = _native(metric)
                 if len(owners) == 1:
@@ -2689,13 +2768,11 @@ def _dedupe_relationships(relationships: Iterable[_AmlRelationship]) -> list[_Am
     return list(deduped.values())
 
 
-def _export_dimension(
-    dimension: Dimension, primary_key: str | list[str] | None, *, owner: str | None = None
-) -> list[str]:
+def _export_dimension(dimension: Dimension, model: Model, *, dataset: bool) -> list[str]:
     lines = [f"  dimension {dimension.name} {{"]
     native = _native(dimension)
-    if owner:
-        lines.append(f"    model: {owner}")
+    if "dataset" in native:
+        lines.append(f"    model: {model.name}")
     if native.get("hidden"):
         lines.append("    hidden: true")
 
@@ -2708,15 +2785,15 @@ def _export_dimension(
     if dimension.description:
         lines.append(f"    description: '{_escape_single_quotes(dimension.description)}'")
 
-    if dimension.name == primary_key or isinstance(primary_key, list) and dimension.name in primary_key:
+    if not dataset and dimension.name in model.primary_key_columns:
         lines.append("    primary_key: true")
 
     if dimension.format:
         lines.append(f"    format: '{_escape_single_quotes(dimension.format)}'")
 
-    if native.get("state") == _definition_state(dimension):
+    if _can_replay_definition(dimension, model):
         lines.append(f"    definition: @{native['tag']} {native['body']};;")
-    elif owner and ("state" in native or dimension.sql):
+    elif dataset and ("state" in native or dimension.sql):
         raise ValueError(f"Edited Holistics dataset dimension {dimension.name} requires an AQL definition")
     elif dimension.sql and dimension.sql != dimension.name:
         lines.append(f"    definition: @sql {dimension.sql};;")
@@ -2737,7 +2814,7 @@ def _measure_definition(metric: Metric, model_name: str) -> str | None:
     return filtered_measure_sql(metric, model_name)
 
 
-def _export_measure(metric: Metric, model_name: str, *, dataset: bool) -> list[str]:
+def _export_measure(metric: Metric, model: Model, *, dataset: bool) -> list[str]:
     kind = "metric" if dataset else "measure"
     lines = [f"  {kind} {metric.name} {{"]
     native = _native(metric)
@@ -2755,7 +2832,7 @@ def _export_measure(metric: Metric, model_name: str, *, dataset: bool) -> list[s
     if metric.format:
         lines.append(f"    format: '{_escape_single_quotes(metric.format)}'")
 
-    if native.get("state") == _definition_state(metric):
+    if _can_replay_definition(metric, model):
         if native.get("aggregation_type"):
             lines.append(f"    aggregation_type: '{_escape_single_quotes(native['aggregation_type'])}'")
         lines.append(f"    definition: @{native['tag']} {native['body']};;")
@@ -2775,7 +2852,7 @@ def _export_measure(metric: Metric, model_name: str, *, dataset: bool) -> list[s
         definition = metric.sql
     elif metric.agg:
         aggregation_type = _map_agg_to_aml(metric.agg)
-        definition = _measure_definition(metric, model_name)
+        definition = _measure_definition(metric, model.name)
     elif metric.sql:
         aggregation_type = "custom"
         definition = metric.sql

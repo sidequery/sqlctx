@@ -127,6 +127,141 @@ def test_snowflake_array_index_and_dollar_string_in_filtered_metric(tmp_path):
     assert expression == "SUM(CASE WHEN label <> $$text {model}.status$$ THEN prices[idx] END)"
 
 
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_calculated_input_chains_shadow_physical_columns_once(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    table = {
+        "name": "orders",
+        "base_table": {"table": "orders"},
+        "primary_key": {"columns": ["id"]},
+        "dimensions": [{"name": "cost_adjusted", "expr": "cost + 1"}],
+        "facts": [
+            {"name": "net", "expr": "gross - cost_adjusted"},
+            {"name": "gross", "expr": "amount * 2"},
+            {"name": "rebate", "expr": "rebate - cost"},
+        ],
+        "metrics": [
+            {"name": "mean", "expr": "TOTAL / n"},
+            {"name": "mixed", "expr": "total / COUNT(*)"},
+            {"name": "ratio", "expr": "orders.total / orders.n"},
+            {"name": "total", "expr": "SUM(net)"},
+            {"name": "n", "expr": "COUNT(*)"},
+            {"name": "twice", "expr": "SUM(rebate) * 2"},
+        ],
+    }
+    document = {
+        "name": "sales",
+        "tables": [table],
+        "metrics": [
+            {"name": "avg_up", "expr": "ORDERS.TOTAL / ORDERS.N"},
+            {"name": "rebates", "expr": "SUM(orders.rebate)"},
+        ],
+    }
+    before, after, exported = roundtrip(tmp_path, document)
+    assert exported == document
+    with duckdb.connect() as db:
+        db.execute(
+            "create table orders as select * from (values (1,20,2,100,110), (2,10,4,50,130), "
+            "(3,null,5,null,160)) t(id,amount,cost,rebate,gross)"
+        )
+        for graph in (before, after):
+            layer = SemanticLayer(auto_register=False, engine=engine)
+            layer.graph = graph
+            for name, expected in (
+                ("orders.net", 52),
+                ("orders.total", 52),
+                ("orders.mean", 52 / 3),
+                ("orders.ratio", 52 / 3),
+                ("orders.mixed", 52 / 3),
+                ("avg_up", 52 / 3),
+                ("orders.twice", 288),
+                ("rebates", 144),
+            ):
+                assert db.execute(layer.compile(metrics=[name])).fetchone() == (expected,)
+
+
+def test_editing_a_fact_does_not_rebind_an_existing_metric_on_export(tmp_path):
+    table = {
+        "name": "orders",
+        "base_table": {"table": "orders"},
+        "facts": [{"name": "net", "expr": "amount - cost"}],
+        "metrics": [{"name": "total", "expr": "SUM(net)"}],
+    }
+    graph, _, _ = roundtrip(tmp_path, {"name": "sales", "tables": [table]})
+    graph.models["orders"].get_metric("net").sql = "amount"
+    path = tmp_path / "edited.yaml"
+    adapter = SnowflakeAdapter()
+    adapter.export(graph, path)
+    with duckdb.connect() as db:
+        db.execute("create table orders as select 20 as amount, 3 as cost")
+        for source in (graph, adapter.parse(path)):
+            layer = SemanticLayer(auto_register=False)
+            layer.graph = source
+            assert db.execute(layer.compile(metrics=["orders.net", "orders.total"])).fetchone() == (20, 17)
+
+
+@pytest.mark.parametrize("expression", ["net", "net - cost"])
+def test_edited_logical_name_cannot_shadow_a_physical_input_on_export(tmp_path, expression):
+    table = {
+        "name": "orders",
+        "base_table": {"table": "orders"},
+        "facts": [{"name": "net", "expr": expression}],
+        "metrics": [{"name": "total", "expr": "SUM(net)"}],
+    }
+    graph, _, _ = roundtrip(tmp_path, {"name": "sales", "tables": [table]})
+    graph.models["orders"].get_metric("net").sql = "amount"
+    with pytest.raises(ValueError, match="rebind the edited input orders.net"):
+        SnowflakeAdapter().export(graph, tmp_path / "edited.yaml")
+
+
+def test_related_fields_without_explicit_path_roundtrip(tmp_path):
+    document = {
+        "name": "sales",
+        "tables": [
+            {
+                "name": "orders",
+                "base_table": {"table": "orders"},
+                "facts": [{"name": "amount", "expr": "order_total"}],
+                "metrics": [{"name": "discounts", "expr": "SUM(customers.discount)"}],
+            },
+            {
+                "name": "customers",
+                "base_table": {"table": "customers"},
+                "primary_key": {"columns": ["id"]},
+                "facts": [
+                    {"name": "discount", "expr": "discount"},
+                    {"name": "revenue", "expr": "SUM(orders.amount)"},
+                ],
+            },
+        ],
+        "relationships": [
+            {
+                "name": "buyer",
+                "left_table": "orders",
+                "right_table": "customers",
+                "relationship_columns": [{"left_column": "customer_id", "right_column": "id"}],
+            }
+        ],
+    }
+    _, _, exported = roundtrip(tmp_path, document)
+    assert exported == document
+
+
+@pytest.mark.parametrize(
+    "fields, message",
+    [
+        ({"facts": [{"name": "a", "expr": "b + 1"}, {"name": "b", "expr": "a - 1"}]}, "Cyclic"),
+        ({"metrics": [{"name": "n", "expr": "COUNT(orders.*)"}]}, "qualified wildcard"),
+        ({"metrics": [{"name": "n", "expr": "COUNT(*)"}, {"name": "N", "expr": "SUM(x)"}]}, "Duplicate"),
+    ],
+)
+def test_ambiguous_or_unrepresentable_expressions_fail_import(tmp_path, fields, message):
+    table = {"name": "orders", "base_table": {"table": "orders"}, **fields}
+    with pytest.raises(ValueError, match=message):
+        roundtrip(tmp_path, {"name": "sales", "tables": [table]})
+
+
 def test_windowed_metric_cannot_export_as_its_raw_input(tmp_path):
     graph = SemanticGraph()
     metric = Metric(name="rolling", type="cumulative", agg="sum", sql="amount", window="7 days")

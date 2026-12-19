@@ -35,6 +35,10 @@ rejects the ambiguous metric. Null filling, time offsets and non-additive
 dimensions also prevent automatic placement. The exporter reports any suffix
 it adds to avoid a name collision.
 
+Separate aggregates such as `SUM(orders.net) - SUM(customers.credit)` must
+each read their own rows. Hex export rejects placement when it would evaluate
+both aggregates on a shared join and change either total.
+
 The first `unique` dimension supplies the primary key. Additional unique
 dimensions are separate candidate keys. Hex cannot represent a composite
 key, so export reports it without marking its components individually unique.
@@ -54,11 +58,14 @@ in separate files. Active named and inline equality relationships can have
 multiple column pairs. The importer skips inactive relationships and rejects
 join filters or pairs that refer to different sets of models.
 Multiple dimensions marked `primary_key` form one compound key.
+If two datasets need conflicting active relationships or different join keys
+between the same models, import fails because the graph shares those joins.
 
 Directory export writes separate `.model.aml` and `.dataset.aml` files.
 Dataset dimensions keep their model assignments. A cross-model dataset
 dimension such as `items.quantity * merchants.price` can be used inside an
 aggregate. Grouping directly by that dimension fails validation.
+An aggregate that combines dimensions with incompatible row grains also fails.
 Unchanged dataset fields retain their AQL definitions. Export rejects changes
 to their translated SQL. Edit the AQL in the source project and reimport it.
 Model fields retain unchanged SQL interpolation such as
