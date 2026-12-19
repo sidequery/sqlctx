@@ -4,13 +4,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlctx import SemanticLayer, load_from_directory
-from sqlctx.runtime import native_authoring
+from sqlctx.core.semantic_graph import SemanticGraph
+from sqlctx.runtime import current_authoring_engine
 from sqlctx.validation import validate_metric, validate_model, validate_model_warnings
 
 
 @dataclass
 class ValidationReport:
     directory: Path
+    # Reuse this exact import for runtime validation, including executable Python models.
+    graph: SemanticGraph = field(default_factory=SemanticGraph, repr=False, compare=False, kw_only=True)
+    dialect: str = field(default="duckdb", kw_only=True)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     info: list[str] = field(default_factory=list)
@@ -45,23 +49,24 @@ def validate_directory(
 ) -> ValidationReport:
     """Load and validate semantic layer definitions from a directory."""
     directory = Path(directory)
-    report = ValidationReport(directory=directory)
 
     if authoring_mode not in {"sqlctx", "ossie-portable"}:
         raise ValueError("authoring_mode must be sqlctx or ossie-portable")
     if authoring_mode == "ossie-portable" and not ossie_expression_dialect:
         raise ValueError("Portable authoring requires an explicit ossie_expression_dialect")
 
-    layer = SemanticLayer(engine="rust" if native_authoring() else "python")
-    load_from_directory(layer, str(directory), ossie_scope_id=ossie_scope_id)
+    with SemanticLayer(engine=current_authoring_engine()) as layer:
+        load_from_directory(layer, str(directory), ossie_scope_id=ossie_scope_id)
+        graph = layer.graph
+        report = ValidationReport(directory=directory, graph=graph, dialect=layer.dialect)
 
-    if not layer.graph.models:
+    if not graph.models:
         report.errors.append("No models found in directory")
         return report
 
-    report.info.append(f"Loaded {len(layer.graph.models)} models")
+    report.info.append(f"Loaded {len(graph.models)} models")
 
-    for model_name, model in layer.graph.models.items():
+    for model_name, model in graph.models.items():
         report.errors.extend(validate_model(model))
         report.warnings.extend(validate_model_warnings(model))
 
@@ -71,10 +76,10 @@ def validate_directory(
             report.warnings.append(f"Model '{model_name}' has no metrics")
 
         for metric in model.metrics:
-            report.errors.extend(validate_metric(metric, layer.graph))
+            report.errors.extend(validate_metric(metric, graph))
 
         for rel in model.relationships:
-            if rel.related_model not in layer.graph.models:
+            if rel.related_model not in graph.models:
                 role_detail = f" role '{rel.name}' targeting" if rel.target_model else " relationship to"
                 report.errors.append(f"Model '{model_name}' has{role_detail} '{rel.related_model}' which doesn't exist")
 
@@ -88,23 +93,23 @@ def validate_directory(
             base = model_meta.get("base")
             if not base:
                 report.errors.append(f"Hex view '{model_name}' must have a 'base' model reference defined")
-            elif base not in layer.graph.models:
+            elif base not in graph.models:
                 report.errors.append(f"Hex view '{model_name}' references base model '{base}' which doesn't exist")
             if not model_meta.get("contents"):
                 report.errors.append(f"Hex view '{model_name}' must have non-empty 'contents' defined")
 
-    for metric in layer.graph.metrics.values():
-        report.errors.extend(validate_metric(metric, layer.graph))
+    for metric in graph.metrics.values():
+        report.errors.extend(validate_metric(metric, graph))
 
-    if len(layer.graph.models) > 1:
-        orphaned = _find_orphaned_models(layer.graph.models)
+    if len(graph.models) > 1:
+        orphaned = _find_orphaned_models(graph.models)
 
         if orphaned:
             report.warnings.append(f"Orphaned models (no relationships): {', '.join(orphaned)}")
 
-    total_dims = sum(len(model.dimensions) for model in layer.graph.models.values())
-    total_metrics = sum(len(model.metrics) for model in layer.graph.models.values())
-    total_rels = sum(len(model.relationships) for model in layer.graph.models.values())
+    total_dims = sum(len(model.dimensions) for model in graph.models.values())
+    total_metrics = sum(len(model.metrics) for model in graph.models.values())
+    total_rels = sum(len(model.relationships) for model in graph.models.values())
 
     report.info.append(f"Total dimensions: {total_dims}")
     report.info.append(f"Total metrics: {total_metrics}")
@@ -133,7 +138,7 @@ def validate_directory(
         # The scope is only an in-memory validation envelope, never a new identity.
         profile = DBT_1_12_0_1_1 if ossie_consumer_profile == "dbt-1.12" else OSSIE_CORE_0_2_0_DEV0
         result = synthesize_ossie_document(
-            layer.graph,
+            graph,
             scope_name=ossie_scope_id or "authoring_validation",
             expression_dialect=ossie_expression_dialect,
             schema_version=profile.schema_version,

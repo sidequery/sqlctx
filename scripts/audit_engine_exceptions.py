@@ -115,6 +115,8 @@ def classify(path, scope, kind, source, context):
             "Deselected by default addopts; may additionally have dependency or behavioral skips.",
         )
     if kind == "engine-matrix":
+        if (path, scope) == ("tests/core/test_runtime_defaults.py", "test_default_matches_wheel_platforms"):
+            return None, "Expected defaults across supported and unsupported platforms, not an engine selection."
         if "'python'" in source or '"python"' in source:
             if not re.search(r"""['"](?:(?:public|native)_)?rust['"]""", source):
                 if scope.split("::")[-1] in PRIVATE_CONTRACTS:
@@ -160,6 +162,8 @@ def classify(path, scope, kind, source, context):
         )
         if not python_pin:
             return None, "Engine route control or default/reset observation; not a Python exclusion."
+        if (path, scope) == ("tests/test_cli_commands.py", "test_rust_rewriter_fallback_without_environment_mutation"):
+            return None, "The CLI selects Rust over a conflicting Python environment and exercises fallback."
         if path == "tests/semantic_conformance/test_yardstick_source_dialects.py" and scope == "result":
             return None, "Python arm of a paired rewrite, with native rewrite_semantic_input on the other arm."
         if (path, scope) in {
@@ -270,7 +274,7 @@ def scan_file(path, replay):
             return {
                 "test": relative + "::" + test,
                 "category": None,
-                "evidence": "tests/engine_helpers.py selects the direct graph compiler or rewriter with --test-engine and forbids native fallback.",
+                "evidence": "tests/engine_helpers.py follows the runtime default or --test-engine. Once selected, native compilation and rewriting do not fall back.",
             }
         reviewed = replay.get("helper_evidence", {}).get(relative + "::" + test)
         if reviewed is not None:
@@ -626,7 +630,7 @@ def main():
         found, tests = scan_file(path, replay)
         records.extend(found)
         declared.extend(tests)
-    # Root autouse fixtures select every test, not zero tests in conftest itself.
+    # Root hooks and autouse fixtures affect every test in their subtree.
     for record in records:
         if record["path"].endswith("/conftest.py") and not record["declared_tests"]:
             directory = record["path"].removesuffix("conftest.py")
@@ -742,9 +746,9 @@ def main():
         "",
         "- Missing native Rust is an `optional-host` gate operationally, but unacceptable for a Rust-readiness run.",
         "- `--check-core` fails for unresolved direct helper coverage, explicit Python pins or stale helper evidence. Legacy OSI format selection and shared database skips are reported separately. They do not select the semantic compiler.",
-        "- `tests/engine_helpers.py` runs direct graph contracts through the selected compiler and rewriter without fallback, including queries over graphs imported by Python adapters.",
+        "- `tests/engine_helpers.py` uses Rust for direct graph contracts when auto can import the extension. Native compilation and rewriting stay strict, including for graphs imported by Python adapters.",
         "- `--test-engine rust` selects the public layer. Importing that layer from its implementation module does not pin Python. Direct `SQLGenerator` and `QueryRewriter` use must be assessed separately.",
-        "- CI runs Python 3.11–3.14 for Python and 3.12 for Rust. Both shared lanes exclude `integration`; integration.yml supplies separate engine runs. Inspect `selection_rules` for all commands and environment controls.",
+        "- CI exercises the unforced default and explicit Python reference on Python 3.11–3.14, plus strict Rust on 3.12. The shared suite excludes `integration`. The database workflow runs the three modes separately and retains dedicated Ossie routes. See `selection_rules` for commands and environment controls.",
         "- Zero executable xfail records means the prose mention of xfail in LookML fixtures is not an active exemption.",
         "",
         "## Behavioral omissions and Python pins",

@@ -8,34 +8,34 @@ The JSON records the source, enclosing conditions, scope and affected tests for 
 
 ```json
 {
-  "source_records": 987,
+  "source_records": 988,
   "by_kind": {
-    "engine-control": 335,
-    "engine-matrix": 126,
+    "engine-control": 333,
+    "engine-matrix": 127,
     "implementation-import": 107,
-    "importorskip": 291,
+    "importorskip": 292,
     "integration-marker": 14,
     "legacy-adapter-import": 6,
     "public-layer-import": 20,
     "skip": 69,
-    "skipif": 19
+    "skipif": 20
   },
-  "exception_records": 435,
-  "observation_records": 552,
+  "exception_records": 440,
+  "observation_records": 548,
   "exceptions_by_category": {
     "external-service": 47,
-    "intentional-Python-only": 37,
-    "intentional-Rust-only": 7,
-    "optional-host": 334,
+    "intentional-Python-only": 40,
+    "intentional-Rust-only": 8,
+    "optional-host": 335,
     "real-gap": 10
   },
   "exceptions_by_direction": {
-    "both-engines": 386,
-    "python-only-exclusion": 7,
-    "rust-coverage-exclusion": 42
+    "both-engines": 387,
+    "python-only-exclusion": 8,
+    "rust-coverage-exclusion": 45
   },
-  "declared_test_functions": 7486,
-  "collected_nodeids": 15842,
+  "declared_test_functions": 7463,
+  "collected_nodeids": 15679,
   "unresolved_core_exclusions": 0,
   "stale_helper_evidence": 0,
   "direct_helper_tests": {
@@ -57,9 +57,9 @@ The JSON records the source, enclosing conditions, scope and affected tests for 
 
 - Missing native Rust is an `optional-host` gate operationally, but unacceptable for a Rust-readiness run.
 - `--check-core` fails for unresolved direct helper coverage, explicit Python pins or stale helper evidence. Legacy OSI format selection and shared database skips are reported separately. They do not select the semantic compiler.
-- `tests/engine_helpers.py` runs direct graph contracts through the selected compiler and rewriter without fallback, including queries over graphs imported by Python adapters.
+- `tests/engine_helpers.py` uses Rust for direct graph contracts when auto can import the extension. Native compilation and rewriting stay strict, including for graphs imported by Python adapters.
 - `--test-engine rust` selects the public layer. Importing that layer from its implementation module does not pin Python. Direct `SQLGenerator` and `QueryRewriter` use must be assessed separately.
-- CI runs Python 3.11–3.14 for Python and 3.12 for Rust. Both shared lanes exclude `integration`; integration.yml supplies separate engine runs. Inspect `selection_rules` for all commands and environment controls.
+- CI exercises the unforced default and explicit Python reference on Python 3.11–3.14, plus strict Rust on 3.12. The shared suite excludes `integration`. The database workflow runs the three modes separately and retains dedicated Ossie routes. See `selection_rules` for commands and environment controls.
 - Zero executable xfail records means the prose mention of xfail in LookML fixtures is not an active exemption.
 
 ## Behavioral omissions and Python pins

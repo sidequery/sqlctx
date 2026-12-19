@@ -57,6 +57,9 @@ def SemanticLayer(*args, **kwargs):  # noqa: N802 - deliberately shadows the cla
     """Lazy SemanticLayer constructor for fast help/version paths."""
     from sqlctx import SemanticLayer as _SemanticLayer
 
+    # Commands without an --engine flag also honor the project runtime.
+    if "engine" not in kwargs and _loaded_config and _loaded_config.runtime:
+        kwargs["engine"], kwargs["fallback"] = _resolve_engine_options(None, kwargs.get("fallback"))
     return _SemanticLayer(*args, **kwargs)
 
 
@@ -75,6 +78,8 @@ def version_callback(value: bool):
 
 
 CLI_CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
+ENGINE_HELP = "Runtime engine (auto, rust, python). Auto tries Rust first and is the default on supported CPython."
+FALLBACK_HELP = "Allow Python fallback if Rust is unavailable or unsupported (on for auto, off for rust)."
 DOCS_URL = "https://github.com/sidequery/sqlctx/blob/main/docs/cli.md"
 SUPPORT_URL = "https://github.com/sidequery/sqlctx/issues"
 ROOT_EPILOG = f"""Examples:
@@ -176,11 +181,11 @@ def _normalize_engine(engine: str | None) -> str | None:
     return normalized
 
 
-def _resolve_engine_options(engine: str | None, fallback: bool | None) -> tuple[str | None, bool]:
+def _resolve_engine_options(engine: str | None, fallback: bool | None) -> tuple[str, bool]:
     resolved_engine = _normalize_engine(engine)
     resolved_fallback = fallback
 
-    if resolved_engine is None and _loaded_config and _loaded_config.runtime:
+    if _loaded_config and _loaded_config.runtime and resolved_engine in (None, _loaded_config.runtime.engine):
         resolved_engine = _loaded_config.runtime.engine
         if resolved_fallback is None:
             resolved_fallback = _loaded_config.runtime.fallback
@@ -209,6 +214,18 @@ def _emit_engine_selection(layer: SemanticLayer) -> None:
         emit_diagnostic(f"Using Python engine: {reason}", force=True)
     elif cli_state().verbose:
         emit_diagnostic(f"Engine: {selection['engine']}", force=True)
+
+
+def _emit_parser_fallbacks(graph) -> list[str]:
+    messages = [
+        warning["message"]
+        for warning in getattr(graph, "import_warnings", ())
+        if warning.get("code") == "python_parser_fallback"
+    ]
+    if not cli_state().quiet:
+        for message in messages:
+            emit_diagnostic(message, force=True)
+    return messages
 
 
 def _read_query_user_attributes(path: Path | None) -> dict | None:
@@ -273,6 +290,7 @@ def _load_query_layer(
             load_from_directory(layer, str(models), ossie_scope_id=ossie_scope)
     if not layer.graph.models:
         raise ValueError("No models found")
+    _emit_parser_fallbacks(layer.graph)
     return layer
 
 
@@ -296,6 +314,7 @@ def _load_graph_layer(
         load_from_directory(layer, str(models), ossie_scope_id=ossie_scope)
     if not layer.graph.models:
         raise ValueError("No models found")
+    _emit_parser_fallbacks(layer.graph)
     return layer
 
 
@@ -1316,6 +1335,7 @@ def info(
         else:
             load_from_directory(layer, str(directory), ossie_scope_id=ossie_scope)
 
+        _emit_parser_fallbacks(layer.graph)
         models_payload = [
             {
                 "name": model_name,
@@ -1592,8 +1612,8 @@ def rewrite(
     ossie_scope: str = typer.Option(None, "--ossie-scope", help="Explicit Apache Ossie semantic-model scope"),
     connection: str = typer.Option(None, "--connection", help="Database connection string (sets SQL dialect)"),
     db: Path = typer.Option(None, "--db", help="Path to DuckDB database file"),
-    engine: str = typer.Option(None, "--engine", help="Runtime engine: python, rust, or auto"),
-    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help="Allow Rust engine fallback to Python"),
+    engine: str = typer.Option(None, "--engine", help=ENGINE_HELP),
+    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help=FALLBACK_HELP),
     user_attrs_file: Path | None = typer.Option(
         None, "--user-attrs-file", help="JSON object with caller attributes for model access and row policies"
     ),
@@ -2025,8 +2045,8 @@ def query(
         False, "--ossie-wide", help="Interpret the argument as a strict Ossie Layer 3 JSON query"
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show generated SQL without executing"),
-    engine: str = typer.Option(None, "--engine", help="Runtime engine: python, rust, or auto"),
-    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help="Allow Rust engine fallback to Python"),
+    engine: str = typer.Option(None, "--engine", help=ENGINE_HELP),
+    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help=FALLBACK_HELP),
     user_attrs_file: Path | None = typer.Option(
         None, "--user-attrs-file", help="JSON object with caller attributes for model access and row policies"
     ),
@@ -2404,8 +2424,8 @@ def explain_sql_command(
     use_preaggregations: bool = typer.Option(
         False, "--use-preaggregations", help="Enable automatic pre-aggregation routing"
     ),
-    engine: str = typer.Option(None, "--engine", help="Runtime engine: python, rust, or auto"),
-    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help="Allow Rust engine fallback to Python"),
+    engine: str = typer.Option(None, "--engine", help=ENGINE_HELP),
+    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help=FALLBACK_HELP),
     strict: bool = typer.Option(True, "--strict/--no-strict", help="Fail on unsupported semantic SQL"),
 ):
     """
@@ -2946,8 +2966,8 @@ def validate(
         None, help="Directory containing semantic layer files (defaults to project models)"
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed validation results"),
-    engine: str = typer.Option(None, "--engine", help="Runtime engine: python, rust, or auto"),
-    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help="Allow Rust engine fallback to Python"),
+    engine: str = typer.Option(None, "--engine", help=ENGINE_HELP),
+    fallback: bool | None = typer.Option(None, "--fallback/--no-fallback", help=FALLBACK_HELP),
     live: bool = typer.Option(
         False, "--live", help="Also verify models against the live database schema (tables and columns exist)"
     ),
@@ -2998,8 +3018,12 @@ def validate(
     # The authoring checks are shared, including their fidelity diagnostics.
     # Use the selected engine for parsing embedded SQL during those checks.
     from sqlctx.runtime import authoring_engine
+    from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 
-    authoring = "rust" if engine == "rust" and not fallback else "python"
+    authoring = engine
+    if engine != "python":
+        authoring = "auto" if fallback else "rust"
+    fallback_reason = None
     try:
         import warnings as warnings_module
 
@@ -3023,6 +3047,7 @@ def validate(
                     report = validate_directory(directory)
                 else:
                     report = validate_directory(directory, ossie_scope_id=ossie_scope)
+        report.warnings.extend(_emit_parser_fallbacks(report.graph))
         for note in fidelity_report.notes:
             message = f"Import fidelity ({note.severity}) {note.construct}: {note.detail}"
             if note.severity in {"dropped", "approximated"} and authoring_mode != "ossie-portable":
@@ -3056,7 +3081,7 @@ def validate(
         payload = {
             "valid": False,
             "path": str(directory),
-            "engine": engine or "python",
+            "engine": engine,
             "errors": [str(e)],
             "warnings": [],
             "info": [],
@@ -3072,39 +3097,44 @@ def validate(
             emit_error(e)
         raise typer.Exit(1)
 
-    if engine in {"rust", "auto"} and not report.errors:
+    if authoring != "python" and not report.errors:
         try:
             from sqlctx.rust_bridge import validate_semantic_input
 
-            # Use the same source adapters as authoring and compilation; Rust
-            # receives the versioned graph rather than a second native YAML parse.
-            with warnings_module.catch_warnings():
-                warnings_module.simplefilter("ignore")
-                runtime_layer = _load_graph_layer(directory, engine=authoring, ossie_scope=ossie_scope)
-            runtime_errors = validate_semantic_input(runtime_layer.graph, [], [], input_dialect=runtime_layer.dialect)
+            runtime_errors = validate_semantic_input(report.graph, [], [], input_dialect=report.dialect)
             if runtime_errors:
                 report.errors.extend(f"Rust compatibility: {error}" for error in runtime_errors)
             else:
-                rust_models = sorted(runtime_layer.graph.models)
+                rust_models = sorted(report.graph.models)
                 report.info.append(f"Rust semantic input compatibility: {len(rust_models)} model(s) validated")
         except Exception as e:
-            from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
-
             if fallback and isinstance(e, (RustBackendUnavailableError, UnsupportedSemanticFeaturesError)):
-                message = f"Using Python validation: {type(e).__name__}: {e}"
-                report.warnings.append(message)
-                emit_diagnostic(message, force=True)
+                authoring = "python"
+                fallback_reason = f"{type(e).__name__}: {e}"
             else:
                 if cli_state().debug:
                     raise
                 report.errors.append(f"Rust compatibility failed: {e}")
+
+    if fallback_reason:
+        message = f"Using Python validation: {fallback_reason}"
+        report.warnings.append(message)
+        if not cli_state().quiet:
+            emit_diagnostic(message, force=True)
+    elif verbose and not cli_state().quiet and not report.errors:
+        emit_diagnostic(f"Engine: {'rust' if rust_models else 'python'}", force=True)
 
     live_payload: dict[str, object] | None = None
     if live:
         try:
             _resolve_connection(connection=connection, database=db, models=directory, required=True)
             layer = _load_query_layer(
-                directory, connection=connection, db=db, engine=authoring, ossie_scope=ossie_scope
+                directory,
+                connection=connection,
+                db=db,
+                engine=authoring,
+                fallback=authoring == "auto",
+                ossie_scope=ossie_scope,
             )
             from sqlctx.testing import check_schema_drift
 
@@ -3131,7 +3161,7 @@ def validate(
         payload = {
             "valid": not report.errors,
             "path": str(directory),
-            "engine": engine or "python",
+            "engine": engine,
             "rust_models": rust_models,
             "live": live_payload,
             "errors": list(report.errors),
@@ -3294,8 +3324,6 @@ def preagg_recommend(
         # Fetch/parse queries (same as analyze command)
         if resolved_connection:
             connection_str = resolved_connection.connection
-            from sqlctx import SemanticLayer
-
             preagg_db = _loaded_config.preagg_database if _loaded_config else None
             preagg_sch = _loaded_config.preagg_schema if _loaded_config else None
             layer = SemanticLayer(connection=connection_str, preagg_database=preagg_db, preagg_schema=preagg_sch)
@@ -3449,8 +3477,6 @@ def preagg_apply(
         # Fetch/parse queries
         if resolved_connection:
             connection_str = resolved_connection.connection
-            from sqlctx import SemanticLayer
-
             preagg_db = _loaded_config.preagg_database if _loaded_config else None
             preagg_sch = _loaded_config.preagg_schema if _loaded_config else None
             layer = SemanticLayer(connection=connection_str, preagg_database=preagg_db, preagg_schema=preagg_sch)

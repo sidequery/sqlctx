@@ -1,26 +1,24 @@
-.git
-.github
-.venv
-.mypy_cache
-.pytest_cache
-.ruff_cache
-__pycache__
-*.egg-info
-*.pyc
-
-# Rust/DuckDB extension builds (not needed for Python image)
-sqlctx-rs/
-sqlctx-duckdb/
-
-# Docs and examples not needed at runtime
-docs/
-examples/superset_demo/
-examples/rill_demo/
-examples/cube_demo/
-
-# Dev/test artifacts
-Dockerfile.test
-docker-compose.yml
-*.md
+# Include only the Python package, runtime source and bundled demo.
+**
+!pyproject.toml
+!uv.lock
 !README.md
-.context/
+!LICENSE
+!sqlctx/**
+!examples/multi_format_demo/**
+!scripts/build_demo_duckdb.py
+!docker-entrypoint.sh
+!Cargo.toml
+!Cargo.lock
+!crates/dax-parser/Cargo.toml
+!crates/dax-parser/src/**
+!crates/dax-pyo3/Cargo.toml
+!crates/dax-pyo3/src/**
+!sqlctx-rs/Cargo.toml
+!sqlctx-rs/pyproject.toml
+!sqlctx-rs/build.rs
+!sqlctx-rs/schemas/**
+!sqlctx-rs/src/**
+**/__pycache__
+**/*.pyc
+**/node_modules

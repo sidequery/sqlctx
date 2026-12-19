@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Strict-mode source of truth for Python surfaces that can require Rust-backed execution.",
+  "description": "Legacy SQLCTX_RS_STRICT_SUBSYSTEMS enforcement. CLI and API engine defaults are documented in docs/rust-engine-mode.md.",
   "runtime_contract": "docs/runtime-conformance.yml",
   "runtime_lifecycle": "experimental",
   "status_legend": {
@@ -25,7 +25,7 @@
       "status": "rust_backed_opt_in",
       "python_surface": "QueryRewriter and CLI semantic SQL rewrite",
       "rust_surface": "sqlctx-rs semantic SQL rewriter",
-      "notes": "Rust supports the native semantic SQL subset, but Python remains the full rewrite implementation."
+      "notes": "Auto mode tries Rust first on supported CPython platforms. The legacy all-subsystem check remains separate from engine selection."
     }
   }
 }

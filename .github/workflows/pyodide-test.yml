@@ -119,6 +119,7 @@ jobs:
               print('✓ SemanticGraph successful')
 
               layer = SemanticLayer()
+              assert layer.engine == "python", layer.engine
               layer.graph.add_model(model)
               assert callable(load_from_directory)
               print('✓ SemanticLayer and loader imports successful')

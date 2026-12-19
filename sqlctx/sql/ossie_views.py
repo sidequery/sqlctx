@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import copy, deepcopy
+from dataclasses import dataclass
 
 from sqlctx.rust_bridge import _call_semantic_entrypoint
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
@@ -55,9 +56,9 @@ class _AmbiguousViewNameError(ValueError):
 class _ViewCatalog:
     """A database snapshot used for DDL identity and query name resolution."""
 
-    def __init__(self, layer):
+    def __init__(self, layer, native):
         self.dialect = layer.dialect
-        self.native = layer._rust_module if layer._native_only else None
+        self.native = native
         context = "SELECT CURRENT_CATALOG, CURRENT_SCHEMA"
         if self.dialect == "clickhouse":
             # ClickHouse exposes its database as both catalog and schema in
@@ -289,50 +290,84 @@ def _render_view(snapshot, sql, ddl, physical):
     return statement.sql(dialect=snapshot.dialect)
 
 
+@dataclass
+class _ViewDDL:
+    sql: str
+    removed: tuple[str, ...] = ()
+    recipe: tuple[str, str, list[dict]] | None = None
+    bindings: list[dict] | None = None
+
+
 def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
     """Return (handled, result), registering a recipe only after successful DDL."""
     if not any((model.metadata or {}).get("ossie_scope_name") for model in layer.graph.models.values()):
         return False, None
+    reason = layer._rust_unavailable_reason
+    try:
+        plan = _plan_view_ddl(layer, sql, user_attributes, module=layer._rust_module)
+    except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as error:
+        if layer._rust_no_fallback or layer._rust_module is None:
+            raise
+        reason = str(error)
+        plan = _plan_view_ddl(layer, sql, user_attributes, module=None)
+    if plan is None:
+        return False, None
+
+    # Only planning can fall back. Never replay an executed CREATE or DROP.
+    if reason is not None:
+        layer.last_engine_selection = {"engine": "python", "reason": reason}
+    result = layer.adapter.execute(plan.sql)
+    for removed in plan.removed:
+        layer.graph.metadata["ossie_views"].pop(removed)
+        layer.graph.metadata.get("ossie_view_columns", {}).pop(removed, None)
+    if plan.recipe is not None:
+        if layer.graph.metadata is None:
+            layer.graph.metadata = {}
+        name, definition_sql, columns = plan.recipe
+        layer.graph.metadata.setdefault("ossie_views", {})[name] = definition_sql
+        layer.graph.metadata.setdefault("ossie_view_columns", {})[name] = columns
+        layer.graph.metadata["ossie_view_bindings"] = plan.bindings
+    if plan.removed or plan.recipe is not None:
+        layer.graph._version += 1
+    return True, result
+
+
+def _plan_view_ddl(layer, sql, user_attributes, *, module) -> _ViewDDL | None:
+    native = module if layer._native_active else None
     snapshot = None
     if (layer.graph.metadata or {}).get("ossie_views"):
-        snapshot = _ViewCatalog(layer)
+        snapshot = _ViewCatalog(layer, native)
         _refresh_bindings(layer, snapshot)
     if "VIEW" not in sql.upper():
-        return False, None
-    if layer._native_only:
-        parsed = _call_semantic_entrypoint(layer._rust_module, "ossie_view_ddl", sql, layer.dialect)
+        return None
+    if native:
+        parsed = _call_semantic_entrypoint(native, "ossie_view_ddl", sql, layer.dialect)
         ddl = json.loads(parsed) if parsed is not None else None
     else:
         ddl = _parse_python_ddl(sql, layer.dialect)
     if ddl is None:
-        return False, None
+        return None
     from sqlctx.core.transport_security import controls_are_active
 
     if controls_are_active(layer) or user_attributes is not None:
         from sqlctx.core.semantic_layer import SecurityError
 
         raise SecurityError("Ossie view DDL cannot enforce active semantic security controls")
-    snapshot = snapshot or _ViewCatalog(layer)
+    snapshot = snapshot or _ViewCatalog(layer, native)
     registry = (layer.graph.metadata or {}).get("ossie_views", {})
     if "drop" in ddl:
-        tables = (tuple(table) if layer._native_only else table for table in ddl["drop"])
+        tables = (tuple(table) if snapshot.native else table for table in ddl["drop"])
         keys = {snapshot.key(snapshot.resolve(table)) for table in tables}
-        removed = [name for name in registry if snapshot.key(snapshot.identity(name)) in keys]
-        result = layer.adapter.execute(sql)
-        for name in removed:
-            layer.graph.metadata["ossie_views"].pop(name)
-            layer.graph.metadata.get("ossie_view_columns", {}).pop(name, None)
-        if removed:
-            layer.graph._version += 1
-        return True, result
-    table = tuple(ddl["create"]) if layer._native_only else ddl["create"]
+        removed = tuple(name for name in registry if snapshot.key(snapshot.identity(name)) in keys)
+        return _ViewDDL(sql, removed=removed)
+    table = tuple(ddl["create"]) if snapshot.native else ddl["create"]
     identity = snapshot.resolve(table, create=True, temporary=ddl["temporary"])
     key = snapshot.key(identity)
     existing = next((name for name in registry if snapshot.key(snapshot.identity(name)) == key), None)
     if ddl["exists"] and any(snapshot.key(relation) == key for relation in snapshot.relations):
         # Preserve the database's no-op semantics and never register a recipe
         # that did not replace the existing physical definition.
-        return True, layer.adapter.execute(_render_view(snapshot, sql, ddl, "SELECT 1"))
+        return _ViewDDL(_render_view(snapshot, sql, ddl, "SELECT 1"))
     definition_sql = ddl["query"]
     if snapshot.native:
         quote = "`" if layer.dialect in {"bigquery", "spark", "databricks", "mysql"} else '"'
@@ -362,42 +397,24 @@ def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
     else:
         definition_sql, relevant = _bind_python_view(ddl["definition"], compilation_graph, definition_catalog)
     proposed_views[name] = definition_sql
+    removed = (existing,) if existing is not None else ()
     if not relevant:
-        result = layer.adapter.execute(sql)
-        if existing is not None:
-            layer.graph.metadata["ossie_views"].pop(existing)
-            layer.graph.metadata.get("ossie_view_columns", {}).pop(existing, None)
-            layer.graph._version += 1
-        return True, result
-    layer.last_engine_selection = None
-    physical = None
-    if layer._use_rust_sql_generator:
+        return _ViewDDL(sql, removed=removed)
+    if module is not None:
         from sqlctx.rust_bridge import compile_ossie_view_semantic_input
 
-        try:
-            physical, columns = compile_ossie_view_semantic_input(
-                compilation_graph, definition_sql, dialect=layer.dialect, rust_module=layer._rust_module
-            )
-        except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as error:
-            if layer._rust_no_fallback:
-                raise
-            layer.last_engine_selection = {"engine": "python", "reason": str(error)}
-        else:
-            layer.last_engine_selection = {"engine": "rust", "reason": None}
-    if physical is None:
+        physical, columns = compile_ossie_view_semantic_input(
+            compilation_graph, definition_sql, dialect=layer.dialect, rust_module=module
+        )
+        layer.last_engine_selection = {"engine": "rust", "reason": None}
+    else:
         from sqlctx.sql.ossie_relational import compile_ossie_view_definition
 
         physical, columns = compile_ossie_view_definition(definition_sql, compilation_graph, layer.dialect)
-        if layer.last_engine_selection is None:
-            layer.last_engine_selection = {"engine": "python", "reason": None}
-    result = layer.adapter.execute(_render_view(snapshot, sql, ddl, physical))
-    if layer.graph.metadata is None:
-        layer.graph.metadata = {}
-    if existing is not None:
-        layer.graph.metadata.setdefault("ossie_views", {}).pop(existing, None)
-        layer.graph.metadata.setdefault("ossie_view_columns", {}).pop(existing, None)
-    layer.graph.metadata.setdefault("ossie_views", {})[name] = definition_sql
-    layer.graph.metadata.setdefault("ossie_view_columns", {})[name] = columns
-    _refresh_bindings(layer, snapshot)
-    layer.graph._version += 1
-    return True, result
+        layer.last_engine_selection = {"engine": "python", "reason": None}
+    return _ViewDDL(
+        _render_view(snapshot, sql, ddl, physical),
+        removed=removed,
+        recipe=(name, definition_sql, columns),
+        bindings=snapshot.bindings(proposed_views),
+    )

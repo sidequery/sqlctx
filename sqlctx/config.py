@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlencode
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from sqlctx.runtime import default_engine
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
@@ -157,7 +157,13 @@ class RuntimeConfig(BaseModel):
     """Runtime engine selection."""
 
     engine: Literal["python", "rust", "auto"] = Field(default_factory=default_engine, description="Runtime engine")
-    fallback: bool = Field(default=False, description="Allow Rust runtime fallback to Python")
+    fallback: bool = Field(default=False, description="Allow Python fallback (enabled by default for auto)")
+
+    @model_validator(mode="after")
+    def default_auto_fallback(self):
+        if self.engine == "auto" and "fallback" not in self.model_fields_set:
+            self.fallback = True
+        return self
 
 
 class CLIConfig(BaseModel):

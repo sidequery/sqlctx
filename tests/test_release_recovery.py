@@ -2,11 +2,15 @@
 
 import fnmatch
 import os
+import shutil
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml"
 JOBS = yaml.safe_load(WORKFLOW.read_text())["jobs"]
@@ -65,6 +69,11 @@ def run_step(name, env, *, success=True):
     command = next(step["run"] for job in JOBS.values() for step in job["steps"] if step.get("name") == name)
     fakes = """
     uv() {
+        if [[ "$1 $2 $3" == "run --no-project python" ]]; then
+            shift 3
+            "$PYTHON" "$@"
+            return
+        fi
         echo "$*" >> uploads
         [[ "$*" != *"sqlctx_dax"* || -z "$FAIL_DAX" ]] || return 1
     }
@@ -88,6 +97,47 @@ def run_step(name, env, *, success=True):
 
 
 PUSH = "Commit version bump and create tag"
+
+
+def test_version_bump_keeps_runtime_targets_and_pins(repository):
+    root = WORKFLOW.parents[2]
+    for path in ("pyproject.toml", "sqlctx-rs/pyproject.toml", "crates/dax-pyo3/pyproject.toml"):
+        shutil.copy(root / path, path)
+
+    def metadata(directory="."):
+        return tomllib.loads((Path(directory) / "pyproject.toml").read_text())["project"]
+
+    def runtime_dependency():
+        return next(req for req in map(Requirement, metadata()["dependencies"]) if req.name == "sqlctx-rs")
+
+    assert "rust" in metadata()["optional-dependencies"]
+    assert metadata()["version"] == metadata("sqlctx-rs")["version"]
+    before = runtime_dependency()
+    assert str(before.specifier) == f"=={metadata()['version']}"
+    run_step(
+        "Update version in pyproject.toml, DAX package, and __init__.py",
+        {**repository, "PYTHON": sys.executable, "NEW_VERSION": "42.0.1"},
+    )
+    assert metadata()["version"] == metadata("sqlctx-rs")["version"] == "42.0.1"
+    assert metadata()["optional-dependencies"]["dax"] == ["sqlctx-dax>=42.0.1"]
+    after = runtime_dependency()
+    assert str(after.specifier) == "==42.0.1"
+    assert before.marker == after.marker
+    assert after.marker is not None
+    for platform, machine, implementation, supported in [
+        ("linux", "x86_64", "cpython", True),
+        ("linux", "aarch64", "cpython", True),
+        ("darwin", "x86_64", "cpython", True),
+        ("darwin", "arm64", "cpython", True),
+        ("win32", "AMD64", "cpython", True),
+        ("linux", "x86_64", "pypy", False),
+        ("linux", "riscv64", "cpython", False),
+        ("win32", "ARM64", "cpython", False),
+        ("emscripten", "wasm32", "cpython", False),
+        ("wasi", "wasm32", "cpython", False),
+    ]:
+        target = {"sys_platform": platform, "platform_machine": machine, "implementation_name": implementation}
+        assert after.marker.evaluate(target) is supported
 
 
 def test_tag_rejection_keeps_remote_main_unchanged(repository):
@@ -142,7 +192,7 @@ def test_artifact_selection_reuses_successful_targets_across_attempts():
 
     download = next(step for step in JOBS["release"]["steps"] if step.get("name") == "Download distributions")
     pattern = expand(download["with"]["pattern"], "a" * 40, 3)
-    assert len(set(fnmatch.filter(artifacts("a" * 40), pattern))) == 11
+    assert len(set(fnmatch.filter(artifacts("a" * 40), pattern))) == 13
     assert not fnmatch.filter(artifacts("b" * 40), pattern)
 
 
@@ -162,6 +212,9 @@ def test_recovery_checks_complete_matrix_and_release_identity(repository):
             "macosx_10_12_x86_64",
         ]:
             Path(f"dist/{package}-1.2.4-cp311-abi3-{platform}.whl").write_bytes(b"wheel")
+    run_step("Publish to PyPI", env, success=False)
+    for arch in ("x86_64", "aarch64"):
+        Path(f"dist/sqlctx_rs-1.2.4-cp311-abi3-musllinux_1_2_{arch}.whl").write_bytes(b"wheel")
     missing = Path("dist/sqlctx_dax-1.2.4-cp311-abi3-win_amd64.whl")
     duplicate = missing.rename("dist/sqlctx_dax-1.2.4-cp311-abi3-macosx_12_0_arm64.whl")
     run_step("Publish to PyPI", env, success=False)

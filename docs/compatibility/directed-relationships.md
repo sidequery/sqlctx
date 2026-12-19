@@ -1,7 +1,7 @@
 # Directed relationships
 
-Relationships with `metadata.reversible: false` retain their direction in the
-Python graph and SQL planner. Relationships remain reversible by default.
+Both the Python and Rust planners respect `metadata.reversible: false`.
+Relationships remain reversible by default.
 
 ```yaml
 relationships:
@@ -29,5 +29,5 @@ Aggregate deduplication still accounts for repeated target rows. Queries with
 metrics at different grains use preaggregation when either a many-to-one or
 one-to-many path can repeat a metric's rows, including forward-only paths.
 
-The experimental Rust engine does not implement this direction restriction and
-rejects graphs requiring `relationship.forward_only` instead of ignoring it.
+The [semantic input](../semantic-input.md) sent to Rust preserves the direction
+restriction through the `relationship.forward_only` capability.

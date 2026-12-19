@@ -17,12 +17,11 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       UV_PYTHON: ${{ matrix.python-version }}
-      SQLCTX_ENGINE: ${{ matrix.engine }}
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        engine: [python]
+        engine: [default, python]
         include:
           - python-version: "3.12"
             engine: rust
@@ -65,8 +64,27 @@ jobs:
           assert "sqlctx_dax" not in sys.modules
           PY
 
-      - name: Install Rust, DAX, and MCP Apps test dependencies
-        run: uv sync --extra dev --extra rust --extra dax --extra apps
+      - name: Verify native dispatch without an engine override or Rust extra
+        if: matrix.engine == 'default'
+        run: |
+          uv run python - <<'PY'
+          import os
+          from sqlctx import Metric, Model, SemanticLayer
+          from sqlctx.config import RuntimeConfig
+
+          assert "SQLCTX_ENGINE" not in os.environ
+          assert RuntimeConfig().engine == "auto"
+          with SemanticLayer() as layer:
+              assert layer.engine == "auto"
+              layer.add_model(Model(name="orders", sql="select 1 as id", metrics=[Metric(name="count", agg="count")]))
+              assert layer.query(metrics=["orders.count"]).fetchall() == [(1,)]
+              assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+              assert layer.sql("select orders.count from orders").fetchall() == [(1,)]
+              assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+          PY
+
+      - name: Install DAX and MCP Apps test dependencies
+        run: uv sync --extra dev --extra dax --extra apps
 
       - name: Install browser test runtime
         run: uv run python -m playwright install --with-deps chromium
@@ -118,6 +136,10 @@ jobs:
             echo "SQLCTX_DIFFERENTIAL_OUTPUT=$RUNNER_TEMP/differential"
           } >> "$GITHUB_ENV"
 
+      - name: Run full shared suite with the unforced default
+        if: matrix.engine == 'default'
+        run: uv run --with adbc-driver-sqlite pytest -v --no-cov --junitxml=test-results.xml
+
       - name: Run Python reference suite
         if: matrix.engine == 'python'
         run: uv run --with adbc-driver-sqlite pytest -v --test-engine python --cov-fail-under=76 --junitxml=test-results.xml
@@ -141,14 +163,20 @@ jobs:
           path: ${{ runner.temp }}/differential
 
       - name: Run installed-wheel DAX smoke
+        if: matrix.engine == 'default'
         run: |
           uv build sqlctx-rs --out-dir /tmp/sqlctx-dax-dist
           uv build crates/dax-pyo3 --out-dir /tmp/sqlctx-dax-dist
           uv build --out-dir /tmp/sqlctx-dist
           SQLCTX_WHEEL=$(realpath "$(find /tmp/sqlctx-dist -name 'sqlctx-[0-9]*.whl' -print -quit)")
-          cd /tmp
-          uv run --no-project --find-links /tmp/sqlctx-dax-dist --with "${SQLCTX_WHEEL}[dax]" -- python - <<'PY'
+          cd "$(mktemp -d)"
+          uv venv --python "$UV_PYTHON"
+          printf 'sqlctx-rs @ file://%s\n' /tmp/sqlctx-dax-dist/sqlctx_rs-*.whl > constraints.txt
+          printf 'sqlctx-dax @ file://%s\n' /tmp/sqlctx-dax-dist/sqlctx_dax-*.whl >> constraints.txt
+          uv pip install --python .venv/bin/python --constraints constraints.txt "${SQLCTX_WHEEL}[dax]"
+          .venv/bin/python - <<'PY'
           import sqlctx_dax
+          import sqlctx_rs
 
           sqlctx_dax.parse_expression("1")
           PY
@@ -207,7 +235,6 @@ jobs:
         run: >-
           uv sync
           --extra dev
-          --extra rust
           --extra dax
           --extra charts
           --extra widget
@@ -269,8 +296,12 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Build Python distribution
-        run: uv build --wheel --out-dir /tmp/sqlctx-dist
+      - name: Build Python and runtime distributions
+        run: |
+          uv build --wheel --out-dir /tmp/sqlctx-dist
+          uv build sqlctx-rs --wheel --out-dir /tmp/sqlctx-runtime-dist
+          # A constraint selects the local build only if the package depends on it.
+          printf 'sqlctx-rs @ file://%s\n' /tmp/sqlctx-runtime-dist/sqlctx_rs-*.whl > /tmp/runtime-constraint.txt
 
       - name: Smoke base CLI install
         run: |
@@ -292,13 +323,16 @@ jobs:
           YAML
 
           cd "$tmpdir"
-          uv run --no-project --with "$SQLCTX_WHEEL" python -c "import importlib.metadata as m; print('typer', m.version('typer'), 'click', m.version('click'))"
-          uv run --no-project --with "$SQLCTX_WHEEL" sqlctx --version
-          uv run --no-project --with "$SQLCTX_WHEEL" sqlctx validate "$tmpdir/models"
-          uv run --no-project --with "$SQLCTX_WHEEL" sqlctx query "SELECT order_count, status FROM orders" --models "$tmpdir/models" --dry-run
+          uv venv --python 3.12
+          uv pip install --python .venv/bin/python --constraints /tmp/runtime-constraint.txt "$SQLCTX_WHEEL"
+          .venv/bin/python -c "import importlib.metadata as m; print('typer', m.version('typer'), 'click', m.version('click'))"
+          .venv/bin/sqlctx --version
+          .venv/bin/sqlctx validate "$tmpdir/models"
+          .venv/bin/sqlctx --verbose query "SELECT order_count, status FROM orders" --models "$tmpdir/models" --dry-run 2>"$tmpdir/query.err"
+          grep -q 'Engine: rust' "$tmpdir/query.err"
 
           # Subcommand help must exit 0 without an error or traceback.
-          uv run --no-project --with "$SQLCTX_WHEEL" sqlctx validate --help >"$tmpdir/help.out" 2>"$tmpdir/help.err"
+          .venv/bin/sqlctx validate --help >"$tmpdir/help.out" 2>"$tmpdir/help.err"
           grep -q "Usage:" "$tmpdir/help.out"
           if grep -q -e "Traceback" -e "Error" "$tmpdir/help.err"; then
             echo "sqlctx validate --help reported an error"
@@ -308,7 +342,7 @@ jobs:
 
           # Handled errors must exit 1 with a concise message and no traceback.
           set +e
-          uv run --no-project --with "$SQLCTX_WHEEL" sqlctx query "SELECT orders.missing FROM orders" --models "$tmpdir/models" --dry-run >"$tmpdir/error.out" 2>"$tmpdir/error.err"
+          .venv/bin/sqlctx query "SELECT orders.missing FROM orders" --models "$tmpdir/models" --dry-run >"$tmpdir/error.out" 2>"$tmpdir/error.err"
           error_status=$?
           set -e
           if [ "$error_status" -ne 1 ] || ! grep -q "^Error: " "$tmpdir/error.err" || grep -q "Traceback" "$tmpdir/error.err"; then
@@ -317,26 +351,19 @@ jobs:
             exit 1
           fi
 
-          uv run --no-project --with "$SQLCTX_WHEEL" python - <<'PYTHON'
-          from importlib.util import find_spec
+          .venv/bin/python - <<'PYTHON'
+          import sqlctx_rs
           from sqlctx import SemanticLayer, Model, Metric
-          from sqlctx.semantic_handoff import RustBackendUnavailableError
 
-          assert find_spec("sqlctx_rs") is None
           with SemanticLayer() as layer:
+              assert layer.engine == "auto"
               layer.add_model(Model(name="orders", sql="select 1 as id", metrics=[Metric(name="count", agg="count")]))
               assert layer.sql("select orders.count from orders").fetchall() == [(1,)]
-              assert layer.last_engine_selection == {"engine": "python", "reason": None}
-          try:
-              SemanticLayer(engine="rust")
-          except RustBackendUnavailableError as error:
-              assert "sqlctx[rust]" in str(error)
-          else:
-              raise AssertionError("Rust must require the extra")
+              assert layer.last_engine_selection == {"engine": "rust", "reason": None}
           PYTHON
 
           set +e
-          timeout 10s uv run --no-project --with "$SQLCTX_WHEEL" sqlctx serve "$tmpdir/models" >"$tmpdir/serve.out" 2>"$tmpdir/serve.err"
+          timeout 10s .venv/bin/sqlctx serve "$tmpdir/models" >"$tmpdir/serve.out" 2>"$tmpdir/serve.err"
           serve_status=$?
           set -e
           if [ "$serve_status" -eq 0 ]; then
@@ -356,23 +383,21 @@ jobs:
             exit 1
           fi
 
-      - name: Build runtime distribution
-        run: uv build sqlctx-rs --out-dir /tmp/sqlctx-runtime-dist
-
-      - name: Smoke Rust extra install
+      - name: Smoke compatibility Rust extra and explicit engine overrides
         run: |
           SQLCTX_WHEEL=$(realpath "$(find /tmp/sqlctx-dist -name 'sqlctx-[0-9]*.whl' -print -quit)")
-          cd /tmp
-          # Require the matching local wheel even if PyPI already has this version.
-          uv run --no-project --with /tmp/sqlctx-runtime-dist/sqlctx_rs-*.whl --with "${SQLCTX_WHEEL}[rust]" python - <<'PYTHON'
+          cd "$(mktemp -d)"
+          uv venv --python 3.12
+          uv pip install --python .venv/bin/python --constraints /tmp/runtime-constraint.txt "${SQLCTX_WHEEL}[rust]"
+          .venv/bin/python - <<'PYTHON'
           import sqlctx_rs
           from sqlctx import SemanticLayer, Model, Metric
 
-          for engine in (None, "rust"):
+          for engine in ("python", "rust"):
               with SemanticLayer(engine=engine) as layer:
                   layer.add_model(Model(name="orders", sql="select 1 as id", metrics=[Metric(name="count", agg="count")]))
                   assert layer.sql("select orders.count from orders").fetchall() == [(1,)]
-                  assert layer.last_engine_selection == {"engine": engine or "python", "reason": None}
+                  assert layer.last_engine_selection == {"engine": engine, "reason": None}
           PYTHON
 
       - name: Save completed build caches
@@ -773,7 +798,12 @@ jobs:
           enable-cache: true
           suffix: ${{ github.workflow }}-sqlglot-free
       - name: Build the local extension without either SQLGlot package
-        run: uv sync --frozen --no-default-groups --extra rust --extra dev --extra postgres --no-install-package sqlglot --no-install-package sqlglotc
+        run: uv sync --frozen --no-default-groups --extra dev --extra postgres --no-install-package sqlglot --no-install-package sqlglotc
+      - name: Verify the unforced default without SQLGlot
+        run: |
+          .venv/bin/sqlctx --verbose query --connection duckdb:///:memory: --models examples/ecommerce/models --metric orders.revenue --dry-run 2>engine.log
+          grep -q 'Engine: rust' engine.log
+          .venv/bin/python -m pytest --noconftest -o addopts= -q tests/sqlglot_free tests/core/test_default_transport.py::test_default_sql_and_server_checks_do_not_require_sqlglot
       - name: Exercise the CLI and public API in the isolated environment
         env:
           SQLCTX_ENGINE: rust

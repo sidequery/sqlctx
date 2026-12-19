@@ -1,4 +1,4 @@
-"""SQL transport routing for layers using the native compiler without fallback."""
+"""SQL transport inspection and planning with the native compiler."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import re
 from typing import TYPE_CHECKING
 
 from sqlctx.core.transport_security import controls_are_active, has_declared_security
-from sqlctx.rust_bridge import rewrite_semantic_input
+from sqlctx.rust_bridge import _call_semantic_entrypoint, rewrite_semantic_input
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 from sqlctx.sql.planner import CandidatePlan, RewriteExplanation
 
@@ -33,10 +33,13 @@ def yardstick_warnings_may_apply(graph: SemanticGraph, sql: str) -> bool:
 
 
 def _inspect(layer: SemanticLayer | QueryRewriter, sql: str) -> dict:
-    inspect = getattr(layer._rust_module, "inspect_transport_sql", None)
-    if not callable(inspect):
-        raise RustBackendUnavailableError("Installed Rust backend does not provide inspect_transport_sql")
-    return json.loads(inspect(sql, layer.dialect))
+    payload = _call_semantic_entrypoint(layer._rust_module, "inspect_transport_sql", sql, layer.dialect)
+    try:
+        return json.loads(payload)
+    except json.JSONDecodeError as exc:
+        # A malformed response is a compiler error, not a SQL parse failure
+        # eligible for non-strict passthrough.
+        raise TypeError("Rust transport inspection returned invalid JSON") from exc
 
 
 def uses_native_preagg(layer: SemanticLayer, sql: str, source_sql: str) -> bool:
@@ -85,7 +88,8 @@ def _ossie_query(layer: SemanticLayer | QueryRewriter, statement: dict) -> bool:
     if views and bindings is None:
         # A preloaded registry may have no session catalog. Ask the same parser
         # that handles DDL to retain quoted dots and escaped quotes in names.
-        bindings = [{"parts": parts} for parts in layer._rust_module.ossie_view_names(", ".join(views), layer.dialect)]
+        names = _call_semantic_entrypoint(layer._rust_module, "ossie_view_names", ", ".join(views), layer.dialect)
+        bindings = [{"parts": parts} for parts in names]
     view_names = {tuple(part.lower() for part in binding["parts"]) for binding in bindings or ()}
     for name, schema, catalog in statement["tables"]:
         if (schema or "").lower() == "information_schema" and name.lower() in {"tables", "columns"}:
@@ -136,7 +140,7 @@ def explain_native_sql(
     secured = controls_are_active(layer)
     try:
         statement = _inspect(layer, query)
-    except RustBackendUnavailableError:
+    except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError):
         raise
     except ValueError as exc:
         if secured:

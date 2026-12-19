@@ -63,10 +63,10 @@ rows independently would invalidate the comparison.
 
 ## CI coverage and reproduction
 
-The five shared-suite jobs take disjoint ranges using the GitHub run ID
+The nine shared-suite jobs take disjoint ranges using the GitHub run ID
 as the seed. Retries of a run keep its seed. Each job generates 1,560 paired
 inputs plus 260 original reference inputs and 200 interaction inputs, each
-with three populations. This requests 30,300 comparisons across the five jobs.
+with three populations. This requests 54,540 comparisons across the nine jobs.
 The conditional native job adds another 6,060 at seed
 20261005. Every job requires Rust. Inputs can repeat across indices. The
 report counts distinct compiler inputs separately.

@@ -10,9 +10,10 @@ from typer.testing import CliRunner
 import sqlctx.core.semantic_layer as semantic_layer_module
 import sqlctx.runtime as runtime
 import sqlctx.rust_bridge as rust_bridge
-from sqlctx import Metric, Model, SemanticLayer
+from sqlctx import Dimension, Metric, Model, PreAggregation, SecurityPolicy, SemanticLayer
 from sqlctx.config import RuntimeConfig
-from sqlctx.semantic_handoff import RustBackendUnavailableError
+from sqlctx.core.semantic_layer import SecurityError
+from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 from tests.optional_dep_stubs import NativeTransportStub
 
 
@@ -48,7 +49,28 @@ def _count_layer(**kwargs):
     return layer
 
 
-def test_default_compiles_with_python_without_native_import(monkeypatch):
+@pytest.mark.parametrize(
+    "system,machine,expected",
+    [
+        ("linux", "x86_64", "auto"),
+        ("linux", "aarch64", "auto"),
+        ("darwin", "x86_64", "auto"),
+        ("darwin", "arm64", "auto"),
+        ("win32", "AMD64", "auto"),
+        ("win32", "ARM64", "python"),
+        ("linux", "riscv64", "python"),
+        ("emscripten", "wasm32", "python"),
+    ],
+)
+def test_default_matches_wheel_platforms(monkeypatch, system, machine, expected):
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(runtime.platform, "machine", lambda: machine)
+    assert runtime.default_engine() == RuntimeConfig().engine == expected
+
+
+def test_unsupported_platform_compiles_with_python_without_native_import(monkeypatch):
+    monkeypatch.setattr(runtime, "native_platform", lambda: False)
+
     def unexpected_native_import():
         raise AssertionError("The Python default must not initialize Rust")
 
@@ -80,14 +102,15 @@ def test_missing_explicit_rust_runtime_does_not_silently_fall_back(monkeypatch):
     assert SemanticLayer(engine="auto")._rust_unavailable_reason == "missing native package"
 
 
-def test_missing_rust_extra_reports_install_command_and_auto_executes_with_python(monkeypatch):
+def test_missing_runtime_reports_install_advice_and_default_executes_with_python(monkeypatch):
+    monkeypatch.setattr(runtime, "native_platform", lambda: True)
     monkeypatch.setitem(sys.modules, "sqlctx_rs", None)
-    with pytest.raises(RustBackendUnavailableError, match=r"sqlctx\[rust\]"):
+    with pytest.raises(RustBackendUnavailableError, match="sqlctx-rs"):
         SemanticLayer(engine="rust")
-    with _count_layer(engine="auto") as layer:
+    with _count_layer() as layer:
         assert layer.sql("select count from orders").fetchall() == [(2,)]
         assert layer.last_engine_selection["engine"] == "python"
-        assert "sqlctx[rust]" in layer.last_engine_selection["reason"]
+        assert "sqlctx-rs" in layer.last_engine_selection["reason"]
 
 
 def test_explicit_fallback_can_author_aggregates_without_native_extension(monkeypatch):
@@ -100,7 +123,7 @@ def test_explicit_fallback_can_author_aggregates_without_native_extension(monkey
         )
         assert layer.query(metrics=["orders.total"]).fetchall() == [(30,)]
         assert layer.last_engine_selection["engine"] == "python"
-        assert "sqlctx[rust]" in layer.last_engine_selection["reason"]
+        assert "sqlctx-rs" in layer.last_engine_selection["reason"]
 
 
 def test_pyodide_defaults_to_python_without_native_import(monkeypatch):
@@ -148,24 +171,73 @@ def test_cli_default_and_fallback_override(monkeypatch):
     import sqlctx.cli as cli
 
     monkeypatch.setattr(cli, "_loaded_config", None)
-    assert cli._resolve_engine_options(None, None) == ("python", False)
+    monkeypatch.setattr(runtime, "native_platform", lambda: True)
+    assert cli._resolve_engine_options(None, None) == ("auto", True)
     with pytest.raises(typer.BadParameter, match="only meaningful with the rust or auto engine"):
-        cli._resolve_engine_options(None, True)
+        cli._resolve_engine_options("python", True)
     assert cli._resolve_engine_options("rust", True) == ("rust", True)
     assert cli._resolve_engine_options("auto", None) == ("auto", True)
-    monkeypatch.setattr(sys, "platform", "emscripten")
+    monkeypatch.setattr(runtime, "native_platform", lambda: False)
     assert cli._resolve_engine_options(None, None) == ("python", False)
 
 
-def test_default_sql_rewrite_uses_python_without_native_import(monkeypatch):
+def test_explicit_python_rewrite_without_native_import(monkeypatch):
     def unexpected_native_import():
         raise AssertionError("The Python default must not initialize Rust")
 
     monkeypatch.setattr(semantic_layer_module, "get_rust_module", unexpected_native_import)
     monkeypatch.setattr(rust_bridge, "get_rust_module", unexpected_native_import)
-    with _count_layer() as layer:
+    with _count_layer(engine="python") as layer:
         assert layer.sql("select count from orders").fetchall() == [(2,)]
         assert layer.last_engine_selection == {"engine": "python", "reason": None}
+
+
+def test_unforced_default_uses_installed_runtime_for_public_queries(monkeypatch):
+    pytest.importorskip("sqlctx_rs")
+    monkeypatch.setattr(runtime, "native_platform", lambda: True)
+    assert runtime.native_authoring()
+    with _count_layer() as layer:
+        assert layer.engine == "auto"
+        assert layer.query(metrics=["orders.count"]).fetchall() == [(2,)]
+        assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+        assert layer.sql("select count from orders").fetchall() == [(2,)]
+        assert layer.last_engine_selection == {"engine": "rust", "reason": None}
+
+
+@pytest.mark.parametrize("stage", ["validate_semantic_input", "compile_semantic_input"])
+def test_default_fallback_preserves_query_controls(monkeypatch, stage):
+    pytest.importorskip("sqlctx_rs")
+    monkeypatch.setattr(runtime, "native_platform", lambda: True)
+
+    def unsupported(*args, **kwargs):
+        raise UnsupportedSemanticFeaturesError(["unavailable.query.shape"])
+
+    monkeypatch.setattr(rust_bridge, stage, unsupported)
+    with SemanticLayer(enforce_visibility=True, use_preaggregations=True) as layer:
+        Model(
+            name="sales",
+            table="sales",
+            primary_key="id",
+            dimensions=[
+                Dimension(name="tenant", type="numeric"),
+                Dimension(name="internal", type="numeric", public=False),
+            ],
+            metrics=[Metric(name="total", agg="sum", sql="amount")],
+            security=SecurityPolicy(row_filters=["tenant = {{ user.tenant }}"]),
+            pre_aggregations=[PreAggregation(name="all", measures=["total"])],
+        )
+        layer.conn.execute("create table sales as select * from (values (1,1,5),(2,2,7)) t(id,tenant,amount)")
+        layer.conn.execute("create table sales_preagg_all as select 12 as total_raw")
+        options = {"metrics": ["sales.total"], "user_attributes": {"tenant": 1}}
+        assert layer.query(**options).fetchone() == (5,)
+        assert layer.last_engine_selection["engine"] == "python"
+        assert "unavailable.query.shape" in layer.last_engine_selection["reason"]
+        with pytest.raises(SecurityError, match="not public"):
+            layer.compile(**options, dimensions=["sales.internal"])
+        layer.graph.models["sales"].required_filters.append("tenant")
+        with pytest.raises(ValueError, match="must filter"):
+            layer.compile(**options)
+        assert layer.query(**options, filters=["sales.tenant = 2"]).fetchone() == (None,)
 
 
 @pytest.mark.parametrize("command", [["query", "--dry-run"], ["rewrite"]])

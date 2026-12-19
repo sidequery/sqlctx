@@ -108,8 +108,10 @@ Stored scalar estimates must never be summed or treated as mergeable sketches.
 
 ## Engine selection and acceptance
 
-The main CI workflow runs the shared suite with `--test-engine python` and
-`--test-engine rust`. The Rust selection does not enable fallback. Security,
+The main CI workflow runs the shared suite with the product default and
+with `--test-engine python` on Python 3.11 through 3.14. A separate Python 3.12
+job uses `--test-engine rust` with fallback disabled. Omit `--test-engine` and
+unset `SQLCTX_ENGINE` to exercise the platform default locally. Security,
 invariant, Malloy, and planner execution tests follow that selection. Python
 optimizer rule names remain implementation tests; planner result comparisons
 execute through the selected engine against an independent Python baseline.
@@ -128,7 +130,7 @@ A successful shared run is not evidence that every optional test executed:
   host or external-service requirements, not semantic-compiler substitutions.
 - The default `not integration` selection excludes database/CLI and online
   Power BI tests. The configured PostgreSQL, BigQuery, Snowflake, ClickHouse,
-  and ADBC integration jobs run both engines. Tests requiring other live
+  and ADBC integration jobs exercise the default and both explicit engines. Tests requiring other live
   services still need their documented environment and credentials.
 
 Unsupported inputs must have explicit rejection assertions, not broad expected

@@ -125,7 +125,8 @@ jobs:
           assert "sqlctx_dax" not in sys.modules
           PY
 
-      - name: Install Rust and DAX dependencies
+      # Recovery of tags from before the default changed still needs [rust].
+      - name: Install Rust, DAX and app dependencies
         run: uv sync --locked --extra dev --extra rust --extra dax --extra apps
 
       - name: Install browser test runtime
@@ -138,6 +139,7 @@ jobs:
         run: |
           uv run --no-project python - <<'PY'
           import os
+          import re
           from pathlib import Path
 
           version = os.environ["NEW_VERSION"]
@@ -169,16 +171,15 @@ jobs:
           )
 
           pyproject_path = Path("pyproject.toml")
-          pyproject_lines = pyproject_path.read_text().splitlines()
-          pyproject_path.write_text(
-              "\n".join(
-                  f'    "sqlctx-dax>={version}",' if line.strip().startswith('"sqlctx-dax>=')
-                  else f'    "sqlctx-rs=={version}; sys_platform != \'emscripten\'",' if line.strip().startswith('"sqlctx-rs==')
-                  else line
-                  for line in pyproject_lines
+          metadata = pyproject_path.read_text()
+          for pin in ("sqlctx-dax>=", "sqlctx-rs=="):
+              # Keep the platform markers intact when updating the pin.
+              metadata, count = re.subn(
+                  re.escape(pin) + r"\d+\.\d+\.\d+", pin + version, metadata
               )
-              + "\n"
-          )
+              if count != 1:
+                  raise SystemExit(f"Expected one {pin} dependency, found {count}")
+          pyproject_path.write_text(metadata)
           PY
           echo "Updated version to $NEW_VERSION"
 
@@ -189,7 +190,7 @@ jobs:
           uv lock
           # Re-lock can move packages that only extras install (e.g. sqlglotc); plain
           # `uv run` would leave those stale and validate a mismatched environment.
-          uv sync --extra dev --extra rust --extra dax --extra apps
+          uv sync --extra dev --extra dax --extra apps
           uv run python scripts/generate_man_page.py
 
       - name: Validate release tree
@@ -198,7 +199,8 @@ jobs:
           uv run ruff format --check . --exclude docs/_extensions --exclude sqlctx-duckdb/extension-ci-tools --exclude sqlctx-duckdb/scripts --exclude sqlctx-duckdb/duckdb --exclude sqlctx/adapters/malloy_grammar --exclude sqlctx/adapters/holistics_grammar
           uv run mypy
           uv run mypy --config-file tests/typing/mypy.ini tests/typing/package_consumer.py
-          uv run pytest -v --cov-fail-under=76
+          uv run pytest -v --test-engine python --cov-fail-under=76
+          uv run pytest -v --no-cov
           uv run python scripts/build_widget.py --check
           uv run python scripts/build_webapp.py --check
           uv run python scripts/build_ui_distribution.py --check
@@ -290,7 +292,7 @@ jobs:
           if-no-files-found: error
 
   build-runtime-wheels:
-    name: Build sqlctx-rs wheel (${{ matrix.target }})
+    name: Build sqlctx-rs wheel (${{ matrix.os }}, ${{ matrix.target }})
     needs: publish
     runs-on: ${{ matrix.os }}
     strategy:
@@ -301,6 +303,12 @@ jobs:
             target: x86_64
           - os: ubuntu-24.04-arm
             target: aarch64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            manylinux: musllinux_1_2
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
           - os: macos-15-intel
             target: x86_64
           - os: macos-26
@@ -323,7 +331,7 @@ jobs:
         with:
           command: build
           args: --release --locked --manifest-path sqlctx-rs/Cargo.toml --out sqlctx-rs/dist
-          manylinux: auto
+          manylinux: ${{ matrix.manylinux || 'auto' }}
           target: ${{ matrix.target }}
 
       - name: Install uv
@@ -332,8 +340,33 @@ jobs:
           enable-cache: false
 
       - name: Smoke runtime wheel
+        if: matrix.manylinux != 'musllinux_1_2'
         shell: bash
         run: uv run --no-project --with sqlctx-rs/dist/*.whl sqlctx-rs/tests/python_wheel_python_smoke.py
+
+      - name: Download matching sqlctx wheel
+        if: matrix.manylinux != 'musllinux_1_2'
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ needs.publish.outputs.commit }}-base
+          path: dist
+
+      # A previous tag can predate both the native default and this check.
+      - name: Smoke default sqlctx install with the built runtime
+        if: matrix.manylinux != 'musllinux_1_2' && (!inputs.release_tag || hashFiles('scripts/smoke_runtime_wheels.py') != '')
+        shell: bash
+        run: uv run --no-project --python 3.12 python scripts/smoke_runtime_wheels.py dist/sqlctx-[0-9]*.whl sqlctx-rs/dist/sqlctx_rs-*.whl
+
+      # Test the standalone runtime on Alpine. DuckDB lacks musllinux wheels.
+      - name: Smoke standalone musllinux wheel
+        if: matrix.manylinux == 'musllinux_1_2'
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /tmp ghcr.io/astral-sh/uv:python3.12-alpine sh -ec '
+            apk add --no-cache libgcc
+            uv pip install --python "$(command -v python)" --no-index /src/sqlctx-rs/dist/*.whl
+            python -I /src/sqlctx-rs/tests/python_wheel_smoke.py
+            python -I /src/sqlctx-rs/tests/python_wheel_python_smoke.py
+          '
 
       - name: Upload abi3 wheel
         uses: actions/upload-artifact@v4
@@ -389,7 +422,9 @@ jobs:
             wheels=("$prefix-"*.whl)
             targets=('manylinux*_x86_64' 'manylinux*_aarch64' 'macosx_*_x86_64' 'macosx_*_arm64' win_amd64)
             abi=cp311-abi3
-            if [[ "$package" == sqlctx ]]; then
+            if [[ "$package" == sqlctx_rs ]]; then
+              targets+=('musllinux*_x86_64' 'musllinux*_aarch64')
+            elif [[ "$package" == sqlctx ]]; then
               targets=(any)
               abi=py3-none
             fi
@@ -406,7 +441,7 @@ jobs:
             done
           done
           # Re-run failed jobs with the original artifacts. Skip only files
-          # with matching digests, and publish the base after both extras.
+          # with matching digests, and publish the base after both dependencies.
           for package in sqlctx_rs sqlctx_dax sqlctx; do
             uv publish --check-url https://pypi.org/simple/ "dist/$package-${TAG#v}.tar.gz" dist/"$package-${TAG#v}-"*.whl
           done

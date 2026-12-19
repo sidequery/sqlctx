@@ -1,47 +1,47 @@
 # Rust runtime packaging
 
-Runtime artifacts have separate release paths. The presence of a workflow or an
-installation command below does not establish that a version is published.
-Python remains the default engine; installing the Rust bindings does not promote it.
+On supported CPython platforms the Python package requires the matching Rust
+binding. The CLI defaults to [`auto` mode](rust-engine-mode.md) and tries Rust first.
+The standalone Rust CLI, browser module, and DuckDB extension have their own
+release paths.
 
 | Artifact | Metadata | Release workflow | Qualification |
 |---|---|---|---|
 | Python `sqlctx` | Root `pyproject.toml` | `publish.yml` | Full suite, built wheel and DAX smoke; separate Pyodide CI |
-| Python `sqlctx-rs` (`sqlctx_rs` import) | `sqlctx-rs/pyproject.toml` | `sqlctx-rs-wheels.yml` | Install and smoke each actual native wheel, plus sdist creation |
+| Python `sqlctx-rs` (`sqlctx_rs` import) | `sqlctx-rs/pyproject.toml` | `publish.yml`, separate `sqlctx-rs-wheels.yml` | Install and smoke each actual native wheel, plus sdist creation |
 | Rust `sqlctx` crate and base CLI | `sqlctx-rs/Cargo.toml` | `rust-runtime-release.yml` | Crate package/dry-run, packaged CLI compilation smoke |
 | Rust CLI and companion binaries | `sqlctx-rs/Cargo.toml` | `release-rust-binaries.yml` | Explicit existing release tag, matching crate version, binary smoke |
 | Browser `sqlctx-wasm` | `sqlctx-wasm/package.json` | `wasm-package-release.yml` | WASM and consumer smoke tests |
 | DuckDB extension | `sqlctx-duckdb/Makefile` | `duckdb-extension-release.yml` | Pinned DuckDB build and sqllogictests |
 
-Workflow files live in `.github/workflows/`. Rust crate and wheel versions must
-match; package metadata tests enforce this. Root Python and WASM versions are
-separate. The DuckDB extension is tied to the DuckDB build version, currently
+Workflow files live in `.github/workflows/`. The Python `sqlctx` and
+`sqlctx-rs` packages share a version. The Rust crate and WASM package have
+independent versions. The DuckDB extension is tied to the DuckDB build version, currently
 `v2.0.1` or `v1.5.6`. Select the artifact matching the host version and platform.
 
-## Install from a checkout or downloaded artifact
+## Install from a checkout
 
-The Python CLI remains the normal entry point:
-
-```bash
-uv tool install .
-sqlctx validate ./models
-```
-
-For the optional Rust binding, install a compatible downloaded wheel into the
-same environment as sqlctx. Source installation requires a Rust toolchain:
+From the repository root, use the local binding pinned by the project.
+Building from source requires a Rust toolchain on native targets.
 
 ```bash
-uv add ./sqlctx-rs
-sqlctx validate ./models --engine rust --no-fallback
+uv sync --locked
+uv run sqlctx validate examples/ecommerce/models --engine rust --no-fallback
 ```
 
-The release wheel enables `python-adbc`. ADBC execution also requires an actual
-database driver; a successful compiler smoke does not establish driver availability.
-A compile-only binding can be built with
-`uvx maturin build --manifest-path sqlctx-rs/Cargo.toml --no-default-features --features python`.
-Core Python imports and Pyodide do not require either Rust wheel.
+To test the binding alone in an existing consumer project at `../consumer`,
+run the following from the sqlctx checkout.
 
-For the standalone base Rust CLI:
+```bash
+uv add ./sqlctx-rs --project ../consumer
+```
+
+The release wheel enables the `python` feature. The Python CLI runs generated
+SQL through its database adapters. Native ADBC execution requires a separate
+source build with `python-adbc` and a database driver. Pyodide uses the
+[Python core](pyodide.md) without native wheels.
+
+To build the standalone Rust CLI, run
 
 ```bash
 cargo install --path sqlctx-rs --locked
@@ -67,11 +67,19 @@ registry publication, signing, and additional platforms remain separate work;
 
 ## Release checks and publication boundaries
 
+`publish.yml` checks for a source distribution and seven `cp311-abi3` wheels
+for the runtime before uploading the Python packages. It publishes
+`sqlctx-rs` before `sqlctx` so installers can resolve the exact pin.
+Private package mirrors must also carry the matching binding on those targets.
+
 The Rust crate/CLI, wheel, and DuckDB workflows support manual qualification with
 publication inputs left false. Changes to those workflows also run qualification
-on pull requests. Wheel tests install the uploaded matrix outputs on matching
-Linux x86_64/arm64, macOS x86_64/arm64, and Windows x86_64 hosts; they do not rebuild
-a different wheel for acceptance. The CLI smoke compiles a model from a temporary
+on pull requests. The wheel workflow tests the Python package with the matching
+native wheel on manylinux and macOS (x86-64 and ARM64) and Windows (x86-64).
+It checks engine selection, then removes the native binding to exercise
+runtime fallback. On musllinux (x86-64 and ARM64), Alpine checks the
+standalone binding only. Installing the full CLI there also requires a
+compatible DuckDB build. The CLI smoke compiles a model from a temporary
 directory using the packaged executable. Production release jobs do not restore
 or publish compiler caches.
 

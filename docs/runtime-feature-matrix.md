@@ -10,7 +10,7 @@ status is meaningful only within the lifecycle and scope of its runtime.
 | Runtime | Lifecycle | Scope |
 |---|---|---|
 | Python | Stable | Canonical import, migration, orchestration, and full semantic-query runtime. |
-| Rust native runtime | Experimental | Native format runtime; not an external-format compatibility layer. |
+| Rust native runtime | Experimental | Native format runtime. The [Python CLI](rust-engine-mode.md) tries Rust first on supported CPython platforms and loads external formats through Python. |
 | DuckDB extension | Experimental | DuckDB-native wrapper around selected sqlctx-rs contracts. |
 | WASM | Experimental | Browser-safe sqlctx-rs subset; not the Python/Pyodide product surface. |
 
