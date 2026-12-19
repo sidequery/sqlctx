@@ -688,6 +688,9 @@ def _expected_projections(
 
         expression = projection.this if isinstance(projection, exp.Alias) else projection
         if output_name in measure_aliases:
+            if formula := projection.args.get("yardstick_formula"):
+                expected_metrics.append(_ExpectedMetric(output_name, None, formula, None, "derived"))
+                continue
             expected_metrics.append(
                 _expected_metric_from_expression(
                     output_name,
