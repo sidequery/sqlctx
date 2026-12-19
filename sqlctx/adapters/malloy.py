@@ -2103,9 +2103,23 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         ):
             dim_type = "time"
 
-        # Extract granularity for time dimensions
+        # Typed lowering renders ::date as CAST(... AS DATE). Keep the source
+        # grain even when neither the lowered SQL nor the field name suggests it.
+        outer = field_expr
+        while isinstance(outer, MalloyParser.ExprExprContext):
+            outer = outer.fieldExpr()
         granularity = None
-        if dim_type == "time":
+        if (
+            isinstance(outer, MalloyParser.ExprCastContext)
+            and self._get_text(outer.malloyOrSQLType()).lower() == "date"
+        ):
+            dim_type = "time"
+            granularity = "day"
+            # Complex operands can contain Malloy-only syntax such as
+            # durations. Their lowered SQL cannot be pasted back into Malloy.
+            dim_metadata = dict(dim_metadata or {})
+            dim_metadata["malloy_date_cast"] = {"expression": self._get_text(outer), "sql": sql}
+        elif dim_type == "time":
             granularity = self._extract_granularity(sql)
 
         self.current_dimensions.append(
@@ -3945,6 +3959,19 @@ class MalloyAdapter(BaseAdapter):
                 if dim.description:
                     lines.append(f"    # desc: {self._one_line(dim.description)}")
                 if dim.type == "time" and dim.granularity:
+                    original = (dim.metadata or {}).get("malloy_date_cast")
+                    if (
+                        dim.granularity == "day"
+                        and isinstance(original, dict)
+                        and original.get("sql") == dim.sql
+                        and original.get("expression")
+                    ):
+                        lines.append(f"    {dim.name} is {original['expression']}")
+                        continue
+                    date_cast = re.fullmatch(r"CAST\(([\w.]+) AS DATE\)", sql, re.IGNORECASE)
+                    if date_cast and dim.granularity == "day":
+                        lines.append(f"    {dim.name} is {date_cast[1]}::date")
+                        continue
                     sql_lower = sql.lower()
                     already_has_truncation = (
                         "date_trunc" in sql_lower or "::date" in sql_lower or sql_lower.endswith(f".{dim.granularity}")

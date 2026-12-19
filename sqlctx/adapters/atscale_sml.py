@@ -55,6 +55,9 @@ _CALC_METHOD_SQL_MAP = {
     "var_samp": "VAR_SAMP",
 }
 
+_MEASURE_REF = r"\[Measures\]\.\[([a-zA-Z_][a-zA-Z0-9_]*)\]"
+_MEASURE_ARITHMETIC = re.compile(rf"\s*{_MEASURE_REF}\s*([-+*/])\s*{_MEASURE_REF}\s*", re.IGNORECASE)
+
 
 @dataclass(frozen=True)
 class DatasetInfo:
@@ -280,6 +283,9 @@ class AtScaleSMLAdapter(BaseAdapter):
             self._apply_dimension_attrs_to_models(dimension_attrs, graph, datasets, dataset_to_model)
             self._apply_metric_infos_to_models(metric_infos, graph, datasets, dataset_to_model)
             self._apply_relationships_from_dimensions(dimensions, datasets, dataset_to_model, graph)
+            for name, model_def in models.items():
+                if name in graph.models and model_def.get("aggregates"):
+                    self._apply_model_aggregates(model_def, graph.models[name], datasets, dimensions)
         else:
             for dataset in datasets.values():
                 model = self._dataset_to_model(dataset)
@@ -290,6 +296,20 @@ class AtScaleSMLAdapter(BaseAdapter):
             self._apply_metric_infos_to_models(metric_infos, graph, datasets, {})
             self._apply_relationships_from_dimensions(dimensions, datasets, {}, graph)
 
+        # Resolve MDX references only after the model's metric set is known.
+        # More general MDX (tuples, scoped evaluations, etc.) is not SQL.
+        for model in graph.models.values():
+            for metric in model.metrics:
+                if metric.type != "derived" or not metric.sql:
+                    continue
+                match = _MEASURE_ARITHMETIC.fullmatch(metric.sql)
+                if not match:
+                    continue
+                left, operator, right = match.groups()
+                if metric.name in (left, right) or not model.get_metric(left) or not model.get_metric(right):
+                    continue
+                metric.metadata = {**(metric.metadata or {}), "atscale_mdx": metric.sql}
+                metric.sql = f"{left} {operator} {right}"
         return graph
 
     def export(self, graph: SemanticGraph, output_path: str | Path) -> None:
@@ -995,7 +1015,6 @@ class AtScaleSMLAdapter(BaseAdapter):
 
             graph.add_model(model)
             self._attach_metrics_for_model(model_def, metric_infos, primary_dataset, model)
-            self._apply_model_aggregates(model_def, model)
             self._apply_model_drillthroughs(model_def, model)
             self._apply_model_relationships(model_def, dimensions, dataset_to_model, graph)
 
@@ -1053,7 +1072,9 @@ class AtScaleSMLAdapter(BaseAdapter):
         model: Model,
     ) -> None:
         metric_names = [metric.get("unique_name") for metric in model_def.get("metrics") or []]
-        include_all = not metric_names
+        # A model with an explicit empty list owns no metrics. In particular
+        # it must not acquire the repository's other models' calculations.
+        include_all = "metrics" not in model_def
 
         for info in metric_infos.get(primary_dataset, []):
             if not include_all and info.name not in metric_names:
@@ -1215,7 +1236,41 @@ class AtScaleSMLAdapter(BaseAdapter):
                     primary_key = shared_keys[0] if len(shared_keys) == 1 else shared_keys
         return dataset_name, primary_key
 
-    def _apply_model_aggregates(self, model_def: dict[str, Any], model: Model) -> None:
+    def _apply_model_aggregates(
+        self,
+        model_def: dict[str, Any],
+        model: Model,
+        datasets: dict[str, DatasetInfo],
+        dimensions: dict[str, dict[str, Any]],
+    ) -> None:
+        # A rollup may use a dimension key carried on the fact table. Match
+        # the declared SML level and its physical join, not just the name.
+        local_keys: dict[tuple[str, str], dict[str, str]] = {}
+        for rel in model_def.get("relationships") or []:
+            origin = rel.get("from") or {}
+            target = rel.get("to") or {}
+            dataset = datasets.get(origin.get("dataset"))
+            dimension, name = target.get("dimension"), target.get("level")
+            if not dataset or not dimension or not name:
+                continue
+            joins = origin.get("join_columns") or []
+            if len(joins) != 1 or rel.get("m2m") or rel.get("type") in {"many_to_many", "one_to_many"}:
+                continue
+            column = next((c for c in dataset.columns if c.get("name") == joins[0]), None)
+            if not column:
+                continue
+            for level in dimensions.get(dimension, {}).get("level_attributes") or []:
+                keys = level.get("key_columns") or []
+                if (
+                    level.get("unique_name") == name
+                    and len(keys) == 1
+                    and level.get("name_column", keys[0]) == keys[0]
+                    and level.get("dataset") not in (None, dataset.name)
+                ):
+                    local_keys.setdefault((dimension, name), {})[joins[0]] = _data_type_to_dimension_type(
+                        column.get("data_type")
+                    )
+
         for aggregate in model_def.get("aggregates") or []:
             agg_name = aggregate.get("unique_name")
             if not agg_name:
@@ -1236,6 +1291,21 @@ class AtScaleSMLAdapter(BaseAdapter):
                     continue
                 attr_name = attr.get("name") or attr.get("dimension")
                 if attr_name:
+                    candidates = local_keys.get((attr.get("dimension"), attr_name))
+                    if candidates:
+                        if len(candidates) != 1:
+                            raise ValueError(f"Ambiguous SML rollup key '{model.name}.{attr_name}'")
+                        # A declared field may share the level's name but read
+                        # a different column. Keep the rollup on the join key.
+                        column, dim_type = next(iter(candidates.items()))
+                        existing = model.get_dimension(attr_name)
+                        if existing and existing.sql_expr != column:
+                            attr_name = f"{attr['dimension']}__{column}"
+                            existing = model.get_dimension(attr_name)
+                            if existing and existing.sql_expr != column:
+                                raise ValueError(f"Ambiguous SML rollup key '{model.name}.{attr_name}'")
+                        if not existing:
+                            model.dimensions.append(Dimension(name=attr_name, type=dim_type, sql=column))
                     attributes.append(attr_name)
 
             model.pre_aggregations.append(
@@ -1481,17 +1551,26 @@ class AtScaleSMLAdapter(BaseAdapter):
 
     def _export_metric_calc(self, metric: Metric) -> dict[str, Any]:
         expression = metric.sql
+        mdx = (metric.metadata or {}).get("atscale_mdx")
+        if isinstance(mdx, str) and (match := _MEASURE_ARITHMETIC.fullmatch(mdx)):
+            if expression == " ".join(match.groups()):
+                expression = mdx
         if not expression and metric.type == "ratio" and metric.numerator and metric.denominator:
             # Metric names are repository-wide, so operands are referenced bare.
             numerator = metric.numerator.split(".")[-1]
             denominator = metric.denominator.split(".")[-1]
             expression = f"{numerator} / NULLIF({denominator}, 0)"
-        return {
+        calculation = {
             "unique_name": metric.name,
             "object_type": "metric_calc",
             "label": metric.label or metric.name,
             "expression": expression or metric.name,
         }
+        if metric.description:
+            calculation["description"] = metric.description
+        if metric.format:
+            calculation["format"] = metric.format
+        return calculation
 
     def _resolve_relationship_level(self, related_model: Model | None, rel: Relationship, join_column: str) -> str:
         if not related_model:
@@ -1550,8 +1629,7 @@ class AtScaleSMLAdapter(BaseAdapter):
         if dimension_names:
             model_def["dimensions"] = dimension_names
 
-        if model.metrics:
-            model_def["metrics"] = [{"unique_name": metric.name} for metric in model.metrics]
+        model_def["metrics"] = [{"unique_name": metric.name} for metric in model.metrics]
 
         if model.pre_aggregations:
             model_def["aggregates"] = []

@@ -4,6 +4,7 @@ import json
 import tempfile
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from sqlctx.adapters.gooddata import GoodDataAdapter
@@ -12,6 +13,7 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
+from tests.engine_helpers import compile_graph
 
 # =============================================================================
 # BASIC PARSING TESTS
@@ -217,6 +219,88 @@ def test_gooddata_fact_aggregation_override():
         temp_path.unlink(missing_ok=True)
 
 
+def test_declarative_ldm_preserves_types_sorts_and_missing_grain(tmp_path):
+    # The Apache GoodData TPC-DS model includes ordinary facts with no type or aggregation.
+    dataset = {
+        "id": "orders",
+        "dataSourceId": "prod",
+        "dataSourceTableId": "public.orders",
+        "attributes": [
+            {
+                "id": "created",
+                "sourceColumn": "created_at",
+                "sourceColumnDataType": "TIMESTAMP_TZ",
+                "sortColumn": "created_ord",
+                "sortDirection": "DESC",
+            },
+            {
+                "id": "customer",
+                "sourceColumn": "customer_id",
+                "sourceColumnDataType": "INT",
+                "labels": [{"id": "customer_label", "sourceColumn": "name", "dataType": "TEXT"}],
+            },
+            {"id": "location", "sourceColumn": "geom", "sourceColumnDataType": "GEOGRAPHY"},
+        ],
+        "facts": [
+            {"id": "fact.orders.quantity", "sourceColumn": "quantity"},
+            {"id": "price", "sourceColumn": "unit_price", "sourceColumnDataType": "NUMERIC", "isNullable": False},
+        ],
+    }
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps({"ldm": {"datasets": [dataset]}}))
+    adapter = GoodDataAdapter()
+    graph = adapter.parse(path)
+    output = tmp_path / "ldm.json"
+    adapter.export(graph, output)
+    exported = json.loads(output.read_text())["ldm"]["datasets"][0]
+    assert exported["grain"] == []
+    assert exported["dataSourceTableId"]["path"] == ["public", "orders"]
+    assert exported["dataSourceTableId"]["dataSourceId"] == "prod"
+    created, customer, location = exported["attributes"]
+    assert created["sourceColumnDataType"] == "TIMESTAMP_TZ"
+    assert (created["sortColumn"], created["sortDirection"]) == ("created_ord", "DESC")
+    assert customer["sourceColumnDataType"] == "INT"
+    assert customer["labels"][0]["dataType"] == "TEXT"
+    assert location["sourceColumnDataType"] == "GEOGRAPHY"
+    quantity, price = exported["facts"]
+    assert {"dataType", "sourceColumnDataType", "aggregation"}.isdisjoint(quantity)
+    assert price["sourceColumnDataType"] == "NUMERIC"
+    assert price["isNullable"] is False
+    for current in (graph, adapter.parse(output)):
+        orders = current.models["orders"]
+        assert orders.primary_key is None
+        assert orders.get_dimension("id") is None
+        assert orders.get_dimension("created").type == "time"
+        assert orders.get_dimension("created").granularity == "hour"
+        assert orders.get_dimension("customer").sql == "name"
+        assert orders.get_metric("fact.orders.quantity").agg is None
+        assert orders.get_metric("price").agg == "sum"
+
+
+@pytest.mark.parametrize("type_field", ["dataType", "sourceColumnDataType"])
+def test_temporal_attributes_and_explicit_fact_aggregation_execute_after_export(tmp_path, type_field):
+    dataset = {
+        "id": "events",
+        "dataSourceTableId": "events",
+        "attributes": [{"id": "event_day", "sourceColumn": "ts", type_field: "DATE"}],
+        "facts": [{"id": "mean_cost", "sourceColumn": "cost", "agg": "avg"}],
+    }
+    path = tmp_path / "ldm.json"
+    path.write_text(json.dumps({"ldm": {"datasets": [dataset]}}))
+    adapter = GoodDataAdapter()
+    adapter.export(adapter.parse(path), path)
+    restored = adapter.parse(path)
+    assert restored.models["events"].get_dimension("event_day").granularity == "day"
+    sql = compile_graph(restored, metrics=["events.mean_cost"], dimensions=["events.event_day__month"])
+    with duckdb.connect() as conn:
+        conn.execute(
+            "create table events as select * from (values (date '2024-01-01', 1), (date '2024-01-02', 3)) t(ts, cost)"
+        )
+        rows = conn.execute(sql).fetchall()
+    assert len(rows) == 1
+    assert rows[0][1] == 2
+
+
 # =============================================================================
 # EXPORT TESTS
 # =============================================================================
@@ -390,7 +474,7 @@ def test_ecommerce_demo_ldm_product_facts():
     assert metric.metadata["gooddata"]["data_type"] == "NUMERIC"
 
 
-def test_ecommerce_demo_ldm_relationships_resolve():
+def test_ecommerce_demo_ldm_relationships_resolve(tmp_path):
     """Test that cross-model references resolve primary keys."""
     adapter = GoodDataAdapter()
     graph = adapter.parse("tests/fixtures/gooddata/ecommerce_demo_ldm.json")
@@ -399,6 +483,18 @@ def test_ecommerce_demo_ldm_relationships_resolve():
     order_lines = graph.models["order_lines"]
     ref_names = {r.name for r in order_lines.relationships}
     assert len(ref_names) == 5
+    path = tmp_path / "ldm.json"
+    adapter.export(graph, path)
+    datasets = json.loads(path.read_text())["ldm"]["datasets"]
+    references = next(d for d in datasets if d["id"] == "order_lines")["references"]
+    columns = {s["column"]: s["dataType"] for ref in references for s in ref["sources"]}
+    assert columns == {
+        "customer__customer_id": "STRING",
+        "date": "TIMESTAMP",
+        "order_date": "TIMESTAMP",
+        "order__order_id": "STRING",
+        "product__product_id": "STRING",
+    }
 
 
 def test_sdk_declarative_analytics_model_not_ldm():
