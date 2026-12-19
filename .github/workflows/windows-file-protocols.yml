@@ -1,0 +1,59 @@
+name: Windows file protocols
+
+on:
+  pull_request:
+    paths: &file_paths
+      - '.github/workflows/windows-file-protocols.yml'
+      - '.github/actions/**'
+      - 'sqlctx/_file_*.py'
+      - 'sqlctx/_yaml_snapshot.py'
+      - 'sqlctx/loaders.py'
+      - 'sqlctx/adapters/sqlctx.py'
+      - 'sqlctx/cli.py'
+      - 'sqlctx/formats.py'
+      - 'sqlctx/core/preagg_management.py'
+      - 'tests/test_directory_promotion.py'
+      - 'tests/test_preagg_management.py'
+      - 'sqlctx-rs/src/ffi.rs'
+      - 'sqlctx-rs/src/config/**'
+      - 'sqlctx-rs/src/main.rs'
+      - 'sqlctx-rs/tests/cli_smoke.rs'
+  push:
+    branches: [main]
+    paths: *file_paths
+
+concurrency:
+  group: windows-files-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows-file-protocols:
+    name: Windows file publication and locking
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-cache
+        id: rust-cache
+        with:
+          suffix: ${{ github.workflow }}-${{ github.job }}
+      - uses: ./.github/actions/setup-uv
+        id: uv
+        with:
+          suffix: ${{ github.workflow }}-${{ github.job }}
+      - name: Exercise native file locks and autoload
+        run: 'cargo test --locked -p sqlctx --lib ffi::tests::'
+      - name: Exercise native recommendation publication
+        run: cargo test --locked -p sqlctx --test cli_smoke cli_preagg_apply
+      - name: Exercise portable renames, process exit and cross-language snapshots
+        env:
+          SQLCTX_RUST_CLI: ${{ github.workspace }}/target/debug/sqlctx.exe
+        run: >-
+          uv run --python 3.12 --frozen --no-dev --with pytest
+          python -m pytest -q -o addopts= tests/test_directory_promotion.py tests/test_preagg_management.py
+      - uses: ./.github/actions/save-build-caches
+        if: ${{ !cancelled() }}
+        with:
+          rust-key: ${{ steps.rust-cache.outputs.key }}
+          uv-key: ${{ steps.uv.outputs.cache-key }}

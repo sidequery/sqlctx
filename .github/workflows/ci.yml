@@ -535,7 +535,6 @@ jobs:
       webapp_changed: ${{ steps.changes.outputs.webapp }}
       widget_changed: ${{ steps.changes.outputs.widget }}
       protocols_changed: ${{ steps.changes.outputs.protocols }}
-      file_protocols_changed: ${{ steps.changes.outputs.file_protocols }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -548,6 +547,11 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/publish.yml'
               - 'sqlctx/_file_*.py'
+              - 'sqlctx/_yaml_snapshot.py'
+              - 'sqlctx/loaders.py'
+              - 'sqlctx/adapters/sqlctx.py'
+              - 'sqlctx/db/**'
+              - 'sqlctx-rs/src/config/**'
               - 'sqlctx/formats.py'
               - 'sqlctx/cli.py'
               - 'sqlctx/api_server.py'
@@ -575,15 +579,6 @@ jobs:
               - 'sqlctx-rs/src/sql/generator.rs'
               - 'sqlctx-rs/src/semantic_input/calculations.rs'
               - 'sqlctx-rs/src/sql/rewriter.rs'
-            file_protocols:
-              - '.github/workflows/ci.yml'
-              - 'sqlctx/_file_*.py'
-              - 'sqlctx/cli.py'
-              - 'sqlctx/formats.py'
-              - 'sqlctx/core/preagg_management.py'
-              - 'tests/test_directory_promotion.py'
-              - 'tests/test_preagg_management.py'
-              - 'sqlctx-rs/src/ffi.rs'
             rust:
               - 'sqlctx-rs/**'
               - 'tests/ossie-fixtures/upstream/**'
@@ -672,35 +667,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/check_tla.sh
-
-  windows-file-protocols:
-    name: Windows file publication and locking
-    needs: check-rust-changes
-    if: needs.check-rust-changes.outputs.file_protocols_changed == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: ./.github/actions/setup-rust-cache
-        id: rust-cache
-        with:
-          suffix: ${{ github.workflow }}-${{ github.job }}
-      - uses: ./.github/actions/setup-uv
-        id: uv
-        with:
-          suffix: ${{ github.workflow }}-${{ github.job }}
-      - name: Exercise portable renames and process exit
-        run: >-
-          uv run --python 3.12 --frozen --no-dev --with pytest
-          python -m pytest -q -o addopts= tests/test_directory_promotion.py tests/test_preagg_management.py
-      - name: Exercise native file locks and autoload
-        run: 'cargo test --locked -p sqlctx --lib ffi::tests::'
-      - uses: ./.github/actions/save-build-caches
-        if: ${{ !cancelled() }}
-        with:
-          rust-key: ${{ steps.rust-cache.outputs.key }}
-          uv-key: ${{ steps.uv.outputs.cache-key }}
 
   dax-rust:
     name: Rust (DAX crates)
@@ -795,6 +761,12 @@ jobs:
         run: cargo test
         env:
           RUST_MIN_STACK: 16777216
+
+      - name: Verify native readers across a killed Python recommendation batch
+        working-directory: .
+        env:
+          SQLCTX_RUST_CLI: ${{ github.workspace }}/target/debug/sqlctx
+        run: uv run --no-dev --with pytest python -m pytest -q -o addopts= tests/test_preagg_management.py -k rust_reader
 
       - name: Check package metadata
         run: cargo test --test package_metadata
