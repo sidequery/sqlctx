@@ -5,9 +5,10 @@
 //! give a different answer when a relationship multiplies rows.
 
 use super::*;
-use crate::core::Metric;
+use crate::core::{Dimension, Metric};
 use crate::sql::SqlGenerator;
-use polyglot_sql::expressions::{Column, Literal};
+use polyglot_sql::expressions::{Column, Literal, Where};
+use polyglot_sql::traversal::ExpressionWalk;
 
 /// Visit the serialized Polyglot AST in preorder, including typed functions.
 /// Returning a replacement stops descent into that node, preserving SQL scopes
@@ -167,6 +168,7 @@ fn projection_source(projection: &Expression) -> &Expression {
 fn resolve_group_expression<'a>(
     expression: &'a Expression,
     projections: Option<&'a [Expression]>,
+    base: Option<&crate::core::Model>,
 ) -> Result<&'a Expression> {
     if let Some(projections) = projections {
         if let Some(Literal::Number(number)) = crate::core::literal(expression) {
@@ -181,7 +183,11 @@ fn resolve_group_expression<'a>(
                 });
         }
         if let Expression::Column(column) = expression {
-            if column.table.is_none() {
+            // Unlike ORDER BY, a GROUP BY name prefers the source
+            // dimension when a SELECT alias has the same name.
+            if column.table.is_none()
+                && !base.is_some_and(|model| model.get_dimension(&column.name.name).is_some())
+            {
                 for projection in projections {
                     if let Expression::Alias(alias) = projection {
                         if alias.alias.name == column.name.name {
@@ -213,6 +219,7 @@ struct Bindings {
     sources: Vec<(String, String)>,
     base: Option<String>,
     references: HashMap<String, String>,
+    group_keys: HashMap<String, String>,
     aggregate_inputs: Vec<String>,
     next_metric: usize,
     strict_fields: bool,
@@ -348,10 +355,95 @@ impl Bindings {
         self.add_reference(format!("{base}.{name}"))
     }
 
+    /// A GROUP BY on a scalar expression must aggregate at the expression's
+    /// grain. Grouping its raw dependencies first would split e.g. 'x' and
+    /// 'X' into separate rows even when grouping by UPPER(category).
+    fn bind_group_key(&mut self, expression: &Expression, all: bool) -> Result<()> {
+        if matches!(expression, Expression::Column(_)) {
+            return Ok(());
+        }
+        let key = expression_sql(expression)?;
+        if self.group_keys.contains_key(&key) {
+            return Ok(());
+        }
+        let mut owner = None;
+        let mut inputs = Vec::new();
+        let mut replacements = HashMap::new();
+        for node in expression.dfs() {
+            if aggregate_name(node).is_some()
+                || matches!(node, Expression::Select(_) | Expression::Subquery(_))
+            {
+                if all {
+                    return Ok(());
+                }
+                return Err(SqlctxError::Validation(
+                    "GROUP BY requires a scalar dimension expression".into(),
+                ));
+            }
+            let Expression::Column(column) = node else {
+                continue;
+            };
+            let reference = self.resolve(column)?;
+            let dimension = reference.split_once('.').and_then(|(table, field)| {
+                self.graph
+                    .get_model(table)?
+                    .get_dimension(field)
+                    .map(|dim| (table, dim))
+            });
+            let Some((table, dimension)) = dimension else {
+                if all {
+                    return Ok(());
+                }
+                return Err(SqlctxError::Validation(format!(
+                    "GROUP BY requires a dimension, got '{reference}'"
+                )));
+            };
+            if owner.as_deref().is_some_and(|name| name != table) || dimension.window.is_some() {
+                return Err(SqlctxError::Validation(
+                    "GROUP BY expressions require row-level dimensions from one model".into(),
+                ));
+            }
+            owner = Some(table.to_owned());
+            let sql = dimension.sql_with_granularity(None).replace("{model}.", "");
+            replacements.insert(
+                (
+                    column.table.as_ref().map(|t| t.name.clone()),
+                    column.name.name.clone(),
+                ),
+                format!("({sql})"),
+            );
+            inputs.push(reference);
+        }
+        let Some(owner) = owner else { return Ok(()) };
+        let source = crate::core::replace_semantic_columns(expression.clone(), &replacements)?;
+        let mut model = self
+            .graph
+            .get_model(&owner)
+            .expect("resolved dimension")
+            .clone();
+        let mut index = self.group_keys.len();
+        let name = loop {
+            let name = format!("sd_group_key_{index}");
+            if model.get_dimension(&name).is_none() && model.get_metric(&name).is_none() {
+                break name;
+            }
+            index += 1;
+        };
+        model
+            .dimensions
+            .push(Dimension::new(&name).with_sql(expression_sql(&source)?));
+        self.graph.replace_model(model)?;
+        // Check the underlying fields alongside ad hoc aggregate inputs.
+        self.aggregate_inputs.extend(inputs);
+        self.group_keys.insert(key, format!("{owner}.{name}"));
+        Ok(())
+    }
+
     fn expression(
         &mut self,
         expression: Expression,
         order_aliases: Option<&HashSet<String>>,
+        having_outputs: Option<&[Expression]>,
     ) -> Result<Expression> {
         transform_nodes(expression, &mut |node| {
             if matches!(node, Expression::Select(_) | Expression::Subquery(_)) {
@@ -361,7 +453,23 @@ impl Bindings {
             if aggregate_name(node).is_some() {
                 return self.add_aggregate(node).map(Some);
             }
+            if !self.group_keys.is_empty() {
+                if let Some(reference) = self.group_keys.get(&expression_sql(node)?) {
+                    return self.add_reference(reference.clone()).map(Some);
+                }
+            }
             if let Expression::Column(column) = node {
+                // The outer WHERE is evaluated before projection aliases are
+                // available. Substitute the already-bound output expression.
+                if let Some(outputs) = having_outputs.filter(|_| column.table.is_none()) {
+                    for output in outputs {
+                        if let Expression::Alias(alias) = output {
+                            if alias.alias.name == column.name.name {
+                                return Ok(Some(alias.this.clone()));
+                            }
+                        }
+                    }
+                }
                 // ORDER BY can refer to a projection alias inside a scalar
                 // expression. Do not rebind it as a new model dependency.
                 if column.table.is_none()
@@ -544,22 +652,17 @@ impl Bindings {
             ));
         }
         for expression in &group.expressions {
-            let expression = resolve_group_expression(expression, expression_projection)?;
+            let expression = resolve_group_expression(
+                expression,
+                expression_projection,
+                self.base
+                    .as_ref()
+                    .and_then(|base| self.graph.get_model(base)),
+            )?;
             let Expression::Column(column) = expression else {
-                // A repeated scalar projection covers its input dimensions.
-                transform_nodes(expression.clone(), &mut |node| {
-                    if aggregate_name(node).is_some()
-                        || matches!(node, Expression::Select(_) | Expression::Subquery(_))
-                    {
-                        return Err(SqlctxError::Validation(
-                            "GROUP BY requires a scalar dimension expression".into(),
-                        ));
-                    }
-                    if let Expression::Column(column) = node {
-                        grouped.insert(self.resolve(column)?);
-                    }
-                    Ok(None)
-                })?;
+                if let Some(reference) = self.group_keys.get(&expression_sql(expression)?) {
+                    grouped.insert(reference.clone());
+                }
                 continue;
             };
             let reference = if column.table.is_some() {
@@ -655,6 +758,7 @@ impl QueryRewriter<'_> {
             sources,
             base,
             references: HashMap::new(),
+            group_keys: HashMap::new(),
             aggregate_inputs: Vec::new(),
             next_metric: 0,
             strict_fields: self.security_controls,
@@ -667,6 +771,25 @@ impl QueryRewriter<'_> {
             let node = projection_source(projection);
             !matches!(node, Expression::Column(_) | Expression::Star(_))
         });
+        if let Some(group) = select.group_by.as_ref().filter(|_| expression_query) {
+            if group.all == Some(true) {
+                for expression in select.expressions.iter().map(projection_source) {
+                    bindings.bind_group_key(expression, true)?;
+                }
+            } else {
+                for key in &group.expressions {
+                    let expression = resolve_group_expression(
+                        key,
+                        Some(&select.expressions),
+                        bindings
+                            .base
+                            .as_ref()
+                            .and_then(|base| self.graph.get_model(base)),
+                    )?;
+                    bindings.bind_group_key(expression, false)?;
+                }
+            }
+        }
         for projection in select.expressions.iter().cloned() {
             if matches!(projection, Expression::Star(_)) {
                 let Some(base) = &bindings.base else {
@@ -704,7 +827,7 @@ impl QueryRewriter<'_> {
             if let (Expression::Column(column), Some(alias)) = (&expression, &alias) {
                 projected_references.insert(bindings.resolve(column)?, alias.clone());
             }
-            let mut expression = bindings.expression(expression, None)?;
+            let mut expression = bindings.expression(expression, None, None)?;
             if let Some(alias) = alias {
                 aliases.insert(alias.name.clone());
                 expression = expression.alias(alias.name.clone());
@@ -721,6 +844,7 @@ impl QueryRewriter<'_> {
                 expression_query.then_some(select.expressions.as_slice()),
             )?;
         }
+        let selected_dimensions = bindings.query.dimensions.len();
         if let Some(order) = &mut select.order_by {
             for item in &mut order.expressions {
                 if matches!(&item.this, Expression::Column(column)
@@ -743,16 +867,49 @@ impl QueryRewriter<'_> {
                         continue;
                     }
                 }
-                item.this = bindings.expression(item.this.clone(), Some(&aliases))?;
+                item.this = bindings.expression(item.this.clone(), Some(&aliases), None)?;
             }
+        }
+        if select.group_by.is_some() && bindings.query.dimensions.len() != selected_dimensions {
+            return Err(SqlctxError::Validation(
+                "ORDER BY cannot introduce dimensions outside GROUP BY".into(),
+            ));
         }
         if let Some(filter) = select.where_clause {
             let filter = bindings.filter(filter.this, ctes)?;
             bindings.query.filters.push(filter);
         }
+        let mut outer_filter = None;
         if let Some(filter) = select.having {
-            let filter = bindings.filter(filter.this, ctes)?;
-            bindings.query.filters.push(filter);
+            // Aggregate calls and SELECT aliases refer to the grouped result.
+            // Keep ordinary model predicates eligible for the planner's
+            // metric filter and rollup routing.
+            let postprocess = filter.this.dfs().any(|node| {
+                aggregate_name(node).is_some()
+                    || matches!(node, Expression::Column(col)
+                        if col.table.is_none() && aliases.contains(&col.name.name))
+            }) || !bindings.group_keys.is_empty();
+            if postprocess {
+                // Keep the same scope restrictions as ordinary filters.
+                if filter
+                    .this
+                    .dfs()
+                    .any(|node| matches!(node, Expression::Select(_)))
+                {
+                    bindings.filter(filter.this.clone(), ctes)?;
+                }
+                let before = bindings.query.dimensions.len();
+                let predicate = bindings.expression(filter.this, None, Some(&projections))?;
+                if bindings.query.dimensions.len() != before {
+                    return Err(SqlctxError::Validation(
+                        "HAVING cannot introduce dimensions outside GROUP BY".into(),
+                    ));
+                }
+                outer_filter = Some(Where { this: predicate });
+            } else {
+                let filter = bindings.filter(filter.this, ctes)?;
+                bindings.query.filters.push(filter);
+            }
         }
         bindings.query.filters.extend(join_filters);
         if bindings.query.metrics.is_empty() && bindings.query.dimensions.is_empty() {
@@ -803,6 +960,7 @@ impl QueryRewriter<'_> {
             ));
         };
         outer.expressions = projections;
+        outer.where_clause = outer_filter;
         outer.order_by = select.order_by;
         outer.limit = select.limit;
         outer.offset = select.offset;

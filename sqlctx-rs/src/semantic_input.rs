@@ -448,9 +448,9 @@ fn lower_complete_filter(
             let filter = crate::core::replace_model_placeholder(filter, Some(owner))?;
             let expression = parse_semantic_expression(&filter)
                 .map_err(|_| unsupported("metric.complete_filters"))?;
-            if !SqlGenerator::preaggregation_filter_shape(&expression) {
-                return Err(unsupported("metric.complete_filters"));
-            }
+            // A row predicate need not be reconstructible from a rollup.
+            // Keep masking the entire argument for functions and LIKE, too.
+            crate::core::validate_row_expression(&expression, "metric.complete_filters")?;
             let mut ast = serde_json::to_value(expression).map_err(|error| invalid(path, error))?;
             unqualify(&mut ast, owner, path)?;
             let expression: Expression = deserialize(ast, path)?;
@@ -537,28 +537,41 @@ fn prepare_complete_filter_inputs(
     }
     let mut ast = serde_json::to_value(parse_semantic_expression(&sql)?)
         .map_err(|error| invalid(path, error))?;
-    if has_unfiltered_aggregate(&ast) {
-        // Mask each argument exactly once. Masking physical columns first
-        // would change IS NULL predicates on nonmatching rows.
-        let predicate = predicates.join(" AND ");
-        mask_formula_aggregates(&mut ast, &predicate, path)?;
-        let parsed = deserialize(ast, path)?;
-        let sql = polyglot_sql::generate(&parsed, DialectType::DuckDB)
-            .map_err(|error| invalid(path, error))?;
-        raw.insert("sql".into(), json!(sql));
-        raw.insert("filters".into(), json!([]));
-    } else if columns.is_empty() {
+    // Mask the whole input even when every aggregate has physical columns.
+    // Replacing those columns with NULL can activate COALESCE or IS NULL.
+    let required = has_unfiltered_aggregate(&ast);
+    if !required && columns.is_empty() {
         return Err(unsupported("metric.complete_filters"));
+    }
+    match mask_formula_aggregates(&mut ast, &predicates.join(" AND "), path) {
+        Ok(()) => {
+            let parsed = deserialize(ast, path)?;
+            let sql = polyglot_sql::generate(&parsed, DialectType::DuckDB)
+                .map_err(|error| invalid(path, error))?;
+            raw.insert("sql".into(), json!(sql));
+            raw.insert("filters".into(), json!([]));
+        }
+        // Opaque expressions such as windows keep their physical-input path.
+        Err(SqlctxError::UnsupportedSemanticFeatures { .. }) if !required => {}
+        Err(error) => return Err(error),
     }
     Ok(())
 }
 
 fn mask_formula_aggregates(node: &mut Value, predicate: &str, path: &str) -> Result<()> {
     use polyglot_sql::Expression;
+    // Leave the authored FILTER predicate intact. Its aggregate argument
+    // independently excludes rows outside the measure population.
+    if node
+        .as_object()
+        .is_some_and(|fields| fields.len() == 1 && fields.contains_key("filter"))
+    {
+        return mask_formula_aggregates(&mut node["filter"]["this"], predicate, path);
+    }
     if crate::core::is_aggregate_ast_node(node) {
         let mut aggregate: Expression = deserialize(node.take(), path)?;
         let input = match &mut aggregate {
-            Expression::Count(count) if count.filter.is_none() && count.ignore_nulls.is_none() => {
+            Expression::Count(count) if count.ignore_nulls.is_none() => {
                 if count.star && !count.distinct && count.this.is_none() {
                     count.star = false;
                     count.this = Some(parse_semantic_expression("1")?);
@@ -572,8 +585,7 @@ fn mask_formula_aggregates(node: &mut Value, predicate: &str, path: &str) -> Res
             | Expression::Avg(agg)
             | Expression::Min(agg)
             | Expression::Max(agg)
-                if agg.filter.is_none()
-                    && agg.order_by.is_empty()
+                if agg.order_by.is_empty()
                     && agg.limit.is_none()
                     && agg.having_max.is_none()
                     && agg.ignore_nulls.is_none() =>
@@ -596,13 +608,7 @@ fn mask_formula_aggregates(node: &mut Value, predicate: &str, path: &str) -> Res
             if fields.len() == 1
                 && matches!(
                     fields.keys().next().unwrap().as_str(),
-                    "window"
-                        | "window_function"
-                        | "subquery"
-                        | "select"
-                        | "column"
-                        | "raw"
-                        | "filter"
+                    "window" | "window_function" | "subquery" | "select" | "column" | "raw"
                 )
             {
                 return Err(unsupported("metric.complete_filters"));
@@ -2099,7 +2105,10 @@ pub(crate) fn validate_prepared(
     // Clause safety is part of validation even when no output options require
     // a compilation. Trusted policies and segments never exempt caller SQL.
     let mut query = prepare_query_input(query, &mut input)?;
-    let check_result = required_filters::active(&input.graph)
+    // Project compatibility checks pass empty reference lists. Only a
+    // selected population can incur a required-filter obligation.
+    let has_selection = !query.metrics.is_empty() || !query.dimensions.is_empty();
+    let check_result = (has_selection && required_filters::active(&input.graph))
         || query.consumption_base_model.is_some()
         || !query.table_calculations.is_empty()
         || !query.aliases.is_empty()

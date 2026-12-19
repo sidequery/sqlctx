@@ -90,6 +90,8 @@ def _validate_consumption_expressions(
         )
     except Exception as error:
         return [f"{label} contains an invalid {field_kind} expression: {error}"]
+    if not references:
+        return []
     if referenced_fields is not None:
         referenced_fields.update(references)
     errors = [
@@ -167,6 +169,8 @@ def _validate_consumption_base_model(
 
 def validate_explore(explore: "Explore", graph: "SemanticGraph") -> tuple[list[str], list[str]]:
     """Validate a curated Explore/View contract against the physical graph."""
+    from sqlctx.core.parameter import ParameterSet
+
     errors, warnings = validate_governance(explore, f"Explore '{explore.name}'")
     if explore.model not in graph.models:
         errors.append(f"Explore '{explore.name}' references model '{explore.model}' which doesn't exist")
@@ -198,17 +202,34 @@ def validate_explore(explore: "Explore", graph: "SemanticGraph") -> tuple[list[s
         for reference in _qualified_consumption_metrics(references, explore.model, graph):
             if not _is_metric_or_dimension(reference, graph):
                 errors.append(f"Explore '{explore.name}' {field_kind} field '{reference}' is not a metric or dimension")
-    errors.extend(
-        _validate_consumption_expressions(
-            f"Explore '{explore.name}'",
-            "filter",
-            [*explore.filters, *explore.default_filters],
-            explore.model,
-            graph,
-            query_metrics=qualified_metrics,
-            query_dimensions=qualified_dimensions,
+    parameters = ParameterSet(graph.parameters)
+    for filters, allowed in [(explore.filters, None), (explore.default_filters, explore.allowed_filter_fields)]:
+        if not filters:
+            continue
+        try:
+            expressions = [parameters.interpolate(sql) for sql in filters]
+        except (KeyError, TypeError, ValueError) as error:
+            errors.append(f"Explore '{explore.name}' has invalid parameter defaults: {error}")
+            continue
+        fields: set[str] = set()
+        errors.extend(
+            _validate_consumption_expressions(
+                f"Explore '{explore.name}'",
+                "filter",
+                expressions,
+                explore.model,
+                graph,
+                query_metrics=qualified_metrics,
+                query_dimensions=qualified_dimensions,
+                referenced_fields=fields,
+            )
         )
-    )
+        if allowed is not None:
+            denied = sorted(fields - set(_qualified_consumption_metrics(allowed, explore.model, graph)))
+            if denied:
+                errors.append(
+                    f"Explore '{explore.name}' default filters reference fields that are not allowed: {', '.join(denied)}"
+                )
     ordering_fields: set[str] = set()
     errors.extend(
         _validate_consumption_expressions(

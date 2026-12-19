@@ -782,9 +782,8 @@ def parse_sql_graph_definitions_with_rust(sql: str) -> tuple[list, list, list]:
 
 
 def parse_sql_graph_definitions_extended_with_rust(sql: str) -> tuple[list, list, list, list]:
-    """Parse SQL graph definitions including pre-aggregations via sqlctx-rs."""
-    rust_module = get_rust_module()
-    payload = json.loads(rust_module.parse_sql_graph_definitions_payload(sql))
+    """Parse embedded SQL with the same sparse declarations as project files."""
+    payload = json.loads(_call_semantic_entrypoint(get_rust_module(), "parse_sql_file_payload", sql))
 
     from sqlctx.core.metric import Metric
     from sqlctx.core.parameter import Parameter
@@ -793,7 +792,7 @@ def parse_sql_graph_definitions_extended_with_rust(sql: str) -> tuple[list, list
 
     metrics = [
         Metric(**_normalize_metric_type(metric_payload, empty_filters_to_none=True))
-        for metric_payload in payload.get("metrics") or []
+        for metric_payload in payload.get("top_level_metrics") or []
     ]
     segments = [Segment(**segment_payload) for segment_payload in payload.get("segments") or []]
     parameters = [Parameter(**parameter_payload) for parameter_payload in payload.get("parameters") or []]

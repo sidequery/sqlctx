@@ -231,6 +231,53 @@ def test_postgres_policy_counts_calendar_boundaries(boundary_dates, graph, engin
 
 
 @pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("mode", ["compile", "sql"])
+@pytest.mark.parametrize(
+    "unit,per_hour,expected",
+    [
+        ("hour", 1, 1),
+        ("minute", 60, 7),
+        ("second", 3600, 7),
+        ("millisecond", 3600000, 7),
+        ("microsecond", 3600000000, 7),
+    ],
+)
+def test_postgres_date_diff_preserves_dst_boundaries(postgres, graph, engine, mode, unit, per_hour, expected):
+    # DuckDB counts one hour across the spring gap. Both 01:30 instants
+    # truncate to the later 01:00 in fall, but differ by 60 minutes. A DATE
+    # still spans 24 hours when clocks change, unlike an instant at midnight.
+    model = graph.models["secured"]
+    model.table = "policy_clocks"
+    model.invariant_filters = [f"date_diff('{unit}', started, ended) = {per_hour}"]
+    model.security.row_filters = [
+        f"date_diff('{unit}', local_day, date '2025-03-10') = {24 * per_hour}",
+    ]
+    layer = SemanticLayer(connection=postgres, engine=engine, fallback=False, auto_register=False)
+    layer.graph = graph
+    with postgres.raw_connection.transaction():
+        postgres.execute("set local time zone 'America/New_York'")
+        postgres.execute("""
+            create temporary table policy_clocks (
+                id integer, amount integer, started timestamptz, ended timestamptz, local_day date default '2025-03-09'
+            ) on commit drop
+        """)
+        postgres.execute("""
+            insert into policy_clocks (id, amount, started, ended) values
+                (1, 1, '2025-03-09 01:30-05', '2025-03-09 03:30-04'),
+                (2, 2, '2025-11-02 01:30-04', '2025-11-02 01:30-05'),
+                (3, 4, '2025-11-02 00:30-04', '2025-11-02 01:30-04'),
+                (4, 8, '2025-03-09 00:30-05', '2025-03-09 03:30-04')
+        """)
+        attributes = {"role": "analyst"}
+        if mode == "compile":
+            result = postgres.execute(layer.compile(metrics=["secured.total"], user_attributes=attributes))
+        else:
+            result = layer.sql("select secured.total from metrics", user_attributes=attributes)
+        assert result.fetchall() == [(expected,)]
+        assert layer.last_engine_selection == {"engine": engine, "reason": None}
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
 @pytest.mark.parametrize("unit", ["unit_column", "'unsupported'"])
 def test_postgres_date_diff_rejects_unverified_units(graph, engine, unit):
     if engine == "rust":

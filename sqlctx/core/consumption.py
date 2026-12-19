@@ -164,8 +164,13 @@ class Explore(GovernedObject):
             if outside:
                 raise ValueError(f"default_metrics are not allowed: {', '.join(outside)}")
         if self.allowed_filter_fields is not None:
+            from sqlctx.core.template import is_sql_template
+
+            # Parameter declarations may live in another file. Their rendered
+            # defaults are checked against this allowlist during graph validation.
+            static_filters = [sql for sql in self.default_filters if not is_sql_template(sql)]
             allowed = {qualify(value) for value in self.allowed_filter_fields}
-            outside = sorted(expression_field_references(self.default_filters, self.model) - allowed)
+            outside = sorted(expression_field_references(static_filters, self.model) - allowed)
             if outside:
                 raise ValueError(f"default_filters reference fields that are not allowed: {', '.join(outside)}")
         if self.allowed_order_by is not None:

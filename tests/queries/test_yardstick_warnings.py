@@ -117,16 +117,25 @@ def test_repeated_layer_execution_observes_new_warning_policy(warning_layer):
             warning_layer.sql(query)
 
 
-def test_literal_yardstick_table_function_preserves_results_and_warnings(warning_layer):
+@pytest.mark.parametrize("warnings_arg", ["", ", ''"])
+def test_literal_yardstick_table_function_preserves_results_and_warnings(warning_layer, warnings_arg):
     inner = query_with("at (all region)").replace("'", "''")
     with pytest.warns(YardstickWarning, match="year"):
-        result = warning_layer.sql(f"select * from yardstick('{inner}') as report").fetchall()
+        result = warning_layer.sql(f"select * from yardstick('{inner}'{warnings_arg}) as report").fetchall()
     assert result == [("EU", 375.0), ("US", 375.0)]
 
 
 @pytest.mark.parametrize(
     "argument",
-    ["'select 1; select 2'", "$$select 1; select 2$$", "'delete from sales'", "'select 1 into sink'", "region"],
+    [
+        "'select 1; select 2'",
+        "$$select 1; select 2$$",
+        "'delete from sales'",
+        "'delete from sales', ''",
+        "'select 1 into sink'",
+        "region",
+        "'select 1', 'unsupported'",
+    ],
 )
 def test_yardstick_table_function_requires_single_literal_read(warning_layer, argument):
     with pytest.raises(ValueError):

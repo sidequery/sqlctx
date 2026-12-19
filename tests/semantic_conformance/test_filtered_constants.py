@@ -131,6 +131,10 @@ def test_tsql_grouped_counts_preserve_both_widths_and_deduplicate_fanout(items, 
         ("SUM({model}.amount) / COUNT(*)", 5, None),
         ("COUNT(orders.amount) + COUNT(DISTINCT 1)", 2, 0),
         ("COUNT(*) + COUNT(2)", 4, 0),
+        ("COALESCE(SUM(COALESCE(amount, 7)), 0)", 17, 0),
+        ("AVG(COALESCE(amount, 7)) + COUNT(amount)", 9.5, None),
+        ("COUNT(*) FILTER (WHERE amount IS NULL)", 1, 0),
+        ("AVG(DISTINCT COALESCE(amount, 7))", 8.5, None),
     ],
 )
 @pytest.mark.parametrize("dimension", ["orders.region", "items.category"])
@@ -141,6 +145,17 @@ def test_mixed_formula_masks_every_aggregate_input(items, expression, paid, unma
     assert items.adapter.execute(sql).fetchall() == [("a", paid), ("b", unmatched)]
     assert metric.sql == expression
     assert metric.filters == ["status = 'paid'"]
+
+
+@pytest.mark.parametrize("predicate", ["orders.status LIKE 'paid'", "lower(status) = 'paid'"])
+def test_row_predicate_masks_whole_complete_argument(layer, predicate):
+    metric = filtered("selected", "SUM(COALESCE(amount, 7))")
+    metric.filters = [predicate]
+    layer.graph.models["orders"].metrics.append(metric)
+    sql = layer.compile(
+        metrics=["orders.selected", "orders.total"], dimensions=["orders.region"], order_by=["orders.region"]
+    )
+    assert layer.adapter.execute(sql).fetchall() == [("a", 17, 110), ("b", None, 200)]
 
 
 @pytest.mark.parametrize("expression", ["COUNT(*) OVER ()", "COUNT(DISTINCT *)"])

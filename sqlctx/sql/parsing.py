@@ -70,10 +70,18 @@ def parse_policy_fragment(sql: str, dialect: str) -> exp.Expression:
             if unit not in scales:
                 raise ValueError(f"Unsupported PostgreSQL date_diff policy unit: {part}")
             grain = unit + "s" if unit in {"millisecond", "microsecond"} else unit
-            formula = (
-                f"extract(epoch from (date_trunc('{grain}', cast(finish as timestamp))"
-                f" - date_trunc('{grain}', cast(begin_at as timestamp)))) {scales[unit]}"
-            )
+
+            def boundary(value: str) -> str:
+                # DuckDB truncates hours in local time, resolving a repeated
+                # hour to standard time. COALESCE promotes the result back to
+                # timestamptz only when the input has a zone. Finer units keep
+                # both instants distinct. Adding zero promotes DATE to plain
+                # timestamp instead of PostgreSQL's default timestamptz.
+                if grain == "hour":
+                    return f"coalesce(date_trunc('hour', cast({value} as timestamp)), {value})"
+                return f"date_trunc('{grain}', {value} + interval '0 seconds')"
+
+            formula = f"extract(epoch from ({boundary('finish')} - {boundary('begin_at')})) {scales[unit]}"
         replacement = parse_fragment(f"cast({formula} as bigint)", "postgres")
         for column in list(replacement.find_all(exp.Column)):
             column.replace((diff.expression if column.name == "begin_at" else diff.this).copy())

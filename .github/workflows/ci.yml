@@ -335,7 +335,8 @@ jobs:
         run: |
           SQLCTX_WHEEL=$(realpath "$(find /tmp/sqlctx-dist -name 'sqlctx-[0-9]*.whl' -print -quit)")
           cd /tmp
-          uv run --no-project --find-links /tmp/sqlctx-runtime-dist --with "${SQLCTX_WHEEL}[rust]" python - <<'PYTHON'
+          # Require the matching local wheel even if PyPI already has this version.
+          uv run --no-project --with /tmp/sqlctx-runtime-dist/sqlctx_rs-*.whl --with "${SQLCTX_WHEEL}[rust]" python - <<'PYTHON'
           import sqlctx_rs
           from sqlctx import SemanticLayer, Model, Metric
 
@@ -954,13 +955,13 @@ jobs:
         run: |
           uv run --no-project --python 3.12 --with duckdb==1.5.6 python -c \
             "import duckdb; assert duckdb.sql('pragma platform').fetchone()[0] == 'linux_amd64'"
-          # Signed community package: Yardstick 9efa623, DuckDB v1.5.6, linux_amd64.
+          # Signed community package: Yardstick c7f34d1, DuckDB v1.5.6, linux_amd64.
           YARDSTICK_ARCHIVE="$RUNNER_TEMP/yardstick.duckdb_extension.gz"
           YARDSTICK_EXTENSION="$RUNNER_TEMP/yardstick.duckdb_extension"
           curl --fail --location --retry 3 \
             https://community-extensions.duckdb.org/v1.5.6/linux_amd64/yardstick.duckdb_extension.gz \
             --output "$YARDSTICK_ARCHIVE"
-          echo "7ed50c9f5a0e6a5f6e34800f40d917ea6d85989bc887f15faac6f615a27784c3  $YARDSTICK_ARCHIVE" | sha256sum --check
+          echo "8da0bd48c15bb4c1a4718b1b92aee02a1c1086f86ecb421a9549805ae4b8f755  $YARDSTICK_ARCHIVE" | sha256sum --check
           gzip --decompress --stdout "$YARDSTICK_ARCHIVE" > "$YARDSTICK_EXTENSION"
           echo "YARDSTICK_EXTENSION=$YARDSTICK_EXTENSION" >> "$GITHUB_ENV"
 

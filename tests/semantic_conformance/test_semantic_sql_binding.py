@@ -189,8 +189,48 @@ def test_aggregate_expression_groups_by_original_projection(layer, group):
 
 @pytest.mark.parametrize("group", ["1", "label", "upper(status)", "all"])
 def test_grouped_scalar_expression_keeps_dimension_dependencies(layer, group):
+    layer.adapter.execute("insert into binding_orders values (4,1,'DONE',99)")
     sql = f"select upper(status) as label, count(*) as n from orders group by {group} order by label"
-    assert result(layer, sql) == (["label", "n"], [("DONE", 2), ("PENDING", 1)])
+    assert result(layer, sql) == (["label", "n"], [("DONE", 3), ("PENDING", 1)])
+
+
+def test_group_by_prefers_input_over_same_named_scalar_alias(layer):
+    layer.adapter.execute("insert into binding_orders values (4,1,'DONE',99)")
+    sql = "select upper(status) as status, count(*) as n from orders group by status order by status, n"
+    assert result(layer, sql) == (["status", "n"], [("DONE", 1), ("DONE", 2), ("PENDING", 1)])
+
+
+def test_grouped_expression_uses_the_declared_dimension_before_aggregating(layer):
+    sql = "select o.amount >= 1500 as large, o.revenue from orders o group by large order by large"
+    assert result(layer, sql) == (["large", "revenue"], [(False, 100), (True, 350)])
+
+
+@pytest.mark.parametrize("key", ["id", "id + 1"])
+def test_hidden_sort_dimension_cannot_change_explicit_groups(layer, key):
+    with pytest.raises(ValueError, match="GROUP BY"):
+        layer.sql(f"select status, revenue from orders group by status order by {key}")
+    assert result(layer, "select status from orders group by status order by revenue desc") == (
+        ["status"],
+        [("done",), ("pending",)],
+    )
+
+
+@pytest.mark.parametrize("predicate", ["count(*) > 1", "n > 1", "sum(amount) > 200"])
+def test_having_uses_grouped_outputs(layer, predicate):
+    sql = f"select status, count(*) as n from orders group by status having {predicate}"
+    assert result(layer, sql) == (["status", "n"], [("done", 2)])
+
+
+def test_having_uses_computed_alias_before_pagination(layer):
+    sql = "select status, revenue * 2 as total from orders having total > 400 order by total limit 1"
+    assert result(layer, sql) == (["status", "total"], [("done", 500)])
+
+
+def test_distinct_applies_after_hidden_sort_key_projection(layer):
+    assert result(layer, "select distinct status from orders order by id") == (
+        ["status"],
+        [("done",), ("pending",)],
+    )
 
 
 def test_simple_metric_group_by_still_requires_explicit_dimensions(layer):

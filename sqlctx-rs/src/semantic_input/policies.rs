@@ -798,7 +798,22 @@ fn postgres_date_diff(expression: Expression) -> Result<Expression> {
                 "microsecond" | "microseconds" => ("microseconds", "* 1000000"),
                 _ => return Err(unsupported_predicate()),
             };
-            format!("EXTRACT(EPOCH FROM (DATE_TRUNC('{part}', CAST({end} AS TIMESTAMP)) - DATE_TRUNC('{part}', CAST({start} AS TIMESTAMP)))) {scale}")
+            let boundary = |value: &str| {
+                // DuckDB resolves repeated local hours to standard time. The
+                // common type of COALESCE restores the zone only for zoned
+                // inputs. For finer units preserve both instants, promoting
+                // DATE to plain timestamp with a zero interval.
+                if part == "hour" {
+                    format!("COALESCE(DATE_TRUNC('hour', CAST({value} AS TIMESTAMP)), {value})")
+                } else {
+                    format!("DATE_TRUNC('{part}', ({value}) + INTERVAL '0 seconds')")
+                }
+            };
+            format!(
+                "EXTRACT(EPOCH FROM ({} - {})) {scale}",
+                boundary(&end),
+                boundary(&start)
+            )
         }
     };
     parse_semantic_expression(&format!("CAST({diff} AS BIGINT)"))

@@ -32,6 +32,7 @@ struct Call {
     modifiers: Vec<String>,
     visible: bool,
     decoration: Option<String>,
+    export_state: bool,
     window: Option<String>,
     output_name: Option<String>,
 }
@@ -497,6 +498,7 @@ impl Lowerer<'_, '_> {
             let mut argument = None;
             let mut visible = false;
             let mut decoration = None;
+            let mut export_state = false;
             let mut window = None;
             if stream[index].text.eq_ignore_ascii_case("AGGREGATE")
                 && stream
@@ -572,6 +574,7 @@ impl Lowerer<'_, '_> {
                     .get(end + 1)
                     .is_some_and(|token| token.text.eq_ignore_ascii_case("EXPORT_STATE"))
                 {
+                    export_state = true;
                     end += 1;
                 }
                 if call_end != end || argument_start != index + 2 || argument_end + 1 != call_end {
@@ -643,6 +646,7 @@ impl Lowerer<'_, '_> {
                 modifiers: clauses.into_iter().rev().flatten().collect(),
                 visible,
                 decoration,
+                export_state,
                 window,
                 output_name: None,
             }));
@@ -904,6 +908,7 @@ impl Lowerer<'_, '_> {
                         modifiers: vec![],
                         visible: true,
                         decoration: None,
+                        export_state: false,
                         window: None,
                         output_name: None,
                     });
@@ -1229,6 +1234,7 @@ impl Lowerer<'_, '_> {
                         modifiers: vec![],
                         visible: false,
                         decoration: None,
+                        export_state: false,
                         window: None,
                         output_name: None,
                     });
@@ -1271,6 +1277,7 @@ impl Lowerer<'_, '_> {
                         modifiers: vec![],
                         visible: false,
                         decoration: None,
+                        export_state: false,
                         window: None,
                         output_name: None,
                     });
@@ -1389,6 +1396,7 @@ impl Lowerer<'_, '_> {
                 modifiers: vec![],
                 visible: false,
                 decoration: None,
+                export_state: false,
                 window: None,
                 output_name: None,
             });
@@ -1695,10 +1703,16 @@ impl Lowerer<'_, '_> {
             } else if let Some(predicate) =
                 visible_rows.as_ref().filter(|_| call.modifiers.is_empty())
             {
-                expression = self.expression(&format!(
-                    "CASE WHEN {predicate} THEN {} END",
-                    self.sql(&expression)?
-                ))?;
+                let value = self.sql(&expression)?;
+                expression = if call.export_state {
+                    // DuckDB cannot unify AGGREGATE_STATE with CASE's implicit
+                    // NULL. A nullable row preserves the native state type.
+                    self.expression(&format!(
+                        "STRUCT_EXTRACT_AT(CASE WHEN {predicate} THEN ROW({value}) END, 1)"
+                    ))?
+                } else {
+                    self.expression(&format!("CASE WHEN {predicate} THEN {value} END"))?
+                };
             }
             replacements.insert(name.clone(), expression);
         }
@@ -2043,8 +2057,18 @@ impl Lowerer<'_, '_> {
                 "yardstick() is not supported while semantic security controls are active".into(),
             ));
         }
-        let [argument] = function.args.as_slice() else {
-            return Err(invalid("yardstick() requires one literal SQL query"));
+        let argument = match function.args.as_slice() {
+            [argument] => argument,
+            [argument, warnings]
+                if function.name.eq_ignore_ascii_case("yardstick")
+                    && matches!(
+                        crate::core::literal(warnings),
+                        Some(polyglot_sql::expressions::Literal::String(text)) if text.is_empty()
+                    ) =>
+            {
+                argument
+            }
+            _ => return Err(invalid("yardstick() requires one literal SQL query")),
         };
         let sql = match crate::core::literal(argument) {
             Some(polyglot_sql::expressions::Literal::String(sql)) => sql.clone(),

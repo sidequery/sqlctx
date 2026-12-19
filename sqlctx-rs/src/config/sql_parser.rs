@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use nom::{
     branch::alt,
-    bytes::complete::{tag, tag_no_case, take_until, take_while, take_while1},
+    bytes::complete::{tag, tag_no_case, take_while, take_while1},
     character::complete::{char, multispace0, multispace1},
     combinator::{map, opt, recognize},
     error::{Error as NomError, ErrorKind},
@@ -388,24 +388,6 @@ fn identifier(input: &str) -> IResult<&str, &str> {
     ))(input)
 }
 
-/// Parse single-quoted string: 'content'
-fn single_quoted_string(input: &str) -> IResult<&str, &str> {
-    delimited(char('\''), take_until("'"), char('\''))(input)
-}
-
-/// Parse double-quoted string: "content"
-fn double_quoted_string(input: &str) -> IResult<&str, &str> {
-    delimited(char('"'), take_until("\""), char('"'))(input)
-}
-
-/// Parse any quoted string
-fn quoted_string(input: &str) -> IResult<&str, String> {
-    alt((
-        map(single_quoted_string, String::from),
-        map(double_quoted_string, String::from),
-    ))(input)
-}
-
 /// Parse a raw value until the next top-level comma or ')' delimiter.
 fn simple_value(input: &str) -> IResult<&str, String> {
     let mut depth_paren: i32 = 0;
@@ -461,14 +443,23 @@ fn simple_value(input: &str) -> IResult<&str, String> {
 /// Parse a property value (quoted string, expression with parens, or simple value)
 fn property_value(input: &str) -> IResult<&str, String> {
     let (input, _) = multispace0(input)?;
-
-    // Try quoted string first
-    if let Ok((rest, s)) = quoted_string(input) {
-        return Ok((rest, s));
+    let (rest, raw) = simple_value(input)?;
+    // Unquote a single property literal, but keep a quoted identifier that
+    // starts a larger expression (e.g. "gross amount" - "discount") intact.
+    if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
+        let mut chars = raw[1..].chars().peekable();
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            if c == quote && chars.next_if_eq(&quote).is_none() {
+                if chars.peek().is_none() {
+                    return Ok((rest, value));
+                }
+                break;
+            }
+            value.push(c);
+        }
     }
-
-    // Fall back to raw value parsing (supports nested (), [], and {})
-    simple_value(input)
+    Ok((rest, raw))
 }
 
 /// Parse a single property: name value
@@ -1103,20 +1094,6 @@ fn infer_compact_dimension_type(name: &str, expression: &str) -> String {
     }
 }
 
-fn compact_expression_references_metrics(expression: &str, metric_names: &HashSet<String>) -> bool {
-    if metric_names.is_empty() {
-        return false;
-    }
-    let tokens = Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
-        .expect("valid identifier regex")
-        .find_iter(expression)
-        .map(|m| m.as_str())
-        .collect::<HashSet<_>>();
-    metric_names
-        .iter()
-        .any(|name| tokens.contains(name.as_str()))
-}
-
 type CompactFieldDeclaration = (usize, String, String, Option<String>, Option<String>);
 
 fn build_compact_model(
@@ -1237,29 +1214,44 @@ fn build_compact_model(
     let mut parsed_fields: Vec<(usize, bool, Dimension, Option<Metric>)> = Vec::new();
     for (idx, field_name, expression, dimension_type, granularity) in field_declarations {
         let metric_props = parse_metric_expression(&field_name, &expression);
-        if metric_props.contains_key("sql_is_complete")
-            || metric_props
-                .get("agg")
-                .is_some_and(|agg| agg != "expression")
-        {
+        let metric = build_metric(&metric_props).ok_or_else(|| {
+            SqlctxError::Validation(format!("failed to build compact metric '{field_name}'"))
+        })?;
+        // The metric builder recognizes aggregates nested in arithmetic and
+        // FILTER clauses even when there is no single scalar input to extract.
+        if metric.agg != Some(Aggregation::Expression) {
             if dimension_type.is_some() {
                 return Err(SqlctxError::Validation(format!(
                     "Field '{field_name}' in model '{name}' is a metric and cannot use dimension annotation"
                 )));
             }
-            let metric = build_metric(&metric_props).ok_or_else(|| {
-                SqlctxError::Validation(format!("failed to build compact metric '{field_name}'"))
-            })?;
             metric_names.insert(field_name);
             parsed_fields.push((idx, false, Dimension::new("__unused"), Some(metric)));
         } else {
-            pending.push((idx, field_name, expression, dimension_type, granularity));
+            let columns = crate::semantic_input::with_semantic_stack(|| {
+                crate::core::semantic_column_references(&expression)
+            })?;
+            pending.push((
+                columns,
+                (idx, field_name, expression, dimension_type, granularity),
+            ));
         }
     }
 
-    let mut remaining = Vec::new();
-    for (idx, field_name, expression, dimension_type, granularity) in pending {
-        if compact_expression_references_metrics(&expression, &metric_names) {
+    // Classify forward references transitively, without treating quoted
+    // strings or function names as references to fields.
+    loop {
+        let previous_count = pending.len();
+        let mut remaining = Vec::new();
+        for (columns, declaration) in pending {
+            if !columns
+                .iter()
+                .any(|column| metric_names.contains(&column.field))
+            {
+                remaining.push((columns, declaration));
+                continue;
+            }
+            let (idx, field_name, expression, dimension_type, _) = declaration;
             if dimension_type.is_some() {
                 return Err(SqlctxError::Validation(format!(
                     "Field '{field_name}' in model '{name}' is a metric and cannot use dimension annotation"
@@ -1274,12 +1266,14 @@ fn build_compact_model(
             })?;
             metric_names.insert(field_name);
             parsed_fields.push((idx, false, Dimension::new("__unused"), Some(metric)));
-        } else {
-            remaining.push((idx, field_name, expression, dimension_type, granularity));
+        }
+        pending = remaining;
+        if previous_count == pending.len() {
+            break;
         }
     }
 
-    for (idx, field_name, expression, dimension_type, granularity) in remaining {
+    for (_, (idx, field_name, expression, dimension_type, granularity)) in pending {
         let mut props = HashMap::new();
         props.insert("name".to_string(), field_name.clone());
         props.insert(
@@ -1465,6 +1459,84 @@ pub fn parse_sql_statement_blocks(sql: &str) -> Result<Vec<SqlStatementBlock>> {
     Ok(blocks)
 }
 
+/// Keep SQL declarations sparse until the Python project loader has merged
+/// sibling files. Serializing Model/Metric defaults here makes every omitted
+/// source, key, aggregation and metadata field an explicit child override.
+#[cfg(feature = "python")]
+pub(super) fn project_declarations(sql: &str) -> Result<serde_json::Value> {
+    use serde_json::{json, Map, Value};
+
+    let (compact, remaining) = if has_compact_model_syntax(sql) {
+        parse_compact_sql_model_prefix(sql)?
+    } else {
+        (Vec::new(), sql)
+    };
+    fn declaration(props: HashMap<String, String>) -> Value {
+        let mut fields = Map::new();
+        for (key, raw) in props {
+            let value = match key.as_str() {
+                "sql" | "name" | "table" | "source_uri" | "description" | "label" | "format"
+                    if !raw.eq_ignore_ascii_case("null") =>
+                {
+                    Value::String(raw)
+                }
+                "filters" | "drill_fields" => match parse_literal(&raw) {
+                    list @ (Value::Null | Value::Array(_)) => list,
+                    scalar => Value::Array(vec![scalar]),
+                },
+                "agg" if raw == "expression" => continue,
+                "agg" => match parse_metric_aggregation(Some(&raw)) {
+                    Some(agg) => json!(agg),
+                    None => parse_literal(&raw),
+                },
+                _ => parse_literal(&raw),
+            };
+            fields.insert(key, value);
+        }
+        Value::Object(fields)
+    }
+
+    let (_, statements) =
+        parse_file(remaining).map_err(|e| SqlctxError::Validation(format!("Parse error: {e}")))?;
+    let mut payload = json!({"models": compact});
+    let mut current: Option<usize> = None;
+    for stmt in statements {
+        let (field, value) = match stmt {
+            Statement::Model(props) => {
+                let models = payload["models"].as_array_mut().unwrap();
+                current = Some(models.len());
+                models.push(declaration(props));
+                continue;
+            }
+            Statement::Metric(props) if current.is_none() => {
+                ("top_level_metrics", declaration(props))
+            }
+            Statement::Metric(props) => ("metrics", declaration(props)),
+            Statement::Dimension(props) => ("dimensions", json!(build_dimension(&props))),
+            Statement::Relationship(props) => ("relationships", json!(build_relationship(&props))),
+            Statement::Parameter(props) => ("parameters", json!(build_parameter(&props))),
+            Statement::Segment(props) => ("segments", json!(build_segment(&props))),
+            Statement::PreAggregation(props) => {
+                ("pre_aggregations", json!(build_pre_aggregation(&props)))
+            }
+        };
+        let target = match current {
+            Some(index) if field != "parameters" => &mut payload["models"][index],
+            _ => &mut payload,
+        };
+        let items = target
+            .as_object_mut()
+            .unwrap()
+            .entry(field)
+            .or_insert_with(|| json!([]));
+        items
+            .as_array_mut()
+            .ok_or_else(|| SqlctxError::Validation(format!("Expected a list for {field}")))?
+            .push(value);
+    }
+    Ok(payload)
+}
+
 /// Parse SQL definitions for metrics and segments only
 pub fn parse_sql_definitions(sql: &str) -> Result<(Vec<Metric>, Vec<Segment>)> {
     let (metrics, segments, _) = parse_sql_graph_definitions(sql)?;
@@ -1555,6 +1627,31 @@ fn build_model(props: &HashMap<String, String>) -> Result<Model> {
     }
     if let Some(extends) = props.get("extends") {
         model.extends = Some(extends.clone());
+    }
+    model.visibility = props.get("visibility").cloned();
+    if let Some(policy) = props.get("security") {
+        model.security = serde_json::from_value(parse_literal(policy)).map_err(|error| {
+            SqlctxError::Validation(format!("Invalid security policy: {error}"))
+        })?;
+    }
+    for (key, fields) in [
+        ("invariant_filters", &mut model.invariant_filters),
+        ("required_filters", &mut model.required_filters),
+        (
+            "required_filters_or_groups",
+            &mut model.required_filters_or_groups,
+        ),
+    ] {
+        if let Some(value) = props.get(key) {
+            *fields = serde_json::from_value(parse_literal(value))
+                .map_err(|error| SqlctxError::Validation(format!("Invalid {key}: {error}")))?;
+            if key != "invariant_filters" {
+                for field in fields {
+                    *field = crate::semantic_input::required_filters::local_name(name, key, field)?
+                        .to_owned();
+                }
+            }
+        }
     }
     if let Some(desc) = props.get("description") {
         model.description = Some(desc.clone());
@@ -1661,8 +1758,12 @@ fn build_dimension(props: &HashMap<String, String>) -> Option<Dimension> {
     if let Some(parent) = props.get("parent") {
         dim.parent = Some(parent.clone());
     }
+    dim.window = props.get("window").cloned();
     if let Some(public) = props.get("public") {
         dim.public = public.to_lowercase() != "false";
+    }
+    if let Some(visibility) = props.get("visibility") {
+        dim.public &= visibility == "public";
     }
 
     Some(dim)
@@ -1751,6 +1852,9 @@ fn build_metric(props: &HashMap<String, String>) -> Option<Metric> {
     }
     if let Some(public) = props.get("public") {
         metric.public = public.to_lowercase() != "false";
+    }
+    if let Some(visibility) = props.get("visibility") {
+        metric.public &= visibility == "public";
     }
     metric.format = props.get("format").cloned();
     metric.value_format_name = props.get("value_format_name").cloned();
@@ -1892,9 +1996,11 @@ fn build_relationship(props: &HashMap<String, String>) -> Option<Relationship> {
 
     Some(Relationship {
         name: name.clone(),
-        target_model: None,
-        active: true,
-        edge_id: None,
+        target_model: props.get("target_model").cloned(),
+        active: props
+            .get("active")
+            .is_none_or(|v| !v.eq_ignore_ascii_case("false")),
+        edge_id: props.get("edge_id").cloned(),
         r#type: rtype,
         foreign_key: foreign_key_columns
             .as_ref()

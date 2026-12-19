@@ -1235,10 +1235,16 @@ models:
     assert!(!failed.status.success());
     let stdout = String::from_utf8_lossy(&dry_run.stdout);
     assert!(stdout.contains("BEGIN TRANSACTION;"));
-    assert_eq!(
-        stdout.split("dry-run:").next().unwrap().trim(),
-        String::from_utf8_lossy(&failed.stdout).trim()
-    );
+    // Independent refreshes must use different staging tables. Compare the
+    // complete plans after substituting just the name each plan declared.
+    let dry_plan = stdout.split("dry-run:").next().unwrap().trim();
+    let executed = String::from_utf8_lossy(&failed.stdout);
+    let stage =
+        regex::Regex::new(r"CREATE TEMP TABLE (sqlctx_refresh_stage_[0-9a-f]{16}) AS").unwrap();
+    let dry_name = &stage.captures(dry_plan).unwrap()[1];
+    let executed_name = &stage.captures(&executed).unwrap()[1];
+    assert_ne!(dry_name, executed_name);
+    assert_eq!(dry_plan, executed.trim().replace(executed_name, dry_name));
     let read =
         || sql("select cast(revenue_raw as bigint) from orders_preagg_daily order by dt_day");
     assert_eq!(read(), vec![vec![AdbcValue::I64(10)]]);

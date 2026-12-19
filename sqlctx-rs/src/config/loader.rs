@@ -382,9 +382,13 @@ fn parse_sql_content(content: &str) -> Result<ParsedConfig> {
         }
     }
 
+    let extends_map = models
+        .iter()
+        .filter_map(|model| Some((model.name.clone(), model.extends.clone()?)))
+        .collect();
     Ok(ParsedConfig {
         models,
-        extends_map: HashMap::new(),
+        extends_map,
         top_level_metrics,
         top_level_parameters,
         table_calculations,
@@ -399,6 +403,9 @@ fn parse_sql_content(content: &str) -> Result<ParsedConfig> {
 /// A single file can declare metrics whose owning model lives in another file.
 #[cfg(feature = "python")]
 pub(crate) fn parse_sql_file_payload(content: &str) -> Result<String> {
+    if !content.trim_start().starts_with("---") {
+        return Ok(super::sql_parser::project_declarations(content)?.to_string());
+    }
     let parsed = parse_sql_content(content)?;
     let payload = serde_json::json!({
         "models": parsed.models,

@@ -80,14 +80,22 @@ pub(super) fn non_read(node: &Expression) -> bool {
 
 /// The tokenizer reports Unicode scalar offsets. Cut only the statement
 /// terminator, preserving comments, date literals and dialect-specific SQL.
-fn server_source(sql: &str, dialect: DialectType, filter: bool) -> Result<&str> {
-    let tokens = dialects::tokenize(sql, dialect)
+fn server_source(sql: &str, dialect: DialectType, filter: bool) -> Result<(&str, Vec<Token>)> {
+    let mut tokens = dialects::tokenize(sql, dialect)
         .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    let mut parts = tokens.iter().filter(|t| t.token_type != TokenType::Eof);
-    let Some(end) = parts.find(|t| t.token_type == TokenType::Semicolon) else {
-        return Ok(sql);
+    if tokens
+        .last()
+        .is_some_and(|t| t.token_type == TokenType::Eof)
+    {
+        tokens.pop();
+    }
+    let Some(index) = tokens
+        .iter()
+        .position(|t| t.token_type == TokenType::Semicolon)
+    else {
+        return Ok((sql, tokens));
     };
-    if parts.next().is_some() {
+    if index + 1 != tokens.len() {
         return Err(SqlctxError::SqlParse(if filter {
             "Filter contains disallowed SQL: multi-statement input".into()
         } else {
@@ -96,17 +104,18 @@ fn server_source(sql: &str, dialect: DialectType, filter: bool) -> Result<&str> 
     }
     let (offset, _) = sql
         .char_indices()
-        .nth(end.span.start)
+        .nth(tokens[index].span.start)
         .filter(|(_, ch)| *ch == ';')
         .ok_or_else(|| SqlctxError::SqlParse("Invalid statement terminator".into()))?;
-    Ok(&sql[..offset])
+    tokens.truncate(index);
+    Ok((&sql[..offset], tokens))
 }
 
 #[pyfunction]
 fn validate_server_filter(sql: &str, dialect: &str) -> PyResult<()> {
     with_semantic_stack(|| {
         let dialect = dialects::parse_dialect(dialect)?;
-        let source = server_source(sql, dialect, true)?;
+        let (source, _) = server_source(sql, dialect, true)?;
         let predicate = dialects::extract_fragment(
             &format!("SELECT 1 WHERE {source}"),
             dialect,
@@ -123,6 +132,88 @@ fn validate_server_filter(sql: &str, dialect: &str) -> PyResult<()> {
     .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
+/// Avoid a derived table for ordinary pagination. DuckDB renames duplicate
+/// output columns in subqueries, changing the Arrow schema sent to clients.
+fn cap_query(
+    source: &str,
+    tokens: &[Token],
+    parsed: &Expression,
+    dialect: DialectType,
+    maximum: u64,
+) -> Option<String> {
+    use polyglot_sql::expressions::Literal;
+    use TokenType as T;
+
+    let (limit, offset) = match parsed {
+        Expression::Select(s)
+            if s.limit_by.is_none()
+                && s.fetch.is_none()
+                && s.top.is_none()
+                && s.format.is_none()
+                && s.settings.is_none()
+                && !s.limit.as_ref().is_some_and(|l| l.percent) =>
+        {
+            (s.limit.as_ref().map(|l| &l.this), s.offset.is_some())
+        }
+        // ClickHouse applies a trailing LIMIT to the last set operand only.
+        _ if dialect == DialectType::ClickHouse => return None,
+        Expression::Union(s) => (s.limit.as_deref(), s.offset.is_some()),
+        Expression::Intersect(s) => (s.limit.as_deref(), s.offset.is_some()),
+        Expression::Except(s) => (s.limit.as_deref(), s.offset.is_some()),
+        _ => return None,
+    };
+    if limit.is_none() && !offset {
+        return Some(format!("{source}\nLIMIT {maximum}"));
+    }
+
+    // Edit only an unambiguous top-level clause. Keep the original quoting,
+    // comments, nested row limits and dialect-specific syntax intact.
+    let mut depth = 0usize;
+    let mut limit_at = None;
+    let mut offset_at = None;
+    for (i, token) in tokens.iter().enumerate() {
+        match token.token_type {
+            T::LParen => depth += 1,
+            T::RParen => depth = depth.checked_sub(1)?,
+            T::Limit if depth == 0 => limit_at = Some(i),
+            T::Offset if depth == 0 => offset_at = Some(i),
+            _ => {}
+        }
+    }
+    let byte = |token: &Token| source.char_indices().nth(token.span.start).map(|(i, _)| i);
+    let Some(limit) = limit else {
+        let start = byte(&tokens[offset_at?])?;
+        return Some(format!(
+            "{}LIMIT {maximum} {}",
+            &source[..start],
+            &source[start..]
+        ));
+    };
+    let count = match limit {
+        Expression::Limit(l) if !l.percent => &l.this,
+        other => other,
+    };
+    let Literal::Number(n) = crate::core::literal(count)? else {
+        return None;
+    };
+    if n.parse::<u64>().ok()? <= maximum {
+        return Some(source.to_owned());
+    }
+    let index = limit_at? + 1;
+    let token = tokens.get(index)?;
+    if token.token_type != T::Number
+        || token.text != *n
+        || tokens
+            .get(index + 1)
+            .is_some_and(|t| t.token_type != T::Offset)
+    {
+        return None;
+    }
+    let start = byte(token)?;
+    let rest = source[start..].strip_prefix(n.as_str())?;
+    Some(format!("{}{maximum}{rest}", &source[..start]))
+}
+
 #[pyfunction]
 #[pyo3(signature = (sql, dialect, require_select, maximum=None))]
 fn server_query_sql(
@@ -133,7 +224,7 @@ fn server_query_sql(
 ) -> PyResult<String> {
     with_semantic_stack(|| {
         let dialect = dialects::parse_dialect(dialect)?;
-        let source = server_source(sql, dialect, false)?;
+        let (source, tokens) = server_source(sql, dialect, false)?;
         if source.trim().is_empty() {
             return Err(SqlctxError::SqlParse("Query cannot be empty".into()));
         }
@@ -150,29 +241,12 @@ fn server_query_sql(
         let Some(maximum) = maximum else {
             return Ok(source.to_owned());
         };
-        // A derived table can rename duplicate output labels. Keep ordinary
-        // SELECTs at the top level and preserve an existing smaller row cap.
-        if let Expression::Select(select) = &parsed {
-            if let Some(limit) = &select.limit {
-                if !limit.percent
-                    && select.limit_by.is_none()
-                    && matches!(&limit.this, Expression::Literal(literal)
-                        if matches!(literal.as_ref(), polyglot_sql::expressions::Literal::Number(n)
-                            if n.parse::<u64>().is_ok_and(|rows| rows <= maximum)))
-                {
-                    return Ok(source.to_owned());
-                }
-            } else if select.offset.is_none()
-                && select.fetch.is_none()
-                && select.top.is_none()
-                && select.format.is_none()
-                && select.settings.is_none()
-                && !matches!(
-                    dialect,
-                    DialectType::TSQL | DialectType::Fabric | DialectType::Oracle
-                )
-            {
-                return Ok(format!("{source}\nLIMIT {maximum}"));
+        if !matches!(
+            dialect,
+            DialectType::TSQL | DialectType::Fabric | DialectType::Oracle
+        ) {
+            if let Some(capped) = cap_query(source, &tokens, &parsed, dialect, maximum) {
+                return Ok(capped);
             }
         }
         // Keep the submitted expression intact, especially existing LIMIT,

@@ -40,15 +40,23 @@ fn wire_tokens(sql: &str, dialect: &str) -> PyResult<Vec<WireToken>> {
 
 #[pyfunction]
 fn wire_cast(value: String, target: &str, dialect: &str) -> PyResult<String> {
+    let dialect =
+        dialects::parse_dialect(dialect).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let to = match target {
         "date" => DataType::Date,
         "double" => DataType::Double {
             precision: None,
             scale: None,
         },
+        // BigQuery distinguishes local wall time from instants. Spark and
+        // Databricks accept offset-bearing strings through TIMESTAMP.
+        "timestamp" if dialect == DialectType::BigQuery => DataType::Custom {
+            name: "DATETIME".into(),
+        },
         "timestamp" | "timestamptz" => DataType::Timestamp {
             precision: None,
-            timezone: target == "timestamptz",
+            timezone: target == "timestamptz"
+                && !matches!(dialect, DialectType::Spark | DialectType::Databricks),
         },
         _ => return Err(PyValueError::new_err("Unsupported wire parameter type")),
     };
@@ -62,7 +70,7 @@ fn wire_cast(value: String, target: &str, dialect: &str) -> PyResult<String> {
             default: None,
             inferred_type: None,
         }));
-        dialects::emit(cast, DialectType::DuckDB, dialects::parse_dialect(dialect)?)
+        dialects::emit(cast, DialectType::DuckDB, dialect)
     })
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }

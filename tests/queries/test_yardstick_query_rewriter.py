@@ -189,6 +189,13 @@ FROM sales_v
     }
 
 
+def test_yardstick_ordinary_aggregates_do_not_become_grouping_keys(yardstick_layer):
+    assert yardstick_layer.sql("SELECT MIN(year), AGGREGATE(revenue) FROM sales_v").fetchall() == [(2022, 375)]
+    assert yardstick_layer.sql(
+        "SELECT region, MAX(year) + 1, AGGREGATE(revenue) FROM sales_v ORDER BY region"
+    ).fetchall() == [("EU", 2024, 125), ("US", 2024, 250)]
+
+
 def test_yardstick_schema_qualified_aggregate_function(yardstick_layer):
     result = yardstick_layer.sql(
         """

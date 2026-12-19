@@ -333,13 +333,10 @@ class SQLGenerator:
             return True
 
         def lower_formula(metric, owner: str, parsed: exp.Expression):
-            # Masking only physical columns cannot filter a sibling COUNT(*)
-            # or SUM(1). Apply the predicate to every input of a mixed formula
-            # and leave its outer arithmetic, NULL handling and DISTINCT intact.
+            # Mask entire inputs so excluded rows cannot contribute through
+            # COALESCE, an IS NULL filter, or a sibling COUNT(*).
             aggregates = list(parsed.find_all(exp.AggFunc))
-            if all(node.find(exp.Column) is not None for node in aggregates):
-                return None
-            if parsed.find(exp.Select, exp.Subquery, exp.Window, exp.Filter):
+            if not aggregates or parsed.find(exp.Select, exp.Subquery, exp.Window):
                 return None
             conditions = [
                 _parse_fragment(replace_outside_sql_protected(predicate, "{model}", owner), self.dialect)
@@ -397,7 +394,7 @@ class SQLGenerator:
                     value = parsed.this
                     if isinstance(value, exp.Distinct):
                         if aggregation != "count" or len(value.expressions) != 1:
-                            return None
+                            return lower_formula(metric, owner, parsed)
                         aggregation = "count_distinct"
                         value = value.expressions[0]
                 elif (
@@ -5128,7 +5125,7 @@ class SQLGenerator:
         except ValueError:
             return None
         unit = parts[1].lower().rstrip("s")
-        if amount <= 0 or unit not in {"day", "week", "month", "quarter", "year"}:
+        if amount <= 0 or unit not in {"second", "minute", "hour", "day", "week", "month", "quarter", "year"}:
             return None
         if unit == "quarter":
             return amount * 3, "month"
@@ -5178,22 +5175,25 @@ class SQLGenerator:
         row per grain period with no gaps; sparse/irregular time series will be off
         (same limitation as _calculate_lag_offset).
         """
-        if not offset_window:
+        interval = self._parse_period_interval(offset_window)
+        if interval is None:
             return 1
-        parts = offset_window.split()
-        if len(parts) != 2:
-            return 1
-        num_s, unit = parts
-        try:
-            num = int(num_s)
-        except ValueError:
-            return 1
-        unit = unit.lower().rstrip("s")
-        grain_days = {"day": 1, "week": 7, "month": 30, "quarter": 90, "year": 365}
-        if unit not in grain_days:
-            return 1
-        grain = time_granularity if time_granularity in grain_days else "month"
-        return max(round(num * grain_days[unit] / grain_days[grain]), 1)
+        amount, unit = interval
+        seconds = {
+            "second": 1,
+            "minute": 60,
+            "hour": 3600,
+            "day": 86400,
+            "week": 7 * 86400,
+            "month": 30 * 86400,
+            "quarter": 90 * 86400,
+            "year": 365 * 86400,
+        }
+        total = amount * seconds[unit]
+        grain = seconds.get(time_granularity, seconds["month"])
+        if seconds[unit] < 86400 and (not time_granularity or total % grain):
+            raise QueryValidationError("A sub-day LAG offset requires a whole number of time buckets")
+        return max(round(total / grain), 1)
 
     def _wrap_with_fill_nulls(self, sql_expr: str, metric) -> str:
         """Wrap SQL expression with COALESCE if fill_nulls_with is specified.
@@ -7811,7 +7811,11 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
                     self._comparison_period_interval(metric, time_dim_gran),
                 )
                 if exact_lookup is None:
-                    lag_offset = self._calculate_lag_offset(metric.comparison_type, time_dim_gran)
+                    lag_offset = (
+                        self._offset_window_to_lag_rows(metric.time_offset, time_dim_gran)
+                        if metric.time_offset
+                        else self._calculate_lag_offset(metric.comparison_type, time_dim_gran)
+                    )
                     exact_lookup = f"LAG({lag_input_expr}, {lag_offset}) OVER ({partition_clause}ORDER BY {time_dim})"
 
                 prev_value_alias = previous_columns[m]
@@ -7860,7 +7864,10 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
                 denom_alias = metric_ref_alias(canonical_ref(metric.denominator, resolved_context))
 
                 denominator_expr = f"base.{sql_identifier(denom_alias)}"
-                interval = self._parse_period_interval(metric.offset_window) if time_dim_gran else None
+                interval = self._parse_period_interval(metric.offset_window)
+                # Preserve legacy row offsets for unbucketed month labels.
+                if not time_dim_gran and interval and interval[1] not in {"second", "minute", "hour"}:
+                    interval = None
                 prior_denominator = self._exact_period_lookup_sql(
                     denominator_expr,
                     time_dim,
@@ -8722,8 +8729,10 @@ LEFT JOIN (
             # two legs disjoint.
             boundary = f"DATE_TRUNC('{preagg.granularity}', CAST(({build_range_end}) AS TIMESTAMP))"
             batch_leg = f"SELECT * FROM {preagg_table} WHERE {time_col} < {boundary}"
+            # Rebuild the NULL timestamp group from source. It cannot pass
+            # the batch comparison and may have gained rows since refresh.
             fresh_leg = preagg.generate_materialization_sql(
-                model, partition_filter=f"{time_dim.sql_expr} >= {boundary}"
+                model, partition_filter=f"COALESCE({time_dim.sql_expr} >= {boundary}, TRUE)"
             )
             from_clause = f"(\n{batch_leg}\nUNION ALL\n{fresh_leg}\n) AS t"
 

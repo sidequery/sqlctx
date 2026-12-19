@@ -3570,23 +3570,28 @@ impl<'a> SqlGenerator<'a> {
                 })?;
                 let base_alias =
                     self.quote_identifier(&metric_output(base_ref, &metric_ref.model)?);
-                let lag_offset = self.calculate_lag_offset(
-                    metric.comparison_type.as_ref(),
-                    time_granularity.as_deref(),
-                );
                 let prev_alias = &previous_columns[&metric_ref.alias];
                 let window_clause = self.lag_window_clause(dimension_refs, &time_col);
-                let prior = self
-                    .calendar_prior_value(
-                        metric,
-                        dimension_refs,
-                        &time_col,
-                        time_granularity.as_deref(),
-                        &format!("base.{base_alias}"),
-                    )?
-                    .unwrap_or_else(|| {
+                let prior = match self.calendar_prior_value(
+                    metric,
+                    dimension_refs,
+                    &time_col,
+                    time_granularity.as_deref(),
+                    &format!("base.{base_alias}"),
+                )? {
+                    Some(value) => value,
+                    None => {
+                        let lag_offset = if let Some(offset) = metric.time_offset.as_deref() {
+                            Self::offset_window_lag_rows(Some(offset), time_granularity.as_deref())?
+                        } else {
+                            self.calculate_lag_offset(
+                                metric.comparison_type.as_ref(),
+                                time_granularity.as_deref(),
+                            )
+                        };
                         format!("LAG(base.{base_alias}, {lag_offset}) OVER ({window_clause})")
-                    });
+                    }
+                };
                 lag_selects.push(format!("{prior} AS {prev_alias}"));
             }
 
@@ -3603,21 +3608,22 @@ impl<'a> SqlGenerator<'a> {
                     self.quote_identifier(&metric_output(denominator, &metric_ref.model)?);
                 let prev_alias = &previous_columns[&metric_ref.alias];
                 let window_clause = self.lag_window_clause(dimension_refs, &time_col);
-                let lag_rows = Self::offset_window_lag_rows(
-                    metric.offset_window.as_deref(),
+                let prior = match self.calendar_prior_value(
+                    metric,
+                    dimension_refs,
+                    &time_col,
                     granularity.as_deref(),
-                )?;
-                let prior = self
-                    .calendar_prior_value(
-                        metric,
-                        dimension_refs,
-                        &time_col,
-                        granularity.as_deref(),
-                        &format!("base.{denom_alias}"),
-                    )?
-                    .unwrap_or_else(|| {
+                    &format!("base.{denom_alias}"),
+                )? {
+                    Some(value) => value,
+                    None => {
+                        let lag_rows = Self::offset_window_lag_rows(
+                            metric.offset_window.as_deref(),
+                            granularity.as_deref(),
+                        )?;
                         format!("LAG(base.{denom_alias}, {lag_rows}) OVER ({window_clause})")
-                    });
+                    }
+                };
                 lag_selects.push(format!("{prior} AS {prev_alias}"));
             }
 
@@ -3854,7 +3860,7 @@ impl<'a> SqlGenerator<'a> {
         &self,
         comparison_type: Option<&crate::core::ComparisonType>,
         time_granularity: Option<&str>,
-    ) -> i64 {
+    ) -> u64 {
         use crate::core::ComparisonType;
         let Some(comparison_type) = comparison_type else {
             return 1;
@@ -5695,11 +5701,13 @@ impl<'a> SqlGenerator<'a> {
             None,
             SOURCE_DIALECT,
         )?;
+        // A NULL timestamp has no historical bucket. Rebuild that group
+        // from source too, including rows added since the batch refresh.
         let fresh = crate::core::preaggregation_materialization_sql(
             model,
             preagg,
             &[],
-            Some(&format!("{raw_time} >= {boundary}")),
+            Some(&format!("COALESCE({raw_time} >= {boundary}, TRUE)")),
         )?;
         let source = format!(
             "SELECT * FROM {table} WHERE {} < {boundary} UNION ALL {fresh}",
@@ -5710,13 +5718,6 @@ impl<'a> SqlGenerator<'a> {
         let source = polyglot_sql::parse_one(&source, SOURCE_DIALECT)
             .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
         Ok(format!("({})", self.emit_expression(&source)?))
-    }
-
-    // Admit row predicates whose entire syntax and referenced population are known.
-    // In particular, aggregate/window functions and subqueries cannot slip through
-    // an empty or incomplete set of regex-extracted column names.
-    pub(crate) fn preaggregation_filter_shape(expression: &Expression) -> bool {
-        Self::rollup_predicate(expression, None)
     }
 
     fn rollup_boundary(value: &Expression, grain: &str) -> bool {

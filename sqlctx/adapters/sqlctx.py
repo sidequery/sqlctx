@@ -375,7 +375,9 @@ class SqlctxAdapter(BaseAdapter):
                 if not content.lstrip().startswith("---"):
                     from sqlctx.rust_bridge import parse_sql_file_with_rust
 
-                    return parse_sql_file_with_rust(content)
+                    graph = parse_sql_file_with_rust(content)
+                    self._resolve_inheritance(graph)
+                    return graph
                 models = []
             else:
                 from sqlctx.core.sql_definitions import parse_sql_models
@@ -447,6 +449,7 @@ class SqlctxAdapter(BaseAdapter):
                         graph.add_parameter(param)
                     # Segments need to be attached to models, skip if no model
 
+            self._resolve_inheritance(graph)
             return graph
 
         # Handle YAML files
@@ -540,9 +543,10 @@ class SqlctxAdapter(BaseAdapter):
     ) -> tuple[list[Metric], list[Segment]]:
         try:
             if native_authoring():
-                from sqlctx.rust_bridge import parse_sql_definitions_with_rust
+                from sqlctx.rust_bridge import parse_sql_graph_definitions_extended_with_rust
 
-                return parse_sql_definitions_with_rust(sql)
+                metrics, segments, _, _ = parse_sql_graph_definitions_extended_with_rust(sql)
+                return metrics, segments
             from sqlctx.core.sql_definitions import parse_sql_definitions
 
             return parse_sql_definitions(sql)

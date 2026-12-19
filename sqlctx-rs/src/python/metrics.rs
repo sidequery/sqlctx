@@ -41,7 +41,23 @@ fn sql_has_aggregate(sql: &str, dialect: &str) -> PyResult<Option<bool>> {
         )?;
         Ok(expression.contains(|node| {
             is_aggregate(node)
-                || matches!(node, Expression::WithinGroup(_))
+                // SQLGlot classifies these analytic functions as AggFunc.
+                // Match the function itself, since OVER also wraps ROW_NUMBER
+                // and arbitrary scalar calls that aren't valid measures.
+                || matches!(
+                    node,
+                    Expression::WithinGroup(_)
+                        | Expression::Rank(_)
+                        | Expression::DenseRank(_)
+                        | Expression::PercentRank(_)
+                        | Expression::CumeDist(_)
+                        | Expression::NTile(_)
+                        | Expression::Lag(_)
+                        | Expression::Lead(_)
+                        | Expression::FirstValue(_)
+                        | Expression::LastValue(_)
+                        | Expression::NthValue(_)
+                )
                 || matches!(node, Expression::Function(f) if !f.quoted && matches!(
                     f.name.to_ascii_lowercase().as_str(),
                     "entropy" | "geometric_mean" | "kurtosis" | "list" | "mode" | "product"

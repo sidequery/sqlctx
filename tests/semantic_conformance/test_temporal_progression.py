@@ -118,12 +118,48 @@ def test_prior_period_preserves_other_time_groups(layer, dialect):
     assert values(layer, "change", ["periods.event_at", "sales.cohort"], dialect) == expected
 
 
-@pytest.mark.parametrize("dialect,offset", [("snowflake", "1 day"), ("duckdb", "2 hours")])
-def test_ratio_lag_preserves_other_time_groups(layer, dialect, offset):
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "snowflake"])
+@pytest.mark.parametrize("offset", ["2 hours", "120 minutes", "7200 seconds"])
+def test_explicit_subday_offsets_preserve_other_time_groups(layer, dialect, offset):
     layer.add_metric(
         Metric(name="growth", type="ratio", numerator="sales.amount", denominator="sales.amount", offset_window=offset)
     )
-    assert values(layer, "growth", ["periods.event_at", "sales.cohort"], dialect) == [None, None, 3, 4, 3, 3]
+    layer.add_metric(
+        Metric(
+            name="change",
+            type="time_comparison",
+            base_metric="sales.amount",
+            comparison_type="prior_period",
+            calculation="difference",
+            time_offset=offset,
+        )
+    )
+    dimensions = ["periods.event_at", "sales.cohort"]
+    # At 04:00 an exact two-hour lookup sees 02:00. Row-based LAG sees 01:00.
+    ratios, changes = ([9, 12], [16, 55]) if dialect == "snowflake" else ([3, 3], [12, 40])
+    assert values(layer, "growth", dimensions, dialect) == [None, None, None, None, *ratios]
+    assert values(layer, "change", dimensions, dialect) == [None, None, None, None, *changes]
+
+
+def test_ratio_day_offset_on_hourly_lag_requires_24_rows(layer):
+    layer.add_metric(
+        Metric(name="growth", type="ratio", numerator="sales.amount", denominator="sales.amount", offset_window="1 day")
+    )
+    assert values(layer, "growth", ["periods.event_at", "sales.cohort"], "snowflake") == [None] * 6
+
+
+def test_fractional_row_lag_rejected_on_hourly_axis(layer):
+    layer.add_metric(
+        Metric(
+            name="growth",
+            type="ratio",
+            numerator="sales.amount",
+            denominator="sales.amount",
+            offset_window="90 minutes",
+        )
+    )
+    with pytest.raises(ValueError, match="whole number of time buckets"):
+        layer.compile(metrics=["growth"], dimensions=["periods.event_at"], dialect="snowflake")
 
 
 @pytest.mark.parametrize("owner", ["periods", "sales"])

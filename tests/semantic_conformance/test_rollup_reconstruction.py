@@ -359,6 +359,27 @@ def test_lambda_rebuilds_entire_boundary_bucket_from_fresh_source(layer, rust_bu
     ) == (["revenue", "avg_amount", "rows", "net", "per_order"], [(222, 37.0, 7, 196, pytest.approx(222 / 7))])
 
 
+@pytest.mark.parametrize("rust_build", [False, True], ids=["python-build", "rust-build"])
+def test_lambda_rebuilds_null_time_group_once(layer, rust_build):
+    model = layer.graph.models["orders"]
+    model.metrics.append(Metric(name="people", agg="count_distinct", sql="customer_id"))
+    rollup = model.pre_aggregations[0]
+    rollup.type = "lambda"
+    rollup.dimensions = ["status"]
+    rollup.measures = ["people", "revenue"]
+    rollup.union_with_source_data = True
+    rollup.build_range_end = "'2026-01-02 12:00:00'"
+    layer.adapter.execute("update rollup_orders set created = null where id = 6")
+    build(layer, rust=rust_build)
+    layer.adapter.execute("insert into rollup_orders values (7,4,'paid',7,0,null,1)")
+    query = {
+        "metrics": ["orders.people", "orders.revenue"],
+        "dimensions": ["orders.status", "orders.created__day"],
+        "filters": ["orders.created IS NULL"],
+    }
+    assert execute(layer, query)[1] == [("paid", None, 2, 57)]
+
+
 def test_lambda_without_boundary_reads_only_materialized_state(layer):
     rollup = layer.graph.models["orders"].pre_aggregations[0]
     rollup.type = "lambda"

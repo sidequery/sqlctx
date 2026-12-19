@@ -105,6 +105,27 @@ def test_grouped_measure_declaration_preserves_its_grain():
     assert results == [[{"region": "east", "value": 80}, {"region": "west", "value": 20}]]
 
 
+def test_scalar_export_state_preserves_type_and_grouped_view_visibility():
+    if not execute("select version() as v", setup="")[0][0]["v"].startswith("v2"):
+        pytest.skip("Exported measure states require DuckDB 2")
+    results = execute(
+        """
+        select finalize(state)::bigint as total
+        from (select aggregate(revenue) export_state as state from sales);
+        select sqlctx_finalize(state) as n
+        from (select aggregate(n) filter (where false) export_state as state from sales);
+        delete from orders;
+        select finalize(state) as n
+        from (select aggregate(n) export_state as state from sales);
+        """,
+        setup=ORDERS
+        + """
+        create view sales as select region, sum(amount) as measure revenue, count(*) as measure n from orders;
+        """,
+    )
+    assert results == [[{"total": 120}], [{"n": 0}], [{"n": None}]]
+
+
 def test_star_preserves_interleaved_view_fields():
     rows = execute(
         "select * from summary order by region;",

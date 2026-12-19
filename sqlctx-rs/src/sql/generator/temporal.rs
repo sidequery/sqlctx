@@ -170,19 +170,6 @@ fn period_interval(value: &str) -> Result<(u32, String)> {
     }
 }
 
-// Python supports sub-day rolling windows and inferred prior periods, but
-// explicit comparison and ratio offsets use its day-or-larger interval map.
-fn explicit_offset(value: Option<&str>) -> Result<Option<(u32, String)>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let (amount, unit) = period_interval(value)?;
-    Ok(match unit.as_str() {
-        "second" | "minute" | "hour" => None,
-        _ => Some((amount, unit)),
-    })
-}
-
 type PeriodInput<'a> = ((Option<String>, String), PeriodFormula<'a>);
 
 /// Formulas used by period comparisons run on grouped outputs. A cumulative
@@ -389,22 +376,30 @@ impl SqlGenerator<'_> {
         offset: Option<&str>,
         granularity: Option<&str>,
     ) -> Result<u64> {
-        let Some((amount, unit)) = explicit_offset(offset)? else {
+        let Some((amount, unit)) = offset.map(period_interval).transpose()? else {
             return Ok(1);
         };
-        let days = |unit: &str| match unit {
-            "day" => 1_u64,
-            "week" => 7,
-            "quarter" => 90,
-            "year" => 365,
-            _ => 30,
+        let seconds = |unit: &str| match unit {
+            "second" => 1_u64,
+            "minute" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            "week" => 7 * 86400,
+            "quarter" => 90 * 86400,
+            "year" => 365 * 86400,
+            _ => 30 * 86400,
         };
-        let total_days = u64::from(amount) * days(&unit);
-        let grain_days = days(granularity.unwrap_or("month"));
-        let rows = total_days / grain_days;
-        let remainder = total_days % grain_days;
+        let total = u64::from(amount) * seconds(&unit);
+        let grain = seconds(granularity.unwrap_or("month"));
+        let rows = total / grain;
+        let remainder = total % grain;
+        if seconds(&unit) < 86400 && (granularity.is_none() || remainder != 0) {
+            return Err(SqlctxError::Validation(
+                "A sub-day LAG offset requires a whole number of time buckets".into(),
+            ));
+        }
         // Python round() breaks halfway ties toward the nearest even integer.
-        let round_up = remainder * 2 > grain_days || (remainder * 2 == grain_days && rows % 2 == 1);
+        let round_up = remainder * 2 > grain || (remainder * 2 == grain && rows % 2 == 1);
         Ok((rows + u64::from(round_up)).max(1))
     }
 
@@ -567,15 +562,20 @@ impl SqlGenerator<'_> {
         granularity: Option<&str>,
         value: &str,
     ) -> Result<Option<String>> {
-        if !matches!(self.dialect, DialectType::DuckDB | DialectType::PostgreSQL)
-            || (metric.r#type == MetricType::Ratio && granularity.is_none())
-        {
+        if !matches!(self.dialect, DialectType::DuckDB | DialectType::PostgreSQL) {
             return Ok(None);
         }
         let interval = if metric.r#type == MetricType::Ratio {
-            explicit_offset(metric.offset_window.as_deref())?
-        } else if let Some(interval) = explicit_offset(metric.time_offset.as_deref())? {
-            Some(interval)
+            metric
+                .offset_window
+                .as_deref()
+                .map(period_interval)
+                .transpose()?
+                .filter(|(_, unit)| {
+                    granularity.is_some() || matches!(unit.as_str(), "second" | "minute" | "hour")
+                })
+        } else if let Some(offset) = metric.time_offset.as_deref() {
+            Some(period_interval(offset)?)
         } else {
             match metric
                 .comparison_type

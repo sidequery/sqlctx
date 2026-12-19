@@ -110,6 +110,21 @@ def validate_directory(
     report.info.append(f"Total metrics: {total_metrics}")
     report.info.append(f"Total relationships: {total_rels}")
 
+    # A single query intentionally ignores unused definitions. An explicit
+    # project validation checks every contract after loading all sidecars.
+    from sqlctx.validation import validate_explore, validate_saved_query
+
+    for definitions, validate, kind in (
+        (layer.graph.explores, validate_explore, "Explore"),
+        (layer.graph.saved_queries, validate_saved_query, "Saved query"),
+    ):
+        for name, definition in definitions.items():
+            errors, warnings = validate(definition, layer.graph)
+            label = f"{kind} '{name}'"
+            for error in dict.fromkeys(errors):
+                report.errors.append(error if error.startswith(label) else f"{label} has an invalid reference. {error}")
+            report.warnings.extend(warnings)
+
     if authoring_mode == "ossie-portable" and not report.errors:
         from sqlctx.interchange.ossie import synthesize_ossie_document
         from sqlctx.interchange.ossie.profiles import DBT_1_12_0_1_1, OSSIE_CORE_0_2_0_DEV0

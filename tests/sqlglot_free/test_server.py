@@ -15,6 +15,23 @@ from sqlctx.server.common import (
 native = pytest.importorskip("sqlctx_rs")
 
 
+@pytest.mark.parametrize(
+    ("dialect", "local_type", "instant_type"),
+    [
+        ("bigquery", "DATETIME", "TIMESTAMP"),
+        ("spark", "TIMESTAMP", "TIMESTAMP"),
+        ("databricks", "TIMESTAMP", "TIMESTAMP"),
+        ("duckdb", "TIMESTAMP", "TIMESTAMPTZ"),
+        ("postgres", "TIMESTAMP", "TIMESTAMPTZ"),
+    ],
+)
+def test_wire_datetime_parameters_preserve_local_time_and_offsets(dialect, local_type, instant_type):
+    local = "2025-03-09 01:30:00.123456"
+    instant = local + "-05:00"
+    assert native.wire_cast(local, "timestamp", dialect) == f"CAST('{local}' AS {local_type})"
+    assert native.wire_cast(instant, "timestamptz", dialect) == f"CAST('{instant}' AS {instant_type})"
+
+
 def test_filter_is_one_complete_predicate(monkeypatch):
     monkeypatch.setenv("SQLCTX_ENGINE", "rust")
     validate_filter_expression("orders.status = 'é;中' AND tenant = 1", "duckdb")
@@ -58,8 +75,24 @@ def test_bounded_driver_query_preserves_sort_paging_and_unicode():
         request_limits.reset(token)
 
 
-@pytest.mark.parametrize("suffix", ["", " LIMIT 1"])
-def test_driver_cap_does_not_rename_projected_columns(suffix):
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("", [0, 1, 2]),
+        (" LIMIT 1", [0]),
+        (" OFFSET 1", [1, 2, 3]),
+        (" LIMIT 10000000 OFFSET 1", [1, 2, 3]),
+        (" UNION ALL SELECT 9, 10 ORDER BY 1 LIMIT 1", [0]),
+        (" UNION ALL SELECT 9, 10 ORDER BY 1 LIMIT 10000000", [0, 1, 2]),
+        (" UNION ALL SELECT 9, 10 ORDER BY 1 OFFSET 3", [3, 9]),
+        (" INTERSECT SELECT 2, 3", [2]),
+        (" EXCEPT SELECT 1, 2 ORDER BY 1", [0, 2, 3]),
+    ],
+)
+def test_driver_cap_does_not_rename_projected_columns(suffix, expected):
     with SemanticLayer(engine="rust", fallback=False, auto_register=False) as layer:
-        sql = bounded_sql(f"SELECT 1 AS n, 2 AS n{suffix}", "duckdb", layer=layer)
-        assert [field[0] for field in layer.adapter.execute(sql).description] == ["n", "n"]
+        source = "SELECT i AS n, i + 1 AS n FROM (SELECT * FROM range(5) t(i) LIMIT 4) x /* é中 */"
+        sql = native.server_query_sql(f"{source}{suffix}; -- trailing", "duckdb", True, 3)
+        result = layer.adapter.execute(sql)
+        assert [field[0] for field in result.description] == ["n", "n"]
+        assert result.fetchall() == [(i, i + 1) for i in expected]
