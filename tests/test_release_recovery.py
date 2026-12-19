@@ -1,0 +1,179 @@
+"""Exercise publish.yml against a private local Git remote and offline registry fakes."""
+
+import fnmatch
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml"
+JOBS = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+TAG = "v1.2.4"
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+@pytest.fixture
+def repository(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git("init", "--bare", "-b", "main", "remote")
+    git("init", "-b", "main", "work")
+    monkeypatch.chdir("work")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "test")
+    git("remote", "add", "origin", str(tmp_path / "remote"))
+    for path in (
+        "pyproject.toml",
+        "sqlctx/__init__.py",
+        "sqlctx/man/sqlctx.1",
+        "sqlctx-rs/pyproject.toml",
+        "crates/dax-pyo3/pyproject.toml",
+        "crates/dax-pyo3/Cargo.toml",
+        "Cargo.lock",
+        "uv.lock",
+    ):
+        Path(path).parent.mkdir(exist_ok=True, parents=True)
+        Path(path).touch()
+    Path("pyproject.toml").write_text('version = "1.2.3"\n')
+    git("add", ".")
+    git("commit", "-m", "start")
+    git("push", "origin", "main")
+    git("checkout", "--detach")
+    Path("pyproject.toml").write_text('version = "1.2.4"\n')
+    return {
+        "GITHUB_SHA": git("rev-parse", "HEAD"),
+        "GITHUB_RUN_ID": "53",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_OUTPUT": str(tmp_path / "out"),
+        "GITHUB_ENV": str(tmp_path / "env"),
+        "BUMP": "patch",
+        "VERSION": "1.2.4",
+        "TAG": TAG,
+        "GITHUB_REPOSITORY": "test/local",
+    }
+
+
+def run_step(name, env, *, success=True):
+    command = next(step["run"] for job in JOBS.values() for step in job["steps"] if step.get("name") == name)
+    fakes = """
+    uv() {
+        echo "$*" >> uploads
+        [[ "$*" != *"sqlctx_dax"* || -z "$FAIL_DAX" ]] || return 1
+    }
+    gh() {
+        if [[ "$2" == view ]]; then
+            [[ -f released ]] || return 1
+            cat released
+        else
+            [[ "$2" == create && ! -f released ]] || return 1
+            echo "$3" > released
+        fi
+    }
+    """
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", fakes + command],
+        env={"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "file", **env},
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == success, result.stderr
+
+
+PUSH = "Commit version bump and create tag"
+
+
+def test_tag_rejection_keeps_remote_main_unchanged(repository):
+    git("tag", TAG)
+    git("push", "origin", TAG)
+    git("tag", "-d", TAG)
+    run_step(PUSH, repository, success=False)
+    assert git("ls-remote", "origin", "refs/heads/main").split()[0] == repository["GITHUB_SHA"]
+
+
+def test_lost_push_ack_resumes_same_tag_only_for_original_run(repository):
+    run_step(PUSH, repository)
+    release = git("rev-parse", "HEAD")
+    git("checkout", "--detach", repository["GITHUB_SHA"])
+    run_step("Calculate new version", {**repository, "GITHUB_RUN_ID": "54"}, success=False)
+    run_step("Calculate new version", repository)
+    assert git("rev-parse", "HEAD") == release
+    assert "bump_required=false" in Path(repository["GITHUB_OUTPUT"]).read_text()
+
+
+def test_existing_tag_rejects_modified_release_source(repository):
+    run_step(PUSH, repository)
+    run_step("Calculate new version", {**repository, "RELEASE_TAG": TAG})
+    run_step("Record release commit", repository)
+    assert f"commit={git('rev-parse', 'HEAD')}" in Path(repository["GITHUB_OUTPUT"]).read_text()
+    Path("uv.lock").write_text("# lock drift during validation\n")
+    run_step("Record release commit", repository, success=False)
+
+
+def test_artifact_selection_reuses_successful_targets_across_attempts():
+    # A failed matrix job can be retried independently of the successful ones.
+    # Exercise the actual upload names against the release download pattern.
+    import re
+
+    def expand(template, commit, attempt, **matrix):
+        values = {
+            "steps.source.outputs.commit": commit,
+            "needs.publish.outputs.commit": commit,
+            "github.run_attempt": str(attempt),
+            **{f"matrix.{key}": value for key, value in matrix.items()},
+        }
+        return re.sub(r"\$\{\{ (.*?) \}\}", lambda match: values[match[1]], template)
+
+    def artifacts(commit):
+        for job in JOBS.values():
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    targets = job.get("strategy", {}).get("matrix", {}).get("include", [{}])
+                    for target in targets:
+                        attempt = 2 if target.get("os") == "windows-latest" else 1
+                        yield expand(step["with"]["name"], commit, attempt, **target)
+
+    download = next(step for step in JOBS["release"]["steps"] if step.get("name") == "Download distributions")
+    pattern = expand(download["with"]["pattern"], "a" * 40, 3)
+    assert len(set(fnmatch.filter(artifacts("a" * 40), pattern))) == 11
+    assert not fnmatch.filter(artifacts("b" * 40), pattern)
+
+
+def test_recovery_checks_complete_matrix_and_release_identity(repository):
+    run_step(PUSH, repository)
+    env = {**repository, "SOURCE_COMMIT": git("rev-parse", "HEAD")}
+    Path("dist").mkdir()
+    for package in ["sqlctx_rs", "sqlctx_dax", "sqlctx"]:
+        Path(f"dist/{package}-1.2.4.tar.gz").write_bytes(b"sdist")
+    Path("dist/sqlctx-1.2.4-py3-none-any.whl").write_bytes(b"wheel")
+    for package in ["sqlctx_rs", "sqlctx_dax"]:
+        for platform in [
+            "win_amd64",
+            "manylinux2014_x86_64.manylinux_2_17_x86_64",
+            "manylinux2014_aarch64.manylinux_2_17_aarch64",
+            "macosx_11_0_arm64",
+            "macosx_10_12_x86_64",
+        ]:
+            Path(f"dist/{package}-1.2.4-cp311-abi3-{platform}.whl").write_bytes(b"wheel")
+    missing = Path("dist/sqlctx_dax-1.2.4-cp311-abi3-win_amd64.whl")
+    duplicate = missing.rename("dist/sqlctx_dax-1.2.4-cp311-abi3-macosx_12_0_arm64.whl")
+    run_step("Publish to PyPI", env, success=False)
+    duplicate.unlink()
+    run_step("Publish to PyPI", env, success=False)
+    missing.write_bytes(b"wheel")
+    run_step("Publish to PyPI", {**env, "SOURCE_COMMIT": repository["GITHUB_SHA"]}, success=False)
+    assert not Path("uploads").exists()
+    run_step("Publish to PyPI", {**env, "FAIL_DAX": "1"}, success=False)
+    assert "dist/sqlctx-1.2.4" not in Path("uploads").read_text()
+    run_step("Publish to PyPI", env)
+    assert "dist/sqlctx-1.2.4" in Path("uploads").read_text().splitlines()[-1]
+    run_step("Create GitHub Release", env)
+    run_step("Create GitHub Release", env)
+    assert Path("released").read_text().strip() == TAG
