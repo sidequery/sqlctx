@@ -459,3 +459,15 @@ jobs:
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
           fi
+
+      # The triggering SHA predates a fresh version bump and can be unrelated
+      # to a recovered tag. Emit the verified pair on the successful attempt.
+      - name: Record Docker release source
+        run: printf '%s %s\n' "$SOURCE_COMMIT" "$TAG" > "$RUNNER_TEMP/docker-source.txt"
+
+      - name: Upload Docker release source
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/docker-source.txt
+          if-no-files-found: error

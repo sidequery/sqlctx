@@ -1,4 +1,4 @@
-"""Exercise publish.yml against a private local Git remote and offline registry fakes."""
+"""Exercise Python and Docker releases against a local Git remote and offline registry fakes."""
 
 import fnmatch
 import os
@@ -14,6 +14,7 @@ from packaging.requirements import Requirement
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml"
 JOBS = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+DOCKER_JOBS = yaml.safe_load(WORKFLOW.with_name("docker.yml").read_text())["jobs"]
 TAG = "v1.2.4"
 
 
@@ -65,8 +66,8 @@ def repository(tmp_path, monkeypatch):
     }
 
 
-def run_step(name, env, *, success=True):
-    command = next(step["run"] for job in JOBS.values() for step in job["steps"] if step.get("name") == name)
+def run_step(name, env, *, success=True, jobs=JOBS):
+    command = next(step["run"] for job in jobs.values() for step in job["steps"] if step.get("name") == name)
     fakes = """
     uv() {
         if [[ "$1 $2 $3" == "run --no-project python" ]]; then
@@ -85,6 +86,9 @@ def run_step(name, env, *, success=True):
             [[ "$2" == create && ! -f released ]] || return 1
             echo "$3" > released
         fi
+    }
+    docker() {
+        echo "$*" > manifest
     }
     """
     result = subprocess.run(
@@ -176,6 +180,89 @@ def test_existing_tag_rejects_modified_release_source(repository):
     assert f"commit={git('rev-parse', 'HEAD')}" in Path(repository["GITHUB_OUTPUT"]).read_text()
     Path("uv.lock").write_text("# lock drift during validation\n")
     run_step("Record release commit", repository, success=False)
+
+
+@pytest.mark.parametrize("scenario", ["fresh", "resume", "retry-release", "older-tag"])
+def test_docker_uses_released_commit_after_main_moves(repository, tmp_path, scenario):
+    run_step(PUSH, repository)
+    release = git("rev-parse", "HEAD")
+    if scenario == "resume":
+        git("checkout", "--detach", repository["GITHUB_SHA"])
+        run_step("Calculate new version", repository)
+    elif scenario == "older-tag":
+        run_step("Calculate new version", {**repository, "RELEASE_TAG": TAG})
+    run_step("Record release commit", repository)
+    outputs = dict(line.split("=", 1) for line in Path(repository["GITHUB_OUTPUT"]).read_text().splitlines())
+
+    # Only the final release job may have rerun. Transfer its artifact from
+    # the successful attempt even if the wheel jobs ran in an earlier one.
+    env = {**repository, "SOURCE_COMMIT": outputs["commit"], "RUNNER_TEMP": str(tmp_path)}
+    run_step("Record Docker release source", env)
+    upload = next(
+        step["with"] for step in JOBS["release"]["steps"] if step.get("name") == "Upload Docker release source"
+    )
+    download = next(
+        step["with"]
+        for step in DOCKER_JOBS["source"]["steps"]
+        if step.get("name") == "Download published source identity"
+    )
+    assert download["run-id"] == "${{ github.event.workflow_run.id }}"
+    attempt = "2" if scenario in ("resume", "retry-release") else "1"
+    expected_name = download["name"].replace("${{ github.event.workflow_run.run_attempt }}", attempt)
+    assert upload["name"].replace("${{ github.run_attempt }}", attempt) == expected_name
+    if scenario == "retry-release":
+        assert upload["name"].replace("${{ github.run_attempt }}", "1") != expected_name
+    destination = Path(download["path"].replace("${{ runner.temp }}", str(tmp_path)))
+    destination.mkdir()
+    shutil.copy(upload["path"].replace("${{ runner.temp }}", str(tmp_path)), destination)
+
+    if scenario == "older-tag":
+        Path("pyproject.toml").write_text('version = "1.2.5"\n')
+    git("commit", "--allow-empty", "-am", "main advances")
+    git("push", "origin", "HEAD:main")
+    assert git("rev-parse", "HEAD") != release
+    env.update(GITHUB_EVENT_NAME="workflow_run", GITHUB_OUTPUT=str(tmp_path / "docker-outputs"))
+    run_step("Resolve commit and version", env, jobs=DOCKER_JOBS)
+    source = dict(line.split("=", 1) for line in Path(env["GITHUB_OUTPUT"]).read_text().splitlines())
+    assert source["sha"] == release
+    assert source["version"] == "1.2.4"
+
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(digests)
+        env.update(IMAGE="test/sqlctx", VERSION=source["version"], LATEST=source["latest"])
+        Path("a" * 64).touch()
+        run_step("Push manifest list", env, jobs=DOCKER_JOBS, success=False)
+        Path("b" * 64).touch()
+        run_step("Push manifest list", env, jobs=DOCKER_JOBS)
+        manifest = Path("manifest").read_text().split()
+        assert "test/sqlctx:1.2.4" in manifest
+        assert ("test/sqlctx:latest" in manifest) is (scenario != "older-tag")
+
+
+def test_docker_manual_and_invalid_release_sources(repository, tmp_path):
+    run_step(PUSH, repository)
+    sha = git("rev-parse", "HEAD")
+    env = {**repository, "RUNNER_TEMP": str(tmp_path), "GITHUB_EVENT_NAME": "workflow_run"}
+    source = tmp_path / "docker-release/docker-source.txt"
+    source.parent.mkdir()
+    run_step("Resolve commit and version", env, jobs=DOCKER_JOBS, success=False)
+    git("tag", "v1.2.5")
+    git("push", "origin", "v1.2.5")
+    for invalid in [
+        sha,
+        f"{sha} main",
+        f"{sha} {TAG}\n{sha} {TAG}",
+        f"{sha} v1.2.5",
+        f"{repository['GITHUB_SHA']} {TAG}",
+        f"{sha} v9.9.9",
+    ]:
+        source.write_text(invalid + "\n")
+        run_step("Resolve commit and version", env, jobs=DOCKER_JOBS, success=False)
+    assert not Path(env["GITHUB_OUTPUT"]).exists()
+    run_step("Resolve commit and version", {**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}, jobs=DOCKER_JOBS)
+    assert set(Path(env["GITHUB_OUTPUT"]).read_text().splitlines()) == {f"sha={sha}", "version=1.2.4", "latest=true"}
 
 
 def test_artifact_selection_reuses_successful_targets_across_attempts():

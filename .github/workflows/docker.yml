@@ -21,13 +21,26 @@ jobs:
     name: Resolve source and version
     runs-on: ubuntu-latest
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    permissions:
+      contents: read
+      actions: read
     outputs:
       sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
+      latest: ${{ steps.source.outputs.latest }}
 
     steps:
-      # Publish to PyPI commits the version bump to main, so build main rather
-      # than the commit that triggered the publish run.
+      - name: Download published source identity
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: docker-source-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/docker-release
+
+      # Manual builds use main. Automatic builds consult it only to avoid
+      # moving :latest backwards when recovering a historical tag.
       - uses: actions/checkout@v4
         with:
           ref: main
@@ -35,10 +48,32 @@ jobs:
       - name: Resolve commit and version
         id: source
         run: |
-          VERSION=$(grep '^version = ' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
+          set -euo pipefail
+          version_at() {
+            git show "$1:pyproject.toml" | sed -n 's/^version = "\(.*\)"/\1/p'
+          }
           SHA=$(git rev-parse HEAD)
+          VERSION=$(version_at "$SHA")
+          LATEST=true
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            identity=$(cat "$RUNNER_TEMP/docker-release/docker-source.txt")
+            if [[ ! "$identity" =~ ^([0-9a-f]{40})\ (v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "Invalid Docker release source" >&2
+              exit 1
+            fi
+            COMMIT=${BASH_REMATCH[1]}
+            TAG=${BASH_REMATCH[2]}
+            git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+            SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
+            [[ "$SHA" == "$COMMIT" ]] || { echo "Tag $TAG no longer points to $COMMIT" >&2; exit 1; }
+            if [[ "v$VERSION" != "$TAG" ]]; then LATEST=false; fi
+            VERSION=$(version_at "$SHA")
+            [[ "v$VERSION" == "$TAG" ]] || { echo "Version mismatch for $TAG at $SHA" >&2; exit 1; }
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
           echo "Building $VERSION from $SHA"
 
   build:
@@ -103,7 +138,7 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@v4
         with:
-          name: digests-${{ matrix.arch }}
+          name: digests-${{ needs.source.outputs.sha }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -118,7 +153,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digests-*
+          pattern: digests-${{ needs.source.outputs.sha }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -134,12 +169,16 @@ jobs:
         working-directory: ${{ runner.temp }}/digests
         env:
           VERSION: ${{ needs.source.outputs.version }}
+          LATEST: ${{ needs.source.outputs.latest }}
         run: |
+          tags=(--tag "$IMAGE:$VERSION")
+          if [[ "$LATEST" == true ]]; then tags+=(--tag "$IMAGE:latest"); fi
           refs=()
           for digest in *; do
             refs+=("$IMAGE@sha256:$digest")
           done
-          docker buildx imagetools create --tag "$IMAGE:latest" --tag "$IMAGE:$VERSION" "${refs[@]}"
+          [[ ${#refs[@]} == 2 ]] || { echo "Expected both image digests" >&2; exit 1; }
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
 
       - name: Inspect image
         env:
