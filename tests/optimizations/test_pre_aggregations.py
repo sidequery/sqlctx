@@ -2130,6 +2130,53 @@ def test_preagg_falls_back_to_raw_when_table_missing():
     assert rows == [(0, 120), (1, 90)]
 
 
+@pytest.mark.parametrize(
+    ("metric", "raw", "materialized"),
+    [
+        (Metric(name="running", type="cumulative", sql="orders.revenue"), [10, 30], [40, 100]),
+        (
+            Metric(
+                name="change",
+                type="time_comparison",
+                base_metric="orders.revenue",
+                comparison_type="dod",
+                calculation="difference",
+            ),
+            [None, 10],
+            [None, 20],
+        ),
+    ],
+)
+def test_window_metric_uses_rollup_and_falls_back_when_missing(metric, raw, materialized):
+    from sqlctx import SemanticLayer
+
+    layer = SemanticLayer(use_preaggregations=True)
+    layer.adapter.execute(
+        "create table orders as select * from (values (1, date '2024-01-01', 10), "
+        "(2, date '2024-01-02', 20)) t(id, created_at, amount)"
+    )
+    layer.add_model(
+        Model(
+            name="orders",
+            table="orders",
+            primary_key="id",
+            dimensions=[Dimension(name="created_at", type="time", granularity="day")],
+            metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+            pre_aggregations=[
+                PreAggregation(name="daily", measures=["revenue"], time_dimension="created_at", granularity="day")
+            ],
+        )
+    )
+    layer.add_metric(metric)
+    query = dict(metrics=[metric.name], dimensions=["orders.created_at__day"], order_by=["orders.created_at__day"])
+    assert [row[-1] for row in layer.query(**query).fetchall()] == raw
+    # Deliberately different values prove strict mode read the materialized table.
+    layer.adapter.execute(
+        "create table orders_preagg_daily as select created_at as created_at_day, amount * 2 + 20 as revenue_raw from orders"
+    )
+    assert [row[-1] for row in layer.query(**query, preagg_strict=True).fetchall()] == materialized
+
+
 def test_missing_rollup_falls_back_inside_calculations_and_nested_sql():
     from sqlctx.core.table_calculation import TableCalculation
 
@@ -2817,6 +2864,7 @@ def test_query_with_post_process_falls_back_to_raw_when_rollup_missing():
     [
         "404 Not found: Table myproj:ds.orders_preagg_by_status was not found in location US",
         'relation "analytics.orders_preagg_by_status" does not exist',
+        "Object 'DB.SC.ORDERS_PREAGG_BY_STATUS' does not exist or not authorized.",
         "The table or view `ds`.`orders_preagg_by_status` cannot be found.",
         "Unknown table expression identifier 'orders_preagg_by_status' in scope SELECT ...",
     ],

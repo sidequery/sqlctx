@@ -247,7 +247,8 @@ fn missing_name_edit(text: &str, diagnostic: &Diagnostic) -> Option<TextEdit> {
     if diagnostic.source.as_deref() != Some("sqlctx-rs") {
         return None;
     }
-    if diagnostic.message.starts_with("Parse error:") {
+    let parse_error = diagnostic.message.starts_with("Parse error:");
+    if parse_error {
         if !diagnostics_for_text(text)
             .iter()
             .any(|current| current.message == diagnostic.message)
@@ -258,9 +259,22 @@ fn missing_name_edit(text: &str, diagnostic: &Diagnostic) -> Option<TextEdit> {
         return None;
     }
 
-    let line = diagnostic.range.start.line as usize;
-    let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
-    let (keyword, _) = text[start..].lines().next()?.split_once('(')?;
+    // Parser diagnostics use line zero as a placeholder. Try actual block
+    // headers and only accept an edit that repairs the entire document.
+    let mut start = 0;
+    for (line, source) in text.split_inclusive('\n').enumerate() {
+        if parse_error || line == diagnostic.range.start.line as usize {
+            if let Some(edit) = name_edit_for_header(text, start, source) {
+                return Some(edit);
+            }
+        }
+        start += source.len();
+    }
+    None
+}
+
+fn name_edit_for_header(text: &str, start: usize, source: &str) -> Option<TextEdit> {
+    let (keyword, _) = source.split_once('(')?;
     let kind = keyword.trim().to_ascii_uppercase();
     if !KEYWORDS.contains(&kind.as_str()) {
         return None;
@@ -973,6 +987,25 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_name_edit_locates_the_invalid_block_after_comments() {
+        for (prefix, line) in [
+            ("\n", 1),
+            ("-- MODEL (name example);\n\n", 2),
+            ("MODEL (name orders);\r\n  -- next (model)\r\n", 2),
+        ] {
+            let text = format!("{prefix}  MODEL ();");
+            let diagnostic = diagnostics_for_text(&text).remove(0);
+            let edit = missing_name_edit(&text, &diagnostic).unwrap();
+            let insertion = Position::new(line, 9);
+            assert_eq!(edit.range, Range::new(insertion, insertion));
+            assert_eq!(edit.new_text, "name model_name");
+            let repaired = format!("{prefix}  MODEL ({});", edit.new_text);
+            assert!(diagnostics_for_text(&repaired).is_empty());
+            assert!(missing_name_edit(&repaired, &diagnostic).is_none());
+        }
+    }
 
     #[test]
     fn completion_context_top_level() {

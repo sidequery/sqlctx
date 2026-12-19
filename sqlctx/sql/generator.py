@@ -25,7 +25,7 @@ from sqlctx.sql.fragment import (
 )
 from sqlctx.sql.order_by import split_order_field
 from sqlctx.sql.parsing import parse_fragment as _parse_fragment
-from sqlctx.sql.rendering import render_sql
+from sqlctx.sql.rendering import render_sql, split_instrumentation
 from sqlctx.validation import QueryValidationError
 
 
@@ -6915,11 +6915,12 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
                 use_preaggregations=use_preaggregations,
                 user_attributes=user_attributes,
             )
+            query, metadata = split_instrumentation(query)
             expression = sqlglot.parse_one(query, read=self.dialect)
             expression.set(
                 "expressions", [item for item in expression.expressions if item.alias_or_name not in private_names]
             )
-            return expression.sql(dialect=self.dialect)
+            return expression.sql(dialect=self.dialect) + metadata
 
         def collect_leaf_base_metrics(
             metric_ref: str, model_context: str | None = None, visited: set[str] | None = None
@@ -7192,6 +7193,7 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
             user_attributes=user_attributes,
         )
 
+        inner_query, metadata = split_instrumentation(inner_query)
         # Parse dimensions for outer SELECT
         parsed_dims = self._parse_dimension_refs(dimensions)
         # Bind window inputs to the actual grouped outputs. Colliding dimension
@@ -7862,7 +7864,7 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
         if offset is not None:
             outer_query += f"\nOFFSET {offset}"
 
-        return outer_query
+        return outer_query + metadata
 
     def _split_preaggregation_filters(self, model, filters: list[str]) -> tuple[list[str], list[str]]:
         row_filters: list[str] = []

@@ -3969,12 +3969,19 @@ pub fn duckdb_refresh_statements(
     if let Some(upper) = to {
         window.push_str(&format!(" AND {column} <= {}", quote_sql_literal(upper)));
     }
-    let stage = "temp.main.sqlctx_refresh_stage";
+    // A fixed temp name can shadow a template's persistent source between
+    // CREATE and INSERT. Use a fresh random suffix for each refresh plan.
+    use std::hash::{BuildHasher, RandomState};
+    let stage_name = format!(
+        "sqlctx_refresh_stage_{:016x}",
+        RandomState::new().hash_one(table)
+    );
+    let stage = format!("temp.main.{stage_name}");
     if let Some((expanded, _)) = template {
         // Templates may return unnamed expressions. Preserve positional
         // INSERT semantics while enforcing the window on the target columns.
         plan.push(format!(
-            "CREATE TEMP TABLE sqlctx_refresh_stage AS SELECT * FROM {table} LIMIT 0"
+            "CREATE TEMP TABLE {stage_name} AS SELECT * FROM {table} LIMIT 0"
         ));
         plan.push(format!("INSERT INTO {stage} {expanded}"));
         plan.push(format!("DELETE FROM {stage} WHERE ({window}) IS NOT TRUE"));
@@ -3984,9 +3991,7 @@ pub fn duckdb_refresh_statements(
             plan.push(format!("INSERT INTO {table} {filtered}"));
             return Ok(plan);
         }
-        plan.push(format!(
-            "CREATE TEMP TABLE sqlctx_refresh_stage AS {filtered}"
-        ));
+        plan.push(format!("CREATE TEMP TABLE {stage_name} AS {filtered}"));
     }
     if replace {
         plan.push(format!("DELETE FROM {table} WHERE {window}"));

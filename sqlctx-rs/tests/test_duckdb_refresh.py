@@ -85,6 +85,15 @@ def test_native_null_only_append_does_not_repeat_bootstrap(connection):
         assert connection.execute("select * from undated").fetchall() == [(None,)]
 
 
+@pytest.mark.parametrize("scope", ["", "temp"])
+def test_native_merge_does_not_shadow_stage_named_source(connection, scope):
+    connection.execute(f"create {scope} table sqlctx_refresh_stage as select date '2026-01-01' dt, 20 as amount")
+    source = "select * from sqlctx_refresh_stage where dt >= {WATERMARK}"
+    sqlctx_rs.refresh_preaggregation(connection, source, "daily", mode="merge", watermark_column="dt")
+    assert amounts(connection) == [(20,)]
+    assert connection.execute("select amount from sqlctx_refresh_stage").fetchall() == [(20,)]
+
+
 def test_native_merge_preserves_exclusive_boundary(connection):
     source = "select dt, 20 from (values (date '2026-01-01'), (date '2026-01-02')) o(dt) where dt > {WATERMARK}"
     for _ in range(2):
