@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { SqlctxBackend } from "../data/backend";
 import type { QueryResult, StructuredQuery } from "../data/types";
 import { beginQuery, endQuery } from "./queryActivity";
 
 export type QueryResultState = {
   result?: QueryResult;
-  /** Serialized query that produced `result`, used by callers that cannot display stale shapes. */
+  /** Serialized query that produced `result`. */
   resultKey?: string;
   /** Serialized query currently requested by the caller. */
   queryKey?: string;
@@ -18,48 +18,42 @@ export type QueryResultState = {
 const DEBOUNCE_MS = 80;
 
 /**
- * Run a structured query whenever it changes, with stale-response guarding so out-of-order
- * responses never overwrite a newer one. The previous result is kept visible while the next
- * one loads (skeleton-over-data), avoiding layout flicker on every crossfilter toggle. Firing is
- * debounced so a burst of changes issues a single query.
+ * Expose results and errors only for the current request. Independently loading dashboard
+ * panels can then combine totals, comparisons and series without mixing filter windows.
  *
  * Pass `null` to skip (e.g. no metric selected) — yields an idle, non-loading state.
  */
 export function useQueryResult(backend: SqlctxBackend, query: StructuredQuery | null): QueryResultState {
-  const [state, setState] = useState<QueryResultState>({ loading: false });
-  const token = useRef(0);
-  const key = query ? JSON.stringify(query) : null;
+  const key = query ? JSON.stringify(query) : undefined;
+  // Object identity distinguishes A → B → A and backend changes, while equivalent queries
+  // rebuilt on every render still share one request. Check it during render, before effects run.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const request = useMemo(() => query && { backend, query }, [backend, key]);
+  const [completed, setCompleted] = useState<{ request: typeof request; state: QueryResultState }>();
 
   useEffect(() => {
-    const current = ++token.current;
-    if (!query) {
-      setState({ loading: false });
-      return;
-    }
-    setState((prev) => ({ result: prev.result, resultKey: prev.resultKey, loading: true }));
-    const timer = setTimeout(() => {
+    setCompleted(undefined);
+    if (!request) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(async () => {
       beginQuery();
-      backend
-        .runQuery(query)
-        .then((result) => {
-          if (current === token.current) setState({ result, resultKey: key ?? undefined, loading: false });
-        })
-        .catch((err: unknown) => {
-          if (current === token.current) {
-            setState({ loading: false, error: err instanceof Error ? err.message : String(err) });
-          }
-        })
-        .finally(() => endQuery());
+      try {
+        const result = await request.backend.runQuery(request.query, signal);
+        if (!signal.aborted) setCompleted({ request, state: { result, resultKey: key, loading: false } });
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        if (!signal.aborted) setCompleted({ request, state: { error, loading: false } });
+      } finally {
+        endQuery();
+      }
     }, DEBOUNCE_MS);
-    // Superseded queries are cancelled before they ever fire (and before begin/endQuery).
     return () => {
       clearTimeout(timer);
-      // Also invalidate promises already in flight when disabled, replaced, or unmounted.
-      ++token.current;
+      controller.abort();
     };
-    // key captures the full query; backend is stable for the app's lifetime.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, backend]);
+  }, [request, key]);
 
-  return { ...state, queryKey: key ?? undefined };
+  if (completed?.request !== request) return { loading: !!request, queryKey: key };
+  return { ...completed.state, queryKey: key };
 }

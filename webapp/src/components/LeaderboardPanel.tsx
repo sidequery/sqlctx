@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NULL_TOKEN, queryAlias, type CatalogDimension, type CatalogMetric, type CatalogModel } from "../data/types";
 import { formatCompact, formatDeltaAbs, formatDeltaPct, formatPercentOfTotal, sqlLiteral, type Tone } from "../lib/format";
-import { catalogDimTypes, composeFilters, dimensionLeaderboard } from "../lib/queries";
+import { catalogDimTypes, composeFilters, dimensionLeaderboard, metricTotals } from "../lib/queries";
 import type { DateRange } from "../lib/time";
 import { whenNearViewport } from "../lib/viewport";
 import type { ContextColumn } from "../state/explorerState";
@@ -77,15 +77,31 @@ export function LeaderboardPanel({
     () => [...baseFilters, ...composeFilters(state.filters, { timeRef, range: state.dateRange, excludeDim: dim.ref, types, dialect: catalog.dialect })],
     [baseFilters, state.filters, timeRef, state.dateRange, dim.ref, types, catalog.dialect],
   );
-  const { result, loading, error } = useQueryResult(
-    backend,
-    near ? dimensionLeaderboard(rankMetric.ref, dim.ref, filters, limit, baseSegments, usePreaggregations) : null,
-  );
+  // Use the same timezone as the scorecard totals and comparison window.
+  const leaderboardQuery = (filters: string[]) => ({
+    ...dimensionLeaderboard(rankMetric.ref, dim.ref, filters, limit, baseSegments, usePreaggregations),
+    timezone: state.timezone,
+  });
+  const { result, loading, error } = useQueryResult(backend, near ? leaderboardQuery(filters) : null);
 
   // Only an include-mode selection is a "checked" row; exclude/contains filters don't highlight
   // rows (their meaning is inversion/substring, not row selection).
   const own = state.filters[dim.ref];
   const selectedValues = own?.mode === "include" ? own.values : undefined;
+
+  // The scorecard includes this dimension's filter, but the ranking excludes it.
+  // Only fetch a separate denominator when those scopes differ. Summing the
+  // visible rows would miss everything beyond the top N.
+  const needsOwnTotal = near && contextColumn === "pctTotal" && !!own;
+  const total = useQueryResult(
+    backend,
+    needsOwnTotal
+      ? { ...metricTotals([rankMetric.ref], filters, baseSegments, usePreaggregations), timezone: state.timezone }
+      : null,
+  );
+  const shareTotal = needsOwnTotal
+    ? Number(total.result?.rows[0]?.[queryAlias(rankMetric.ref, [rankMetric.ref])])
+    : metricTotal;
 
   const queryFields = [rankMetric.ref, dim.ref];
   const dimAlias = queryAlias(dim.ref, queryFields);
@@ -124,17 +140,8 @@ export function LeaderboardPanel({
         : null,
     [wantsDelta, comparisonRange, timeRef, state.filters, dim.ref, types, catalog.dialect, currentValueConstraint, baseFilters],
   );
-  const prev = useQueryResult(
-    backend,
-    prevFilters
-      ? dimensionLeaderboard(rankMetric.ref, dim.ref, prevFilters, limit, baseSegments, usePreaggregations)
-      : null,
-  );
+  const prev = useQueryResult(backend, prevFilters ? leaderboardQuery(prevFilters) : null);
   const metricAlias = queryAlias(rankMetric.ref, queryFields);
-  // While a slow reload is in flight, useQueryResult keeps the *previous* result visible. If the
-  // ranking metric just changed, those kept rows carry the old metric's columns — reading the new
-  // metric's column off them yields all-zeros. Treat that as still-loading and show the skeleton.
-  const stale = !!result && result.rows.length > 0 && !result.columns.includes(metricAlias);
 
   // Previous-window metric keyed by dimension value, for the delta columns. A missing value here
   // means the row had no data last period → the formatters render an em dash, never a fabricated 0.
@@ -153,7 +160,7 @@ export function LeaderboardPanel({
   function contextFor(value: string, metric: number): { label: string; tone: Tone } | undefined {
     switch (contextColumn) {
       case "pctTotal":
-        return metricTotal === undefined ? undefined : formatPercentOfTotal(metric, metricTotal);
+        return shareTotal === undefined ? undefined : formatPercentOfTotal(metric, shareTotal);
       case "delta":
         return formatDeltaAbs(metric, prevByValue.get(value), hint);
       case "deltaPct":
@@ -164,7 +171,7 @@ export function LeaderboardPanel({
   }
 
   const rows: LeaderboardRow[] =
-    result && !stale
+    result && result.columns.includes(metricAlias)
       ? result.rows.map((row) => {
           const raw = row[dimAlias];
           // Preserve NULL distinctly so the filter builder can emit `IS NULL`, not `= ''`.
@@ -183,7 +190,7 @@ export function LeaderboardPanel({
       metricLabel={rankMetric.label}
       rows={rows}
       containerRef={panel}
-      loading={!near || loading || stale}
+      loading={!near || loading}
       selectedValues={selectedValues}
       formatMetric={(value) => formatCompact(value, hint)}
       onToggle={(value) => dispatch({ type: "toggleFilter", dim: dim.ref, value })}

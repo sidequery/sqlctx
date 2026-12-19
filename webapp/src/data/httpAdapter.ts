@@ -6,6 +6,15 @@ import type { Catalog, QueryResult, ResultRow, StructuredQuery } from "./types";
 
 const ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream";
 
+// Embedded webviews can support fetch cancellation without throwIfAborted or reason.
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The request was aborted", "AbortError");
+}
+
+function checkActive(signal: AbortSignal): void {
+  if (signal.aborted) throw abortReason(signal);
+}
+
 export type HttpAdapterOptions = {
   /** Base URL for the backend. Empty = same-origin (the embedded/dev-proxy default). */
   baseUrl?: string;
@@ -28,18 +37,43 @@ class Semaphore {
   private active = 0;
   private readonly waiters: Array<() => void> = [];
 
-  constructor(private readonly max: number) {}
+  constructor(private readonly max: number) {
+    if (!Number.isSafeInteger(max) || max < 1) throw new RangeError("maxConcurrency must be a positive integer");
+  }
 
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    if (this.active >= this.max) {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
+  async run<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    checkActive(signal);
+    if (this.active < this.max) {
+      this.active += 1;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const grant = () => {
+          signal.removeEventListener("abort", cancel);
+          resolve();
+        };
+        const cancel = () => {
+          this.waiters.splice(this.waiters.indexOf(grant), 1);
+          reject(abortReason(signal));
+        };
+        this.waiters.push(grant);
+        signal.addEventListener("abort", cancel, { once: true });
+      });
     }
-    this.active += 1;
     try {
-      return await task();
+      checkActive(signal);
+      const result = await task();
+      checkActive(signal);
+      return result;
+    } catch (error) {
+      // Reading a response body (including an error payload) can outlive its session.
+      checkActive(signal);
+      throw error;
     } finally {
-      this.active -= 1;
-      this.waiters.shift()?.();
+      // Transfer the occupied slot directly. A newcomer can run before the
+      // woken promise resumes, and must not see that slot as vacant.
+      const next = this.waiters.shift();
+      if (next) next();
+      else this.active -= 1;
     }
   }
 }
@@ -65,6 +99,7 @@ export class HttpBackend implements SqlctxBackend {
   private readonly baseUrl: string;
   private token?: string;
   private sessionToken?: string;
+  private session = new AbortController();
   private readonly transport: "json" | "arrow";
   private readonly usePreaggregations: boolean;
   private readonly gate: Semaphore;
@@ -100,14 +135,29 @@ export class HttpBackend implements SqlctxBackend {
     return `${this.baseUrl}${path}`;
   }
 
-  private async getJson<T>(path: string): Promise<T> {
-    const res = await fetch(this.url(path), { headers: this.headers(), credentials: "include" });
-    if (!res.ok) throw new Error(await this.errorText(res, path));
-    return (await res.json()) as T;
+  private async request(path: string, signal: AbortSignal, init: RequestInit = {}): Promise<Response> {
+    checkActive(signal);
+    const res = await fetch(this.url(path), { headers: this.headers(), credentials: "include", ...init, signal });
+    // A response may already have been delivered when the old session was aborted.
+    checkActive(signal);
+    if (res.status === 401) this.onUnauthorized?.();
+    return res;
+  }
+
+  private async getJson<T>(path: string, signal: AbortSignal, init?: RequestInit): Promise<T> {
+    try {
+      const res = await this.request(path, signal, init);
+      if (!res.ok) throw new Error(await this.errorText(res, path));
+      const data = await res.json();
+      checkActive(signal);
+      return data as T;
+    } catch (error) {
+      checkActive(signal);
+      throw error;
+    }
   }
 
   private async errorText(res: Response, path: string): Promise<string> {
-    if (res.status === 401) this.onUnauthorized?.();
     let detail = "";
     try {
       const body = await res.json();
@@ -120,7 +170,7 @@ export class HttpBackend implements SqlctxBackend {
 
   async health(): Promise<boolean> {
     try {
-      const res = await fetch(this.url("/health"), { headers: this.headers(), credentials: "include" });
+      const res = await this.request("/health", this.session.signal);
       return res.ok;
     } catch {
       return false;
@@ -128,80 +178,93 @@ export class HttpBackend implements SqlctxBackend {
   }
 
   async getCatalog(): Promise<Catalog> {
+    const { signal } = this.session;
     // Prefer the rich /describe payload; gracefully fall back to /graph (names only) so the UI
     // still works against a backend that hasn't exposed /describe yet.
     try {
-      const res = await fetch(this.url("/describe"), {
-        headers: this.headers(),
-        credentials: "include",
-      });
-      if (res.ok) {
-        const catalog = buildCatalogFromDescribe(await res.json());
-        try {
-          return withJoinablePairs(catalog, await this.getJson<unknown>("/graph"));
-        } catch {
-          return catalog;
-        }
+      const catalog = buildCatalogFromDescribe(await this.getJson("/describe", signal));
+      try {
+        return withJoinablePairs(catalog, await this.getJson<unknown>("/graph", signal));
+      } catch {
+        checkActive(signal);
+        return catalog;
       }
     } catch {
-      // fall through to /graph
+      checkActive(signal);
+      // fall through to /graph in the same session
     }
-    const graph = await this.getJson<unknown>("/graph");
+    const graph = await this.getJson<unknown>("/graph", signal);
     return buildCatalogFromGraph(graph);
   }
 
   async getDashboard(): Promise<DashboardDocument | null> {
+    const { signal } = this.session;
     try {
-      const res = await fetch(this.url("/dashboard"), { headers: this.headers() });
+      const res = await this.request("/dashboard", signal);
       if (res.status === 404) return null;
       if (!res.ok) throw new Error(await this.errorText(res, "/dashboard"));
       // Older embedded backends may route unknown paths to the SPA HTML with status 200.
       if (!(res.headers.get("content-type") ?? "").includes("application/json")) return null;
       const payload = (await res.json()) as Partial<DashboardDocument>;
+      checkActive(signal);
       return typeof payload.title === "string" && Array.isArray(payload.tabs)
         ? normalizeDashboardDocument(payload as DashboardDocument)
         : null;
     } catch {
+      checkActive(signal);
       // Dashboard configuration is optional; catalog/query support remains the compatibility floor.
       return null;
     }
   }
 
   async compile(query: StructuredQuery): Promise<string> {
-    const res = await fetch(this.url("/compile"), {
+    const result = await this.getJson<{ sql: string }>("/compile", this.session.signal, {
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
-      credentials: "include",
       body: JSON.stringify(this.body(query)),
     });
-    if (!res.ok) throw new Error(await this.errorText(res, "/compile"));
-    return ((await res.json()) as { sql: string }).sql;
+    return result.sql;
   }
 
-  async runQuery(query: StructuredQuery): Promise<QueryResult> {
-    // Bound the dashboard fan-out: at most `maxConcurrency` requests in flight at once.
-    return this.gate.run(() => (this.transport === "arrow" ? this.runQueryArrow(query) : this.runQueryJson(query)));
+  async runQuery(query: StructuredQuery, cancel?: AbortSignal): Promise<QueryResult> {
+    const session = this.session.signal;
+    const run = (signal: AbortSignal) => this.gate.run(signal, () =>
+      this.transport === "arrow" ? this.runQueryArrow(query, signal) : this.runQueryJson(query, signal),
+    );
+    if (!cancel) return run(session);
+    if (typeof AbortSignal.any === "function") return run(AbortSignal.any([cancel, session]));
+
+    // Older webviews need manual fan-in. Detach listeners even on successful
+    // completion so the long-lived session doesn't retain finished requests.
+    checkActive(session);
+    checkActive(cancel);
+    const controller = new AbortController();
+    const abort = () => controller.abort(abortReason(cancel.aborted ? cancel : session));
+    session.addEventListener("abort", abort);
+    cancel.addEventListener("abort", abort);
+    try {
+      return await run(controller.signal);
+    } finally {
+      session.removeEventListener("abort", abort);
+      cancel.removeEventListener("abort", abort);
+    }
   }
 
-  private async runQueryJson(query: StructuredQuery): Promise<QueryResult> {
-    const res = await fetch(this.url("/query"), {
+  private async runQueryJson(query: StructuredQuery, signal: AbortSignal): Promise<QueryResult> {
+    const payload = await this.getJson<{ sql: string; rows: ResultRow[]; row_count: number }>("/query", signal, {
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
-      credentials: "include",
       body: JSON.stringify(this.body(query)),
     });
-    if (!res.ok) throw new Error(await this.errorText(res, "/query"));
-    const payload = (await res.json()) as { sql: string; rows: ResultRow[]; row_count: number };
     const rows = payload.rows ?? [];
     const columns = rows.length ? Object.keys(rows[0]) : [];
     return { columns, rows, rowCount: payload.row_count ?? rows.length, sql: payload.sql ?? "" };
   }
 
-  private async runQueryArrow(query: StructuredQuery): Promise<QueryResult> {
-    const res = await fetch(this.url("/query?format=arrow"), {
+  private async runQueryArrow(query: StructuredQuery, signal: AbortSignal): Promise<QueryResult> {
+    const res = await this.request("/query?format=arrow", signal, {
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json", Accept: ARROW_MEDIA_TYPE }),
-      credentials: "include",
       body: JSON.stringify(this.body(query)),
     });
     if (!res.ok) throw new Error(await this.errorText(res, "/query"));
@@ -213,6 +276,18 @@ export class HttpBackend implements SqlctxBackend {
 
   /** Exchange a long-lived bearer for a short-lived cookie or in-memory cross-origin session. */
   async createBrowserSession(token: string): Promise<void> {
+    // Invalidate both queued and dispatched work before the browser can
+    // install a replacement HttpOnly cookie. Allow only one exchange at a time.
+    if (this.session.signal.aborted) throw new Error("Session exchange already in progress");
+    this.session.abort();
+    try {
+      await this.exchangeToken(token);
+    } finally {
+      this.session = new AbortController();
+    }
+  }
+
+  private async exchangeToken(token: string): Promise<void> {
     const crossOrigin = this.isCrossOrigin();
     const res = await fetch(this.url("/auth/session"), {
       method: "POST",
@@ -225,6 +300,7 @@ export class HttpBackend implements SqlctxBackend {
     if (res.status === 404 || (res.ok && !res.headers.get("content-type")?.includes("application/json"))) {
       // Backends without the exchange endpoint keep the bearer only in this
       // adapter instance until the page is reloaded.
+      this.sessionToken = undefined;
       this.token = token;
       return;
     }

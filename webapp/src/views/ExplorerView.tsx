@@ -217,20 +217,12 @@ export function ExplorerView() {
   const activeExpandedLeaderboard = resolveExpandedLeaderboard(expandedLeaderboard, leaderboardDims);
   const comparisonLabel = state.comparison === "year" ? "Prev year" : state.comparison === "custom" ? "Comparison" : "Prev period";
 
-  // A kept result from a previous model has different metric columns. Ignore it until the fresh one
-  // lands (cards/chart keep showing their skeleton) rather than reading missing columns as zeros.
   const seriesTimeRef = timeRef ? `${timeRef}__${state.grain}` : "";
   const seriesFields = seriesTimeRef ? [...stripMetricRefs, seriesTimeRef] : stripMetricRefs;
   const prevSeriesFields = rankMetric && seriesTimeRef ? [rankMetric.ref, seriesTimeRef] : [];
-  const shapeAlias = stripMetrics[0]
-    ? queryAlias(stripMetrics[0].ref, stripMetricRefs)
-    : rankMetric
-      ? queryAlias(rankMetric.ref, stripMetricRefs)
-      : null;
-  const fresh = (r?: { columns: string[] }) => !r || !shapeAlias || r.columns.includes(shapeAlias);
-  const totalsRow = fresh(totals.result) ? totals.result?.rows[0] : undefined;
-  const prevRow = fresh(comparison.result) ? comparison.result?.rows[0] : undefined;
-  const rawSeriesRows = fresh(series.result) ? (series.result?.rows ?? []) : [];
+  const totalsRow = totals.result?.rows[0];
+  const prevRow = comparison.result?.rows[0];
+  const rawSeriesRows = series.result?.rows ?? [];
 
   // Chart data derived from the strip aggregates (no duplicate total/series queries).
   const mAlias = rankMetric ? queryAlias(rankMetric.ref, stripMetricRefs) : "";
@@ -257,9 +249,7 @@ export function ExplorerView() {
         )
       : [];
 
-  // Unlike cards and charts, dedicated result shapes cannot safely retain the previous query's
-  // rows: the heading changes immediately when the selected metric changes. The hook's query
-  // provenance lets this surface show a loading table until the active query itself completes.
+  // The dedicated table has no fixed columns; wait for the active query to supply them.
   const singleMetricFresh = isCurrentQueryResult(singleMetricResult.resultKey, singleMetricResult.queryKey);
   const singleMetricRows = singleMetricFresh ? (singleMetricResult.result?.rows ?? []) : [];
   const singleMetricColumns: Column[] = (

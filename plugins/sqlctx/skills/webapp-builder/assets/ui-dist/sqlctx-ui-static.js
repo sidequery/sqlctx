@@ -8237,33 +8237,37 @@ function endQuery() {
 // webapp/src/state/useQueryResult.ts
 var DEBOUNCE_MS = 80;
 function useQueryResult(backend, query) {
-  const [state, setState] = import_react4.useState({ loading: false });
-  const token = import_react4.useRef(0);
-  const key = query ? JSON.stringify(query) : null;
+  const key = query ? JSON.stringify(query) : undefined;
+  const request = import_react4.useMemo(() => query && { backend, query }, [backend, key]);
+  const [completed, setCompleted] = import_react4.useState();
   import_react4.useEffect(() => {
-    const current = ++token.current;
-    if (!query) {
-      setState({ loading: false });
+    setCompleted(undefined);
+    if (!request)
       return;
-    }
-    setState((prev) => ({ result: prev.result, resultKey: prev.resultKey, loading: true }));
-    const timer = setTimeout(() => {
+    const controller = new AbortController;
+    const { signal } = controller;
+    const timer = setTimeout(async () => {
       beginQuery();
-      backend.runQuery(query).then((result) => {
-        if (current === token.current)
-          setState({ result, resultKey: key ?? undefined, loading: false });
-      }).catch((err) => {
-        if (current === token.current) {
-          setState({ loading: false, error: err instanceof Error ? err.message : String(err) });
-        }
-      }).finally(() => endQuery());
+      try {
+        const result = await request.backend.runQuery(request.query, signal);
+        if (!signal.aborted)
+          setCompleted({ request, state: { result, resultKey: key, loading: false } });
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        if (!signal.aborted)
+          setCompleted({ request, state: { error, loading: false } });
+      } finally {
+        endQuery();
+      }
     }, DEBOUNCE_MS);
     return () => {
       clearTimeout(timer);
-      ++token.current;
+      controller.abort();
     };
-  }, [key, backend]);
-  return { ...state, queryKey: key ?? undefined };
+  }, [request, key]);
+  if (completed?.request !== request)
+    return { loading: !!request, queryKey: key };
+  return { ...completed.state, queryKey: key };
 }
 
 // webapp/src/components/useFilterPopover.ts
