@@ -55,6 +55,8 @@ struct RefreshPlan {
     table_name: String,
     mode: String,
     statements: Vec<String>,
+    #[cfg(feature = "adbc-exec")]
+    single_batch: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1225,6 +1227,13 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
     let lookback = option_value(&options, "--lookback");
     let forced_watermark_column = option_value(&options, "--watermark-column");
     let execute = option_flag(&options, "--execute");
+    #[cfg(feature = "adbc-exec")]
+    let adbc = (execute
+        || options.contains_key("--driver")
+        || env_non_empty("SQLCTX_ADBC_DRIVER").is_some()
+        || env_non_empty("SQLCTX_MCP_ADBC_DRIVER").is_some())
+    .then(|| parse_adbc_cli_config(&options, "preagg refresh"))
+    .transpose()?;
 
     let runtime = load_runtime(&models)?;
     let mut plans: Vec<RefreshPlan> = Vec::new();
@@ -1284,21 +1293,59 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
                     .and_then(|key| key.every.clone())
             });
 
-            let statements = build_preaggregation_refresh_statements(
-                &resolved_mode,
-                &table_name,
-                &source_sql,
-                if watermark_column.is_empty() {
-                    None
-                } else {
-                    Some(watermark_column.as_str())
-                },
-                from_watermark.as_deref(),
-                lookback.as_deref(),
-                dialect.as_deref(),
-                effective_refresh_every.as_deref(),
-            )
-            .map_err(refresh_plan_error_message)?;
+            let watermark = (!watermark_column.is_empty()).then_some(watermark_column.as_str());
+            let generic_plan = || {
+                build_preaggregation_refresh_statements(
+                    &resolved_mode,
+                    &table_name,
+                    &source_sql,
+                    watermark,
+                    from_watermark.as_deref(),
+                    lookback.as_deref(),
+                    dialect.as_deref(),
+                    effective_refresh_every.as_deref(),
+                )
+            };
+            #[cfg(not(feature = "adbc-exec"))]
+            let statements = generic_plan().map_err(refresh_plan_error_message)?;
+            #[cfg(feature = "adbc-exec")]
+            let single_batch = resolved_mode != "engine"
+                && adbc.as_ref().is_some_and(|cfg| {
+                    sqlctx::db::is_duckdb_driver(&cfg.driver, cfg.entrypoint.as_deref())
+                });
+            #[cfg(feature = "adbc-exec")]
+            let statements = if single_batch {
+                // DuckDB ADBC runs a multi-statement batch on a single fresh
+                // connection. Closing it on failure rolls back the whole plan.
+                let lookback = lookback.as_deref().or_else(|| {
+                    preagg
+                        .refresh_key
+                        .as_ref()
+                        .and_then(|key| key.update_window.as_deref())
+                });
+                let guard = format!("{table_name}__sqlctx_refresh_guard");
+                let mut batch = vec![
+                    "BEGIN TRANSACTION".to_owned(),
+                    format!("CREATE TABLE {guard} AS SELECT 1"),
+                    format!("DROP TABLE {guard}"),
+                ];
+                batch.extend(
+                    sqlctx::runtime::duckdb_refresh_statements(
+                        &resolved_mode,
+                        &table_name,
+                        &source_sql,
+                        watermark,
+                        from_watermark.as_deref(),
+                        None,
+                        lookback,
+                    )
+                    .map_err(refresh_plan_error_message)?,
+                );
+                batch.push("COMMIT".to_string());
+                batch
+            } else {
+                generic_plan().map_err(refresh_plan_error_message)?
+            };
 
             plans.push(RefreshPlan {
                 model_name: model.name.clone(),
@@ -1306,6 +1353,8 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
                 table_name,
                 mode: resolved_mode,
                 statements,
+                #[cfg(feature = "adbc-exec")]
+                single_batch,
             });
         }
     }
@@ -1349,10 +1398,14 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
 
     #[cfg(feature = "adbc-exec")]
     {
-        let adbc = parse_adbc_cli_config(&options, "preagg refresh")?;
+        let adbc = adbc.expect("execute requires an ADBC configuration");
         let mut statement_count = 0usize;
         for plan in &plans {
-            execute_sql_statements(&adbc, &plan.statements)?;
+            if plan.single_batch {
+                execute_sql_statements(&adbc, &[plan.statements.join(";\n")])?;
+            } else {
+                execute_sql_statements(&adbc, &plan.statements)?;
+            }
             statement_count += plan.statements.len();
         }
         println!(

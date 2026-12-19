@@ -3826,6 +3826,176 @@ pub fn shape_preaggregation_refresh_result(
     }
 }
 
+// Only a mandatory outer comparison excludes the boundary from DELETE.
+// A strict predicate inside a subquery or an OR does not constrain all rows.
+#[cfg(any(feature = "python", feature = "adbc-exec"))]
+fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
+    use polyglot_sql::Expression;
+    let mut marker = "__sqlctx_watermark".to_owned();
+    while source.contains(&marker) {
+        marker.push('_');
+    }
+    let Ok(Expression::Select(query)) =
+        polyglot_parse_one(&source.replace("{WATERMARK}", &marker), DialectType::DuckDB)
+    else {
+        return false;
+    };
+    let Some(predicate) = &query.where_clause else {
+        return false;
+    };
+    let mut predicates = vec![&predicate.this];
+    while let Some(expr) = predicates.pop() {
+        let (field, bound) = match expr {
+            Expression::Paren(paren) => {
+                predicates.push(&paren.this);
+                continue;
+            }
+            Expression::And(and) => {
+                predicates.extend([&and.left, &and.right]);
+                continue;
+            }
+            Expression::Gt(cmp) => (&cmp.left, &cmp.right),
+            Expression::Lt(cmp) => (&cmp.right, &cmp.left),
+            _ => continue,
+        };
+        if matches!(field, Expression::Column(c) if c.name.name.eq_ignore_ascii_case(column.trim_matches('"')))
+            && matches!(bound, Expression::Column(c) if c.name.name == marker)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(feature = "python", feature = "adbc-exec"))]
+fn duckdb_refresh_template(
+    source: &str,
+    column: &str,
+    threshold: &str,
+    automatic: bool,
+) -> (String, bool) {
+    let single = source.matches("{WATERMARK}").count() == 1;
+    let strict = single && strict_duckdb_watermark(source, column);
+    if !automatic {
+        return (source.replace("{WATERMARK}", threshold), strict);
+    }
+    let key = regex::escape(column.trim_matches('"'));
+    let field = format!(r#"(?:(?:\w+|"[^"]+")\.)?"?{key}"?"#);
+    let direct = Regex::new(&format!(
+        r"(?i)(?:\bwhere\s+|\band\s+|\bor\s+|\(\s*)({field}\s*>=?\s*\{{WATERMARK\}}|\{{WATERMARK\}}\s*<=?\s*{field})\s*(?:$|\)|\b(?:and|or|group|order|limit|having|qualify|union)\b)"
+    ));
+    if let Some(capture) = direct
+        .as_ref()
+        .ok()
+        .and_then(|re| re.captures(source))
+        .filter(|_| single)
+    {
+        // MAX is NULL on first build. Avoid a date-specific lower bound
+        // for direct comparisons, which also work with numeric keys.
+        let predicate = capture.get(1).unwrap();
+        let mut sql = source.to_owned();
+        let comparison = predicate.as_str().replace("{WATERMARK}", threshold);
+        sql.replace_range(
+            predicate.range(),
+            &format!("({threshold} IS NULL OR {comparison})"),
+        );
+        return (sql, strict);
+    }
+    let lower = format!("COALESCE({threshold}, '-infinity')");
+    (source.replace("{WATERMARK}", &lower), strict)
+}
+
+/// DuckDB execution only. The caller holds the target's write guard in one
+/// transaction for this whole plan, including the MAX read and publication.
+#[cfg(any(feature = "python", feature = "adbc-exec"))]
+pub fn duckdb_refresh_statements(
+    mode: &str,
+    table: &str,
+    source: &str,
+    column: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+    lookback: Option<&str>,
+) -> Result<Vec<String>> {
+    if !matches!(mode, "incremental" | "merge") {
+        return build_preaggregation_refresh_statements(
+            mode, table, source, column, from, lookback, None, None,
+        );
+    }
+    let column = column.ok_or_else(|| SqlctxError::Validation(
+        format!("{mode} refresh requires --watermark-column or pre-aggregation time_dimension+granularity")
+    ))?;
+    // Seed the schema before computing the watermark. The first build must
+    // include pre-epoch history too. Explicit templates keep their own bounds.
+    let seed = source.replace(
+        "{WATERMARK}",
+        &from.map(quote_sql_literal).unwrap_or_else(|| "NULL".into()),
+    );
+    let mut plan = vec![format!(
+        "CREATE TABLE IF NOT EXISTS {table} AS SELECT * FROM ({seed}) AS sqlctx_preagg_seed WHERE 1 = 0"
+    )];
+    let base = from
+        .map(quote_sql_literal)
+        .unwrap_or_else(|| format!("(SELECT MAX({column}) FROM {table})"));
+    let threshold = match lookback {
+        Some(interval) => format!(
+            "(CAST({base} AS TIMESTAMP) - INTERVAL {})",
+            quote_sql_literal(interval)
+        ),
+        None => base,
+    };
+    let replace = mode == "merge" || lookback.is_some();
+    let template = source
+        .contains("{WATERMARK}")
+        .then(|| duckdb_refresh_template(source, column, &threshold, from.is_none()));
+    let strict = template.as_ref().is_some_and(|(_, strict)| *strict);
+    let op = if strict || (!replace && from.is_none()) {
+        ">"
+    } else {
+        ">="
+    };
+    let mut window = format!("({threshold} IS NULL OR {column} {op} {threshold})");
+    if !replace && from.is_some() && template.is_some() {
+        // An explicit append template controls its own start, including backfills.
+        window = "TRUE".into();
+    }
+    if !replace && from.is_none() {
+        // MAX is NULL both for an empty rollup and for one containing only
+        // NULL buckets. Keep the first NULL bucket set across append retries.
+        window.push_str(&format!(
+            " AND ({column} IS NOT NULL OR NOT EXISTS (SELECT 1 FROM {table}))"
+        ));
+    }
+    if let Some(upper) = to {
+        window.push_str(&format!(" AND {column} <= {}", quote_sql_literal(upper)));
+    }
+    let stage = "temp.main.sqlctx_refresh_stage";
+    if let Some((expanded, _)) = template {
+        // Templates may return unnamed expressions. Preserve positional
+        // INSERT semantics while enforcing the window on the target columns.
+        plan.push(format!(
+            "CREATE TEMP TABLE sqlctx_refresh_stage AS SELECT * FROM {table} LIMIT 0"
+        ));
+        plan.push(format!("INSERT INTO {stage} {expanded}"));
+        plan.push(format!("DELETE FROM {stage} WHERE ({window}) IS NOT TRUE"));
+    } else {
+        let filtered = format!("SELECT * FROM ({source}) AS sqlctx_preagg_source WHERE {window}");
+        if !replace {
+            plan.push(format!("INSERT INTO {table} {filtered}"));
+            return Ok(plan);
+        }
+        plan.push(format!(
+            "CREATE TEMP TABLE sqlctx_refresh_stage AS {filtered}"
+        ));
+    }
+    if replace {
+        plan.push(format!("DELETE FROM {table} WHERE {window}"));
+    }
+    plan.push(format!("INSERT INTO {table} SELECT * FROM {stage}"));
+    plan.push(format!("DROP TABLE {stage}"));
+    Ok(plan)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_preaggregation_refresh_statements(
     mode: &str,
