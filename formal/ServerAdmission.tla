@@ -4,17 +4,17 @@ EXTENDS Naturals, FiniteSets
 \* sqlctx/server/common.py: three requests compete for two AnyIO tokens
 \* (run_query_in_worker) and one query slot (execute_bounded). Request 1
 \* can also miss a rollup and retry raw SQL once inside the same dispatch.
-\* Interruptible cursors are independent. Opening, executing/draining,
-\* interrupting, closing, and joining eventually return or raise. A hung
-\* non-interruptible backend needs its own statement timeout.
+\* Interruptible cursors are independent. An execution deadline releases
+\* the client worker, while the database thread retains the query slot
+\* until cleanup completes. A stalled driver may keep its slot forever.
 \*
 \* Wait ticks abstract elapsed queue time, not wall time. They can occur
 \* independently in either queue, including while another request runs.
 \* No new requests arrive. Each step consumes budget or advances a finite
 \* lifecycle, so weak fairness of progress suffices. Cancellation before
 \* dispatch exits immediately. After dispatch a cancelled parent waits for
-\* its thread, including a possible fallback, before returning the token.
-CONSTANTS EarlyRelease, JoinUnstarted, AcceptLateGrant, LeakOnJoinError
+\* its worker to finish or report a deadline before returning the token.
+CONSTANTS EarlyRelease, JoinUnstarted, AcceptLateGrant, LeakOnJoinError, ReleaseBusySlot
 Requests == 1..3
 Budget == 2
 VARIABLES pc, workers, slot, timer, remaining, cancelled, fallback
@@ -115,6 +115,26 @@ JoinFailed(r) ==
     /\ Move(r, IF LeakOnJoinError THEN "return" ELSE "close")
     /\ UNCHANGED <<workers, slot, remaining, cancelled, fallback>>
 
+Detached == {"timedOut", "timedOutWatchdog", "stalled"}
+
+Deadline(r) ==
+    /\ slot = r /\ r \in workers
+    /\ workers' = workers \ {r}
+    /\ slot' = IF ReleaseBusySlot THEN 0 ELSE slot
+    \* A noninterruptible driver can stall indefinitely. A watchdog still
+    \* active at the deadline must retire before closing its cursor.
+    /\ IF timer = r THEN Move(r, "timedOutWatchdog")
+       ELSE Move(r, "timedOut") \/ Move(r, "stalled")
+    /\ UNCHANGED <<timer, remaining, cancelled, fallback>>
+
+DetachedCleanup(r) ==
+    /\ pc[r] \in {"timedOut", "timedOutWatchdog"}
+    /\ timer' = 0
+    /\ IF pc[r] = "timedOutWatchdog"
+       THEN /\ Move(r, "timedOut") /\ UNCHANGED slot
+       ELSE /\ Move(r, "done") /\ slot' = 0
+    /\ UNCHANGED <<workers, remaining, cancelled, fallback>>
+
 CloseAndRelease(r) ==
     /\ pc[r] \in {"close", "closeMissing"}
     /\ slot' = 0
@@ -137,15 +157,15 @@ Progress ==
         \/ QueueTick(r) \/ QueueExpired(r) \/ Dispatch(r) \/ Cancel(r)
         \/ Acquire(r) \/ StartTimer(r) \/ StartFailed(r)
         \/ Execute(r) \/ Interrupt(r) \/ Finish(r) \/ Join(r) \/ JoinFailed(r)
-        \/ CloseAndRelease(r) \/ ReturnToken(r)
+        \/ Deadline(r) \/ DetachedCleanup(r) \/ CloseAndRelease(r) \/ ReturnToken(r)
 
-Done == \A r \in Requests : pc[r] = "done"
+Done == \A r \in Requests : pc[r] \in {"done", "stalled"}
 Next == Progress \/ (Done /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 
 WorkerOwnership ==
     /\ Cardinality(workers) <= 2
-    /\ workers = {r \in Requests : pc[r] \notin {"pool", "done"}}
+    /\ workers = {r \in Requests : pc[r] \notin ({"pool", "done"} \cup Detached)}
 
 SlotOwnership ==
     /\ slot \in Requests \cup {0}
@@ -155,8 +175,8 @@ SlotOwnership ==
 WatchdogOwnership ==
     /\ timer \in {0, slot}
     /\ \A r \in Requests :
-        (timer = r) <=> (pc[r] \in {"idle", "missed", "running", "expired", "join", "joinMissing"})
+        (timer = r) <=> (pc[r] \in {"idle", "missed", "running", "expired", "join", "joinMissing", "timedOutWatchdog"})
 
 NoLateAdmission == \A r \in Requests : slot = r => remaining[r] > 0
-Drained == <>(Done /\ workers = {} /\ slot = 0 /\ timer = 0)
+Drained == <>(Done /\ workers = {} /\ timer = 0 /\ (slot = 0 \/ (\E r \in Requests : slot = r /\ pc[r] = "stalled")))
 =============================================================================

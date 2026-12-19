@@ -193,11 +193,21 @@ execution slot; set `--query-queue-timeout 0` to reject immediately when workers
 execution slots are occupied. HTTP
 queue timeouts return 503 with `Retry-After: 1`. `/readyz` remains responsive when
 the query worker pool is full.
-The queue timeout is separate from the execution deadline. DuckDB execution and result draining have a 30-second deadline
-that interrupts the request's independent cursor. Other adapters still require
-backend statement timeouts; their drivers may materialize a batch before the
-transport can check its byte size. These controls do not impose a hard process
-memory bound. CLI and direct SemanticLayer execution defaults are unchanged.
+The separate execution deadline defaults to 30 seconds. It covers cursor
+creation, execution, result draining and cleanup. Even when a driver blocks,
+HTTP and MCP stop waiting at the deadline. The database thread keeps its
+execution slot and any shared connection lock until cleanup finishes. A
+request that times out waiting for that lock never submits its statement.
+
+DuckDB interrupts the request cursor. PostgreSQL applies a transaction-local
+statement timeout. ClickHouse and Snowflake receive a per-query time limit.
+BigQuery, Databricks, Spark, MotherDuck and ADBC drivers with cancellation
+support receive cancellation requests. Keep database-side limits in place
+as a backstop for drivers that ignore cancellation or lose connectivity.
+If all slots remain busy, new calls hit the queue limit while readiness
+checks stay available. Drivers may materialize a batch before the byte
+check, so these limits cannot bound total process memory. Direct library
+and CLI query defaults are unchanged.
 
 ## Importing policies from Cube / Rill
 

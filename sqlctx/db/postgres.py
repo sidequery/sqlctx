@@ -1,8 +1,11 @@
 """PostgreSQL database adapter."""
 
+from contextlib import contextmanager
+from math import ceil
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from sqlctx.db._deadline import submission_budget
 from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier
 
 
@@ -114,6 +117,24 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
         cursor = self.conn.cursor()
         cursor.execute(sql)
         return PostgresResult(cursor)
+
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        """Limit the statement on the server without relaxing an existing timeout."""
+        with self.conn.transaction(), self.conn.cursor() as cursor:
+            cursor.execute("select setting::int from pg_settings where name = 'statement_timeout'")
+            previous = cursor.fetchone()[0]
+            milliseconds = min(2_147_483_647, max(1, ceil(submission_budget(timeout_seconds) * 1000)))
+            change = not previous or previous > milliseconds
+            if change:
+                cursor.execute("select set_config('statement_timeout', %s, true)", (str(milliseconds),))
+            submission_budget(timeout_seconds)
+            cursor.execute(sql)
+            yield PostgresResult(cursor)
+            # A savepoint release leaves local settings in an outer transaction.
+            # On error the transaction context rolls back the change for us.
+            if change:
+                cursor.execute("select set_config('statement_timeout', %s, true)", (str(previous),))
 
     def executemany(self, sql: str, params: list) -> PostgresResult:
         """Execute SQL with multiple parameter sets."""

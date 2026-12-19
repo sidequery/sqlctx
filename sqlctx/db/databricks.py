@@ -1,8 +1,10 @@
 """Databricks/Spark SQL database adapter."""
 
+from contextlib import closing, contextmanager
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from sqlctx.db._deadline import cancel_after, submission_budget
 from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier, validate_query_history_params
 
 
@@ -123,6 +125,12 @@ class DatabricksAdapter(BaseDatabaseAdapter):
         cursor = self.conn.cursor()
         cursor.execute(sql)
         return DatabricksResult(cursor)
+
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        with closing(self.conn.cursor()) as cursor, cancel_after(submission_budget(timeout_seconds), cursor.cancel):
+            cursor.execute(sql)
+            yield DatabricksResult(cursor)
 
     def executemany(self, sql: str, params: list) -> DatabricksResult:
         """Execute SQL with multiple parameter sets."""

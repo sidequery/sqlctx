@@ -1,8 +1,11 @@
 """Spark SQL database adapter using PyHive."""
 
+from contextlib import closing, contextmanager
+from time import monotonic, sleep
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from sqlctx.db._deadline import submission_budget
 from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier
 
 
@@ -122,6 +125,32 @@ class SparkAdapter(BaseDatabaseAdapter):
         cursor = self.conn.cursor()
         cursor.execute(sql)
         return SparkResult(cursor)
+
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        # Thrift has one transport. Cancel on the same thread between polls,
+        # never from a timer that might interleave two RPCs on that transport.
+        from TCLIService.ttypes import TOperationState
+
+        with closing(self.conn.cursor()) as cursor:
+            deadline = monotonic() + submission_budget(timeout_seconds)
+            cursor.execute(sql, async_=True)
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    cursor.cancel()
+                    raise ValueError("Query exceeded server execution deadline")
+                status = cursor.poll()
+                if status.operationState == TOperationState.FINISHED_STATE:
+                    break
+                if status.operationState not in (
+                    TOperationState.INITIALIZED_STATE,
+                    TOperationState.PENDING_STATE,
+                    TOperationState.RUNNING_STATE,
+                ):
+                    raise RuntimeError(status.errorMessage or "Spark query did not complete")
+                sleep(min(0.05, remaining))
+            yield SparkResult(cursor)
 
     def executemany(self, sql: str, params: list) -> SparkResult:
         """Execute SQL with multiple parameter sets."""

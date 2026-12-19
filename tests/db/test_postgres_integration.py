@@ -56,6 +56,39 @@ def test_postgres_adapter_basic_query(postgres_adapter):
     assert row == (1, 2)
 
 
+def test_transport_deadline_stops_server_statement_and_releases_slot(postgres_adapter, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlctx.server import common
+
+    limits = common.ServerLimits(max_concurrency=1, timeout_seconds=0.25)
+    monkeypatch.setattr(common, "_default_limits", limits)
+    layer = SimpleNamespace(adapter=postgres_adapter, dialect="postgres")
+    postgres_adapter.execute("set statement_timeout = '12s'")
+    with pytest.raises(ValueError, match="deadline"):
+        common.execute_bounded(layer, "select pg_sleep(10)")
+    # A client-side timeout alone would let pg_sleep hold the only slot.
+    assert limits.slots.acquire(timeout=2)
+    limits.slots.release()
+    assert postgres_adapter.execute("show statement_timeout").fetchone() == ("12s",)
+    assert postgres_adapter.execute("select 42").fetchone() == (42,)
+
+
+def test_bounded_query_preserves_caller_transaction_and_stricter_limit(postgres_adapter):
+    import psycopg
+
+    with postgres_adapter.conn.transaction():
+        postgres_adapter.execute("set local statement_timeout = '5s'")
+        with postgres_adapter.bounded_execution("show statement_timeout", 0.5) as result:
+            assert result.fetchone() == ("500ms",)
+        assert postgres_adapter.execute("show statement_timeout").fetchone() == ("5s",)
+        postgres_adapter.execute("set local statement_timeout = '100ms'")
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            with postgres_adapter.bounded_execution("select pg_sleep(2)", 1):
+                pytest.fail("query outlived the existing statement timeout")
+        assert postgres_adapter.execute("show statement_timeout").fetchone() == ("100ms",)
+
+
 def test_postgres_adapter_create_insert_query(clean_postgres):
     """Test creating table, inserting data, and querying."""
     clean_postgres.execute("CREATE TABLE test (id INT, name VARCHAR(50))")

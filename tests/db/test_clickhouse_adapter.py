@@ -602,9 +602,10 @@ def test_clickhouse_server_requests_overlap_without_closing_client(monkeypatch, 
                 return pa.table({"value": ["slow"]})
             return pa.table({"value": ["fast"]})
 
-        def raw_query(self, sql, fmt, parameters=None):
+        def raw_query(self, sql, fmt, parameters=None, *, settings):
             import pyarrow.parquet as pq
 
+            assert 0 < settings["max_execution_time"] <= 30
             assert parameters is None
             assert fmt == "Parquet"
             output = pa.BufferOutputStream()
@@ -650,7 +651,7 @@ def test_clickhouse_session_requests_remain_serialized(monkeypatch):
     release_slow = Event()
 
     class Client:
-        params = {"session_id": "explicit"}
+        params = {"session_id": "explicit", "max_execution_time": "5"}
 
         def query_arrow(self, sql):
             if "slow" in sql:
@@ -660,9 +661,10 @@ def test_clickhouse_session_requests_remain_serialized(monkeypatch):
                 assert release_slow.is_set(), "Session queries must not overlap"
             return pa.table({"value": [sql]})
 
-        def raw_query(self, sql, fmt, parameters=None):
+        def raw_query(self, sql, fmt, parameters=None, *, settings):
             import pyarrow.parquet as pq
 
+            assert settings["max_execution_time"] == 5
             assert parameters is None
             assert fmt == "Parquet"
             output = pa.BufferOutputStream()
