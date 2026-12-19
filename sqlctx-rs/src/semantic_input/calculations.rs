@@ -284,7 +284,17 @@ pub(super) fn wrap(
     } else {
         format!("ORDER BY {}", ordering.join(", "))
     };
-    let mut ctes = vec![format!("{prefix}base AS (\n{}\n)", sql.trim_end().trim_end_matches(';')), format!("{prefix}0 AS (SELECT *, ROW_NUMBER() OVER ({window_order}) AS {ordinal} FROM {prefix}base)")];
+    // Keep the routing flag on the outer statement so a missing rollup
+    // still triggers raw fallback when a selected calculation wraps it.
+    const ROUTING_FLAG: &str = "\n-- used_preagg=true";
+    let (base, metadata) = sql
+        .trim_end()
+        .strip_suffix(ROUTING_FLAG)
+        .map_or((sql.trim_end(), ""), |base| (base, ROUTING_FLAG));
+    let mut ctes = vec![
+        format!("{prefix}base AS (\n{}\n)", base.trim_end_matches(';')),
+        format!("{prefix}0 AS (SELECT *, ROW_NUMBER() OVER ({window_order}) AS {ordinal} FROM {prefix}base)"),
+    ];
     let mut previous = format!("{prefix}0");
     for (index, name) in names.iter().enumerate() {
         let index = index + 1;
@@ -379,7 +389,7 @@ pub(super) fn wrap(
         columns.push(name.clone());
     }
     Ok(format!(
-        "WITH {}\nSELECT {} FROM {previous} ORDER BY {ordinal}",
+        "WITH {}\nSELECT {} FROM {previous} ORDER BY {ordinal}{metadata}",
         ctes.join(",\n"),
         columns
             .iter()
@@ -413,6 +423,21 @@ mod tests {
                 assert!(output_columns(sql, dialect).is_err());
             }
         }
+    }
+
+    #[test]
+    fn selected_calculation_keeps_rollup_flag_on_outer_statement() {
+        let sql = wrap(
+            "SELECT SUM(amount) AS revenue FROM orders_preagg_daily\n-- used_preagg=true".into(),
+            &serde_json::json!([{"name":"share","type":"percent_of_total","field":"revenue"}]),
+            &["share".to_owned()],
+            &[],
+            DialectType::DuckDB,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(sql.ends_with("\n-- used_preagg=true"));
+        assert_eq!(sql.matches("used_preagg=true").count(), 1);
     }
 
     #[test]

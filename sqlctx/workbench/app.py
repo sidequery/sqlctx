@@ -606,7 +606,7 @@ class SidequeryWorkbench(App):
                 recompile_raw,
                 use_preaggs=self.layer.use_preaggregations,
                 strict=self.layer.preagg_strict,
-                used_preagg="used_preagg=true" in rendered_sql,
+                used_preagg=self.layer._uses_preagg(rendered_sql, source_sql=sql),
             )
 
             # Get column names and rows

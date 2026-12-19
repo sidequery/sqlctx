@@ -2130,11 +2130,23 @@ def test_preagg_falls_back_to_raw_when_table_missing():
     assert rows == [(0, 120), (1, 90)]
 
 
-def test_preagg_strict_raises_when_no_rollup_matches():
+def test_missing_rollup_falls_back_inside_calculations_and_nested_sql():
+    from sqlctx.core.table_calculation import TableCalculation
+
+    layer = _layer_with_unbuilt_rollup()
+    layer.use_preaggregations = True
+    layer.graph.add_table_calculation(TableCalculation(name="share", type="percent_of_total", field="revenue"))
+    result = layer.query(metrics=["orders.revenue"], table_calculations=["share"])
+    assert result.fetchall() == [(210, 100.0)]
+    assert layer.sql("select x.revenue + 1 from (select orders.revenue from orders) x").fetchall() == [(211,)]
+
+
+@pytest.mark.parametrize("region", ["x", "used_preagg=true", "x\n-- used_preagg=true\ny"])
+def test_preagg_strict_raises_when_no_rollup_matches(region):
     """Rollup-only mode errors when no pre-aggregation can serve the query."""
     from sqlctx.core.semantic_layer import PreaggregationStrictError
 
-    layer = _layer_with_unbuilt_rollup(extra_dims=[Dimension(name="region", type="categorical", sql="'x'")])
+    layer = _layer_with_unbuilt_rollup(extra_dims=[Dimension(name="region", type="categorical", sql=f"'{region}'")])
 
     with pytest.raises(PreaggregationStrictError):
         layer.query(
@@ -2143,6 +2155,93 @@ def test_preagg_strict_raises_when_no_rollup_matches():
             use_preaggregations=True,
             preagg_strict=True,
         )
+
+
+def test_strict_ignores_caller_supplied_routing_comment():
+    from sqlctx.core.semantic_layer import PreaggregationStrictError
+
+    layer = _layer_with_unbuilt_rollup()
+    layer.use_preaggregations = layer.preagg_strict = True
+    with pytest.raises(PreaggregationStrictError):
+        layer.sql("select 1\n-- used_preagg=true")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select orders.region, orders.revenue from orders",
+        "with unused as (select orders.revenue from orders) select sum(amount) from orders",
+        "with unused as (select orders.revenue from orders) select sum(amount) from orders\n-- used_preagg=true",
+        "with unused as (select orders.revenue from orders) select sum(amount) from orders\n"
+        "-- sqlctx: models=orders used_preagg=true",
+        "select orders.revenue from orders union all select sum(amount) from orders",
+    ],
+)
+def test_strict_rejects_raw_reads_despite_nested_rollup_or_model_comment(query):
+    from sqlctx.core.semantic_layer import PreaggregationStrictError
+
+    layer = _layer_with_unbuilt_rollup(
+        extra_dims=[Dimension(name="region", type="categorical", sql="'west' /* used_preagg=true */")]
+    )
+    layer.use_preaggregations = layer.preagg_strict = True
+    layer.adapter.execute("create table orders_preagg_by_status as select 0 as status, 11 as revenue_raw")
+    with pytest.raises(PreaggregationStrictError):
+        layer.sql(query)
+
+
+def test_set_operation_preserves_routing_when_rewriter_discards_markers():
+    layer = _layer_with_unbuilt_rollup()
+    layer.use_preaggregations = True
+    query = "select orders.revenue from orders union all select orders.revenue from orders"
+    assert layer.sql(query).fetchall() == [(210,), (210,)]
+    layer.adapter.execute("create table orders_preagg_by_status as select 0 as status, 11 as revenue_raw")
+    layer.preagg_strict = True
+    assert layer.sql(query).fetchall() == [(11,), (11,)]
+    assert layer.sql("select orders.revenue from orders /* used_preagg=true */").fetchall() == [(11,)]
+
+
+@pytest.mark.parametrize("missing", ["other_table", "other_preagg_by_status"])
+def test_missing_unrelated_table_is_not_a_missing_rollup(missing):
+    layer = _layer_with_unbuilt_rollup()
+    layer.adapter.execute("create table orders_preagg_by_status as select 0 as status, 11 as revenue_raw")
+    with pytest.raises(duckdb.CatalogException, match=missing):
+        layer.query(
+            metrics=["orders.revenue"],
+            use_preaggregations=True,
+            preagg_strict=True,
+            post_process=f"select * from ({{inner}}) cross join {missing}",
+        )
+
+
+@pytest.mark.parametrize("marker", ["used_preagg=true", "sqlctx: models=orders used_preagg=true"])
+def test_strict_ignores_routing_comments_in_structured_filters(marker):
+    from sqlctx.core.semantic_layer import PreaggregationStrictError
+
+    layer = _layer_with_unbuilt_rollup()
+    with pytest.raises(PreaggregationStrictError):
+        layer.query(
+            metrics=["orders.revenue"],
+            dimensions=["orders.status"],
+            filters=[f"1 = 1 /* {marker} */"],
+            use_preaggregations=True,
+            preagg_strict=True,
+        )
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_broken_rollup_is_not_a_missing_table(strict):
+    layer = _layer_with_unbuilt_rollup()
+    layer.adapter.execute("create table orders_preagg_by_status as select 0 as status")
+    with pytest.raises(duckdb.BinderException, match="revenue_raw"):
+        layer.query(metrics=["orders.revenue"], use_preaggregations=True, preagg_strict=strict)
+
+
+def test_strict_requires_routing_even_when_disabled():
+    from sqlctx.core.semantic_layer import PreaggregationStrictError
+
+    layer = _layer_with_unbuilt_rollup()
+    with pytest.raises(PreaggregationStrictError):
+        layer.query(metrics=["orders.revenue"], use_preaggregations=False, preagg_strict=True)
 
 
 def test_preagg_strict_raises_when_table_missing():
@@ -2713,12 +2812,26 @@ def test_query_with_post_process_falls_back_to_raw_when_rollup_missing():
     assert set(result.fetchall()) == {(0, 120), (1, 90)}  # correct totals from raw fallback
 
 
-def test_is_missing_relation_error_recognizes_bigquery_not_found():
-    """BigQuery surfaces missing tables as '404 Not found: Table ...', which must trigger fallback."""
+@pytest.mark.parametrize(
+    "message",
+    [
+        "404 Not found: Table myproj:ds.orders_preagg_by_status was not found in location US",
+        'relation "analytics.orders_preagg_by_status" does not exist',
+        "The table or view `ds`.`orders_preagg_by_status` cannot be found.",
+        "Unknown table expression identifier 'orders_preagg_by_status' in scope SELECT ...",
+    ],
+)
+def test_missing_relation_diagnostics_identify_the_routed_table(message):
+    """Only fall back when this query actually references the named rollup."""
     from sqlctx.core.semantic_layer import SemanticLayer
 
-    err = Exception("404 Not found: Table myproj:ds.orders_preagg_by_status was not found in location US")
-    assert SemanticLayer._is_missing_relation_error(err)
+    rollups = {"orders_preagg_by_status", "orders_preagg_by_status_daily"}
+    assert SemanticLayer._is_missing_relation_error(
+        Exception(message), "select * from orders_preagg_by_status", rollups
+    )
+    assert not SemanticLayer._is_missing_relation_error(
+        Exception(message), "select * from orders_preagg_by_status_daily", rollups
+    )
 
 
 def test_build_partitions_scopes_discovery_to_target_schema():

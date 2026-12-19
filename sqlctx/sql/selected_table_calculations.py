@@ -64,6 +64,12 @@ def wrap_table_calculations(sql, catalog, names, order_by, dialect, *, aliases=N
         nulls = "FIRST" if ordered.args.get("nulls_first") else "LAST"
         ordering.append(f"{reference(field)} {direction} NULLS {nulls}")
     ordinal = quote(reserved + "ordinal")
+    # Keep compiler routing metadata on the outer result, where query()
+    # can distinguish it from comments in user-supplied expressions.
+    body, _, last = sql.rstrip().rpartition("\n")
+    metadata = ""
+    if last.startswith("-- sqlctx: "):
+        sql, metadata = body, "\n" + last
     ctes = [f"{reserved}base AS (\n{sql.rstrip().rstrip(';')}\n)"]
     window_order = "ORDER BY " + ", ".join(ordering) if ordering else ""
     ctes.append(f"{reserved}0 AS (SELECT *, ROW_NUMBER() OVER ({window_order}) AS {ordinal} FROM {reserved}base)")
@@ -128,6 +134,7 @@ def wrap_table_calculations(sql, catalog, names, order_by, dialect, *, aliases=N
         + "\nSELECT "
         + ", ".join(quote(c) for c in columns)
         + f" FROM {previous} ORDER BY {ordinal}"
+        + metadata
     )
 
 

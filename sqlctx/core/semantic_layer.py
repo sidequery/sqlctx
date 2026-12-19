@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime, tzinfo
@@ -53,17 +54,13 @@ class SchemaIntrospectionError(RuntimeError):
     """Raised when strict model schema exposure cannot inspect its backing source."""
 
 
-# Substrings that identify a "missing relation/table" execution error across
-# database adapters (DuckDB, Postgres, BigQuery, Snowflake, ClickHouse, ...).
-# Used to decide whether a routed-but-unbuilt pre-aggregation table should fall
-# back to the raw tables (which always produce correct results).
-_MISSING_RELATION_MARKERS = (
-    "does not exist",
-    "doesn't exist",
-    "no such table",
-    "unknown table",
-    "table or view",
-    "not found",  # BigQuery surfaces missing tables as "404 Not found: Table ..."
+# Extract the relation name from common adapter diagnostics. A missing
+# dimension table or a failed post-processing join must not trigger fallback.
+_MISSING_RELATION = re.compile(
+    r"\b(?:no such table:|unknown table(?: expression identifier)?|not found:\s*table)\s+(\S+)"
+    r"|\b(?:table(?: with name| or view)?|relation|view)\s+(\S+)\s+"
+    r"(?:does not exist|doesn't exist|not found|cannot be found)\b",
+    re.IGNORECASE,
 )
 
 
@@ -355,7 +352,11 @@ class SemanticLayer:
 
     @adapter.setter
     def adapter(self, value):
+        replacing = getattr(self, "_adapter", value) is not value
         self._adapter = value
+        if replacing:
+            self._generation += 1
+            self._sql_rewrite_cache.clear()
 
     @property
     def conn(self):
@@ -369,8 +370,9 @@ class SemanticLayer:
         This updates the adapter's internal connection.
         Used by tests that directly assign connections.
         """
-        # Update the adapter's connection
         self.adapter.conn = value
+        self._generation += 1
+        self._sql_rewrite_cache.clear()
 
     @property
     def connection_fingerprint(self) -> str:
@@ -384,10 +386,17 @@ class SemanticLayer:
         connection_string = getattr(self, "connection_string", None) or f"custom:{id(self.adapter)}"
         return f"{self.dialect}|{connection_string}"
 
+    @property
+    def result_generation(self) -> int:
+        """Capture before planning so a concurrent model change cannot rekey an older query."""
+        return self._generation + getattr(self.graph, "_version", 0)
+
     def build_result_key(
         self,
         compiled_sql: str,
         user_attributes: dict | None = None,
+        *,
+        generation: int | None = None,
     ) -> str:
         """Build a content-addressed result-cache key for a compiled query.
 
@@ -401,7 +410,8 @@ class SemanticLayer:
 
         # Combine the layer-level generation with the graph's own mutation
         # counter so any direct graph mutation also invalidates cached results.
-        generation = self._generation + getattr(self.graph, "_version", 0)
+        if generation is None:
+            generation = self.result_generation
         return build_result_key(
             compiled_sql=compiled_sql,
             dialect=self.dialect,
@@ -816,7 +826,7 @@ class SemanticLayer:
             saved_query=saved_query,
             table_calculations=table_calculations,
         )
-        used_preagg = "used_preagg=true" in routing_sql
+        used_preagg = self._uses_preagg(routing_sql)
 
         if post_process:
             sql = self.compile(
@@ -866,6 +876,71 @@ class SemanticLayer:
             sql, recompile_raw, use_preaggs=use_preaggs, strict=strict, used_preagg=used_preagg
         )
 
+    @staticmethod
+    def _has_rollup_suffix(sql: str) -> bool:
+        # Both compilers append routing metadata. Comments inside dimensions,
+        # filters and source expressions are not evidence of a routed plan.
+        if "used_preagg=true" not in sql:
+            return False
+        body, _, last = sql.rstrip().rpartition("\n")
+        if last.startswith("-- sqlctx: "):
+            # Python emits one instrumentation line. The Rust bridge may
+            # append that line after the native generator's standalone flag.
+            return last.endswith(" used_preagg=true") or body.endswith("\n-- used_preagg=true")
+        return last == "-- used_preagg=true"
+
+    def _rollup_tables(self) -> set[str]:
+        return {
+            f"{model.name}_preagg_{rollup.name}".lower()
+            for model in self.graph.models.values()
+            for rollup in model.pre_aggregations
+        }
+
+    def _uses_preagg(self, sql: str, *, source_sql: str | None = None) -> bool:
+        """Distinguish physical rollup reads from expressions containing routing comments."""
+        if source_sql is None:
+            return self._has_rollup_suffix(sql)
+        # Nested rewrites may move, duplicate or entirely drop instrumentation
+        # comments (e.g. UNION). Check which rollup reads the rewrite introduced.
+        if "_preagg_" not in sql.lower():
+            return False
+        import sqlglot
+        from sqlglot import exp
+        from sqlglot.errors import SqlglotError
+        from sqlglot.optimizer.scope import traverse_scope
+
+        def physical_tables(statement: exp.Expression) -> set[str]:
+            # Resolve local aliases and CTEs before checking physical names.
+            return {
+                source.name.lower()
+                for scope in traverse_scope(statement)
+                for _, source in scope.selected_sources.values()
+                if isinstance(source, exp.Table)
+            }
+
+        try:
+            tables = physical_tables(sqlglot.parse_one(sql, dialect=self.dialect))
+            original = set()
+            if "_preagg_" in source_sql.lower():
+                original = physical_tables(sqlglot.parse_one(source_sql, dialect=self.dialect))
+        except SqlglotError:
+            return False
+        routed = (tables - original) & self._rollup_tables()
+        if not routed:
+            return False
+        # An unrelated rollup in a CTE cannot authorize a raw branch. A
+        # complete compiler-owned join-key or lambda plan can itself include
+        # additional sources for dimension lookup or the fresh-data leg.
+        if not self.preagg_strict or tables == routed:
+            return True
+        if not self._has_rollup_suffix(sql):
+            return False
+        try:
+            source = sqlglot.parse_one(source_sql, dialect=self.dialect)
+        except SqlglotError:
+            return False
+        return isinstance(source, exp.Select) and len(list(source.find_all(exp.Select))) == 1
+
     def _execute_with_preagg_fallback(
         self,
         primary_sql,
@@ -886,11 +961,8 @@ class SemanticLayer:
           raise in strict mode). Any other error surfaces unchanged.
         """
         execute_query = execute or self.adapter.execute
-        if not use_preaggs:
-            return execute_query(primary_sql)
-
         # Rollup-only: a query no rollup can serve must error rather than scan raw tables.
-        if strict and not used_preagg:
+        if strict and (not use_preaggs or not used_preagg):
             raise PreaggregationStrictError(
                 "Strict pre-aggregation mode: no pre-aggregation matched this query "
                 "(its metrics/dimensions/granularity are not covered by any rollup)."
@@ -901,7 +973,9 @@ class SemanticLayer:
         except Exception as exc:
             # Only intervene when a routed pre-aggregation table is missing; every
             # other error surfaces unchanged.
-            if not used_preagg or not self._is_missing_relation_error(exc):
+            if not use_preaggs or not used_preagg:
+                raise
+            if not self._is_missing_relation_error(exc, primary_sql, self._rollup_tables()):
                 raise
             if strict:
                 raise PreaggregationStrictError(
@@ -913,10 +987,13 @@ class SemanticLayer:
             return execute_query(recompile_raw())
 
     @staticmethod
-    def _is_missing_relation_error(error: Exception) -> bool:
-        """Heuristic: does this execution error indicate a missing table/relation?"""
-        message = str(error).lower()
-        return any(marker in message for marker in _MISSING_RELATION_MARKERS)
+    def _is_missing_relation_error(error: Exception, sql: str, rollups: set[str]) -> bool:
+        """Match a missing rollup in the diagnostic, excluding echoed SQL context."""
+        match = _MISSING_RELATION.search(str(error).partition("\nLINE ")[0])
+        if not match:
+            return False
+        name = (match[1] or match[2]).split(".")[-1].strip("`'\"").lower()
+        return name in rollups and re.search(rf"\b{re.escape(name)}\b", sql, re.IGNORECASE) is not None
 
     def get_import_warnings(self) -> list[dict[str, object]]:
         """Return structured warnings produced while importing model definitions."""
@@ -2405,7 +2482,7 @@ class SemanticLayer:
             recompile_raw,
             use_preaggs=self.use_preaggregations,
             strict=self.preagg_strict,
-            used_preagg="used_preagg=true" in rewritten_sql,
+            used_preagg=self._uses_preagg(rewritten_sql, source_sql=query),
         )
 
     def explain_sql(self, query: str, strict: bool = True):

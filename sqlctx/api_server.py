@@ -652,6 +652,7 @@ def create_app(
         # cursor so concurrent reads do not serialize on one connection. Execution
         # flows through _query_table so the opt-in result cache can serve repeats.
         current_layer = app.state.layer
+        generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
         filters = payload.resolved_filters()
         for filter_str in filters:
@@ -685,6 +686,7 @@ def create_app(
             current_layer,
             sql,
             lambda: compile_query(False),
+            generation=generation,
             use_preaggs=use_preaggs,
             strict=strict,
             user_attributes=user_attributes,
@@ -719,6 +721,7 @@ def create_app(
         from sqlctx.core.transport_security import rewrite_transport_sql
 
         current_layer = app.state.layer
+        generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
         query = _normalize_sql_query(payload.query, current_layer.dialect)
         rewritten_sql = rewrite_transport_sql(
@@ -740,6 +743,8 @@ def create_app(
             ),
             use_preaggs=current_layer.use_preaggregations,
             strict=current_layer.preagg_strict,
+            generation=generation,
+            source_sql=query,
             user_attributes=user_attributes,
         )
         return _build_query_response(
@@ -764,11 +769,12 @@ def create_app(
         from sqlctx.core.transport_security import deny_raw_sql
 
         current_layer = app.state.layer
+        generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
         deny_raw_sql(current_layer, transport="HTTP /raw")
         query = _normalize_sql_query(payload.query, current_layer.dialect)
         _require_select_statement(query, current_layer.dialect)
-        table = _query_table(app, current_layer, query, user_attributes=user_attributes)
+        table = _query_table(app, current_layer, query, user_attributes=user_attributes, generation=generation)
         return _build_query_response(
             request,
             current_layer,
@@ -826,6 +832,8 @@ def _query_table_with_preagg_fallback(
     *,
     use_preaggs: bool,
     strict: bool,
+    generation: int,
+    source_sql: str | None = None,
     user_attributes: dict | None = None,
 ) -> tuple[Any, str]:
     """Execute routed SQL, falling back to raw tables when its rollup is missing."""
@@ -834,20 +842,22 @@ def _query_table_with_preagg_fallback(
     def execute(candidate_sql: str):
         nonlocal executed_sql
         executed_sql = candidate_sql
-        return _query_table(app, layer, candidate_sql, user_attributes=user_attributes)
+        return _query_table(app, layer, candidate_sql, user_attributes=user_attributes, generation=generation)
 
     table = layer._execute_with_preagg_fallback(
         sql,
         recompile_raw,
         use_preaggs=use_preaggs,
         strict=strict,
-        used_preagg="used_preagg=true" in sql,
+        used_preagg=layer._uses_preagg(sql, source_sql=source_sql),
         execute=execute,
     )
     return table, executed_sql
 
 
-def _query_table(app: FastAPI, layer: SemanticLayer, sql: str, user_attributes: dict | None = None) -> Any:
+def _query_table(
+    app: FastAPI, layer: SemanticLayer, sql: str, user_attributes: dict | None = None, *, generation: int
+) -> Any:
     """Return the Arrow table for ``sql``, served from the result cache if enabled.
 
     The cache is opt-in (``result_cache_mb`` > 0). The key covers the compiled
@@ -860,7 +870,7 @@ def _query_table(app: FastAPI, layer: SemanticLayer, sql: str, user_attributes: 
     if cache is None:
         return _execute_to_table(layer, sql)
 
-    key = layer.build_result_key(sql, user_attributes=user_attributes)
+    key = layer.build_result_key(sql, user_attributes=user_attributes, generation=generation)
     return cache.get_or_compute(key, lambda: _execute_to_table(layer, sql))
 
 
