@@ -181,6 +181,22 @@ exercises declarations, context modifiers, windows, PIVOT and persistent
 definitions against pinned upstream tests. DuckDB 1.5.6 uses the compatibility
 frontend and supports a narrower set of queries.
 
+### Switching from standalone Yardstick
+
+On DuckDB 2.0.1, start a new process and replace `LOAD yardstick` with
+`LOAD sqlctx`. Keep your existing `AS MEASURE`, `AGGREGATE` and `AT` SQL.
+
+- **With a definitions table**, attach the same catalogs under the same names
+  and set `yardstick_definition_table` to the same fully qualified table.
+  SQLCtx reads the existing definitions directly.
+- **Without a definitions table**, keep the original measure DDL. Standalone
+  Yardstick can persist only `NULL` placeholders in the DuckDB view after a
+  restart. Replay each original `CREATE OR REPLACE VIEW ... AS SELECT ... AS MEASURE ...`
+  once under SQLCtx. The saved placeholders cannot recover the formulas.
+
+Check `SHOW METRICS FROM view_name` and compare a filtered total with the
+original result before retiring the old startup script.
+
 ## Discover and manage definitions
 
 ```sql
