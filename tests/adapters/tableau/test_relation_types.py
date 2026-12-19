@@ -187,7 +187,8 @@ def test_object_graph_semantic_layer_attributes_captured(adapter):
 
     # Relationships still extracted from the object-graph.
     assert len(model.relationships) == 1
-    assert model.relationships[0].name == "Customers"
+    assert model.relationships[0].related_model == "semantic_model_Customers"
+    assert model.relationships[0].related_model in graph.models
 
 
 def test_legacy_object_graph_has_no_semantic_metadata(adapter):

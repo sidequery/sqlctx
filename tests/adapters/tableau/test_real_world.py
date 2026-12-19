@@ -112,7 +112,7 @@ def test_shapes_hidden_fields(adapter):
     model = graph.models.get("Sample - Superstore")
     assert model is not None
 
-    hidden_dims = [d for d in model.dimensions if not d.public]
+    hidden_dims = [d for source in graph.models.values() for d in source.dimensions if not d.public]
     assert len(hidden_dims) >= 5
 
 
@@ -264,8 +264,8 @@ def test_data_connections_relationships(adapter):
 # =============================================================================
 
 
-def test_sf_trial_collection_builds_join_sql(adapter):
-    """thoughtspot_sf_trial.tds: logical-layer collection becomes joined model SQL."""
+def test_sf_trial_collection_preserves_logical_tables(adapter):
+    """Each logical table has its own source grain before a query selects joins."""
     _skip_if_missing()
     graph = adapter.parse(REAL_WORLD / "thoughtspot_sf_trial.tds")
     model = graph.models.get("SF Trial")
@@ -273,9 +273,10 @@ def test_sf_trial_collection_builds_join_sql(adapter):
 
     assert model.sql is not None
     assert '"ORDERS"' in model.sql
-    assert '"CUSTOMER"' in model.sql
-    assert '"LINEITEM"' in model.sql
-    assert "LEFT JOIN" in model.sql
+    assert len(graph.models) == 8
+    assert '"CUSTOMER"' in graph.models["SF_Trial_CUSTOMER"].sql
+    assert '"LINEITEM"' in graph.models["SF_Trial_LINEITEM"].sql
+    assert all("JOIN" not in source.sql for source in graph.models.values())
 
 
 def test_sf_trial_primary_key_projected(adapter):
@@ -297,7 +298,7 @@ def test_sf_trial_all_labeled(adapter):
     model = graph.models.get("SF Trial")
     assert model is not None
 
-    labeled_dims = [d for d in model.dimensions if d.label]
+    labeled_dims = [d for source in graph.models.values() for d in source.dimensions if d.label]
     assert len(labeled_dims) >= 30
 
     labeled_mets = [m for m in model.metrics if m.label]
@@ -312,9 +313,11 @@ def test_sf_trial_object_graph_relationships(adapter):
     assert model is not None
 
     # Should have relationships from the object-graph (8 tables, 7 relationships)
-    assert len(model.relationships) >= 5
+    relationships = [rel for source in graph.models.values() for rel in source.relationships]
+    assert len(relationships) == 7
     # Verify relationship quality
-    for rel in model.relationships:
+    for rel in relationships:
+        assert rel.related_model in graph.models
         assert rel.type in ("many_to_one", "one_to_many", "one_to_one", "many_to_many")
         assert rel.foreign_key, f"Relationship {rel.name} missing foreign_key"
         assert rel.primary_key, f"Relationship {rel.name} missing primary_key"
@@ -355,12 +358,14 @@ def test_shapes_joined_dimension_uses_collection_sql(adapter):
 
     sql = compile_graph(
         graph,
-        metrics=[],
-        dimensions=["Sample - Superstore.Regional Manager"],
+        metrics=["Sample - Superstore.Sales"],
+        dimensions=["Sample_Superstore_People.Regional Manager"],
         limit=5,
         skip_default_time_dimensions=True,
     )
     assert '"People$"' in sql
+    assert '"Orders$"' in sql
+    assert "LEFT JOIN" in sql
     assert '"Regional Manager"' in sql
 
 
