@@ -534,12 +534,51 @@ jobs:
       dax_changed: ${{ steps.changes.outputs.dax }}
       webapp_changed: ${{ steps.changes.outputs.webapp }}
       widget_changed: ${{ steps.changes.outputs.widget }}
+      protocols_changed: ${{ steps.changes.outputs.protocols }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
         id: changes
         with:
           filters: |
+            protocols:
+              - 'formal/**'
+              - 'scripts/check_tla.sh'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/publish.yml'
+              - 'sqlctx/_file_*.py'
+              - 'sqlctx/_yaml_snapshot.py'
+              - 'sqlctx/loaders.py'
+              - 'sqlctx/adapters/sqlctx.py'
+              - 'sqlctx/db/**'
+              - 'sqlctx-rs/src/config/**'
+              - 'sqlctx/formats.py'
+              - 'sqlctx/cli.py'
+              - 'sqlctx/api_server.py'
+              - 'sqlctx/mcp_server.py'
+              - 'sqlctx/workbench/**'
+              - 'sqlctx/core/semantic_layer.py'
+              - 'sqlctx/core/preagg_management.py'
+              - 'sqlctx/sql/selected_table_calculations.py'
+              - 'sqlctx/sql/generator.py'
+              - 'sqlctx/sql/query_rewriter.py'
+              - 'webapp/src/**'
+              - 'sqlctx-rs/src/bin/sqlctx-lsp.rs'
+              - 'sqlctx-rs/src/bin/sqlctx-server.rs'
+              - 'sqlctx-rs/src/ffi.rs'
+              - 'sqlctx/core/pre_aggregation.py'
+              - 'sqlctx/core/refresh_transaction.py'
+              - 'sqlctx/core/result_cache.py'
+              - 'sqlctx/server/common.py'
+              - 'sqlctx-duckdb/src/sqlctx_catalog.cpp'
+              - 'sqlctx-rs/src/main.rs'
+              - 'sqlctx-rs/src/python.rs'
+              - 'sqlctx-rs/src/runtime.rs'
+              - 'sqlctx-rs/src/db/adbc.rs'
+              - 'sqlctx-rs/src/db/mod.rs'
+              - 'sqlctx-rs/src/sql/generator.rs'
+              - 'sqlctx-rs/src/semantic_input/calculations.rs'
+              - 'sqlctx-rs/src/sql/rewriter.rs'
             rust:
               - 'sqlctx-rs/**'
               - 'tests/ossie-fixtures/upstream/**'
@@ -618,6 +657,16 @@ jobs:
               - 'scripts/build_widget.py'
               - 'sqlctx/widget/static/**'
               - 'plugins/sqlctx/skills/webapp-builder/assets/ui-dist/**'
+
+  protocols:
+    name: TLA+ protocol checks
+    needs: check-rust-changes
+    if: needs.check-rust-changes.outputs.protocols_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check_tla.sh
 
   dax-rust:
     name: Rust (DAX crates)
@@ -713,6 +762,12 @@ jobs:
         env:
           RUST_MIN_STACK: 16777216
 
+      - name: Verify native readers across a killed Python recommendation batch
+        working-directory: .
+        env:
+          SQLCTX_RUST_CLI: ${{ github.workspace }}/target/debug/sqlctx
+        run: uv run --no-dev --with pytest python -m pytest -q -o addopts= tests/test_preagg_management.py -k rust_reader
+
       - name: Check package metadata
         run: cargo test --test package_metadata
 
@@ -752,14 +807,15 @@ jobs:
         run: |
           cargo test --features mcp-server --test mcp_protocol
           cargo test --features runtime-server --test http_server
-          cargo test --features runtime-lsp --test lsp_protocol_smoke
+          cargo test --features runtime-lsp --bin sqlctx-lsp --test lsp_protocol_smoke
           cargo test --features workbench-tui --test cli_smoke workbench
           cargo test --features workbench-adbc --test cli_smoke workbench
           cargo test --features workbench-tui --test workbench_pty_smoke
           cargo test --features workbench-adbc --test workbench_pty_smoke
           cargo test --features workbench-adbc --bin sqlctx
           cargo test --features adbc-exec --test adbc_driver_matrix
-          cargo test --features mcp-adbc,runtime-server-adbc --test adbc_duckdb_e2e
+          cargo test --features adbc-exec --test cli_smoke cli_preagg_refresh
+          cargo test --features mcp-adbc,runtime-server-adbc --bin sqlctx-server --test adbc_duckdb_e2e
 
       - name: Smoke C ABI header and static library
         run: |
@@ -810,7 +866,7 @@ jobs:
           assert callable(sqlctx_rs.compile_with_semantic_input)
           assert callable(sqlctx_rs.validate_with_semantic_input)
           assert callable(sqlctx_rs.rewrite_with_semantic_input)
-          raise SystemExit(pytest.main(["--no-cov", "-q", "tests/semantic_conformance"]))
+          raise SystemExit(pytest.main(["--no-cov", "-q", "tests/semantic_conformance", "sqlctx-rs/tests/test_duckdb_refresh.py"]))
           PY
 
       - name: Check Python extension ADBC build
@@ -916,9 +972,10 @@ jobs:
           uv run --no-project --python 3.12 --with pytest --with pyyaml --with "duckdb==${DUCKDB_VERSION#v}" \
             pytest -q -o addopts= sqlctx-duckdb/test \
               --ignore=sqlctx-duckdb/test/test_duckflight_host.py \
+              --ignore=sqlctx-duckdb/test/test_ducklake_definition_host.py \
               --ignore=sqlctx-duckdb/test/test_iceberg_reopen_host.py
 
-      - name: Reopen a measure view from Iceberg in a second DuckDB process
+      - name: Exercise Iceberg definition transactions and bootstrap recovery
         if: matrix.duckdb == 'v2.0.1'
         env:
           SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
@@ -962,6 +1019,18 @@ jobs:
             --grammar-extension sqlctx-duckdb/build/release/extension/yardstick_test_grammar/yardstick_test_grammar.duckdb_extension \
             --ducklake-extension "$DUCKLAKE_EXTENSION" \
             --output-dir "$RUNNER_TEMP/yardstick-upstream-results"
+
+      - name: Exercise DuckLake definition transactions with inline and Parquet data
+        if: matrix.duckdb == 'v2.0.1'
+        env:
+          SQLCTX_DUCKDB_BINARY: sqlctx-duckdb/build/release/duckdb
+          SQLCTX_DUCKDB_EXTENSION: sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension
+          YARDSTICK_DUCKLAKE_EXTENSION: ${{ runner.temp }}/ducklake.duckdb_extension
+          SQLCTX_DUCKLAKE_POSTGRES_TEST: '1'
+        run: |
+          "$SQLCTX_DUCKDB_BINARY" -no-init -bail :memory: -c 'install sqlite_scanner; install postgres_scanner;'
+          uv run --no-project --python 3.12 --with pytest pytest -q -o addopts= \
+            sqlctx-duckdb/test/test_ducklake_definition_host.py
 
       - name: Upload upstream conformance records and native diagnostics
         if: ${{ !cancelled() && matrix.duckdb == 'v2.0.1' }}
