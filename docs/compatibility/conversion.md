@@ -1,38 +1,50 @@
 # Conversion fidelity and Ossie interoperability
 
-`sqlctx convert` reports import and export fidelity separately. Exact features
-are listed when adapters report them; partial mappings require review; unsupported
-or rejected mappings block publication. A report with no recorded losses is not
-proof of vendor compilation or SQL equivalence. Shared conversion APIs stage exports,
+`sqlctx convert` reports import and export fidelity separately. Partial mappings
+require review. Unsupported or rejected mappings block publication.
+A report with no recorded losses cannot guarantee vendor compilation or SQL
+equivalence. Shared conversion APIs stage exports,
 reject empty results, and replace the destination only after checks pass. The CLI
 also protects existing destinations when `--force` is used.
 
 ## What each export target carries
 
-An export either returns the same numbers after re-import or names what it did
-not carry. Two outcomes are possible when a target cannot represent a construct:
+The CLI distinguishes two kinds of reported losses.
 
-- **Blocked.** Dropping the construct would change a number or remove a metric,
-  so nothing is written and `convert` exits 1 with one line per construct
-  (`metric_filter: Filter on 'orders.completed_revenue' ...`).
-- **Review required.** The written files are correct on their own but narrower
-  than the source, for example a single-table format that has no joins. The
-  files are written and `convert` lists each loss as a warning.
+- **Blocked.** The CLI reports the unsupported construct, exits 1 and leaves
+  the destination unchanged.
+- **Review required.** The CLI writes the files and reports the loss.
+  Check whether omitted features, such as joins in a single-table format,
+  affect the queries you need.
 
-`Export readiness: ready (no reported losses)` is printed only when neither applies.
+`Export readiness: ready (no reported losses)` refers only to the export.
+Check the import report separately.
+
+The table describes the orders and customers example in
+[`test_export_roundtrip.py`](../../tests/adapters/test_export_roundtrip.py).
+It uses single-column keys that are absent from the dimensions, one many-to-one
+join, and two graph-level calculations over measures on `orders`.
 
 | Target | Filtered measure | Row count / distinct count | Primary key | Joins | Graph-level metrics |
 |---|---|---|---|---|---|
-| `sqlctx`, `metricflow`, `snowflake` | Carried | Carried | Carried | Carried | Carried |
-| `ossie` | Carried | Carried | Carried | Carried | Carried (review: needs the sqlctx runtime extension) |
+| `sqlctx`, `metricflow`, `snowflake`, `cube` | Carried | Carried | Carried | Carried | Carried |
+| `ossie` | Extension | Extension | Extension | Extension | Extension |
 | `bsl` | Carried (`where=`) | Carried | Carried | Carried | Blocked |
-| `cube`, `lookml`, `malloy` | Carried | Carried | Carried | Carried | Blocked |
-| `hex`, `omni`, `holistics` | Carried | Carried | Carried (hidden key dimension) | Carried | Blocked |
-| `rill`, `superset` | Carried (folded into the expression) | Carried | Review: not exported | Review: not exported | Blocked |
-| `thoughtspot` | Blocked | Carried (counts the key column) | Review: not exported | Carried | Blocked |
-| `atscale-sml` | Blocked | Carried (counts the key column) | Carried (unique-key level) | Carried | Blocked |
+| `lookml`, `malloy` | Carried | Carried | Carried | Carried | Blocked |
+| `omni` | Carried | Carried | Carried (hidden key dimension) | Carried | Carried |
+| `hex`, `holistics` | Carried | Carried | Carried (hidden key dimension) | Carried | Blocked |
+| `rill`, `superset` | Carried (folded into the expression) | Carried | Omitted (review) | Omitted (review) | Blocked |
+| `thoughtspot` | Blocked | Carried (row count uses key) | Omitted (review) | Carried | Blocked |
+| `atscale-sml` | Blocked | Carried (row count uses key) | Carried (unique-key level) | Carried | Blocked |
 | `gooddata` | Blocked | Blocked | Carried | Carried | Blocked |
-| `tmdl` | Blocked | Row count carried; other aggregates need the column as a dimension | Carried when the key is a dimension; otherwise review: not exported | Carried | Blocked |
+| `tmdl` | Blocked | Row count carried, distinct count blocked | Omitted (review) | Carried | Blocked |
+
+In this example the time granularity and undeclared key fields require the
+sqlctx runtime extension for the entire Ossie graph. Its use requires review.
+The [Hex](../adapter-fidelity-yaml.md#hex) and [LookML](lookml.md) exporters
+can place some graph-level aggregates over fields even though the example's
+calculations over measures are blocked. [TMDL](bi-adapters.md#power-bi-tmdl)
+can carry a key or distinct count when the column is an exported dimension.
 
 `lightdash` and `sigma` accept only portable Ossie core. Time granularity, keys
 that are not declared fields, and joins without an edge identity are refused
@@ -43,17 +55,16 @@ receive a filtered aggregate as `AGG(CASE WHEN <filter> THEN <value> END)`, whic
 their importers read back as the same aggregate. A filter that reads another
 model's columns cannot be folded and blocks the export. A model-owned ratio
 whose operand belongs to another model (`refunds.revenue / orders.revenue`)
-blocks `rill`, `superset`, `atscale-sml` and Snowflake table metrics: those
+blocks `rill`, `superset`, `atscale-sml` and Snowflake table metrics. Those
 formats name operands without a model, so the reference would bind to a
-same-named metric of the exporting model. A GoodData LDM fact is a
-physical column that imports as `SUM`; every other aggregation is a MAQL metric,
-which this adapter does not write.
+same-named metric of the exporting model. A new numeric [GoodData LDM fact](bi-adapters.md#gooddata-ldm)
+binds one physical column and defaults to `SUM`. Imported facts with explicit
+aggregations can retain them on export.
 
-`tests/adapters/test_export_roundtrip.py` enforces this table: it exports one
-model to every registered target, re-imports it, and compares metric values
-grouped by categorical dimensions on DuckDB against the native model. It checks
-import through sqlctx's own adapters, not compilation by the vendor, and it
-does not compare time-dimension names or grains.
+The test checks each target's diagnostics, removes blocked constructs and
+compares surviving metric values grouped by categorical dimensions on DuckDB
+after reimport through sqlctx. It checks only refusal for Lightdash and Sigma.
+It does not compare time-dimension names or grains.
 
 ## Exporting for official Ossie converters
 
@@ -63,21 +74,27 @@ sqlctx convert models.yml --from sqlctx --to ossie \
   --ossie-official-compatible --output commerce.ossie.yaml
 ```
 
-The explicit compatibility option requires portable core output, moves dataset
-metrics into model scope with qualified field references, and validates the
-conservative flat `0.2.0.dev0` shape. It rejects duplicate metric names and
-aggregates without a field binding, including `COUNT(*)` inside larger expressions.
-It also rejects runtime-only semantics such as invariant filters and directed joins
-that require sqlctx's extension. This addresses the observed dataset-metric
-loss in the official converter snapshot `011ea9f9a1e2c941f351e18e071622339ccae881`;
-individual vendors still have narrower capabilities.
+This targets the [Apache reference converters](https://github.com/apache/ossie-converters/tree/20af762ca6d1dc73a4691d020b24df2729cd12b7)
+and their flat `0.3.0.dev0` logical model. Dataset metrics keep their scope.
+The CLI refuses features that require sqlctx's runtime extension, including
+invariant filters and directed joins. Each destination supports a different
+subset of Ossie. The dialect flag must match the SQL in the graph. Use
+`OSSIE_SQL_2026` for portable expressions and `ANSI_SQL` for ANSI variants.
 
-Fields without `logical_data_type` are marked for review: official exporters can
+For converters pinned to the older `011ea9f9` snapshot, also pass
+`--ossie-schema-version 0.2.0.dev0`. That profile moves dataset metrics
+to model scope with qualified field references and rejects collisions or
+aggregates without a field binding. Legacy export accepts `ANSI_SQL`,
+`BIGQUERY`, `DATABRICKS` and `SNOWFLAKE`.
+
+Fields without `logical_data_type` are marked for review. Official exporters can
 default an untyped numeric field to a string. Set the actual logical datatype
-before relying on downstream type preservation; compatibility mode does not
+before relying on downstream type preservation. Compatibility mode does not
 guess numeric precision.
 
-Ordinary Ossie exports can preserve unsupported native behavior in a sqlctx
+Ordinary Ossie graph exports default to `0.2.0.dev0`. Use
+`--ossie-schema-version 0.3.0.dev0` for the current logical model.
+These exports can preserve unsupported native behavior in a sqlctx
 runtime extension. The CLI marks this as partial export fidelity. Other consumers
 see only an empty sentinel dataset. Use `--ossie-portable-only` to require core
 output without changing metric placement, or `--ossie-official-compatible` for
@@ -85,8 +102,8 @@ the shared reference-converter subset.
 
 ## Preserving a document
 
-Graph conversion can lose vendor extensions and AI annotations. It now reports
-those losses. To retain the complete valid document, use:
+Graph conversion reports losses of vendor extensions and AI annotations.
+Use `--ossie-preserve-document` to retain the complete valid document.
 
 ```sh
 sqlctx convert source.ossie.yaml --from ossie --to ossie \
@@ -94,12 +111,12 @@ sqlctx convert source.ossie.yaml --from ossie --to ossie \
 ```
 
 This route validates without lowering into a runtime graph. Matching serialization
-reuses source bytes; changing YAML to JSON preserves canonical data. It cannot be
+reuses source bytes. Changing YAML to JSON preserves canonical data. It cannot be
 combined with graph synthesis, scope selection, compatibility transformation, or
 permissive parsing.
 
 For physical source names with warehouse-specific quoting, supply both source and
-execution dialects:
+execution dialects.
 
 ```sh
 sqlctx convert source.ossie.yaml --from ossie --to sqlctx \
@@ -111,8 +128,8 @@ sqlctx convert source.ossie.yaml --from ossie --to sqlctx \
 
 Lightdash and Sigma are explicitly selected formats backed by separately installed
 `ossie-lightdash` and `ossie-sigma` executables. sqlctx does not download or
-install them automatically. Lightdash accepts native model YAML, not arbitrary dbt
-schema metadata. Sigma accepts native JSON. The bridge validates its supported
+install them automatically. Lightdash requires native model YAML. Arbitrary dbt
+schema metadata is unsupported. Sigma accepts native JSON. The bridge validates its supported
 subset and rejects unsupported semantics before publishing output.
 
 ```sh
@@ -122,9 +139,9 @@ sqlctx convert models.yml --from sqlctx --to sigma \
   --ossie-expression-dialect ANSI_SQL --output sigma.json
 ```
 
-The expression dialect must be explicit for exports and Lightdash imports; Sigma
-export currently accepts ANSI_SQL. These are file conversions, not live vendor
+The expression dialect must be explicit for exports and Lightdash imports. Sigma
+export requires `ANSI_SQL`. These file conversions run without live vendor
 connections. Export diagnostics can also be captured from Python with
 `capture_export_report`, alongside the existing `capture_import_report` API.
 
-Detailed supported subsets and known limits: [Lightdash](lightdash.md) and [Sigma](sigma.md).
+See [Lightdash](lightdash.md) and [Sigma](sigma.md) for supported subsets and known limits.

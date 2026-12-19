@@ -470,6 +470,15 @@ def _load_from_directory(
     yaml_snapshot = read_yaml_snapshot(
         path for path in scan_files if path.suffix.lower() in (".yaml", ".yml") and path.is_file()
     )
+    # Cross-file references must bind within a format, without handing unrelated
+    # YAML or pruned files to a directory parser.
+    tml_documents: dict[Path, object] = {}
+    cube_files: list[Path] = []
+    hex_files: list[Path] = []
+    metricflow_files: list[Path] = []
+    snowflake_files: list[Path] = []
+    omni_views: list[Path] = []
+    omni_topics: list[Path] = []
     for file_path in scan_files:
         if not file_path.is_file():
             continue
@@ -578,9 +587,14 @@ def _load_from_directory(
                 continue  # already parsed as one project above
             adapter = HolisticsAdapter()
         elif suffix == ".tml":
-            from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
-
-            adapter = ThoughtSpotAdapter()
+            tml_documents[file_path] = None
+            continue
+        elif suffix == ".view":
+            omni_views.append(file_path)
+            continue
+        elif suffix == ".topic":
+            omni_topics.append(file_path)
+            continue
         elif suffix in (".tds", ".twb", ".tdsx", ".twbx"):
             from sqlctx.adapters.tableau import TableauAdapter
 
@@ -596,84 +610,49 @@ def _load_from_directory(
                 # those before any single-document detection runs, so check for
                 # Hex explicitly here before treating the file as unparseable.
                 if _looks_like_hex_yaml(content):
-                    from sqlctx.adapters.hex import HexAdapter
-
-                    adapter = HexAdapter()
-                elif _looks_like_semantic_yaml_text(content):
+                    hex_files.append(file_path)
+                    continue
+                if _looks_like_semantic_yaml_text(content) or file_path.name.lower().endswith(
+                    (".view.yml", ".view.yaml", ".topic.yml", ".topic.yaml")
+                ):
                     _handle_parse_error(file_path, e, strict=strict)
-                    continue
-                else:
-                    continue
-                yaml_data = None
-            # Check for MetricFlow before sqlctx native since
-            # "semantic_models:" contains "models:" as a substring
-            if yaml_data is None:
-                # Format already resolved on the multi-document fallback path.
-                pass
-            elif _yaml_has_top_level_key(yaml_data, "semantic_models"):
-                from sqlctx.adapters.metricflow import MetricFlowAdapter
-
-                adapter = MetricFlowAdapter()
+                continue
+            if _is_metricflow_document(yaml_data):
+                metricflow_files.append(file_path)
             elif _looks_like_ossie_mapping(yaml_data):
                 consumer_profile = "dbt-1.12" if yaml_data.get("version") == "0.1.0" else "ossie-core"
                 adapter = ossie_adapter(consumer_profile)
             elif _yaml_has_top_level_key(yaml_data, "cubes") or (
-                _yaml_has_top_level_key(yaml_data, "views") and _contains_yaml_key(yaml_data, "measures")
+                isinstance(yaml_data.get("views"), list)
+                and any(
+                    isinstance(view, dict) and {"cubes", "measures", "includes", "extends"}.intersection(view)
+                    for view in yaml_data["views"]
+                )
             ):
-                from sqlctx.adapters.cube import CubeAdapter
-
-                adapter = CubeAdapter()
+                cube_files.append(file_path)
             # Check for sqlctx native format (explicit models: key)
             elif _yaml_has_top_level_key(yaml_data, "models"):
                 adapter = SqlctxAdapter(yaml_content=content)
             elif _looks_like_native_sqlctx_yaml(yaml_data):
                 adapter = SqlctxAdapter(yaml_content=content)
-            elif _yaml_has_top_level_key(yaml_data, "tables") and _contains_yaml_key(yaml_data, "base_table"):
-                # Snowflake Cortex Semantic Model format. Checked before the generic
-                # MetricFlow `metrics:` + `type:` heuristic because a Cortex file may
-                # carry top-level `metrics:` and `data_type:` while `base_table` is a
-                # Snowflake-only signal MetricFlow never has.
-                from sqlctx.adapters.snowflake import SnowflakeAdapter
-
-                adapter = SnowflakeAdapter()
-            elif _looks_like_snowflake_metrics_file(yaml_data):
-                # Cortex top-level metrics split into their own file (table + expr,
-                # no tables section). Route to Snowflake so the metrics defer and
-                # attach to tables defined in sibling files.
-                from sqlctx.adapters.snowflake import SnowflakeAdapter
-
-                adapter = SnowflakeAdapter()
+            elif (
+                "tables" in yaml_data and _contains_yaml_key(yaml_data, "base_table")
+            ) or _looks_like_snowflake_metrics_file(yaml_data):
+                # Cortex table and sidecar files can both match MetricFlow's
+                # metrics heuristic below, so bind them together first.
+                snowflake_files.append(file_path)
             elif _yaml_has_top_level_key(yaml_data, "metrics") and "type: " in content:
-                from sqlctx.adapters.metricflow import MetricFlowAdapter
-
-                adapter = MetricFlowAdapter()
+                metricflow_files.append(file_path)
             elif _is_hex_resource_mapping(yaml_data):
                 # Single-document Hex (legacy ``base_sql_table``/``measures`` form
                 # or a current typed ``type: model``/``type: view`` resource).
-                from sqlctx.adapters.hex import HexAdapter
-
-                adapter = HexAdapter()
-            elif (
-                _contains_yaml_key(yaml_data, "table")
-                and _contains_yaml_key(yaml_data, "db_table")
-                and _contains_yaml_key(yaml_data, "columns")
-            ):
-                from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
-
-                adapter = ThoughtSpotAdapter()
-            elif _contains_yaml_key(yaml_data, "worksheet") and _contains_yaml_key(yaml_data, "worksheet_columns"):
-                from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
-
-                adapter = ThoughtSpotAdapter()
-            elif (
-                _contains_yaml_key(yaml_data, "model")
-                and _contains_yaml_key(yaml_data, "model_tables")
-                and _contains_yaml_key(yaml_data, "columns")
-            ):
-                # ThoughtSpot TML Model object (export_schema_version v2)
-                from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
-
-                adapter = ThoughtSpotAdapter()
+                hex_files.append(file_path)
+            elif _is_thoughtspot_document(file_path, yaml_data):
+                tml_documents[file_path] = yaml_data
+            elif file_path.name.lower().endswith((".topic.yml", ".topic.yaml")):
+                omni_topics.append(file_path)
+            elif file_path.name.lower().endswith((".view.yml", ".view.yaml")):
+                omni_views.append(file_path)
             elif _looks_like_bsl_yaml(yaml_data):
                 # BSL format uses _.column syntax for expressions
                 from sqlctx.adapters.bsl import BSLAdapter
@@ -700,9 +679,7 @@ def _load_from_directory(
                     or _contains_yaml_key(yaml_data, "schema")
                 )
             ):
-                from sqlctx.adapters.omni import OmniAdapter
-
-                adapter = OmniAdapter()
+                omni_views.append(file_path)
 
         if adapter:
             adapter_name = (
@@ -734,8 +711,6 @@ def _load_from_directory(
                 _merge_models(all_models, graph.models)
                 collect_metrics(graph)
                 all_parameters.update(graph.parameters)
-                all_pending_table_metrics.extend(getattr(graph, "_pending_table_metrics", []))
-                all_pending_relationships.extend(getattr(graph, "_pending_relationships", []))
             except Exception as e:
                 _append_import_warning(
                     import_warnings,
@@ -746,6 +721,83 @@ def _load_from_directory(
                 )
                 _handle_parse_error(file_path, e, strict=strict)
 
+    def load_project(name, files, parse):
+        def load(paths):
+            graph = _run_without_auto_registration(parse, paths)
+            pending = getattr(graph, "_pending_table_metrics", [])
+            for item in (*graph.models.values(), *graph.metrics.values(), *(metric for _, metric in pending)):
+                item._source_format = name
+                source = getattr(item, "_source_file", None)
+                item._source_file = str(Path(source or paths[0]).relative_to(directory))
+            _collect_consumption_catalogs(consumption_catalogs, graph, layer.graph)
+            _merge_graph_passthrough_metadata(layer.graph, graph)
+            if getattr(graph, "topics", None):
+                layer.graph.topics = [*getattr(layer.graph, "topics", []), *graph.topics]
+            _merge_models(all_models, graph.models)
+            collect_metrics(graph)
+            all_parameters.update(graph.parameters)
+            _extend_import_warnings(import_warnings, graph)
+            all_pending_table_metrics.extend(pending)
+            all_pending_relationships.extend(getattr(graph, "_pending_relationships", []))
+
+        try:
+            load(files)
+        except Exception as e:
+            _handle_parse_error(files[0] if len(files) == 1 else directory, e, strict=strict)
+            # Keep independently readable siblings in best-effort mode.
+            for path in files:
+                try:
+                    load([path])
+                except Exception as error:
+                    _append_import_warning(
+                        import_warnings,
+                        code="adapter_parse_error",
+                        message=str(error),
+                        source_format=name,
+                        source_file=str(path.relative_to(directory)),
+                    )
+                    _handle_parse_error(path, error, strict=False)
+
+    if tml_documents:
+        from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
+
+        def parse_tml(paths):
+            return ThoughtSpotAdapter().parse_documents(
+                (p, _yaml_safe_load(p.read_text()) if p.suffix.lower() == ".tml" else tml_documents[p]) for p in paths
+            )
+
+        load_project("ThoughtSpot", list(tml_documents), parse_tml)
+    if cube_files:
+        from sqlctx.adapters.cube import CubeAdapter
+
+        load_project("Cube", cube_files, CubeAdapter().parse_files)
+    if hex_files:
+        from sqlctx.adapters.hex import HexAdapter
+
+        load_project("Hex", hex_files, HexAdapter().parse_files)
+    if metricflow_files:
+        from sqlctx.adapters.metricflow import MetricFlowAdapter
+
+        load_project("MetricFlow", metricflow_files, MetricFlowAdapter().parse_files)
+    if snowflake_files:
+        from sqlctx.adapters.snowflake import SnowflakeAdapter
+
+        load_project("Snowflake", snowflake_files, SnowflakeAdapter().parse_files)
+    if omni_views or omni_topics:
+        from sqlctx.adapters.omni import OmniAdapter
+
+        relationships = [p for p in project_files if p.name.lower() in ("relationships.yaml", "relationships.yml")]
+        configs = [p for p in project_files if p.name.lower() in ("model.yaml", "model.yml")]
+
+        def parse_omni(paths):
+            selected = set(paths)
+            return OmniAdapter().parse_files(
+                directory,
+                *([p for p in group if p in selected] for group in (omni_views, relationships, configs, omni_topics)),
+            )
+
+        load_project("Omni", omni_views + relationships + configs + omni_topics, parse_omni)
+
     _resolve_native_model_inheritance(all_models, strict=strict)
     _resolve_native_metric_inheritance(all_metrics, strict=strict)
 
@@ -754,9 +806,7 @@ def _load_from_directory(
     # declared in separate files.
     _finalize_bsl_join_aliases(all_models)
 
-    # Attach Snowflake top-level metrics whose referenced table was defined in a
-    # different file (each Snowflake file is parsed separately, so the table may
-    # not have been known when the metric file was parsed).
+    # Resolve references from Cortex sidecars into other loaded formats.
     _resolve_snowflake_pending_table_metrics(all_models, all_metrics, all_pending_table_metrics)
 
     # Apply Snowflake relationships declared in a separate file before FK inference
@@ -764,10 +814,15 @@ def _load_from_directory(
     # table pair.
     _apply_snowflake_pending_relationships(all_models, all_pending_relationships)
 
-    # Omni keeps joins in project-level relationships/model files, while its
-    # views were parsed one file at a time above. Attach them before inference.
-    if only_file is None:
-        _apply_omni_relationship_files(project_files, all_models, strict=strict)
+    # An AML Dataset scopes models and owns graph metrics. It has no physical
+    # source of its own, so keep it out of FK inference and model validation.
+    for name, model in list(all_models.items()):
+        if getattr(model, "_source_format", None) == "Holistics" and "models" in (model.metadata or {}).get(
+            "holistics", {}
+        ):
+            if not hasattr(layer.graph, "_holistics_datasets"):
+                layer.graph._holistics_datasets = {}
+            layer.graph._holistics_datasets[name] = all_models.pop(name)
 
     # Drop non-queryable template models (LookML `extension: required` abstract bases /
     # unsupported derived tables) BEFORE inference + registration, so FK inference never
@@ -1040,6 +1095,42 @@ def _is_under_osi_tree(file_path: "Path", directory: "Path") -> bool:
     return relative_parts[0].casefold() == _OSI_TREE_DIR.casefold()
 
 
+def _is_metricflow_document(data: dict) -> bool:
+    """Recognize dbt's nested definitions before native models and metrics."""
+    if "semantic_models" in data:
+        return True
+    for section, key in (("models", "semantic_model"), ("saved_queries", "query_params")):
+        entries = data.get(section)
+        if section == "saved_queries" and isinstance(entries, dict):
+            entries = list(entries.values())
+        if isinstance(entries, list) and any(isinstance(entry, dict) and key in entry for entry in entries):
+            return True
+    metrics = data.get("metrics")
+    return isinstance(metrics, list) and any(
+        isinstance(metric, dict)
+        and metric.get("type") == "ratio"
+        and any(isinstance(metric.get(key), dict) for key in ("numerator", "denominator"))
+        for metric in metrics
+    )
+
+
+def _is_thoughtspot_document(path: Path, data: dict) -> bool:
+    table = data.get("table")
+    if isinstance(table, dict) and "columns" in table and ("name" in table or "id" in table):
+        if path.name.lower().endswith((".table.yaml", ".table.yml")) or _contains_yaml_key(table, "db_column_name"):
+            return True
+    for kind, fields in (
+        ("table", {"columns", "db_table"}),
+        ("sql_view", {"sql_view_columns", "sql_query"}),
+        ("model", {"model_tables", "columns"}),
+        ("worksheet", {"worksheet_columns"}),
+    ):
+        body = data.get(kind)
+        if isinstance(body, dict) and fields <= body.keys():
+            return True
+    return False
+
+
 def _is_hex_resource_mapping(data: object) -> bool:
     """Return True when a single YAML mapping is a Hex Semantic Authoring resource.
 
@@ -1055,7 +1146,7 @@ def _is_hex_resource_mapping(data: object) -> bool:
     # ``HexAdapter`` accepts query-backed models (``base_sql_query``) in addition
     # to table-backed ones; both must be recognized so directory auto-discovery
     # does not silently skip query-backed Hex models on the CLI/MCP path.
-    if not _contains_yaml_key(data, "measures"):
+    if not _contains_yaml_key(data, "measures") and not {"id", "dimensions"} <= data.keys():
         return False
     return _contains_yaml_key(data, "base_sql_table") or _contains_yaml_key(data, "base_sql_query")
 
@@ -1772,7 +1863,9 @@ def _resolve_snowflake_pending_table_metrics(all_models: dict, all_metrics: dict
     # Any metric whose table is still unknown falls back to a graph-level metric
     # so it is not silently dropped.
     for _table_name, metric in pending:
-        all_metrics.setdefault(metric.name, metric)
+        if metric.name in all_metrics:
+            raise ValueError(f"Duplicate Snowflake view metric {metric.name!r}")
+        all_metrics[metric.name] = metric
     pending.clear()
 
 
@@ -1784,28 +1877,6 @@ def _apply_snowflake_pending_relationships(all_models: dict, pending: list) -> N
 
     SnowflakeAdapter().apply_pending_relationships(pending, all_models)
     pending.clear()
-
-
-def _apply_omni_relationship_files(project_files: list[Path], all_models: dict, *, strict: bool) -> None:
-    """Attach joins from Omni relationships/model files to the loaded Omni views."""
-    views = {name: model for name, model in all_models.items() if getattr(model, "_source_format", None) == "Omni"}
-    if not views:
-        return
-    from types import SimpleNamespace
-
-    from sqlctx.adapters.omni import OmniAdapter
-
-    adapter = OmniAdapter()
-    loaded = SimpleNamespace(models=views)
-    for file_path in project_files:
-        name = file_path.name.lower()
-        try:
-            if name in ("relationships.yaml", "relationships.yml"):
-                adapter._parse_relationships_list(adapter._load_relationships_list(file_path), loaded)
-            elif name in ("model.yaml", "model.yml"):
-                adapter._parse_relationships(file_path, loaded)
-        except Exception as e:
-            _handle_parse_error(file_path, e, strict=strict)
 
 
 def _deep_merge_metadata(target: dict, source: dict) -> None:

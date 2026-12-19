@@ -251,7 +251,7 @@ tables:
         assert model.primary_key == ["col1", "col2"]
 
     def test_parse_relationship_without_columns(self, adapter, tmp_path):
-        """Test that relationships without columns are skipped."""
+        """A missing predicate must not silently remove a declared join."""
         no_cols = tmp_path / "no_cols.yaml"
         no_cols.write_text("""
 name: test
@@ -266,8 +266,5 @@ relationships:
   - left_table: table_a
     right_table: table_b
 """)
-        graph = adapter.parse(no_cols)
-
-        # Relationship should be skipped (no columns)
-        table_a = graph.models["table_a"]
-        assert len(table_a.relationships) == 0
+        with pytest.raises(ValueError, match="relationship_columns"):
+            adapter.parse(no_cols)
