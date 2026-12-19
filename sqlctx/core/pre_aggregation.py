@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from sqlctx.core.refresh_transaction import DuckDBTarget, refresh_transaction
+
 # Dialects with standard CREATE INDEX support for pre-aggregation tables.
 # Snowflake/BigQuery/ClickHouse manage data layout via clustering/sort keys
 # instead, so index DDL is skipped for them.
@@ -360,8 +362,42 @@ FROM {from_clause}{where_clause}"""
         older partitions are preserved as immutable history. Build-range bounds
         select whole overlapping partitions, including partial boundary buckets.
 
+        On DuckDB the partition tables and covering view publish in one
+        transaction. An existing transaction remains under caller control.
+        The view's name and timestamped partition names are reserved in
+        its destination schema, even if a temporary object has the same name.
+
         Returns the list of partition table names that were (re)built.
         """
+        view_name = self.get_table_name(model.name, database=database, schema=schema)
+        with refresh_transaction(connection, view_name) as target:
+            return self._build_partitions(
+                connection,
+                model,
+                view_name,
+                target=target,
+                database=database,
+                schema=schema,
+                lookback=lookback,
+                build_range_start=build_range_start,
+                build_range_end=build_range_end,
+                full_rebuild=full_rebuild,
+            )
+
+    def _build_partitions(
+        self,
+        connection: Any,
+        model: Any,
+        view_name: str,
+        *,
+        target: DuckDBTarget | None,
+        database: str | None,
+        schema: str | None,
+        lookback: str | None,
+        build_range_start: Any | None,
+        build_range_end: Any | None,
+        full_rebuild: bool,
+    ) -> list[str]:
         import re
 
         if not self.partition_granularity:
@@ -375,19 +411,6 @@ FROM {from_clause}{where_clause}"""
         time_expr = self._bind_source_expression(model, time_dim.sql_expr)
         from_clause = f"({model.sql}) AS t" if model.sql else model.table
         pg = self.partition_granularity
-
-        for name, label in [(model.name, "model"), (self.name, "preagg")]:
-            if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", name):
-                raise ValueError(f"Invalid {label} name for partition table generation: {name}")
-        unqualified = f"{model.name}_preagg_{self.name}"
-
-        def qualify(unqualified_name: str) -> str:
-            qualified = unqualified_name
-            if schema:
-                qualified = f"{schema}.{qualified}"
-            if database:
-                qualified = f"{database}.{qualified}"
-            return qualified
 
         # A declared update_window is the default reprocessing window for incremental
         # builds; a full rebuild ignores it and rebuilds every bucket in range.
@@ -425,43 +448,57 @@ FROM {from_clause}{where_clause}"""
             ).fetchone()
             cutoff = cutoff_row[0] if cutoff_row else None
 
+        def partition_name(key: str) -> str:
+            return target.sql(f"_p{key}") if target else f"{view_name}_p{key}"
+
         built: list[str] = []
+        published_names = []
         for bucket in buckets:
             if cutoff is not None and bucket < cutoff:
                 continue
             key = re.sub(r"[^0-9]", "", str(bucket)) or "0"
-            part_name = qualify(f"{unqualified}_p{key}")
+            part_name = partition_name(key)
             partition_filter = f"{bucket_expr} = TIMESTAMP '{bucket}'"
             source_sql = self.generate_materialization_sql(model, partition_filter=partition_filter)
             connection.execute(f"DROP TABLE IF EXISTS {part_name}")
             connection.execute(f"CREATE TABLE {part_name} AS {source_sql}")
             built.append(part_name)
+            published_names.append(f"{view_name}_p{key}")
 
-        # Discover existing partition tables IN THE TARGET SCHEMA only (those just built
-        # plus any from prior runs). Filtering by schema prevents a same-named partition
-        # in another schema from being mis-qualified into this one (which would make the
-        # covering view reference a nonexistent table, or a full rebuild drop the wrong one).
-        if schema:
-            effective_schema = schema
-        else:
-            try:
-                effective_schema = connection.execute("SELECT current_schema()").fetchone()[0]
-            except Exception:
-                effective_schema = None
+        # Limit discovery to this catalog and schema. An unrelated table such
+        # as <name>_preview must never enter the union or be dropped as stale.
+        if target:
+            database, schema = target.catalog, target.schema
+        elif schema and "." in schema:
+            database, schema = schema.rsplit(".", 1)
+        catalog_sql = "'" + database.replace("'", "''") + "'" if database else "current_database()"
+        schema_sql = "'" + schema.replace("'", "''") + "'" if schema else "current_schema()"
+        relations = connection.execute(
+            "SELECT table_name, table_type FROM information_schema.tables "
+            f"WHERE lower(table_catalog) = lower({catalog_sql}) AND lower(table_schema) = lower({schema_sql})"
+        ).fetchall()
+        unqualified = view_name.rsplit(".", 1)[-1].lower()
         prefix = f"{unqualified}_p"
-        all_tables = connection.execute("SELECT table_schema, table_name FROM information_schema.tables").fetchall()
-        existing = {
-            qualify(tname)
-            for tschema, tname in all_tables
-            if isinstance(tname, str)
-            and tname.startswith(prefix)
-            and (effective_schema is None or tschema == effective_schema)
-        }
+        existing = {}
+        prior_type = None
+        for name, kind in relations:
+            if name.lower() == unqualified:
+                prior_type = kind
+            if kind != "BASE TABLE" or not name.lower().startswith(prefix):
+                continue
+            key = name[len(prefix) :]
+            # Legacy suffixes may include a timezone offset after the local timestamp.
+            if not re.fullmatch(r"[0-9]{8}|[0-9]{14}|[0-9]{18}|[0-9]{20}", key):
+                continue
+            try:
+                existing[partition_name(key)] = datetime.strptime(key[:14].ljust(14, "0"), "%Y%m%d%H%M%S")
+            except ValueError:
+                continue
 
         if full_rebuild:
             # A full rebuild reflects exactly the current source buckets: drop partitions
             # whose bucket is no longer present so the covering view returns no stale data.
-            for stale_table in sorted(existing - set(built)):
+            for stale_table in sorted(existing.keys() - set(built)):
                 connection.execute(f"DROP TABLE IF EXISTS {stale_table}")
             partition_tables = sorted(built)
         else:
@@ -469,17 +506,8 @@ FROM {from_clause}{where_clause}"""
             # The suffix encodes the bucket, including for empty physical partitions.
             # Preserve only history outside the requested window/range.
             stale = set()
-            for table in existing - set(built):
-                key = table.rsplit(".", 1)[-1][len(prefix) :]
-                # Older timezone-aware names appended the offset's HHMM[SS] digits
-                # after the local bucket timestamp. Accept those during migration;
-                # newly built buckets always use the 14-digit local timestamp.
-                if not re.fullmatch(r"[0-9]{8}|[0-9]{14}|[0-9]{18}|[0-9]{20}", key):
-                    continue
-                try:
-                    bucket = datetime.strptime(key[:14].ljust(14, "0"), "%Y%m%d%H%M%S")
-                except ValueError:
-                    continue
+            for table in existing.keys() - set(built):
+                bucket = existing[table]
                 bounds = []
                 if cutoff is not None:
                     bounds.append(f"TIMESTAMP '{bucket}' >= TIMESTAMP '{cutoff}'")
@@ -491,24 +519,19 @@ FROM {from_clause}{where_clause}"""
                 if in_window:
                     connection.execute(f"DROP TABLE IF EXISTS {table}")
                     stale.add(table)
-            partition_tables = sorted((existing - stale) | set(built))
+            partition_tables = sorted((existing.keys() - stale) | set(built))
 
-        view_name = qualify(unqualified)
-        # Always drop the prior covering view/table first: a full rebuild may have
-        # dropped partitions it referenced, and a rebuild that finds no buckets must
-        # not leave a view pointing at removed tables. The base name may be a view
-        # (prior partitioned build) or a table (prior non-partitioned build), and
-        # some engines' DROP ... IF EXISTS errors on a type mismatch, so try both.
-        for drop_stmt in (f"DROP VIEW IF EXISTS {view_name}", f"DROP TABLE IF EXISTS {view_name}"):
-            try:
-                connection.execute(drop_stmt)
-            except Exception:
-                pass
+        # Even an empty rebuild must retire the old view or non-partitioned
+        # table. Drop its actual type so a failed DDL statement aborts publication.
+        destination = target.sql() if target else view_name
+        if prior_type is not None:
+            relation = "VIEW" if prior_type == "VIEW" else "TABLE"
+            connection.execute(f"DROP {relation} {destination}")
         if partition_tables:
             union_sql = "\nUNION ALL\n".join(f"SELECT * FROM {table}" for table in partition_tables)
-            connection.execute(f"CREATE VIEW {view_name} AS {union_sql}")
+            connection.execute(f"CREATE VIEW {destination} AS {union_sql}")
 
-        return built
+        return published_names
 
     def refresh(
         self,
@@ -532,6 +555,10 @@ FROM {from_clause}{where_clause}"""
         This method is designed to be called by external orchestrators (Airflow, Dagster, cron).
         sqlctx provides HOW to refresh, not WHEN - scheduling is handled externally.
 
+        Manual DuckDB refreshes publish atomically. An existing transaction
+        remains caller-owned and must be rolled back on failure. On a writer
+        conflict retry in a fresh transaction to read the current watermark.
+
         Args:
             connection: Database connection to execute SQL
             source_sql: SQL query to populate the pre-aggregation
@@ -540,8 +567,12 @@ FROM {from_clause}{where_clause}"""
             watermark_column: Column to use for incremental refresh (required for incremental/merge)
             lookback: Time interval to reprocess (e.g., '7 days', '2 hours') for late-arriving data.
                 Defaults to refresh_key.update_window when omitted.
-            from_watermark: Starting watermark (optional, derived from table if None)
-            to_watermark: Ending watermark (optional, uses NOW() if None)
+            from_watermark: Starting watermark (optional, derived from table if None).
+                With an explicit append start the caller controls the source
+                predicate and must advance the bound after a successful write.
+                Use merge for replayable backfills.
+            to_watermark: Inclusive upper bound for incremental and merge
+                refreshes. No upper bound is added when omitted.
             align_watermark_to_grain: Round lookback boundaries down to this
                 rollup's granularity for both source selection and replacement.
                 Enable when watermark_column stores complete rollup buckets.
@@ -564,7 +595,7 @@ FROM {from_clause}{where_clause}"""
             # Incremental append (stateless - derives watermark from table)
             >>> result = preagg.refresh(
             ...     connection=conn,
-            ...     source_sql="SELECT date, SUM(revenue) as revenue FROM orders WHERE date > {WATERMARK}",
+            ...     source_sql="SELECT date, SUM(revenue) as revenue FROM orders WHERE date > {WATERMARK} GROUP BY date",
             ...     table_name="orders_preagg_daily",
             ...     mode="incremental",
             ...     watermark_column="date"
@@ -573,7 +604,7 @@ FROM {from_clause}{where_clause}"""
             # Incremental with lookback (reprocess last 7 days)
             >>> result = preagg.refresh(
             ...     connection=conn,
-            ...     source_sql="SELECT date, SUM(revenue) as revenue FROM orders WHERE date > {WATERMARK}",
+            ...     source_sql="SELECT date, SUM(revenue) as revenue FROM orders WHERE date >= {WATERMARK} GROUP BY date",
             ...     table_name="orders_preagg_daily",
             ...     mode="incremental",
             ...     watermark_column="date",
@@ -583,7 +614,7 @@ FROM {from_clause}{where_clause}"""
             # Merge/upsert strategy (idempotent)
             >>> result = preagg.refresh(
             ...     connection=conn,
-            ...     source_sql="SELECT date, region, SUM(revenue) as revenue FROM orders WHERE date > {WATERMARK} GROUP BY date, region",
+            ...     source_sql="SELECT date, region, SUM(revenue) as revenue FROM orders WHERE date >= {WATERMARK} GROUP BY date, region",
             ...     table_name="orders_preagg_daily",
             ...     mode="merge",
             ...     watermark_column="date",
@@ -695,57 +726,39 @@ FROM {from_clause}{where_clause}"""
         if lookback is None and self.refresh_key and self.refresh_key.update_window:
             lookback = self.refresh_key.update_window
 
-        # Execute appropriate refresh strategy
-        if (
-            mode in {"incremental", "merge"}
-            and bootstrap_source_sql is not None
-            and watermark_column
-            and from_watermark is None
-            and self._get_current_watermark(connection, table_name, watermark_column) is None
-        ):
-            rows_inserted, rows_updated, _ = self._refresh_full(connection, bootstrap_source_sql, table_name)
-            new_watermark = self._get_current_watermark(connection, table_name, watermark_column)
-        elif mode == "full":
-            rows_inserted, rows_updated, new_watermark = self._refresh_full(connection, source_sql, table_name)
-        elif mode == "incremental":
-            if not watermark_column:
-                raise ValueError("watermark_column required for incremental refresh")
-            rows_inserted, rows_updated, new_watermark = self._refresh_incremental(
-                connection,
-                source_sql,
-                table_name,
-                watermark_column,
-                lookback,
-                from_watermark,
-                to_watermark,
-                align_watermark_to_grain=align_watermark_to_grain,
-            )
-        elif mode == "merge":
-            if not watermark_column:
-                raise ValueError("watermark_column required for merge refresh")
-            rows_inserted, rows_updated, new_watermark = self._refresh_merge(
-                connection,
-                source_sql,
-                table_name,
-                watermark_column,
-                lookback,
-                from_watermark,
-                to_watermark,
-                align_watermark_to_grain=align_watermark_to_grain,
-            )
-        elif mode == "engine":
+        if mode == "engine":
             if not dialect:
                 raise ValueError("dialect required for engine refresh mode")
             rows_inserted, rows_updated, new_watermark = self._refresh_engine(
                 connection, source_sql, table_name, dialect
             )
+        elif mode in ("full", "incremental", "merge"):
+            # Include bootstrap detection, watermark reads and index creation
+            # in the same transaction as the replacement.
+            with refresh_transaction(connection, table_name) as target:
+                if target:
+                    table_name = target.sql()
+                if mode == "full":
+                    rows_inserted, rows_updated, new_watermark = self._refresh_full(connection, source_sql, table_name)
+                elif not watermark_column:
+                    raise ValueError(f"watermark_column required for {mode} refresh")
+                else:
+                    rows_inserted, rows_updated, new_watermark = self._refresh_window(
+                        connection,
+                        source_sql,
+                        table_name,
+                        watermark_column,
+                        lookback,
+                        from_watermark,
+                        to_watermark,
+                        merge=mode == "merge",
+                        target=target,
+                        bootstrap_source_sql=bootstrap_source_sql,
+                        align_watermark_to_grain=align_watermark_to_grain,
+                    )
+                self._create_indexes(connection, table_name, dialect)
         else:
             raise ValueError(f"Invalid refresh mode: {mode}")
-
-        # Materialize declared indexes for dialects that support standard secondary
-        # indexes; engine mode manages its own object and is excluded.
-        if mode in ("full", "incremental", "merge"):
-            self._create_indexes(connection, table_name, dialect)
 
         duration_seconds = time.time() - start_time
 
@@ -772,7 +785,7 @@ FROM {from_clause}{where_clause}"""
         if not self.indexes or dialect not in _INDEX_DDL_DIALECTS:
             return
 
-        table_base = table_name.split(".")[-1]
+        table_base = table_name.split(".")[-1].strip('"')
         for index in self.indexes:
             if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", index.name):
                 raise ValueError(f"Invalid index name for DDL generation: {index.name}")
@@ -792,14 +805,10 @@ FROM {from_clause}{where_clause}"""
             watermark_column: Column to use as watermark
 
         Returns:
-            Current max watermark value or None if table empty/doesn't exist
+            Current max watermark value or None for an empty or all-NULL column.
         """
-        try:
-            result = connection.execute(f"SELECT MAX({watermark_column}) as max_watermark FROM {table_name}").fetchone()
-            return result[0] if result else None
-        except Exception:
-            # Table doesn't exist yet
-            return None
+        result = connection.execute(f"SELECT MAX({watermark_column}) FROM {table_name}").fetchone()
+        return result[0] if result else None
 
     def _refresh_full(self, connection: Any, source_sql: str, table_name: str) -> tuple[int, int, Any | None]:
         """Execute full refresh (truncate and reload).
@@ -822,7 +831,7 @@ FROM {from_clause}{where_clause}"""
 
         return (rows_inserted, 0, None)
 
-    def _refresh_incremental(
+    def _refresh_window(
         self,
         connection: Any,
         source_sql: str,
@@ -832,165 +841,99 @@ FROM {from_clause}{where_clause}"""
         from_watermark: Any | None,
         to_watermark: Any | None,
         *,
-        align_watermark_to_grain: bool = False,
+        merge: bool,
+        target: DuckDBTarget | None,
+        bootstrap_source_sql: str | None,
+        align_watermark_to_grain: bool,
     ) -> tuple[int, int, Any | None]:
-        """Execute incremental refresh (append new data).
+        """Append new buckets or replace the same window on both sides of a refresh."""
+        from uuid import uuid4
 
-        Args:
-            connection: Database connection
-            source_sql: SQL query with {WATERMARK} placeholder
-            table_name: Target table name
-            watermark_column: Column to use for watermarking
-            lookback: Time interval to reprocess (e.g., '7 days')
-            from_watermark: Starting watermark (if None, derived from table)
-            to_watermark: Ending watermark (if None, uses current time)
+        from sqlctx.core.refresh_transaction import strict_watermark_predicate
 
-        Returns:
-            (rows_inserted, rows_updated, new_watermark)
-        """
-        # Get current watermark (stateless - from table or parameter)
-        current_watermark = from_watermark
-        if current_watermark is None:
-            current_watermark = self._get_current_watermark(connection, table_name, watermark_column)
-
-        # Default to beginning of time if no watermark
-        if current_watermark is None:
-            current_watermark = "'1970-01-01'"
-
-        # Quote watermark if it's not already quoted
-        watermark_str = str(current_watermark)
-        if not watermark_str.startswith("'"):
-            watermark_str = f"'{watermark_str}'"
-
-        # Apply lookback if specified (cast to TIMESTAMP for interval arithmetic)
-        if lookback:
-            watermark_str = f"(CAST({watermark_str} AS TIMESTAMP) - INTERVAL '{lookback}')"
-            if align_watermark_to_grain and self.granularity:
-                watermark_str = f"DATE_TRUNC('{self.granularity}', {watermark_str})"
-
-        # Substitute watermark in SQL
-        incremental_sql = source_sql.replace("{WATERMARK}", watermark_str)
-
-        # Create table if it doesn't exist
-        table_exists = False
-        try:
-            connection.execute(f"SELECT 1 FROM {table_name} LIMIT 1")
-            table_exists = True
-        except Exception:
-            pass
-
-        if not table_exists:
-            connection.execute(f"CREATE TABLE {table_name} AS {incremental_sql}")
+        if target:
+            exists = target.exists(connection)
         else:
-            # A lookback reprocesses an overlapping watermark range. Delete that
-            # range before inserting its replacement so repeated refreshes remain
-            # idempotent instead of accumulating duplicate rollup rows.
-            if lookback:
-                connection.execute(f"DELETE FROM {table_name} WHERE {watermark_column} >= {watermark_str}")
-            connection.execute(f"INSERT INTO {table_name} {incremental_sql}")
+            # Other drivers do not share DuckDB's catalog interface.
+            try:
+                connection.execute(f"SELECT 1 FROM {table_name} LIMIT 1")
+                exists = True
+            except Exception:
+                exists = False
 
-        # Get new watermark
-        new_watermark = self._get_current_watermark(connection, table_name, watermark_column)
+        # Only an absent relation or an empty watermark is a bootstrap. In
+        # particular, a misspelled column must not trigger DROP TABLE.
+        current = from_watermark
+        if current is None and exists:
+            current = self._get_current_watermark(connection, table_name, watermark_column)
 
-        # Count rows inserted (approximate - could get from INSERT result if supported)
-        # For now, we don't have exact count from append
-        rows_inserted = -1  # Unknown for append
+        def literal(value: Any) -> str:
+            text = str(value)
+            if text.startswith("'") and text.endswith("'"):
+                return text
+            return "'" + text.replace("'", "''") + "'"
 
-        return (rows_inserted, 0, new_watermark)
+        upper = f"{watermark_column} <= {literal(to_watermark)}" if to_watermark is not None else ""
+        if current is None and bootstrap_source_sql is not None:
+            if upper:
+                bootstrap_source_sql = f"SELECT * FROM (\n{bootstrap_source_sql}\n) AS initial WHERE {upper}"
+            rows, _, _ = self._refresh_full(connection, bootstrap_source_sql, table_name)
+            return rows, 0, self._get_current_watermark(connection, table_name, watermark_column)
 
-    def _refresh_merge(
-        self,
-        connection: Any,
-        source_sql: str,
-        table_name: str,
-        watermark_column: str,
-        lookback: str | None,
-        from_watermark: Any | None,
-        to_watermark: Any | None,
-        *,
-        align_watermark_to_grain: bool = False,
-    ) -> tuple[int, int, Any | None]:
-        """Execute merge refresh (upsert strategy for idempotent updates).
-
-        Args:
-            connection: Database connection
-            source_sql: SQL query with {WATERMARK} placeholder
-            table_name: Target table name
-            watermark_column: Column to use for watermarking
-            lookback: Time interval to reprocess (e.g., '7 days')
-            from_watermark: Starting watermark (if None, derived from table)
-            to_watermark: Ending watermark (if None, uses current time)
-
-        Returns:
-            (rows_inserted, rows_updated, new_watermark)
-        """
-        # Get current watermark (stateless - from table or parameter)
-        current_watermark = from_watermark
-        if current_watermark is None:
-            current_watermark = self._get_current_watermark(connection, table_name, watermark_column)
-
-        # Default to beginning of time if no watermark
-        if current_watermark is None:
-            current_watermark = "'1970-01-01'"
-
-        # Quote watermark if it's not already quoted
-        watermark_str = str(current_watermark)
-        if not watermark_str.startswith("'"):
-            watermark_str = f"'{watermark_str}'"
-
-        # Apply lookback if specified (cast to TIMESTAMP for interval arithmetic)
-        # For merge, we'll need both the SQL watermark and DELETE watermark
-        delete_watermark_str = watermark_str
+        boundary = literal(current) if current is not None else ("'-infinity'" if target else "'1970-01-01'")
         if lookback:
-            watermark_str = f"(CAST({watermark_str} AS TIMESTAMP) - INTERVAL '{lookback}')"
+            boundary = f"(CAST({boundary} AS TIMESTAMP) - INTERVAL {literal(lookback)})"
             if align_watermark_to_grain and self.granularity:
-                watermark_str = f"DATE_TRUNC('{self.granularity}', {watermark_str})"
-            # DELETE should also use the lookback watermark
-            delete_watermark_str = watermark_str
+                boundary = f"DATE_TRUNC('{self.granularity}', {boundary})"
+        query = source_sql.replace("{WATERMARK}", boundary)
+        replace = merge or bool(lookback)
 
-        # Substitute watermark in SQL
-        incremental_sql = source_sql.replace("{WATERMARK}", watermark_str)
+        # An explicit append template owns its start convention (including
+        # deliberate backfills). For automatic append, protect the committed
+        # boundary even if the input template says >= or has no predicate.
+        filters = []
+        if (current is not None or not target) and (replace or (target and from_watermark is None)):
+            strict = not replace or (target and strict_watermark_predicate(source_sql, watermark_column))
+            filters.append(f"{watermark_column} {'>' if strict else '>='} {boundary}")
+        if upper:
+            filters.append(upper)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
 
-        # Create table if it doesn't exist
-        table_exists = False
-        try:
-            connection.execute(f"SELECT 1 FROM {table_name} LIMIT 1")
-            table_exists = True
-        except Exception:
-            pass
+        if not exists:
+            if upper:
+                query = f"SELECT * FROM (\n{query}\n) AS initial WHERE {upper}"
+            connection.execute(f"CREATE TABLE {table_name} AS {query}")
+        elif target:
+            # Match by position and convert to target types before filtering.
+            # A template may return expressions without output aliases. Staging
+            # also lets a replacement read the previous target before deletion.
+            stage = f"sqlctx_refresh_{uuid4().hex}"
+            connection.execute(f"CREATE TEMP TABLE {stage} AS SELECT * FROM {table_name} LIMIT 0")
+            connection.execute(f"INSERT INTO temp.main.{stage} {query}")
+            if replace or current is None:
+                connection.execute(f"DELETE FROM {table_name}{where}")
+            connection.execute(f"INSERT INTO {table_name} SELECT * FROM temp.main.{stage}{where}")
+            connection.execute(f"DROP TABLE temp.main.{stage}")
+        elif merge:
+            # Keep the target namespace for adapters without session temp tables.
+            stage = f"{table_name}_merge_{uuid4().hex}"
+            connection.execute(f"CREATE TABLE {stage} AS {query}")
+            try:
+                connection.execute(f"DELETE FROM {table_name}{where}")
+                connection.execute(
+                    f"INSERT INTO {table_name} SELECT * FROM {stage}" + (f" WHERE {upper}" if upper else "")
+                )
+            finally:
+                connection.execute(f"DROP TABLE {stage}")
+        else:
+            if lookback:
+                connection.execute(f"DELETE FROM {table_name}{where}")
+            if upper:
+                query = f"SELECT * FROM (\n{query}\n) AS incoming WHERE {upper}"
+            connection.execute(f"INSERT INTO {table_name} {query}")
 
-        if not table_exists:
-            connection.execute(f"CREATE TABLE {table_name} AS {incremental_sql}")
-            new_watermark = self._get_current_watermark(connection, table_name, watermark_column)
-            return (-1, 0, new_watermark)
-
-        # For merge, we need to know the key columns (dimensions + time_dimension)
-        # Delete old data in the refresh window and insert new
-        # This makes the refresh idempotent
-        temp_table = f"{table_name}_merge_temp"
-
-        # Create temp table with new data
-        connection.execute(f"DROP TABLE IF EXISTS {temp_table}")
-        connection.execute(f"CREATE TABLE {temp_table} AS {incremental_sql}")
-
-        # Delete overlapping data from target table (use lookback watermark if specified)
-        connection.execute(
-            f"""
-            DELETE FROM {table_name}
-            WHERE {watermark_column} >= {delete_watermark_str}
-        """
-        )
-
-        # Insert new data
-        connection.execute(f"INSERT INTO {table_name} SELECT * FROM {temp_table}")
-
-        # Clean up temp table
-        connection.execute(f"DROP TABLE {temp_table}")
-
-        # Get new watermark
         new_watermark = self._get_current_watermark(connection, table_name, watermark_column)
-
-        return (-1, -1, new_watermark)
+        return -1, -1 if merge and exists else 0, new_watermark
 
     def _validate_sql_for_engine(self, source_sql: str, dialect: str) -> tuple[bool, str | None]:
         """Validate SQL is compatible with database-native materialized views.
