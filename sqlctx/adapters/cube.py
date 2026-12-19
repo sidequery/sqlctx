@@ -3,6 +3,7 @@
 import os
 import re
 import warnings
+from collections.abc import Iterable
 from copy import deepcopy
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_note, record_import_note
-from sqlctx.sql.fragment import replace_outside_sql_protected, rewrite_sql_column_spans
+from sqlctx.sql.fragment import parse_sql_fragment, replace_outside_sql_protected, rewrite_sql_column_spans
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
 
@@ -115,11 +116,9 @@ def _remove_generated_meta(member, exported: dict) -> dict:
 # group(1) = content inside braces, group(2) = optional trailing ".column".
 _CUBE_MEMBER_RE = re.compile(r"\$?\{([^}]+)\}(?:\.(\w+))?")
 
-# Matches a single-quoted string literal OR a Cube member reference. Used to rewrite member
-# references while leaving member-looking text inside string literals untouched. The literal
-# alternative is non-capturing, so the member groups remain group(1)/group(2); a matched
-# literal therefore has group(1) is None.
-_CUBE_MEMBER_OR_STRING_RE = re.compile(r"'(?:[^']|'')*'|" + _CUBE_MEMBER_RE.pattern)
+# Preserve literals and SQL comments while rewriting executable Cube references.
+# Only a member match sets group(1) and group(2).
+_CUBE_MEMBER_OR_STRING_RE = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*[\s\S]*?\*/|" + _CUBE_MEMBER_RE.pattern)
 
 
 def _model_placeholder_to_cube(sql: str) -> str:
@@ -303,6 +302,326 @@ def _access_policy_to_security(access_policy: object) -> tuple[SecurityPolicy | 
     return SecurityPolicy(row_filters=row_filters), unmapped
 
 
+def _join_key_pairs(model: Model, target: Model, relationship: Relationship) -> tuple[list[str], list[str]]:
+    """Return the ordered local and remote columns without truncating compound keys."""
+    if relationship.type == "many_to_one":
+        local = relationship.foreign_key_columns
+        remote = relationship.primary_key_columns or target.primary_key_columns
+    else:
+        local = relationship.primary_key_columns or model.primary_key_columns
+        remote = relationship.foreign_key_columns
+    if not local or len(local) != len(remote):
+        raise ValueError(f"Cube join '{model.name}' -> '{target.name}' requires matching nonempty key lists")
+    return local, remote
+
+
+def _cube_join_key(model: Model, key: str, reference: str) -> str:
+    """Native structured joins use a declared dimension's expression when present."""
+    dimension = model.get_dimension(key)
+    if dimension and dimension.sql and dimension.sql not in (key, f"{{model}}.{key}"):
+        return f"${{{reference}.{key}}}"
+    return f"${{{reference}}}.{key}"
+
+
+def _qualified_expression(sql: str, alias: str, *, physical_column=None) -> str:
+    """Bind a dimension's physical columns before embedding its expression in a join."""
+
+    def qualify(column, source):
+        if column.table and not source.startswith("{model}."):
+            return None
+        field = source.removeprefix("{model}.")
+        if physical_column:
+            field = physical_column(column.name, field)
+        return f"{alias}.{field}"
+
+    rewritten = rewrite_sql_column_spans(sql, qualify, mask_kinds={"placeholder"})
+    if rewritten is None:
+        raise ValueError(f"Cannot qualify Cube expression {sql!r}")
+    return replace_outside_sql_protected(rewritten, "{model}", alias)
+
+
+def _bind_join_members(model: Model, target: Model, relationship: Relationship) -> None:
+    """Resolve in-brace dimensions only after both ends of the join have loaded."""
+    source = (relationship.metadata or {}).get("cube_join")
+    if not source or "cube_unbound_sql" not in relationship.metadata:
+        return
+    origin = relationship.metadata["cube_join_origin"]
+    if origin != model.name:
+        # A named self-reference on an inherited join must resolve the child's
+        # overrides and remain a self-reference when exporting a flattened cube.
+        def rebase(match):
+            inner = match.group(1)
+            if inner is not None and inner.partition(".")[0] == origin:
+                return match.group().replace("{" + origin, "{CUBE", 1)
+            return match.group()
+
+        source = _CUBE_MEMBER_OR_STRING_RE.sub(rebase, source)
+
+    def physical_column(owner, name, field):
+        dim = owner.get_dimension(name)
+        if not dim or not dim.sql or dim.sql in (name, f"{{model}}.{name}"):
+            return field
+        # The planner projects the computed dimension under its name. Python
+        # binds joins to projected dimensions, while Rust can read a join key
+        # directly from the source. Supply the same raw alias for both.
+        if not owner.metadata:
+            owner.metadata = {}
+        columns = owner.metadata.setdefault("cube_join_columns", {})
+        key = f"__cube_raw_{name}"
+        while owner.get_metric(key) or owner.get_dimension(key) or columns.get(key, field) != field:
+            key += "_"
+        columns[key] = field
+        return key
+
+    def resolve(match):
+        if match.group(1) is None:
+            return match.group()
+        name, field = _split_cube_ref(match.group(1), match.group(2))
+        if name in ("CUBE", model.name):
+            owner, alias = model, "{from}"
+        elif name == target.name:
+            owner, alias = target, "{to}"
+        else:
+            return match.group()
+        if not field:
+            return alias
+        # {users.id} means the declared member. {users}.id always reads the raw column.
+        dim = owner.get_dimension(field)
+        if match.group(2) is None:
+            if dim and dim.sql and dim.sql not in (field, f"{{model}}.{field}"):
+                expr = _qualified_expression(
+                    dim.sql, alias, physical_column=lambda name, sql: physical_column(owner, name, sql)
+                )
+                return f"({expr})"
+        else:
+            field = physical_column(owner, field, field)
+        return f"{alias}.{field}"
+
+    resolved = _CUBE_MEMBER_OR_STRING_RE.sub(resolve, source)
+    if resolved != relationship.metadata["cube_unbound_sql"]:
+        relationship.sql = resolved
+        relationship.foreign_key = relationship.primary_key = None
+    retained = {}
+    if "cube_approximate_relationship" in relationship.metadata:
+        retained["cube_approximate_relationship"] = relationship.metadata["cube_approximate_relationship"]
+    if relationship.sql:
+        retained.update(cube_join=source, cube_bound_sql=resolved)
+    relationship.metadata = retained or None
+
+
+def _graph_metric_owner(metric: Metric, models: dict[str, Model]) -> Model | None:
+    """Place a calculation over existing measures on a cube that can reach every input."""
+    # Moving a metric changes its execution scope. Only do so for a plain
+    # calculation whose entire definition can be represented on the cube.
+    supported = {"name", "type", "label", "description", "format", "meta"}
+    if not metric.metadata:
+        # Cube imports carry an empty source metadata map even for plain measures.
+        supported.add("metadata")
+    supported.update(("numerator", "denominator") if metric.type == "ratio" else ("sql",))
+    if not metric.name.isidentifier() or metric.model_dump(exclude_defaults=True, exclude=supported):
+        return None
+    references = set()
+    if metric.type == "ratio" and metric.numerator and metric.denominator:
+        references.update((metric.numerator, metric.denominator))
+    elif metric.type in (None, "derived") and metric.sql:
+        from sqlglot import exp
+
+        expression = parse_sql_fragment(metric.sql)
+        if expression is None or expression.find(exp.Query, exp.AggFunc, exp.Window, exp.Star):
+            return None
+        for column in expression.find_all(exp.Column):
+            if len(column.parts) != 2 or any(part.quoted for part in column.parts):
+                return None
+            references.add(f"{column.table}.{column.name}")
+    else:
+        return None
+    owners = set()
+    for ref in references:
+        name, _, measure = ref.partition(".")
+        model = models.get(name)
+        if (
+            not name.isidentifier()
+            or not measure.isidentifier()
+            or not model
+            or not model.get_metric(measure)
+            or (model.meta or {}).get("cube_type") == "view"
+        ):
+            return None
+        owners.add(name)
+    candidates = []
+    for name in sorted(owners):
+        model = models[name]
+        reachable = {name}
+        pending = [model]
+        while pending:
+            for rel in pending.pop().relationships:
+                if (
+                    rel.related_model in models
+                    and rel.related_model not in reachable
+                    and rel.active
+                    and rel.type not in ("cross", "many_to_many")
+                ):
+                    reachable.add(rel.related_model)
+                    pending.append(models[rel.related_model])
+        if owners <= reachable and not (model.get_metric(metric.name) or model.get_dimension(metric.name)):
+            candidates.append(model)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _rename_view_metric(metric: Metric, name: str) -> Metric:
+    """An aggregate without explicit SQL reads a column named after its source measure."""
+    updates = {"name": name}
+    if metric.agg and metric.agg != "count" and not metric.sql:
+        updates["sql"] = metric.name
+    return metric.model_copy(update=updates)
+
+
+def _bind_view_metrics(view: Model, root: Model, exposed: dict[str, str]) -> None:
+    """Rebind local references to projected names, keeping omitted operands private."""
+
+    def reference(ref):
+        owner, _, name = ref.partition(".")
+        if not name or owner == "{model}":
+            return ref
+        if owner != root.name:
+            raise ValueError(f"measure dependency '{ref}' is outside the root cube")
+        source = root.get_metric(name)
+        if not source:
+            raise ValueError(f"measure dependency '{ref}' is unresolved")
+        if name not in exposed:
+            private = f"__cube_input_{name}"
+            while view.get_metric(private) or view.get_dimension(private):
+                private += "_"
+            exposed[name] = private
+            operand = _rename_view_metric(source, private)
+            view.metrics.append(operand.model_copy(update={"public": False, "visibility": "private"}))
+        return f"{view.name}.{exposed[name]}"
+
+    # A hidden operand may itself be derived, so visit newly added operands too.
+    for index, metric in enumerate(view.metrics):
+        updates = {}
+        if metric.type == "derived" and metric.sql:
+            sql = rewrite_sql_column_spans(metric.sql, lambda column, source: reference(source), mask_protected=True)
+            if sql is None:
+                raise ValueError(f"cannot bind expression for '{metric.name}'")
+            updates["sql"] = sql
+        for attr in ("numerator", "denominator", "base_metric"):
+            if ref := getattr(metric, attr):
+                updates[attr] = reference(ref)
+        if updates:
+            view.metrics[index] = metric.model_copy(update=updates)
+
+
+def _bind_view_source(
+    view: Model,
+    graph: SemanticGraph,
+    parent: Model | None,
+    dimension_paths: dict[str, str],
+    measure_paths: dict[str, str],
+    exposed: dict[str, str],
+) -> None:
+    """Compile projections at the root grain. Never flatten a fanout or bypass access policies."""
+    if (view.meta or {}).get("access_policy") is not None:
+        raise ValueError("view access_policy cannot be applied")
+    paths = list(dict.fromkeys([*dimension_paths.values(), *measure_paths.values()]))
+    if parent:
+        if paths or not (parent.table or parent.sql):
+            raise ValueError("the inherited projection cannot be extended at a known grain")
+        view.table, view.sql = parent.table, parent.sql
+        view.invariant_filters = list(parent.invariant_filters)
+        _bind_view_metrics(view, parent, {m.name: m.name for m in parent.metrics})
+    else:
+        root = paths[0].split(".")[0]
+        if any(path.split(".")[0] != root for path in paths) or root not in graph.models:
+            raise ValueError("projection requires one known root cube")
+        if any(path != root for path in measure_paths.values()):
+            raise ValueError("a measure from a joined cube requires its own aggregation grain")
+        aliases = {root: "v0"}
+        joins = []
+
+        def source(model):
+            if model.security or "access_policy" in _cube_internal(model.meta).get("top_level", {}):
+                raise ValueError(f"access_policy on '{model.name}' cannot be inlined")
+            if model.sql:
+                return f"({model.sql.rstrip().removesuffix(';')})"
+            if not model.table:
+                raise ValueError(f"missing source for '{model.name}'")
+            return model.table
+
+        root_model = graph.models[root]
+        root_source = source(root_model)
+        view.invariant_filters = list(root_model.invariant_filters)
+        _bind_view_metrics(view, root_model, exposed)
+        for path in paths:
+            prefix = root
+            current = root_model
+            for name in path.split(".")[1:]:
+                child = f"{prefix}.{name}"
+                target = graph.models.get(name)
+                rel = next((r for r in current.relationships if r.name == name), None)
+                if not target or not rel or rel.type not in ("many_to_one", "one_to_one"):
+                    raise ValueError(f"join path '{child}' is unresolved or can multiply rows")
+                if target.invariant_filters or {"cube_approximate_join", "cube_approximate_relationship"}.intersection(
+                    rel.metadata or {}
+                ):
+                    raise ValueError(f"join path '{child}' has an unsupported predicate")
+                if child not in aliases:
+                    left, right = aliases[prefix], f"v{len(aliases)}"
+                    aliases[child] = right
+                    if rel.sql:
+                        predicate = replace_outside_sql_protected(rel.sql, "{from}", left)
+                        predicate = replace_outside_sql_protected(predicate, "{to}", right)
+                    else:
+                        local, remote = _join_key_pairs(current, target, rel)
+                        predicate = " AND ".join(
+                            f"{left}.{lkey} = {right}.{rkey}" for lkey, rkey in zip(local, remote, strict=True)
+                        )
+                    joins.append(f"LEFT JOIN {source(target)} AS {right} ON {predicate}")
+                prefix, current = child, target
+        if joins:
+            # Keep the root's raw columns for projected measures, including hidden operands.
+            fields = ["v0.*"]
+            for index, dim in enumerate(view.dimensions):
+                path = dimension_paths[dim.name]
+                if path == root:
+                    continue
+                expr = _qualified_expression(dim.sql or dim.name, aliases[path])
+                alias = f"__cube_view_{index}"
+                fields.append(f"{expr} AS {alias}")
+                view.dimensions[index] = dim.model_copy(update={"sql": alias})
+            view.sql = f"SELECT {', '.join(fields)} FROM {root_source} AS v0 {' '.join(joins)}"
+        else:
+            view.table, view.sql = root_model.table, root_model.sql
+    filters = view.meta.get("default_filters", [])
+    if not isinstance(filters, list):
+        raise ValueError("default_filters must be a list of filters")
+    for condition in filters:
+        dim = view.get_dimension(condition.get("member")) if isinstance(condition, dict) else None
+        column = dim.sql_expr.removeprefix("{model}.") if dim else None
+        if not column or not column.isidentifier():
+            raise ValueError("default_filters require projected physical dimensions")
+        predicate = _cube_filter_to_sql(column, condition.get("operator"), condition.get("values"))
+        if not predicate:
+            raise ValueError("default_filters contain unsupported expressions")
+        view.invariant_filters.append(f"({predicate})")
+
+    # The planner resolves invariants against semantic dimension names. If a
+    # projection shadows a raw filter column, apply it inside the source first.
+    shadowed = {d.name for d in view.dimensions if d.sql_expr.removeprefix("{model}.") != d.name}
+    if shadowed and view.invariant_filters:
+        from sqlglot import exp
+
+        where = " AND ".join(view.invariant_filters)
+        condition = parse_sql_fragment(where)
+        if condition is None:
+            raise ValueError("cannot bind default_filters")
+        if any(column.name in shadowed for column in condition.find_all(exp.Column)):
+            source_sql = f"({view.sql.rstrip().removesuffix(';')})" if view.sql else view.table
+            view.sql = f"SELECT * FROM {source_sql} AS filtered WHERE {where}"
+            view.table = None
+            view.invariant_filters = []
+
+
 class CubeAdapter(BaseAdapter):
     """Adapter for importing/exporting Cube.js YAML semantic models.
 
@@ -323,18 +642,9 @@ class CubeAdapter(BaseAdapter):
         Returns:
             Semantic graph with imported models
         """
-        graph = SemanticGraph()
         source_path = Path(source)
-        pending_views: list[dict] = []
-        pending_hierarchies: dict[str, list[dict]] = {}
-        pending_extends: dict[str, str] = {}  # child_name -> parent_name
-
         if source_path.is_dir():
-            # Parse all YAML files in directory
-            for yaml_file in source_path.rglob("*.yml"):
-                self._parse_file(yaml_file, graph, pending_views, pending_hierarchies, pending_extends)
-            for yaml_file in source_path.rglob("*.yaml"):
-                self._parse_file(yaml_file, graph, pending_views, pending_hierarchies, pending_extends)
+            graph = self.parse_files(path for pattern in ("*.yml", "*.yaml") for path in source_path.rglob(pattern))
             # Cube's native model format is JavaScript; this adapter parses YAML only.
             # Scan lazily, pruning dependency/build trees (a Cube project root often has a
             # large node_modules/dist) and stopping at the first match -- just enough to warn
@@ -352,15 +662,52 @@ class CubeAdapter(BaseAdapter):
                     CubeImportWarning,
                     stacklevel=2,
                 )
-        else:
-            # Parse single file
-            self._parse_file(source_path, graph, pending_views, pending_hierarchies, pending_extends)
+            return graph
+        return self.parse_files([source_path])
+
+    def parse_files(self, files: Iterable[Path]) -> SemanticGraph:
+        """Resolve one Cube project from an explicit set of YAML files."""
+        graph = SemanticGraph()
+        pending_views: list[tuple[dict, Path]] = []
+        pending_hierarchies: dict[str, list[dict]] = {}
+        pending_extends: dict[str, str] = {}  # child_name -> parent_name
+        for file_path in files:
+            self._parse_file(file_path, graph, pending_views, pending_hierarchies, pending_extends)
 
         # Resolve extends (inheritance) after all cubes are parsed
         from sqlctx.core.inheritance import resolve_model_inheritance
 
         if any(m.extends for m in graph.models.values()):
-            graph.models = resolve_model_inheritance(graph.models)
+            original = graph.models
+            graph.models = resolve_model_inheritance(original)
+            for name in pending_extends:
+                graph.models[name]._source_file = original[name]._source_file
+
+        for model in graph.models.values():
+            for relationship in model.relationships:
+                target = graph.models.get(relationship.related_model)
+                if target:
+                    _bind_join_members(model, target, relationship)
+            for measure in list(model.metrics):
+                marker = (measure.meta or {}).get("sqlctx_graph_metric")
+                expected = {"version": 1, "owner": model.name}
+                if marker in (expected, {**expected, "model_measure": True}, {**expected, "model_measure": False}):
+                    if not marker.get("model_measure"):
+                        model.metrics.remove(measure)
+                    measure.meta = {k: v for k, v in measure.meta.items() if k != "sqlctx_graph_metric"} or None
+                    measure._source_file = model._source_file
+                    graph.add_metric(measure, model_name=model.name if "model_measure" in marker else None)
+
+        for model in graph.models.values():
+            columns = (model.metadata or {}).get("cube_join_columns")
+            if columns:
+                source = f"({model.sql.rstrip().removesuffix(';')})" if model.sql else model.table
+                if not source:
+                    raise ValueError(f"Cube '{model.name}' needs a source for its shadowed join columns")
+                extras = ", ".join(f"src.{field} AS {alias}" for alias, field in columns.items())
+                sql = f"SELECT src.*, {extras} FROM {source} AS src"
+                model.metadata["cube_join_source"] = {"sql": model.sql, "table": model.table, "projection": sql}
+                model.sql, model.table = sql, None
 
         # Apply hierarchies after inheritance so inherited dimensions are available.
         # Also propagate parent hierarchies to child cubes via extends_map.
@@ -397,7 +744,7 @@ class CubeAdapter(BaseAdapter):
         # Parse views after all cubes are loaded and inheritance resolved.
         # Resolve view-level `extends` in dependency order so a view can inherit
         # members and folders from a parent view defined earlier or later.
-        view_defs_by_name = {v["name"]: v for v in pending_views if v.get("name")}
+        view_defs_by_name = {v["name"]: (v, path) for v, path in pending_views if v.get("name")}
         built_views: dict[str, Model] = {}
 
         def _build_view(view_name: str, _stack: tuple[str, ...] = ()) -> Model | None:
@@ -406,22 +753,26 @@ class CubeAdapter(BaseAdapter):
             if view_name in _stack:
                 # Guard against circular extends chains
                 return None
-            view_def = view_defs_by_name.get(view_name)
-            if view_def is None:
+            if view_name not in view_defs_by_name:
                 return None
+            view_def, path = view_defs_by_name[view_name]
             parent_name = view_def.get("extends")
             parent_model = None
             if parent_name:
                 parent_model = _build_view(parent_name, _stack + (view_name,))
+            for spec in view_def.get("cubes") or []:
+                root = spec.get("join_path", "").split(".")[0]
+                if root not in graph.models and root in view_defs_by_name:
+                    dependency = _build_view(root, _stack + (view_name,))
+                    if dependency and root not in graph.models:
+                        graph.add_model(dependency)
             model = self._parse_view(view_def, graph, parent_model)
             if model:
+                model._source_file = str(path)
                 built_views[view_name] = model
             return model
 
-        for view_def in pending_views:
-            view_name = view_def.get("name")
-            if not view_name:
-                continue
+        for view_name in view_defs_by_name:
             model = _build_view(view_name)
             if model and model.name not in graph.models:
                 graph.add_model(model)
@@ -432,7 +783,7 @@ class CubeAdapter(BaseAdapter):
         self,
         file_path: Path,
         graph: SemanticGraph,
-        pending_views: list[dict],
+        pending_views: list[tuple[dict, Path]],
         pending_hierarchies: dict[str, list[dict]],
         pending_extends: dict[str, str],
     ) -> None:
@@ -457,6 +808,7 @@ class CubeAdapter(BaseAdapter):
         for cube_def in cubes:
             model = self._parse_cube(cube_def)
             if model:
+                model._source_file = str(file_path)
                 graph.add_model(model)
                 # Collect hierarchies for deferred application (after inheritance)
                 h_defs = cube_def.get("hierarchies")
@@ -469,7 +821,7 @@ class CubeAdapter(BaseAdapter):
 
         # Collect views for deferred parsing (need all cubes loaded first)
         for view_def in data.get("views") or []:
-            pending_views.append(view_def)
+            pending_views.append((view_def, file_path))
 
         # Top-level view_groups: a UI grouping of views. sqlctx has no
         # first-class equivalent, so preserve the raw definitions on graph
@@ -501,6 +853,8 @@ class CubeAdapter(BaseAdapter):
 
         def repl(match: re.Match) -> str:
             nonlocal untranslatable
+            if match.group(1) is None:
+                return match.group(0)
             head, col = _split_cube_ref(match.group(1), match.group(2))
             if head in ("CUBE", self_name):
                 side = "from"
@@ -513,7 +867,7 @@ class CubeAdapter(BaseAdapter):
             refs.append((side, col))
             return f"{{{side}}}.{col}" if col else f"{{{side}}}"
 
-        native_sql = _CUBE_MEMBER_RE.sub(repl, join_sql)
+        native_sql = _CUBE_MEMBER_OR_STRING_RE.sub(repl, join_sql)
         if untranslatable or not refs:
             return None, None, None
 
@@ -540,7 +894,9 @@ class CubeAdapter(BaseAdapter):
 
         raw_relationship = join_def.get("relationship", "many_to_one")
         rel_type = _CUBE_RELATIONSHIP_MAP.get(raw_relationship) if isinstance(raw_relationship, str) else None
+        metadata = {}
         if rel_type is None:
+            metadata["cube_approximate_relationship"] = raw_relationship
             warnings.warn(
                 f"Unknown Cube join relationship {raw_relationship!r} on '{self_name}' -> "
                 f"'{join_name}'; defaulting to 'many_to_one'.",
@@ -550,6 +906,8 @@ class CubeAdapter(BaseAdapter):
         join_sql = join_def.get("sql", "") or ""
 
         native_sql, from_col, to_col = self._convert_cube_join(join_sql, self_name, join_name)
+        if native_sql:
+            metadata.update(cube_join=join_sql, cube_join_origin=self_name, cube_unbound_sql=native_sql)
 
         # Plain single-column equality on many_to_one / one_to_many -> structured keys.
         # Both sqlctx (Python) and the Rust engine agree on the join direction for
@@ -558,13 +916,17 @@ class CubeAdapter(BaseAdapter):
         # direction differently, so we preserve the explicit condition instead.
         if from_col and to_col and rel_type in ("many_to_one", "one_to_many"):
             if rel_type == "many_to_one":
-                return Relationship(name=join_name, type=rel_type, foreign_key=from_col, primary_key=to_col)
+                return Relationship(
+                    name=join_name, type=rel_type, foreign_key=from_col, primary_key=to_col, metadata=metadata
+                )
             # one_to_many: FK lives on the related model, local key on this one.
-            return Relationship(name=join_name, type=rel_type, foreign_key=to_col, primary_key=from_col)
+            return Relationship(
+                name=join_name, type=rel_type, foreign_key=to_col, primary_key=from_col, metadata=metadata
+            )
 
         # Composite / non-equality / one_to_one condition -> preserve the full predicate.
         if native_sql:
-            return Relationship(name=join_name, type=rel_type, sql=native_sql)
+            return Relationship(name=join_name, type=rel_type, sql=native_sql, metadata=metadata)
 
         # Unparseable (references another cube, or no recognizable members): fall back
         # to Cube's naming convention, but warn instead of silently faking a join.
@@ -573,7 +935,12 @@ class CubeAdapter(BaseAdapter):
             f"falling back to foreign key '{join_name}_id'.",
             stacklevel=2,
         )
-        return Relationship(name=join_name, type=rel_type, foreign_key=f"{join_name}_id")
+        return Relationship(
+            name=join_name,
+            type=rel_type,
+            foreign_key=f"{join_name}_id",
+            metadata={**metadata, "cube_approximate_join": join_sql},
+        )
 
     @staticmethod
     def _native_join_sql_to_cube(native_sql: str, join_name: str) -> str:
@@ -645,7 +1012,7 @@ class CubeAdapter(BaseAdapter):
 
         # Parse dimensions and find primary key
         dimensions = []
-        primary_key = None  # Only set if explicitly declared
+        primary_keys = []
 
         for dim_def in cube_def.get("dimensions") or []:
             dim = self._parse_dimension(dim_def, name)
@@ -654,7 +1021,7 @@ class CubeAdapter(BaseAdapter):
 
                 # Check if this is a primary key
                 if dim_def.get("primary_key"):
-                    primary_key = dim.name
+                    primary_keys.append(dim.name)
 
         # Parse measures
         measures = []
@@ -707,8 +1074,8 @@ class CubeAdapter(BaseAdapter):
             "pre_aggregations": pre_aggregations,
             "metadata": _source_metadata(cube_def, ("hierarchies",)),
         }
-        if primary_key is not None:
-            model_kwargs["primary_key"] = primary_key
+        if primary_keys:
+            model_kwargs["primary_key"] = primary_keys[0] if len(primary_keys) == 1 else primary_keys
         if table is not None:
             model_kwargs["table"] = table
         if sql is not None:
@@ -869,7 +1236,7 @@ class CubeAdapter(BaseAdapter):
 
         source_metadata = _source_metadata(
             dim_def,
-            ("case", "granularities", "mask", "currency", "values", "propagate_filters_to_sub_query"),
+            ("case", "granularities", "mask", "currency", "values", "order", "propagate_filters_to_sub_query"),
             {
                 "granularities": "custom_granularities",
                 "mask": "mask",
@@ -879,6 +1246,8 @@ class CubeAdapter(BaseAdapter):
         )
         if "case" in dim_def:
             source_metadata["cube_source"]["imported_sql"] = dim_sql
+        if not public and "public" in dim_def and "shown" not in dim_def:
+            source_metadata.setdefault("cube_source", {})["visibility_key"] = "public"
         if dim_type == "switch":
             source_metadata.setdefault("cube_source", {}).setdefault("properties", {})["type"] = "switch"
             _warn_inert(f"{cube_name}.{name}", "switch dimension", "dynamic value selection is not executed")
@@ -1100,14 +1469,23 @@ class CubeAdapter(BaseAdapter):
                 r"^\s*\$\{(\w+)\}(?:::[\w\s]+)?\s*/\s*(?:NULLIF\()?\$\{(\w+)\}(?:::[\w\s]+)?(?:,\s*0\))?\s*$"
             )
             ratio_match = re.match(ratio_pattern, measure_sql, re.IGNORECASE)
+            if not ratio_match:
+                # Recognize exported ratios across cubes without changing arbitrary
+                # cross-cube division into a null-guarded ratio.
+                ratio_match = re.fullmatch(
+                    r"\s*\$\{((?:\w+\.)?\w+)\}::(?:double precision|float)\s*/\s*"
+                    r"NULLIF\(\$\{((?:\w+\.)?\w+)\},\s*0\)\s*",
+                    measure_sql,
+                    re.IGNORECASE,
+                )
 
             if ratio_match:
                 # This is a simple ratio - convert to ratio metric type
                 num_measure = ratio_match.group(1)
                 denom_measure = ratio_match.group(2)
                 metric_type = "ratio"
-                numerator = f"{cube_name}.{num_measure}"
-                denominator = f"{cube_name}.{denom_measure}"
+                numerator = num_measure if "." in num_measure else f"{cube_name}.{num_measure}"
+                denominator = denom_measure if "." in denom_measure else f"{cube_name}.{denom_measure}"
                 measure_sql = None  # Ratio metrics don't use sql field
             else:
                 # Check if SQL contains inline aggregations (COUNT, SUM, AVG, etc.)
@@ -1221,6 +1599,8 @@ class CubeAdapter(BaseAdapter):
                 "comparison_type": comparison_type,
                 "time_offset": time_offset,
             }
+        if not public and "public" in measure_def and "shown" not in measure_def:
+            source_metadata.setdefault("cube_source", {})["visibility_key"] = "public"
         return Metric(
             name=name,
             metadata=source_metadata,
@@ -1411,6 +1791,9 @@ class CubeAdapter(BaseAdapter):
 
         dimensions = []
         metrics = []
+        dimension_paths = {}
+        measure_paths = {}
+        projected_measures = {}
         inherited_folders: list = []
 
         # View-level extends: seed members and folders from the parent view.
@@ -1446,6 +1829,7 @@ class CubeAdapter(BaseAdapter):
             if includes == "*":
                 dims = [d for d in target.dimensions if d.name not in excludes]
                 mets = [m for m in target.metrics if m.name not in excludes]
+                projected_measures.update({f"{prefix_str}{m.name}": m.name for m in mets})
             elif isinstance(includes, list):
                 dims, mets = [], []
                 for inc in includes:
@@ -1456,17 +1840,21 @@ class CubeAdapter(BaseAdapter):
                         m = target.get_metric(inc)
                         if m and m.name not in excludes:
                             mets.append(m)
+                            projected_measures[f"{prefix_str}{inc}"] = inc
                     elif isinstance(inc, dict):
                         orig = inc.get("name", "")
+                        if orig in excludes:
+                            continue
                         alias = inc.get("alias", orig)
                         if alias != orig:
                             alias_map[orig] = alias
                         d = target.get_dimension(orig)
                         if d:
-                            dims.append(d.model_copy(update={"name": alias}))
+                            dims.append(d.model_copy(update={"name": alias, "sql": d.sql or orig}))
                         m = target.get_metric(orig)
                         if m:
-                            mets.append(m.model_copy(update={"name": alias}))
+                            mets.append(_rename_view_metric(m, alias))
+                            projected_measures[f"{prefix_str}{alias}"] = orig
             else:
                 continue
 
@@ -1487,7 +1875,7 @@ class CubeAdapter(BaseAdapter):
                 # Prefix names and update dependent references (parent, drill_fields)
                 prefixed_dims = []
                 for d in dims:
-                    updates: dict = {"name": f"{prefix_str}{d.name}"}
+                    updates: dict = {"name": f"{prefix_str}{d.name}", "sql": d.sql or d.name}
                     if d.parent:
                         updates["parent"] = f"{prefix_str}{d.parent}"
                     prefixed_dims.append(d.model_copy(update=updates))
@@ -1495,14 +1883,16 @@ class CubeAdapter(BaseAdapter):
 
                 prefixed_mets = []
                 for m in mets:
-                    updates = {"name": f"{prefix_str}{m.name}"}
+                    prefixed = _rename_view_metric(m, f"{prefix_str}{m.name}")
                     if m.drill_fields:
-                        updates["drill_fields"] = [f"{prefix_str}{f}" for f in m.drill_fields]
-                    prefixed_mets.append(m.model_copy(update=updates))
+                        prefixed.drill_fields = [f"{prefix_str}{f}" for f in m.drill_fields]
+                    prefixed_mets.append(prefixed)
                 mets = prefixed_mets
 
             dimensions.extend(dims)
             metrics.extend(mets)
+            dimension_paths.update({dim.name: join_path for dim in dims})
+            measure_paths.update({metric.name: join_path for metric in mets})
 
         # Deduplicate by name, keeping the last definition so a child view's
         # own members override inherited (extended) ones.
@@ -1532,11 +1922,6 @@ class CubeAdapter(BaseAdapter):
         default_filters = view_def.get("default_filters")
         if default_filters:
             meta["default_filters"] = default_filters
-            _warn_inert(
-                view_def.get("name", "view"),
-                "view default_filters",
-                "enforced view filters are stored as metadata only and not applied to queries",
-            )
 
         # meta.default_ui_filters: pre-populated (editable) workbench filters.
         view_meta = view_def.get("meta")
@@ -1566,6 +1951,18 @@ class CubeAdapter(BaseAdapter):
             metrics=metrics,
             meta=meta,
         )
+        try:
+            if view_def.get("extends") and not parent_model:
+                raise ValueError("the inherited view could not be resolved")
+            # An overriding alias can hide a previously included operand. Only
+            # the surviving projection may satisfy a calculation dependency.
+            exposed = {source: alias for alias, source in projected_measures.items()}
+            _bind_view_source(model, graph, parent_model, dimension_paths, measure_paths, exposed)
+        except ValueError as exc:
+            model.table = model.sql = None
+            record_import_note(
+                "view_projection", f"View '{name}' is metadata only: {exc}", severity="unsupported", source="Cube"
+            )
         model.metadata = {
             "cube_view_definition": deepcopy(view_def),
             "cube_view_projection": model.model_dump(exclude={"metadata"}),
@@ -1643,6 +2040,37 @@ class CubeAdapter(BaseAdapter):
 
         resolved_models = resolve_model_inheritance(graph.models)
 
+        for name, metric in graph.metrics.items():
+            declared = graph.metric_owners.get(name)
+            local = resolved_models.get(declared)
+            if (
+                local
+                and local.get_metric(name) == metric
+                and (local.meta or {}).get("cube_type") != "view"
+                and "sqlctx_graph_metric" not in (metric.meta or {})
+            ):
+                # The same declaration can be selected as either "count" or "orders.count".
+                marker = {"version": 1, "owner": local.name, "model_measure": True}
+                placed = metric.model_copy(update={"meta": {**(metric.meta or {}), "sqlctx_graph_metric": marker}})
+                measures = [placed if m.name == name else m for m in local.metrics]
+                resolved_models[local.name] = local.model_copy(update={"metrics": measures})
+                continue
+            owner = _graph_metric_owner(metric, resolved_models)
+            if owner is None or (declared and owner.name != declared) or "sqlctx_graph_metric" in (metric.meta or {}):
+                record_export_note(
+                    "graph_metric",
+                    f"Graph-level metric '{name}' cannot be placed in a Cube; omitted",
+                    severity="unsupported",
+                    source="Cube",
+                )
+                continue
+            marker = {"version": 1, "owner": owner.name}
+            if declared:
+                marker["model_measure"] = False
+            meta = {**(metric.meta or {}), "sqlctx_graph_metric": marker}
+            placed = metric.model_copy(update={"type": metric.type or "derived", "meta": meta})
+            resolved_models[owner.name] = owner.model_copy(update={"metrics": [*owner.metrics, placed]})
+
         # Convert models to cubes (skip view-type models)
         cubes = []
         views = []
@@ -1662,13 +2090,6 @@ class CubeAdapter(BaseAdapter):
             data["views"] = views
         if graph.metadata.get("cube_view_groups"):
             data["view_groups"] = deepcopy(graph.metadata["cube_view_groups"])
-        for name in graph.metrics:
-            record_export_note(
-                "graph_metric",
-                f"Graph-level metric '{name}' cannot be placed in a Cube; omitted",
-                severity="unsupported",
-                source="Cube",
-            )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1687,10 +2108,16 @@ class CubeAdapter(BaseAdapter):
         """
         cube = {"name": model.name, **deepcopy(_source_properties(model))}
 
-        if model.sql:
-            cube["sql"] = model.sql
-        elif model.table:
-            cube["sql_table"] = model.table
+        sql, table = model.sql, model.table
+        original = (model.metadata or {}).get("cube_join_source")
+        if original:
+            if sql != original["projection"] or table:
+                raise ValueError(f"Cube '{model.name}' cannot export edits to its generated join projection")
+            sql, table = original["sql"], original["table"]
+        if sql:
+            cube["sql"] = sql
+        elif table:
+            cube["sql_table"] = table
 
         if model.description:
             cube["description"] = model.description
@@ -1767,28 +2194,34 @@ class CubeAdapter(BaseAdapter):
                 dim_def["meta"] = dim_meta
 
             if not dim.public:
-                dim_def["shown"] = False
+                visibility_key = (dim.metadata or {}).get("cube_source", {}).get("visibility_key", "shown")
+                dim_def[visibility_key] = False
 
             # Mark primary key dimension
-            if model.primary_key and dim.name == model.primary_key:
+            if dim.name in model.primary_key_columns:
                 dim_def["primary_key"] = True
 
             dimensions.append(dim_def)
 
         # Add primary key dimension if not already in dimensions
-        if model.primary_key:
-            dim_names = [d["name"] for d in dimensions]
-            if model.primary_key not in dim_names:
+        dim_names = {d["name"] for d in dimensions}
+        for key in model.primary_key_columns:
+            if key not in dim_names:
                 dimensions.append(
                     {
-                        "name": model.primary_key,
+                        "name": key,
                         "type": "number",
-                        "sql": model.primary_key,
+                        "sql": key,
                         "primary_key": True,
                     }
                 )
 
         if dimensions:
+            # Cube encodes a compound key's order in the sequence of flagged dimensions.
+            if len(model.primary_key_columns) > 1:
+                keys = {dim["name"]: dim for dim in dimensions if dim.get("primary_key")}
+                ordered = iter(model.primary_key_columns)
+                dimensions = [keys[next(ordered)] if dim.get("primary_key") else dim for dim in dimensions]
             cube["dimensions"] = dimensions
 
         # Export measures. Build the set of qualified semantic members so derived-measure
@@ -1805,12 +2238,10 @@ class CubeAdapter(BaseAdapter):
                 # Ratio metrics become calculated measures with ${measure} references
                 measure_def["type"] = "number"
                 if measure.numerator and measure.denominator:
-                    # Convert model.measure to ${measure} format for Cube
-                    num_ref = measure.numerator.split(".")[-1] if "." in measure.numerator else measure.numerator
-                    denom_ref = (
-                        measure.denominator.split(".")[-1] if "." in measure.denominator else measure.denominator
-                    )
-                    measure_def["sql"] = f"${{{num_ref}}}::float / NULLIF(${{{denom_ref}}}, 0)"
+                    # Strip only this cube's name. The other operand can belong to a joined cube.
+                    num_ref = measure.numerator.removeprefix(f"{model.name}.")
+                    denom_ref = measure.denominator.removeprefix(f"{model.name}.")
+                    measure_def["sql"] = f"${{{num_ref}}}::DOUBLE PRECISION / NULLIF(${{{denom_ref}}}, 0)"
             elif measure.type == "derived":
                 # Derived metrics become calculated measures; re-wrap member references so
                 # cross-cube refs (${other.measure}) round-trip instead of becoming plain SQL.
@@ -1905,7 +2336,8 @@ class CubeAdapter(BaseAdapter):
                     measure_def["meta"] = exported_meta
 
             if not measure.public:
-                measure_def["shown"] = False
+                visibility_key = (measure.metadata or {}).get("cube_source", {}).get("visibility_key", "shown")
+                measure_def[visibility_key] = False
 
             # Export drill fields only when the measure actually declared them; do not
             # fabricate them from the model's hierarchy dimensions.
@@ -1978,30 +2410,31 @@ class CubeAdapter(BaseAdapter):
             target_model = resolved_models.get(relationship.related_model)
             if target_model:
                 if relationship.sql:
-                    # Custom predicate (composite keys, one_to_one, non-equality):
-                    # preserve it by translating {from}/{to} back to Cube placeholders.
-                    join_sql = self._native_join_sql_to_cube(relationship.sql, relationship.name)
-                elif relationship.type == "many_to_one":
-                    # ${CUBE}.fk = ${target.pk}
-                    local_key = relationship.sql_expr or relationship.foreign_key
-                    remote_key = relationship.primary_key or target_model.primary_key
-                    if isinstance(remote_key, list):
-                        remote_key = remote_key[0]
-                    join_sql = f"${{CUBE}}.{local_key} = ${{{relationship.name}}}.{remote_key}"
+                    source = relationship.metadata or {}
+                    if source.get("cube_bound_sql") == relationship.sql:
+                        join_sql = source["cube_join"]
+                    else:
+                        join_sql = self._native_join_sql_to_cube(relationship.sql, relationship.name)
+                elif (
+                    "cube_approximate_join" in (relationship.metadata or {})
+                    and relationship.foreign_key == f"{relationship.name}_id"
+                ):
+                    join_sql = relationship.metadata["cube_approximate_join"]
                 else:
-                    # one_to_many / one_to_one: ${CUBE}.pk = ${target.fk}.
-                    # The local key is this model's key (relationship.primary_key when set,
-                    # else the model's primary key); the FK lives on the related model.
-                    local_key = relationship.primary_key or model.primary_key
-                    if isinstance(local_key, list):
-                        local_key = local_key[0]
-                    remote_key = relationship.sql_expr or relationship.foreign_key
-                    join_sql = f"${{CUBE}}.{local_key} = ${{{relationship.name}}}.{remote_key}"
+                    local, remote = _join_key_pairs(model, target_model, relationship)
+                    join_sql = " AND ".join(
+                        f"{_cube_join_key(model, left, 'CUBE')} = {_cube_join_key(target_model, right, relationship.name)}"
+                        for left, right in zip(local, remote, strict=True)
+                    )
 
                 join_def = {
                     "name": relationship.name,
                     "sql": join_sql,
-                    "relationship": relationship.type,
+                    "relationship": (relationship.metadata or {}).get(
+                        "cube_approximate_relationship", relationship.type
+                    )
+                    if relationship.type == "many_to_one"
+                    else relationship.type,
                 }
                 joins.append(join_def)
 

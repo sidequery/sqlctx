@@ -63,7 +63,8 @@ Not mapped: `title`, `rewrite_queries`, `context_members`.
 | `sql: ${CUBE}.column` | Supported (`${CUBE}` replaced with `{model}` placeholder) |
 | `sql: {CUBE}.column` (no dollar sign) | Supported (also replaced with `{model}`) |
 | `sql: ${cube_name}.column` | Supported (cube-name references replaced with `{model}`) |
-| `primary_key: true` | Supported |
+| `primary_key: true` | Supported, including composite keys with multiple marked dimensions |
+| `order` | Retained for export |
 | `description` | Supported |
 | `title` | Supported (stored as `Dimension.label`) |
 | `format` | Supported (stored on `Dimension.format`) |
@@ -174,8 +175,9 @@ Derived measures are detected by `type: number` and handled with several strateg
 | `relationship: one_to_many` | Supported |
 | `relationship: one_to_one` | Supported |
 | `relationship: many_to_many` | Supported (stored as-is) |
-| Foreign key extraction from `${CUBE}.column = ${target.id}` | Supported (regex-based extraction for both `many_to_one` and `one_to_many`) |
-| FK fallback | Supported (falls back to `{join_name}_id` convention if regex parse fails) |
+| Foreign key extraction from `${CUBE}.column = ${target.id}` | Supported for simple column pairs. A computed member such as `${target.id}` binds its expression, while `${target}.id` reads the physical column. |
+| Composite keys | Explicit predicates are retained. Structured native key lists export as ordered equality pairs joined by `AND`. Unequal key counts are rejected. |
+| FK fallback | A cube can use `{join_name}_id` with a warning when the predicate cannot be translated. Views that depend on a guessed key or cardinality remain metadata only. |
 | Diamond join patterns (A -> B -> D, A -> C -> D) | Supported (each cube's joins parsed independently) |
 | Multi-hop transitive joins | Supported (graph traversal computes paths at query time) |
 | Nullable foreign keys | Supported (join SQL preserved; LEFT JOIN semantics at query time) |
@@ -215,7 +217,7 @@ Pre-aggregations are fully mapped to sqlctx's `PreAggregation` model, including 
 
 ## Views
 
-Supported. The `views:` top-level section in Cube YAML is parsed after all cubes are loaded. Each view is resolved into a composite Model by projecting members from source cubes.
+The adapter loads the source cubes across files before resolving view dependencies. Views can query measures on the root cube and dimensions on the root or a chain of many-to-one or one-to-one joins. Local calculations can use renamed measures. The adapter keeps omitted operands private. Views with multiple roots, joins that can multiply rows, dependencies on joined measures, unsupported filters, or access policies remain metadata only and produce a diagnostic.
 
 | Feature | Status |
 |---------|--------|
@@ -229,13 +231,13 @@ Supported. The `views:` top-level section in Cube YAML is parsed after all cubes
 | `alias` on cube entry | Supported (used as prefix when `prefix: true`) |
 | View-only files (no `cubes:` section) | Supported (views that reference cubes from other files resolve correctly when parsed from a directory) |
 | Empty view (no resolvable cubes) | Supported (silently skipped, no model created) |
-| `extends` on views | Supported (the child view inherits all projected members and folders from the parent view; the child's own members and folders are appended, with same-named members overriding) |
+| `extends` on views | The child inherits members, filters and folders. An extension adding or overriding projected members retains its definition but cannot execute. |
 | `folders` (incl. nested folders and `join_path` includes) | Supported (the raw folder definitions are preserved in `Model.meta["folders"]` for UI grouping) |
-| `default_filters` | Supported (raw filter definitions preserved in `Model.meta["default_filters"]`) |
+| `default_filters` | Static filters on projected physical dimensions apply before aggregation, including when the filter member is renamed or omitted from a dependent view. The original definitions are retained. |
 | `meta.default_ui_filters` | Supported (preserved in `Model.meta["default_ui_filters"]`) |
-| View-level `access_policy` | Row-level filters imported and enforced as `Model.security`; see [Access Control](#access-control-access_policy--accesspolicy) |
+| View-level `access_policy` | Retained for export. The view is not executable. |
 
-View models are marked with `meta={"cube_type": "view"}` and are excluded from Cube export. View-level metadata (folders, default filters) is stored alongside `cube_type` in `Model.meta`.
+View models are marked with `meta={"cube_type": "view"}`. Their source definitions are exported under `views` while unchanged. Folders and default filters are stored alongside `cube_type` in `Model.meta`.
 
 ### View Groups (top-level `view_groups`)
 
@@ -335,7 +337,8 @@ sqlctx can export its semantic model back to Cube YAML format.
 | `shown: false` on dimensions | Supported (exported when `Dimension.public` is False) |
 | Standard measures (count, count_distinct, sum, avg, min, max) | Supported |
 | Derived measures (`type: number`) | Supported |
-| Ratio metrics | Supported (exported as `type: number` with `${numerator}::float / NULLIF(${denominator}, 0)`) |
+| Graph metrics | Plain ratios and scalar formulas over qualified measures export on the sole input cube that can reach every operand through declared joins. The `meta.sqlctx_graph_metric` marker restores graph scope and explicit measure ownership on import. Unresolved ownership, nested aggregates, subqueries, windows and unsupported modifiers block conversion. |
+| Ratio metrics | Supported (exported as `type: number` with `${numerator}::DOUBLE PRECISION / NULLIF(${denominator}, 0)`) |
 | Cumulative metrics | Supported (exported with `rolling_window: { trailing }` or `rolling_window: { type: to_date, granularity }`) |
 | Time comparison metrics | Partial support: exported as `type: number` with a description annotation; no `time_shift` block generated. |
 | Measures with filters | Supported (exported as `filters: [{ sql }]`) |
@@ -346,10 +349,10 @@ sqlctx can export its semantic model back to Cube YAML format.
 | `drill_members` on measures | Supported (exported from `Metric.drill_fields` or hierarchy dimensions) |
 | Segments | Supported (`{model}` replaced back with `${CUBE}`) |
 | `shown: false` on segments | Supported (exported when `Segment.public` is False) |
-| Joins (many_to_one, one_to_one) | Supported (generates `${CUBE}.fk = ${target}.pk` join SQL) |
-| Joins (one_to_many) | Supported (generates `${CUBE}.pk = ${target}.fk` with swapped direction) |
+| Joins (many_to_one) | Local foreign keys match target primary keys. Computed keys use member references on either side. |
+| Joins (one_to_many, one_to_one) | Structured joins match local primary keys to target foreign keys. Explicit predicates retain their original direction. |
 | Joins (many_to_many) | Unsupported (skipped; requires junction table info) |
 | Pre-aggregations | Supported (all fields exported including refresh_key, indexes, build_range) |
 | Model inheritance resolution | Supported (inheritance resolved before export) |
-| View models | Supported (skipped during export, identified by `meta.cube_type == "view"`) |
+| View models | The original view definition is retained. Edits to the resolved projection are rejected. |
 | Roundtrip fidelity (Cube -> parse -> export -> re-parse) | Supported for dimensions, metrics, segments, and pre-aggregations. |

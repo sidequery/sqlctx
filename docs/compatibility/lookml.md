@@ -43,7 +43,7 @@ Multi-extends (`extends: [a, b]`) uses only the first parent. This is rare in pr
 | Complex SQL expressions | Supported (subqueries, CASE, window functions, regex, JSON extraction preserved verbatim) |
 | `primary_key: yes` | Supported |
 | `${dimension_name}` references | Supported (resolved recursively, max depth 10; circular references degrade gracefully) |
-| `${other_view.field}` cross-view refs | Supported (preserved as-is in SQL) |
+| `${other_view.field}` cross-view refs | Unsupported for inline dimension SQL. Self-qualified references resolve locally. |
 | `description` | Supported |
 | `label` | Supported (stored in `Dimension.label`) |
 | `value_format_name` | Supported (stored in `Dimension.value_format_name`) |
@@ -66,7 +66,7 @@ Not mapped: `drill_fields`, `suggest_dimension`, `suggest_explore`, `map_layer_n
 | Feature | Status |
 |---------|--------|
 | `dimension_group type: time` | Supported (one `Dimension(type="time")` per timeframe) |
-| `timeframes: [...]` | Supported (`raw` explicitly skipped) |
+| `timeframes: [...]` | Field references to `raw` resolve to the untruncated source expression. It stays out of the user-selectable dimensions. |
 | Default timeframe | Supported (defaults to `["date"]` if unspecified) |
 | `label` | Supported (propagated to each generated dimension) |
 | `description` | Supported (propagated to each generated dimension) |
@@ -77,14 +77,14 @@ Timeframe granularity mapping:
 
 | LookML | sqlctx |
 |--------|------------|
-| `time` | `hour` |
+| `time` | `second` |
 | `date` | `day` |
 | `week` | `week` |
 | `month` | `month` |
 | `quarter` | `quarter` |
 | `year` | `year` |
 
-Not mapped: `convert_tz`, `datatype`.
+Time groups retain `convert_tz` and `datatype` on export. Native queries use the configured warehouse and query timezone. A join on a raw timeframe requires a direct source column.
 
 ### Duration Groups
 
@@ -272,7 +272,13 @@ Imported explore definitions retain separate aliases, filters, and join declarat
 
 Import lowers complete conjunctions of column equalities, including compound keys and transitive joins. Non-equality predicates, functions around keys, and additional join filters are retained in the original explore for export, but produce an **unsupported** import diagnostic and are unavailable for native querying. They are never reduced to a weaker equality. Native exports reject missing or mismatched key pairs, custom SQL join predicates, and junction-model relationships. Cycles are cut with an export loss note.
 
-Graph-level metrics without an owning view are rejected with an unsupported export diagnostic; model-owned metric aliases are allowed.
+Graph-level aggregates can be exported when the graph records an owner or every column identifies the same view. Explicitly owned native simple aggregates and opaque SQL read physical columns. Inferred-owner formulas and Ossie metrics bind to logical fields. Ambiguous ownership, multi-view expressions and unsupported execution modifiers such as non-additive windows or empty-result overrides block placement. Model-owned metric aliases remain supported.
+
+For supported compound aggregates, export creates hidden native measures and combines their LookML references. A nullable column count uses a hidden sum of non-null indicators and returns zero on empty input. The same rule applies to filtered column counts. Simple aggregate `FILTER` predicates become conditional inputs. Existing complete SQL and other separately filtered measures retain their own lowering rules.
+
+Imported arithmetic over measures in directly joined views can survive LookML re-export. The importer marks these calculations unsupported for native execution because independently aggregating each view can include rows outside the explore. Removing one of their referenced measures blocks re-export.
+
+When the Ossie import target is BigQuery, LookML export quotes three-part sources, qualifies source columns and uses `STRING` casts for compound keys. Temporal fields outside the primary key become typed time groups. Civil datetimes carry `convert_tz: no`. Internal helper fields and fields marked for measure use only stay hidden.
 
 When converting imported Snowflake relationships, edits to either the declared join type or the runtime join hint override the retained source value. Conflicting edits to both hints are rejected rather than silently changing the join's row inclusion behavior.
 
