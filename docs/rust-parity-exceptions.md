@@ -34,8 +34,8 @@ The JSON records the source, enclosing conditions, scope and affected tests for 
     "python-only-exclusion": 8,
     "rust-coverage-exclusion": 45
   },
-  "declared_test_functions": 7496,
-  "collected_nodeids": 15872,
+  "declared_test_functions": 7505,
+  "collected_nodeids": 15905,
   "unresolved_core_exclusions": 0,
   "stale_helper_evidence": 0,
   "direct_helper_tests": {
