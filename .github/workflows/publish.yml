@@ -24,6 +24,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       new_version: ${{ steps.version.outputs.new_version }}
+      commit: ${{ steps.source.outputs.commit }}
     permissions:
       contents: write
 
@@ -31,7 +32,66 @@ jobs:
       - uses: actions/checkout@v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+
+      # Resolve a previous push before setting up the toolchain or syncing
+      # any extras. The tagged child can have different dependency locks.
+      - name: Calculate new version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          CURRENT=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          [[ "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          bump_required=false
+          if [[ -n "$RELEASE_TAG" ]]; then
+            NEW_VERSION="${RELEASE_TAG#v}"
+            if [[ "v$NEW_VERSION" != "$RELEASE_TAG" || "$CURRENT" != "$NEW_VERSION" ]]; then
+              echo "Release tag $RELEASE_TAG does not match source version $CURRENT" >&2
+              exit 1
+            fi
+          else
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Version bumps must run on main" >&2; exit 1; }
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+
+            case "$BUMP" in
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+              *) exit 1 ;;
+            esac
+
+            NEW_VERSION="$MAJOR.$MINOR.$PATCH"
+            bump_required=true
+            # A rerun can follow a successful push whose acknowledgement was lost.
+            # Only resume the tagged child of this dispatch, never today's main.
+            if [[ "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
+              ref="refs/tags/v$NEW_VERSION"
+              existing=$(git ls-remote --refs origin "$ref")
+              if [[ -n "$existing" ]]; then
+                git fetch --no-tags --depth=2 origin "$ref"
+                [[ "$(git rev-parse 'FETCH_HEAD^1')" == "$GITHUB_SHA" ]] || exit 1
+                [[ "$(git log -1 --format='%(trailers:key=Release-Run,valueonly)' FETCH_HEAD)" == "$GITHUB_RUN_ID" ]] || exit 1
+                git checkout --detach FETCH_HEAD
+                grep -Fxq "version = \"$NEW_VERSION\"" pyproject.toml || exit 1
+                bump_required=false
+              fi
+            fi
+          fi
+          echo "bump_required=$bump_required" >> "$GITHUB_OUTPUT"
+          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "tag=v$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "VERSION=$NEW_VERSION" >> $GITHUB_ENV
 
       - name: Install bun
         uses: oven-sh/setup-bun@v2
@@ -50,7 +110,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
 
       - name: Check core import without DAX extra
         run: |
@@ -66,56 +126,13 @@ jobs:
           PY
 
       - name: Install Rust and DAX dependencies
-        run: uv sync --extra dev --extra rust --extra dax --extra apps
+        run: uv sync --locked --extra dev --extra rust --extra dax --extra apps
 
       - name: Install browser test runtime
         run: uv run python -m playwright install --with-deps chromium
 
-      - name: Get current version
-        id: get_version
-        run: |
-          CURRENT_VERSION=$(grep '^version = ' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
-          echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
-
-      - name: Calculate new version
-        id: version
-        env:
-          BUMP: ${{ inputs.bump }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          CURRENT="${{ steps.get_version.outputs.current_version }}"
-          if [[ -n "$RELEASE_TAG" ]]; then
-            NEW_VERSION="${RELEASE_TAG#v}"
-            if [[ "v$NEW_VERSION" != "$RELEASE_TAG" || "$CURRENT" != "$NEW_VERSION" ]]; then
-              echo "Release tag $RELEASE_TAG does not match source version $CURRENT" >&2
-              exit 1
-            fi
-          else
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-
-            case "$BUMP" in
-              major)
-                MAJOR=$((MAJOR + 1))
-                MINOR=0
-                PATCH=0
-                ;;
-              minor)
-                MINOR=$((MINOR + 1))
-                PATCH=0
-                ;;
-              patch)
-                PATCH=$((PATCH + 1))
-                ;;
-            esac
-
-            NEW_VERSION="$MAJOR.$MINOR.$PATCH"
-          fi
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-          echo "tag=v$NEW_VERSION" >> $GITHUB_OUTPUT
-          echo "VERSION=$NEW_VERSION" >> $GITHUB_ENV
-
       - name: Update version in pyproject.toml, DAX package, and __init__.py
-        if: ${{ inputs.release_tag == '' }}
+        if: steps.version.outputs.bump_required == 'true'
         env:
           NEW_VERSION: ${{ steps.version.outputs.new_version }}
         run: |
@@ -166,7 +183,7 @@ jobs:
           echo "Updated version to $NEW_VERSION"
 
       - name: Update lock files
-        if: ${{ inputs.release_tag == '' }}
+        if: steps.version.outputs.bump_required == 'true'
         run: |
           cargo generate-lockfile
           uv lock
@@ -205,20 +222,26 @@ jobs:
           PY
 
       - name: Commit version bump and create tag
-        if: ${{ inputs.release_tag == '' }}
+        if: steps.version.outputs.bump_required == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add pyproject.toml sqlctx/__init__.py sqlctx/man/sqlctx.1 sqlctx-rs/pyproject.toml crates/dax-pyo3/pyproject.toml crates/dax-pyo3/Cargo.toml Cargo.lock uv.lock
-          git commit -m "Bump version to ${{ steps.version.outputs.new_version }}"
-          git tag -a "v${{ steps.version.outputs.new_version }}" -m "Release v${{ steps.version.outputs.new_version }}"
-          git push origin main
-          git push origin "v${{ steps.version.outputs.new_version }}"
+          git diff --exit-code
+          git commit -m "Bump version to $VERSION" -m "Release-Run: $GITHUB_RUN_ID"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+
+      - name: Record release commit
+        id: source
+        run: |
+          git diff --exit-code HEAD
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Upload sdist and sqlctx wheel
         uses: actions/upload-artifact@v4
         with:
-          name: dist-base
+          name: dist-${{ steps.source.outputs.commit }}-base
           path: dist/*
           if-no-files-found: error
 
@@ -244,7 +267,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.publish.outputs.tag }}
+          ref: ${{ needs.publish.outputs.commit }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -255,14 +278,14 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --manifest-path crates/dax-pyo3/Cargo.toml --out crates/dax-pyo3/dist
+          args: --release --locked --manifest-path crates/dax-pyo3/Cargo.toml --out crates/dax-pyo3/dist
           manylinux: auto
           target: ${{ matrix.target }}
 
       - name: Upload abi3 wheel
         uses: actions/upload-artifact@v4
         with:
-          name: dist-dax-${{ matrix.os }}-${{ matrix.target }}
+          name: dist-${{ needs.publish.outputs.commit }}-dax-${{ matrix.os }}-${{ matrix.target }}
           path: crates/dax-pyo3/dist/*.whl
           if-no-files-found: error
 
@@ -288,7 +311,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.publish.outputs.tag }}
+          ref: ${{ needs.publish.outputs.commit }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -299,7 +322,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --manifest-path sqlctx-rs/Cargo.toml --out sqlctx-rs/dist
+          args: --release --locked --manifest-path sqlctx-rs/Cargo.toml --out sqlctx-rs/dist
           manylinux: auto
           target: ${{ matrix.target }}
 
@@ -315,7 +338,7 @@ jobs:
       - name: Upload abi3 wheel
         uses: actions/upload-artifact@v4
         with:
-          name: dist-runtime-${{ matrix.os }}-${{ matrix.target }}
+          name: dist-${{ needs.publish.outputs.commit }}-runtime-${{ matrix.os }}-${{ matrix.target }}
           path: sqlctx-rs/dist/*.whl
           if-no-files-found: error
 
@@ -326,11 +349,18 @@ jobs:
       - build-dax-wheels
       - build-runtime-wheels
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.publish.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.publish.outputs.commit }}
     permissions:
       id-token: write
       contents: write
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish.outputs.commit }}
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -340,22 +370,56 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: dist-*
+          # Reuse successful matrix jobs from previous attempts of the same
+          # run, but never artifacts from a different source commit.
+          pattern: dist-${{ needs.publish.outputs.commit }}-*
           merge-multiple: true
 
       - name: Publish to PyPI
         env:
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
         run: |
-          uv publish dist/sqlctx_rs-* --token "$UV_PUBLISH_TOKEN"
-          uv publish dist/sqlctx_dax-* --token "$UV_PUBLISH_TOKEN"
-          uv publish dist/sqlctx-[0-9]* --token "$UV_PUBLISH_TOKEN"
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$SOURCE_COMMIT" ]] || exit 1
+          # Check every target before the first irreversible upload. Counting
+          # wheels alone misses two different builds for the same platform.
+          shopt -s nullglob
+          for package in sqlctx_rs sqlctx_dax sqlctx; do
+            prefix="dist/$package-${TAG#v}"
+            wheels=("$prefix-"*.whl)
+            targets=('manylinux*_x86_64' 'manylinux*_aarch64' 'macosx_*_x86_64' 'macosx_*_arm64' win_amd64)
+            abi=cp311-abi3
+            if [[ "$package" == sqlctx ]]; then
+              targets=(any)
+              abi=py3-none
+            fi
+            [[ -s "$prefix.tar.gz" && ${#wheels[@]} == "${#targets[@]}" ]] || {
+              echo "Incomplete $package distributions for $TAG" >&2
+              exit 1
+            }
+            for target in "${targets[@]}"; do
+              matches=("$prefix-$abi-"$target.whl)
+              [[ ${#matches[@]} == 1 && -s "${matches[0]}" ]] || {
+                echo "Missing or ambiguous $package wheel for $target" >&2
+                exit 1
+              }
+            done
+          done
+          # Re-run failed jobs with the original artifacts. Skip only files
+          # with matching digests, and publish the base after both extras.
+          for package in sqlctx_rs sqlctx_dax sqlctx; do
+            uv publish --check-url https://pypi.org/simple/ "dist/$package-${TAG#v}.tar.gz" dist/"$package-${TAG#v}-"*.whl
+          done
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ needs.publish.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            --title "${{ needs.publish.outputs.tag }}" \
-            --generate-notes
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$SOURCE_COMMIT" ]] || exit 1
+          if existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease \
+              --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName'); then
+            [[ "$existing" == "$TAG" ]] || exit 1
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
+          fi
