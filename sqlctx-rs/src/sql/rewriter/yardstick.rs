@@ -21,6 +21,8 @@ use serde_json::Value;
 mod ergonomics;
 #[path = "yardstick_lineage.rs"]
 mod lineage;
+#[path = "yardstick_membership.rs"]
+mod membership;
 #[path = "yardstick_payloads.rs"]
 mod payloads;
 #[path = "yardstick_windows.rs"]
@@ -3465,7 +3467,8 @@ impl QueryRewriter<'_> {
             reserved: HashSet::new(),
             changed: false,
         };
-        let (normalized, semantic) = lowerer.normalize(sql)?;
+        let renamed = membership::protect_input_alias(sql, input)?;
+        let (normalized, semantic) = lowerer.normalize(&renamed)?;
         if lowerer.calls.is_empty()
             && !tokens(sql, input)?.iter().any(|token| {
                 ["yardstick", "sqlctx_query", "sqlctx_query_scoped"]
@@ -3772,6 +3775,33 @@ mod tests {
         let sql = rewriter.rewrite("SELECT year, AGGREGATE(revenue) AT (VISIBLE SET year=year-1) FROM orders_v JOIN (VALUES ('N')) regions(region) USING(region) WHERE year=2024").unwrap();
         assert!(sql.contains("GROUP BY orders_v.year"), "{sql}");
         assert!(sql.contains("orders_v.year - 1"), "{sql}");
+    }
+
+    #[test]
+    fn authored_inner_alias_is_distinct_from_recomputation_scope() {
+        let graph = at_graph();
+        let output = "SELECT AGGREGATE(revenue) AS _inner FROM orders_v";
+        assert_eq!(
+            membership::protect_input_alias(output, DialectType::DuckDB).unwrap(),
+            output
+        );
+        let sql =
+            "SELECT _inner.year, AGGREGATE(_inner.revenue) FROM main._inner GROUP BY _inner.year";
+        assert_eq!(
+            membership::protect_input_alias(sql, DialectType::DuckDB).unwrap(),
+            "SELECT __ys_outer.year, AGGREGATE(__ys_outer.revenue) FROM main._inner AS __ys_outer GROUP BY __ys_outer.year"
+        );
+        for suffix in ["_inner", "AS _inner ORDER BY _inner.year"] {
+            let sql = QueryRewriter::new(&graph)
+                .rewrite(&format!(
+                    "SELECT _inner.year, AGGREGATE(_inner.revenue) FROM orders_v {suffix}"
+                ))
+                .unwrap();
+            assert!(
+                sql.contains("(_inner.year) IS NOT DISTINCT FROM (__ys_outer.year)"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
