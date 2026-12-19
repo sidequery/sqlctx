@@ -250,6 +250,323 @@ fn current_metadata_and_dialects_validate_without_becoming_sql_targets() {
 const LATEST_REVISION: &str = "172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1";
 const OCTOBER_REVISION: &str = "b6c702ed1c07e91382a69e870c875cbd19570828";
 const DRAFT_REVISION: &str = "d27a6beab519c8d3bf08ad5fc901c293205134eb";
+const CONVERTER_REVISION: &str = "aaa49bc0b9aeef121d537ec2d83dcc623db1a49b";
+
+#[test]
+fn converter_revision_keeps_nonportable_expressions_distinct() {
+    let mut doc = draft_document();
+    let field = &mut doc["datasets"][0]["fields"][0];
+    field["display_name"] = "Order amount".into();
+    field["extended_metadata"] = serde_json::json!({"default_aggregation": "sum"});
+    field["expression"]["nonportable_dialects"] = serde_json::json!([
+        {"dialect":"OSSIE_SQL_2026", "expression":"opaque text"},
+        {"dialect":"ANSI_SQL", "expression":"amount + 1"},
+        {"dialect":"DUCKDB", "expression":"amount + 2"}
+    ]);
+    doc["datasets"][0]["metrics"][0]["display_name"] = "Total sales".into();
+    let content = doc.to_string();
+    for (revision, valid) in [
+        (None, true),
+        (Some("aaa49bc"), true),
+        (Some(DRAFT_REVISION), false),
+    ] {
+        let status = OssieForwardAdapter.inspect_with_revision(
+            &content,
+            OssieSerialization::Json,
+            OssieConsumerProfile::OssieCore,
+            revision,
+        );
+        assert_eq!(status.valid, valid, "{:?}", status.diagnostics);
+        if valid {
+            assert_eq!(
+                status.profile.unwrap().schema_revision.as_deref(),
+                Some(CONVERTER_REVISION)
+            );
+        }
+    }
+    let scope = draft_scope(&doc).unwrap();
+    let amount = &scope.models[0].dimensions[0];
+    assert_eq!(amount.label.as_deref(), Some("Order amount"));
+    assert_eq!(
+        amount.metadata.as_ref().unwrap()["ossie_display_name"],
+        "Order amount"
+    );
+    assert_eq!(
+        amount.metadata.as_ref().unwrap()["ossie_measure_only"],
+        true
+    );
+    assert_eq!(
+        amount.metadata.as_ref().unwrap()["ossie_extended_metadata"]["default_aggregation"],
+        "sum"
+    );
+    assert_eq!(scope.metrics[0].label.as_deref(), Some("Total sales"));
+    assert!(scope.metrics[0].agg.is_none());
+    assert_eq!(
+        scope.metrics[0].metadata.as_ref().unwrap()["ossie_display_name"],
+        "Total sales"
+    );
+    assert!(amount.sql.as_ref().unwrap().contains("* 2"));
+    doc["datasets"][0]["fields"][0]["label"] = "currency".into();
+    let scope = draft_scope(&doc).unwrap();
+    let amount = &scope.models[0].dimensions[0];
+    assert_eq!(amount.label.as_deref(), Some("currency"));
+    assert_eq!(
+        amount.metadata.as_ref().unwrap()["ossie_display_name"],
+        "Order amount"
+    );
+    for key in ["dialect", "expression"] {
+        let mut invalid = doc.clone();
+        invalid["datasets"][0]["fields"][0]["expression"]["nonportable_dialects"][0][key] =
+            "   ".into();
+        assert!(draft_scope(&invalid).is_err());
+    }
+    doc["datasets"][0]["fields"][0]["expression"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sql");
+    for expected in ["amount + 2", "amount + 1"] {
+        assert_eq!(
+            draft_scope(&doc).unwrap().models[0].dimensions[0]
+                .sql
+                .as_deref(),
+            Some(expected)
+        );
+        doc["datasets"][0]["fields"][0]["expression"]["nonportable_dialects"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+    }
+    assert!(draft_scope(&doc).is_err());
+}
+
+#[test]
+fn converter_wide_filters_and_repeated_outputs_are_revision_specific() {
+    let mut doc = draft_document();
+    doc["datasets"][0]["fields"][0]["display_name"] = "Value".into();
+    let graph = draft_scope(&doc).unwrap().into_graph().unwrap();
+    let generator = sqlctx::SqlGenerator::new(&graph);
+    let mut query = serde_json::json!({"metrics":["orders.total",{"metric":"orders.rows","alias":"total"}],"filters":[]});
+    assert!(generator.generate_ossie_wide(&query).is_ok());
+    query["filters"] = serde_json::json!(["orders.amount > 1"]);
+    let sql = generator.generate_ossie_wide(&query).unwrap();
+    assert!(sql.contains("> 1"), "{sql}");
+    assert_eq!(
+        sql.replace('"', "").matches(" AS total").count(),
+        2,
+        "{sql}"
+    );
+    for filters in [
+        serde_json::Value::Null,
+        serde_json::json!([" "]),
+        serde_json::json!("false"),
+    ] {
+        query["filters"] = filters;
+        assert!(generator
+            .generate_ossie_wide(&query)
+            .unwrap_err()
+            .to_string()
+            .contains("E_INVALID_QUERY"));
+    }
+    query["filters"] = serde_json::json!(["orders.missing = 0", "true"]);
+    assert!(generator
+        .generate_ossie_wide(&query)
+        .unwrap_err()
+        .to_string()
+        .contains("E_DEFERRED_MULTIPLE_FILTERS"));
+    query.as_object_mut().unwrap().remove("filters");
+    let old_graph = draft_scope(&draft_document())
+        .unwrap()
+        .into_graph()
+        .unwrap();
+    let old_generator = sqlctx::SqlGenerator::new(&old_graph);
+    assert!(old_generator
+        .generate_ossie_wide(&query)
+        .unwrap_err()
+        .to_string()
+        .contains("E_NAME_COLLISION"));
+    let single = serde_json::json!({"metrics":["orders.total"], "filter":"orders.amount > 1"});
+    assert!(generator.generate_ossie_wide(&single).is_err());
+    assert!(old_generator.generate_ossie_wide(&single).is_ok());
+}
+
+#[test]
+fn converter_fields_bind_only_local_source_columns_and_preserve_rows() {
+    let mut doc = draft_document();
+    doc["datasets"][0]["source"] = "shop.order_rows".into();
+    doc["datasets"][0]["fields"][0]["display_name"] = "Amount".into();
+    for sql in [
+        "unrelated.x",
+        "source.*",
+        "SUM(SUM(x)) OVER ()",
+        "ROW_NUMBER() OVER (ORDER BY SUM(x))",
+        "AGG(source.x)",
+    ] {
+        for expression in [
+            serde_json::json!({"sql":sql}),
+            serde_json::json!({"nonportable_dialects":[{"dialect":"DUCKDB","expression":sql}]}),
+        ] {
+            doc["datasets"][0]["fields"][0]["expression"] = expression;
+            assert!(draft_scope(&doc).is_err(), "{sql}");
+        }
+    }
+    for qualifier in ["source", "order_rows", "orders"] {
+        let sql = format!("SUM({qualifier}.x) OVER ()");
+        doc["datasets"][0]["fields"][0]["expression"] = serde_json::json!({"sql":sql});
+        assert_eq!(
+            draft_scope(&doc).unwrap().models[0].dimensions[0]
+                .sql
+                .as_deref(),
+            Some("SUM(x) OVER ()")
+        );
+    }
+}
+
+#[test]
+fn converter_calendar_fields_and_metrics_bind_for_every_portable_target() {
+    let mut doc = draft_document();
+    doc["datasets"][0]["fields"] = serde_json::json!([
+        {"name":"placed","display_name":"Order date","expression":{"sql":"placed"}},
+        {"name":"shipped","expression":{"sql":"shipped"}},
+        {"name":"weekday_number","expression":{"sql":"2 * DAYOFWEEK(placed)"}}
+    ]);
+    doc["datasets"][0]["metrics"] = serde_json::json!([
+        {"name":"weeks","expression":{"sql":"MAX(DATEDIFF(week, placed, shipped))"}},
+        {"name":"days","expression":{"sql":"MAX(DATEDIFF(day, placed, shipped))"}}
+    ]);
+    for target in [
+        OssieTarget::DuckDb,
+        OssieTarget::Postgres,
+        OssieTarget::Snowflake,
+        OssieTarget::BigQuery,
+        OssieTarget::Databricks,
+        OssieTarget::ClickHouse,
+    ] {
+        let scope = OssieForwardAdapter
+            .select_scope(
+                &doc.to_string(),
+                OssieSerialization::Json,
+                OssieConsumerProfile::OssieCore,
+                target,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+        let graph = scope.into_graph().unwrap();
+        let query = serde_json::json!({"dimensions":["orders.weekday_number"], "metrics":["orders.weeks","orders.days"]});
+        let sql = sqlctx::SqlGenerator::new(&graph)
+            .generate_ossie_wide(&query)
+            .unwrap();
+        assert!(
+            sql.contains("placed") && sql.contains("shipped"),
+            "{target:?}: {sql}"
+        );
+    }
+}
+
+#[test]
+fn converter_dates_use_iso_weekdays_and_monday_boundaries() {
+    let mut doc = draft_document();
+    doc["datasets"][0]["source"] = "raw_orders".into();
+    doc["datasets"][0]["fields"].as_array_mut().unwrap().extend([
+        serde_json::json!({"name":"placed", "display_name":"Order date", "expression":{"sql":"day_value"}}),
+        serde_json::json!({"name":"weekday_number", "expression":{"sql":"EXTRACT(DAYOFWEEK FROM day_value)"}}),
+        serde_json::json!({"name":"weeks", "expression":{"sql":"DATEDIFF(week, day_value, DATE '2026-01-05')"}})
+    ]);
+    let graph = draft_scope(&doc).unwrap().into_graph().unwrap();
+    let query = serde_json::json!({"dimensions":["orders.weekday_number","orders.weeks"],"filters":["DATE_PART('dayofweek', orders.placed) = 7"]});
+    let sql = sqlctx::SqlGenerator::new(&graph)
+        .generate_ossie_wide(&query)
+        .unwrap()
+        .to_uppercase();
+    assert_eq!(sql.matches("ISODOW").count(), 2, "{sql}");
+    assert_eq!(sql.matches("DATE_TRUNC").count(), 2, "{sql}");
+    let sql = sqlctx::QueryRewriter::new(&graph).rewrite_with_dialect(
+        "SELECT EXTRACT(DAYOFWEEK FROM placed) AS weekday_num, DATE_PART('dayofweek', placed) AS other_day FROM orders WHERE EXTRACT(DAYOFWEEK FROM placed) = 7",
+        polyglot_sql::DialectType::DuckDB
+    ).unwrap().to_uppercase();
+    assert!(sql.matches("ISODOW").count() >= 3, "{sql}");
+}
+
+#[test]
+fn converter_wide_paths_obey_declared_cardinality_without_assuming_unique_keys() {
+    let mut doc = serde_json::json!({
+        "version":"0.3.0.dev0","name":"shop","datasets":[
+            {"name":"customers", "source":"raw_customers", "fields":[
+                {"name":"customer_id","expression":{"sql":"customer_id"}},
+                {"name":"region","expression":{"sql":"region"}}
+            ], "metrics":[{"name":"customers_count","expression":{"sql":"COUNT(*)"}}]},
+            {"name":"orders", "source":"raw_orders","fields":[
+                {"name":"buyer","expression":{"sql":"buyer"}},
+                {"name":"status","expression":{"sql":"status"}}
+            ], "metrics":[{"name":"orders_count","expression":{"sql":"COUNT(*)"}}]}
+        ],
+        "relationships":[{"name":"customer_orders", "from":"customers", "to":"orders",
+            "from_columns":["customer_id"], "to_columns":["buyer"], "cardinality":"OneToMany"}]
+    });
+    for (cardinality, orders_to_customer, customer_to_orders) in [
+        ("OneToMany", true, false),
+        ("OneToOne", true, true),
+        ("ManyToOne", false, true),
+    ] {
+        doc["relationships"][0]["cardinality"] = cardinality.into();
+        let graph = draft_scope(&doc).unwrap().into_graph().unwrap();
+        for (metric, dimension, allowed) in [
+            (
+                "orders.orders_count",
+                "customers.region",
+                orders_to_customer,
+            ),
+            (
+                "customers.customers_count",
+                "orders.status",
+                customer_to_orders,
+            ),
+        ] {
+            let result = sqlctx::SqlGenerator::new(&graph).generate_ossie_wide(
+                &serde_json::json!({"metrics":[metric],"dimensions":[dimension]}),
+            );
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "{cardinality} {metric}: {result:?}"
+            );
+            if let Ok(sql) = result {
+                let sql = sql.replace('"', "");
+                let condition = if metric.starts_with("orders.") {
+                    "orders.buyer = customers.customer_id"
+                } else {
+                    "customers.customer_id = orders.buyer"
+                };
+                assert!(sql.contains(condition), "{sql}");
+            }
+        }
+    }
+    doc["relationships"][0]["cardinality"] = "ManyToMany".into();
+    assert!(draft_scope(&doc).is_err());
+    doc["relationships"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cardinality");
+    assert_eq!(
+        draft_scope(&doc).unwrap().models[0].relationships[0].r#type,
+        sqlctx::RelationshipType::ManyToOne
+    );
+    let historical = OssieForwardAdapter.inspect_with_revision(
+        &doc.to_string(),
+        OssieSerialization::Json,
+        OssieConsumerProfile::OssieCore,
+        Some(DRAFT_REVISION),
+    );
+    assert!(historical
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "ossie.semantic.relationship.target_key_not_unique"));
+    doc["relationships"][0]["cardinality"] = "OneToMany".into();
+    let query = "metrics: [orders.orders_count]\ndimensions: [customers.region]";
+    let sql = sqlctx::compile_with_yaml_query(&doc.to_string(), query).unwrap();
+    assert!(sql.contains("LEFT JOIN"), "{sql}");
+    let parameterized = format!("{query}\nparameter_values: {{status: paid}}");
+    assert!(sqlctx::compile_with_yaml_query(&doc.to_string(), &parameterized).is_err());
+}
 
 fn draft_document() -> serde_json::Value {
     let mut document = latest_document();

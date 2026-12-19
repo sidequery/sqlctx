@@ -179,11 +179,59 @@ struct Component {
 struct Edge {
     from: String,
     to: String,
-    index: usize,
+    from_keys: Vec<String>,
+    to_keys: Vec<String>,
+    condition: Option<String>,
+    reversed: bool,
+}
+
+// Wide-table paths only step toward a declared one side (section 4).
+// Do not use graph shortest paths: two distinct paths must remain ambiguous.
+fn wide_edges(graph: &SemanticGraph) -> HashMap<String, Vec<Edge>> {
+    let mut edges = HashMap::<String, Vec<Edge>>::new();
+    for model in graph.models() {
+        for rel in model.relationships.iter().filter(|rel| rel.active) {
+            let from = &model.name;
+            let to = rel.related_model();
+            if matches!(
+                rel.r#type,
+                RelationshipType::ManyToOne | RelationshipType::OneToOne
+            ) {
+                let (from_keys, to_keys) = if rel.r#type == RelationshipType::OneToOne {
+                    (rel.primary_key_columns(), rel.foreign_key_columns())
+                } else {
+                    (rel.foreign_key_columns(), rel.primary_key_columns())
+                };
+                edges.entry(from.clone()).or_default().push(Edge {
+                    from: from.clone(),
+                    to: to.to_owned(),
+                    from_keys,
+                    to_keys,
+                    condition: rel.sql.clone(),
+                    reversed: false,
+                });
+            }
+            if matches!(
+                rel.r#type,
+                RelationshipType::OneToMany | RelationshipType::OneToOne
+            ) {
+                edges.entry(to.to_owned()).or_default().push(Edge {
+                    from: to.to_owned(),
+                    to: from.clone(),
+                    from_keys: rel.foreign_key_columns(),
+                    to_keys: rel.primary_key_columns(),
+                    condition: rel.sql.clone(),
+                    reversed: true,
+                });
+            }
+        }
+    }
+    edges
 }
 struct Planner<'a, 'g> {
     generator: &'a SqlGenerator<'g>,
     components: Vec<Component>,
+    edges: HashMap<String, Vec<Edge>>,
     paths: HashMap<(String, String), Vec<Vec<Edge>>>,
 }
 impl SqlGenerator<'_> {
@@ -218,6 +266,7 @@ impl SqlGenerator<'_> {
             Planner {
                 generator: self,
                 components: vec![],
+                edges: wide_edges(self.graph),
                 paths: HashMap::new(),
             }
             .compile(query)
@@ -242,7 +291,10 @@ impl SqlGenerator<'_> {
             || query.with_totals
             || query.consumption_base_model.is_some()
             || !query.required_population_models.is_empty()
-            || query.parameter_values.is_some()
+            || query
+                .parameter_values
+                .as_ref()
+                .is_some_and(|values| !values.is_empty())
             || query.prepared_policies.model_names().next().is_some()
         {
             return Err(fail(
@@ -274,7 +326,9 @@ impl SqlGenerator<'_> {
                 .collect::<Vec<_>>()
         };
         let mut request = serde_json::json!({"dimensions": entries(&query.dimensions, "field"), "metrics": entries(&query.metrics, "metric")});
-        if let [filter] = query.filters.as_slice() {
+        if crate::adapters::ossie::is_converter_scope(self.graph) {
+            request["filters"] = serde_json::json!(query.filters);
+        } else if let [filter] = query.filters.as_slice() {
             request["filter"] = filter.clone().into();
         } else if !query.filters.is_empty() {
             request["filter"] = query
@@ -326,6 +380,11 @@ impl<'a, 'g> Planner<'a, 'g> {
     fn emit_final(&self, expression: Expression) -> Result<String> {
         let expression =
             dialects::ossie_index_offsets(expression, DialectType::DuckDB, self.generator.dialect)?;
+        let expression = if crate::adapters::ossie::is_converter_scope(self.generator.graph) {
+            crate::adapters::ossie_sql::converter_output_dates(expression, self.generator.dialect)?
+        } else {
+            expression
+        };
         self.generator.emit_expression(&expression)
     }
     fn source_expression(&self, sql: &str, source: DialectType) -> Result<Expression> {
@@ -477,19 +536,45 @@ impl<'a, 'g> Planner<'a, 'g> {
             .collect()
     }
     fn compile(&mut self, query: &Value) -> Result<String> {
+        let converter = crate::adapters::ossie::is_converter_scope(self.generator.graph);
+        let filter_key = if converter { "filters" } else { "filter" };
         let object = query
             .as_object()
             .ok_or_else(|| fail("E_INVALID_QUERY", "query must be an object"))?;
         if object
             .keys()
-            .any(|k| !["dimensions", "metrics", "filter"].contains(&k.as_str()))
+            .any(|k| !["dimensions", "metrics", filter_key].contains(&k.as_str()))
         {
             return Err(fail("E_INVALID_QUERY", "unknown query property"));
         }
         let dimension_shapes = self.entry_shapes(query, "dimensions", "field")?;
         let metric_shapes = self.entry_shapes(query, "metrics", "metric")?;
-        let filter = object
-            .get("filter")
+        let mut predicate = object.get(filter_key);
+        if converter {
+            if let Some(filters) = predicate {
+                let filters = filters
+                    .as_array()
+                    .filter(|items| {
+                        items
+                            .iter()
+                            .all(|item| item.as_str().is_some_and(|text| !text.trim().is_empty()))
+                    })
+                    .ok_or_else(|| {
+                        fail(
+                            "E_INVALID_QUERY",
+                            "filters must be an array of nonempty expressions",
+                        )
+                    })?;
+                if filters.len() > 1 {
+                    return Err(fail(
+                        "E_DEFERRED_MULTIPLE_FILTERS",
+                        "at most one row filter is supported",
+                    ));
+                }
+                predicate = filters.first();
+            }
+        }
+        let filter = predicate
             .map(|value| {
                 let sql = value
                     .as_str()
@@ -497,7 +582,7 @@ impl<'a, 'g> Planner<'a, 'g> {
                     .ok_or_else(|| {
                         fail("E_INVALID_QUERY", "filter must be a nonempty expression")
                     })?;
-                crate::adapters::ossie_sql::lower_ossie_sql(sql, DialectType::DuckDB)
+                crate::adapters::ossie_sql::lower_profile_sql(sql, DialectType::DuckDB, converter)
                     .map_err(|error| fail("E_INVALID_QUERY", format!("malformed filter: {error}")))
                     .and_then(|lowered| {
                         parse_semantic_expression(&lowered).map_err(|error| {
@@ -564,10 +649,11 @@ impl<'a, 'g> Planner<'a, 'g> {
             ));
         }
         let mut outputs = HashSet::new();
-        if dimensions
-            .iter()
-            .chain(metrics.iter())
-            .any(|e| !outputs.insert(&e.normalized_output))
+        if !converter
+            && dimensions
+                .iter()
+                .chain(metrics.iter())
+                .any(|e| !outputs.insert(&e.normalized_output))
         {
             return Err(fail(
                 "E_NAME_COLLISION",
@@ -893,7 +979,7 @@ impl<'a, 'g> Planner<'a, 'g> {
             return paths.clone();
         }
         fn visit(
-            graph: &SemanticGraph,
+            edges: &HashMap<String, Vec<Edge>>,
             current: &str,
             target: &str,
             seen: &mut HashSet<String>,
@@ -908,22 +994,10 @@ impl<'a, 'g> Planner<'a, 'g> {
                 return;
             }
             seen.insert(current.to_owned());
-            if let Some(model) = graph.get_model(current) {
-                for (index, relationship) in model.relationships.iter().enumerate() {
-                    let next = relationship.related_model();
-                    if !relationship.active
-                        || relationship.r#type != RelationshipType::ManyToOne
-                        || seen.contains(next)
-                        || next == current
-                    {
-                        continue;
-                    }
-                    path.push(Edge {
-                        from: current.to_owned(),
-                        to: next.to_owned(),
-                        index,
-                    });
-                    visit(graph, next, target, seen, path, paths);
+            for edge in edges.get(current).into_iter().flatten() {
+                if !seen.contains(&edge.to) {
+                    path.push(edge.clone());
+                    visit(edges, &edge.to, target, seen, path, paths);
                     path.pop();
                 }
             }
@@ -931,7 +1005,7 @@ impl<'a, 'g> Planner<'a, 'g> {
         }
         let mut paths = vec![];
         visit(
-            self.generator.graph,
+            &self.edges,
             from,
             to,
             &mut HashSet::new(),
@@ -996,7 +1070,7 @@ impl<'a, 'g> Planner<'a, 'g> {
                     .unwrap_or_default()
                 {
                     needed.insert(edge.to.clone());
-                    if added.insert((edge.from.clone(), edge.index)) {
+                    if added.insert(edge.to.clone()) {
                         edges.push(edge);
                     }
                 }
@@ -1045,25 +1119,14 @@ impl<'a, 'g> Planner<'a, 'g> {
         }
         for edges in trees.values() {
             for edge in edges {
-                let rel = &self
-                    .generator
-                    .graph
-                    .get_model(&edge.from)
-                    .unwrap()
-                    .relationships[edge.index];
-                inputs.entry(edge.from.clone()).or_default().extend(
-                    rel.foreign_key_columns.clone().unwrap_or_else(|| {
-                        vec![rel
-                            .foreign_key
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_id", edge.to))]
-                    }),
-                );
-                inputs.entry(edge.to.clone()).or_default().extend(
-                    rel.primary_key_columns.clone().unwrap_or_else(|| {
-                        vec![rel.primary_key.clone().unwrap_or_else(|| "id".into())]
-                    }),
-                );
+                inputs
+                    .entry(edge.from.clone())
+                    .or_default()
+                    .extend(edge.from_keys.iter().cloned());
+                inputs
+                    .entry(edge.to.clone())
+                    .or_default()
+                    .extend(edge.to_keys.iter().cloned());
             }
         }
         let mut row_ids = HashMap::new();
@@ -1157,28 +1220,18 @@ impl<'a, 'g> Planner<'a, 'g> {
         for (branch, home) in homes.iter().enumerate() {
             let mut relation = format!("{} AS {}", source_names[home], self.q(home));
             for edge in &trees[home] {
-                let rel = &self
-                    .generator
-                    .graph
-                    .get_model(&edge.from)
-                    .unwrap()
-                    .relationships[edge.index];
-                let from_keys = rel.foreign_key_columns.clone().unwrap_or_else(|| {
-                    vec![rel
-                        .foreign_key
-                        .clone()
-                        .unwrap_or_else(|| format!("{}_id", edge.to))]
-                });
-                let to_keys = rel.primary_key_columns.clone().unwrap_or_else(|| {
-                    vec![rel.primary_key.clone().unwrap_or_else(|| "id".into())]
-                });
-                let condition = if let Some(sql) = &rel.sql {
-                    sql.replace("{from}", &self.q(&edge.from))
-                        .replace("{to}", &self.q(&edge.to))
+                let condition = if let Some(sql) = &edge.condition {
+                    let (from, to) = if edge.reversed {
+                        (&edge.to, &edge.from)
+                    } else {
+                        (&edge.from, &edge.to)
+                    };
+                    sql.replace("{from}", &self.q(from))
+                        .replace("{to}", &self.q(to))
                 } else {
-                    from_keys
+                    edge.from_keys
                         .iter()
-                        .zip(&to_keys)
+                        .zip(&edge.to_keys)
                         .map(|(a, b)| {
                             format!(
                                 "{}.{} = {}.{}",

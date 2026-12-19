@@ -3,7 +3,7 @@
 //! Warehouse SQL alternatives do not use this module. Unknown function calls
 //! remain extensions, as requested by the expression-language proposal.
 
-use polyglot_sql::expressions::{DateTimeField, ExtractFunc, Function};
+use polyglot_sql::expressions::{DateTimeField, ExtractFunc, Function, IntervalUnit};
 use polyglot_sql::tokens::TokenType;
 use polyglot_sql::{Dialect, DialectType, Error, Expression};
 
@@ -428,13 +428,213 @@ fn bigquery_filter(node: Expression) -> polyglot_sql::Result<Expression> {
     serde_json::from_value(value).map_err(|error| invalid(error.to_string()))
 }
 
-fn normalize(node: Expression, target: DialectType) -> polyglot_sql::Result<Expression> {
+// The converter revision defines an ISO week, independent of the warehouse's
+// Sunday numbering and session settings. Earlier pins keep their own semantics.
+fn iso_weekday(value: Expression, target: DialectType) -> polyglot_sql::Result<Expression> {
+    match target {
+        DialectType::DuckDB | DialectType::PostgreSQL => {
+            Ok(Expression::Extract(Box::new(ExtractFunc {
+                this: value,
+                field: DateTimeField::Custom("ISODOW".into()),
+            })))
+        }
+        DialectType::Snowflake | DialectType::ClickHouse => {
+            Ok(Expression::Function(Box::new(Function::new(
+                if target == DialectType::Snowflake {
+                    "DAYOFWEEKISO"
+                } else {
+                    "toDayOfWeek"
+                },
+                vec![value],
+            ))))
+        }
+        DialectType::Databricks => {
+            let date = Dialect::get(target).generate(&value)?;
+            polyglot_sql::parse_one(
+                &format!(
+                    "(UNIX_DATE(CAST({date} AS DATE)) - {} + 1)",
+                    databricks_monday(&date)
+                ),
+                target,
+            )
+        }
+        DialectType::BigQuery => {
+            // Count from Monday. Unlike weekday numbers, this convention
+            // also survives translation through the DuckDB intermediate.
+            let date = Dialect::get(target).generate(&value)?;
+            let sql = format!(
+                "(DATE_DIFF(DATE({date}), DATE_TRUNC(DATE({date}), WEEK(MONDAY)), DAY) + 1)"
+            );
+            polyglot_sql::parse_one(&sql, target)
+        }
+        _ => Err(invalid("Unsupported ISO weekday target")),
+    }
+}
+
+// Polyglot emits DATEDIFF(DAY, ...) and then binds DAY as a column.
+// UNIX_DATE gives a calendar-day ordinal without that ambiguous argument.
+fn databricks_monday(date: &str) -> String {
+    format!("UNIX_DATE(CAST(DATE_TRUNC('week', {date}) AS DATE))")
+}
+
+fn iso_week_difference(
+    start: &Expression,
+    end: &Expression,
+    target: DialectType,
+) -> polyglot_sql::Result<Expression> {
+    let dialect = Dialect::get(target);
+    let start = dialect.generate(start)?;
+    let end = dialect.generate(end)?;
+    let monday = |s: &str| format!("DATE_TRUNC('week', CAST({s} AS TIMESTAMP))");
+    let sql = match target {
+        DialectType::DuckDB => format!("DATE_DIFF('week', {}, {})", monday(&start), monday(&end)),
+        DialectType::Databricks => format!("(({} - {}) / 7)", databricks_monday(&end), databricks_monday(&start)),
+        DialectType::PostgreSQL => format!("(EXTRACT(DAY FROM ({} - {})) / 7)", monday(&end), monday(&start)),
+        DialectType::BigQuery => format!("DATE_DIFF({end}, {start}, WEEK(MONDAY))"),
+        DialectType::Snowflake => format!("(DATEDIFF(day, DATEADD(day, 1 - DAYOFWEEKISO({start}), {start}), DATEADD(day, 1 - DAYOFWEEKISO({end}), {end})) / 7)"),
+        DialectType::ClickHouse => format!("dateDiff('week', {start}, {end})"),
+        _ => return Err(invalid("Unsupported ISO week target")),
+    };
+    polyglot_sql::parse_one(&sql, target)
+}
+
+// The query compilers use DuckDB as an intermediate dialect. Polyglot leaves
+// DuckDB's quoted date units and ISODOW spelling in several other dialects.
+// Apply the same calendar rules again at that last target boundary.
+pub(crate) fn converter_output_dates(
+    expression: Expression,
+    target: DialectType,
+) -> crate::Result<Expression> {
+    use polyglot_sql::expressions::{DateDiffFunc, Literal};
+    if !matches!(
+        target,
+        DialectType::BigQuery
+            | DialectType::ClickHouse
+            | DialectType::Databricks
+            | DialectType::PostgreSQL
+            | DialectType::Snowflake
+    ) {
+        return Ok(expression);
+    }
+    polyglot_sql::traversal::transform_all(expression, &|node| {
+        let f = match node {
+            Expression::Extract(f)
+                if matches!(&f.field, DateTimeField::Custom(name) if name.eq_ignore_ascii_case("ISODOW")) =>
+            {
+                return iso_weekday(f.this, target);
+            }
+            Expression::Function(f) if !f.quoted && f.qualified_name.is_empty() => f,
+            _ => return Ok(node),
+        };
+        if f.name.eq_ignore_ascii_case("ISODOW") && f.args.len() == 1 {
+            return iso_weekday(f.args[0].clone(), target);
+        }
+        if f.args.len() != 3 || !(f.name.eq_ignore_ascii_case("DATE_DIFF") || f.name.eq_ignore_ascii_case("DATEDIFF")) {
+            return Ok(Expression::Function(f));
+        }
+        let Some(Literal::String(unit)) = crate::core::literal(&f.args[0]) else {
+            return Ok(Expression::Function(f));
+        };
+        let unit = match unit.to_ascii_lowercase().as_str() {
+            "year" => IntervalUnit::Year,
+            "quarter" => IntervalUnit::Quarter,
+            "month" => IntervalUnit::Month,
+            "week" => IntervalUnit::Week,
+            "day" => IntervalUnit::Day,
+            "hour" => IntervalUnit::Hour,
+            "minute" => IntervalUnit::Minute,
+            "second" => IntervalUnit::Second,
+            _ => return Ok(Expression::Function(f)),
+        };
+        let mut start = f.args[1].clone();
+        let mut end = f.args[2].clone();
+        if unit == IntervalUnit::Week {
+            // Strip paired DuckDB week truncations before rendering the
+            // warehouse equivalent, especially Snowflake's session-dependent WEEK.
+            if let (Some(a), Some(b)) = (week_input(&start), week_input(&end)) {
+                start = a;
+                end = b;
+            }
+        }
+        let diff = DateDiffFunc { this: end, expression: start, unit: Some(unit) };
+        normalize(Expression::DateDiff(Box::new(diff)), target, true)
+    }).map_err(|e| crate::error::SqlctxError::SqlGeneration(e.to_string()))
+}
+
+fn week_input(expr: &Expression) -> Option<Expression> {
+    use polyglot_sql::expressions::Literal;
+    match expr {
+        Expression::DateTrunc(f) if f.unit == DateTimeField::Week => Some(f.this.clone()),
+        Expression::Function(f)
+            if f.name.eq_ignore_ascii_case("DATE_TRUNC")
+                && f.args.len() == 2
+                && matches!(crate::core::literal(&f.args[0]), Some(Literal::String(unit)) if unit.eq_ignore_ascii_case("week")) =>
+        {
+            Some(f.args[1].clone())
+        }
+        _ => None,
+    }
+}
+
+fn normalize(
+    node: Expression,
+    target: DialectType,
+    converter: bool,
+) -> polyglot_sql::Result<Expression> {
     let node = if target == DialectType::BigQuery {
         bigquery_filter(node)?
     } else {
         node
     };
     match node {
+        Expression::DayOfWeek(function) if converter => iso_weekday(function.this, target),
+        Expression::Extract(function)
+            if converter && function.field == DateTimeField::DayOfWeek =>
+        {
+            iso_weekday(function.this, target)
+        }
+        Expression::DateDiff(function)
+            if converter && function.unit == Some(IntervalUnit::Week) =>
+        {
+            iso_week_difference(&function.expression, &function.this, target)
+        }
+        Expression::DateDiff(function)
+            if converter
+                && target == DialectType::Databricks
+                && function.unit == Some(IntervalUnit::Day) =>
+        {
+            let dialect = Dialect::get(target);
+            let start = dialect.generate(&function.expression)?;
+            let end = dialect.generate(&function.this)?;
+            polyglot_sql::parse_one(
+                &format!("(UNIX_DATE(CAST({end} AS DATE)) - UNIX_DATE(CAST({start} AS DATE)))"),
+                target,
+            )
+        }
+        Expression::DateDiff(function)
+            if converter && matches!(target, DialectType::Databricks | DialectType::ClickHouse) =>
+        {
+            let unit = format!(
+                "{:?}",
+                function
+                    .unit
+                    .ok_or_else(|| invalid("DATEDIFF requires a unit"))?
+            );
+            let (name, part) = if target == DialectType::ClickHouse {
+                ("dateDiff", Expression::string(unit.to_ascii_lowercase()))
+            } else {
+                (
+                    "DATEDIFF",
+                    Expression::Var(Box::new(polyglot_sql::expressions::Var {
+                        this: unit.to_ascii_uppercase(),
+                    })),
+                )
+            };
+            Ok(Expression::Function(Box::new(Function::new(
+                name,
+                vec![part, function.expression, function.this],
+            ))))
+        }
         Expression::CurrentTime(_) if target == DialectType::DuckDB => {
             polyglot_sql::parse_one("LOCALTIME", target)
         }
@@ -600,10 +800,14 @@ fn normalize(node: Expression, target: DialectType) -> polyglot_sql::Result<Expr
                     | "SECOND",
                     [_],
                 ) => {
-                    return normalize(extract(&name, args[0].clone())?, target);
+                    return normalize(extract(&name, args[0].clone())?, target, converter);
                 }
                 ("DATE_PART", [part, _]) => {
-                    return normalize(extract(part.trim_matches('\''), args[1].clone())?, target);
+                    return normalize(
+                        extract(part.trim_matches('\''), args[1].clone())?,
+                        target,
+                        converter,
+                    );
                 }
                 _ => None,
             };
@@ -619,15 +823,27 @@ fn normalize(node: Expression, target: DialectType) -> polyglot_sql::Result<Expr
 
 /// Lower the portable expression, preserving exact rather than approximate SQL.
 pub fn lower_ossie_sql(sql: &str, target: DialectType) -> Result<String, String> {
+    lower_profile_sql(sql, target, false)
+}
+
+pub(crate) fn lower_profile_sql(
+    sql: &str,
+    target: DialectType,
+    converter: bool,
+) -> Result<String, String> {
     // Polyglot's recursive transformer has large stack frames. Reuse the
     // established native semantic boundary, including its WASM-safe fallback.
     crate::semantic_input::with_semantic_stack(|| {
-        lower_ossie_sql_inner(sql, target).map_err(crate::error::SqlctxError::Validation)
+        lower_ossie_sql_inner(sql, target, converter).map_err(crate::error::SqlctxError::Validation)
     })
     .map_err(|error| error.to_string())
 }
 
-fn lower_ossie_sql_inner(sql: &str, target: DialectType) -> Result<String, String> {
+fn lower_ossie_sql_inner(
+    sql: &str,
+    target: DialectType,
+    converter: bool,
+) -> Result<String, String> {
     let expression = parse_portable_expression(sql)?;
     let dialect = Dialect::get(target);
     // Lower child expressions first, including portable functions inside aggregates.
@@ -635,22 +851,24 @@ fn lower_ossie_sql_inner(sql: &str, target: DialectType) -> Result<String, Strin
         value: &mut serde_json::Value,
         target: DialectType,
         dialect: &Dialect,
+        converter: bool,
     ) -> Result<(), String> {
         match value {
             serde_json::Value::Object(fields) => {
                 for child in fields.values_mut() {
-                    rewrite(child, target, dialect)?;
+                    rewrite(child, target, dialect, converter)?;
                 }
             }
             serde_json::Value::Array(values) => {
                 for child in values {
-                    rewrite(child, target, dialect)?;
+                    rewrite(child, target, dialect, converter)?;
                 }
             }
             _ => return Ok(()),
         }
         if let Ok(node) = serde_json::from_value::<Expression>(value.clone()) {
-            let normalized = normalize(node, target).map_err(|error| error.to_string())?;
+            let normalized =
+                normalize(node, target, converter).map_err(|error| error.to_string())?;
             let transformed = dialect
                 .transform(normalized)
                 .map_err(|error| error.to_string())?;
@@ -683,7 +901,7 @@ fn lower_ossie_sql_inner(sql: &str, target: DialectType) -> Result<String, Strin
         }
     }
     pin_portable_order(&mut value);
-    rewrite(&mut value, target, &dialect)?;
+    rewrite(&mut value, target, &dialect, converter)?;
     let expression = serde_json::from_value(value).map_err(|error| error.to_string())?;
     crate::semantic_input::dialects::generate_preserving_null_order(
         &expression,
