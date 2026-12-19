@@ -150,12 +150,29 @@ class _SerializedCursor:
 
     def execute_bounded(self, sql: str) -> Any:
         """Transport-only bounded drain; ordinary library execution is unchanged."""
-        from sqlctx.server.common import bounded_table
+        from contextlib import nullcontext
 
-        with self._lock:
-            result = self._adapter.execute(sql)
-            reader = self._adapter.fetch_record_batch(result)
-            return _MaterializedResult(bounded_table(reader))
+        from sqlctx.server.common import bounded_table, remaining_execution_time
+
+        remaining = remaining_execution_time()
+        if not self._lock.acquire(timeout=remaining if remaining is not None else -1):
+            raise ValueError("Query exceeded server execution deadline")
+        try:
+            # Recheck after waiting so a timed-out client never leaves queued
+            # work that starts when the previous statement eventually returns.
+            remaining = remaining_execution_time()
+            bounded = getattr(self._adapter, "bounded_execution", None)
+            execution = (
+                bounded(sql, remaining)
+                if remaining is not None and callable(bounded)
+                else nullcontext(self._adapter.execute(sql))
+            )
+            with execution as result:
+                remaining_execution_time()
+                reader = self._adapter.fetch_record_batch(result)
+                return _MaterializedResult(bounded_table(reader))
+        finally:
+            self._lock.release()
 
     def fetch_record_batch(self, result: Any) -> Any:
         """Return a RecordBatchReader; results from ``execute`` are already materialized."""

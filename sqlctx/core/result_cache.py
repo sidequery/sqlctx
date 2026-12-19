@@ -79,10 +79,11 @@ class _CacheEntry:
 class _InFlight:
     """Coordination record for a single in-flight computation generation."""
 
-    __slots__ = ("event", "result", "error")
+    __slots__ = ("event", "result", "error", "owner")
 
     def __init__(self):
         self.event = threading.Event()
+        self.owner = threading.get_ident()
         self.result: pa.Table | None = None
         self.error: BaseException | None = None
 
@@ -91,12 +92,13 @@ class ResultCache:
     """LRU-by-bytes Arrow result cache with TTL and singleflight dedup.
 
     - Entries are evicted in least-recently-used order once the total cached
-      bytes (sum of ``table.nbytes``) exceeds ``max_bytes``.
+      bytes (sum of ``table.nbytes``) exceeds ``max_bytes``. A table larger than
+      the entire budget is shared with existing waiters but never stored.
     - Entries older than ``ttl_seconds`` (per the injectable ``clock``) are
       treated as misses and purged.
     - Concurrent ``get_or_compute`` calls for the same key run ``compute``
-      exactly once; the rest wait for and share the result. If the in-flight
-      ``compute`` raises, that failure propagates to every waiter of the same
+      exactly once; the rest wait for and share the result. If computation
+      or cache insertion fails, the error propagates to every waiter of the same
       generation (they do not retry within that generation).
     """
 
@@ -132,6 +134,8 @@ class ResultCache:
             # Miss. Either join an in-flight compute or become the leader.
             inflight = self._inflight.get(key)
             if inflight is not None:
+                if inflight.owner == threading.get_ident():
+                    raise RuntimeError("A recursive cache computation cannot wait on its own result")
                 self._misses += 1
                 leader = False
             else:
@@ -150,6 +154,13 @@ class ResultCache:
         # Leader path: run compute outside the lock so other keys are unblocked.
         try:
             table = compute()
+            with self._lock:
+                # Insertion can also fail (e.g. reading the clock or table size).
+                # Publish success only once the cache entry is ready.
+                self._insert_locked(key, table)
+                inflight.result = table
+                if self._inflight.get(key) is inflight:
+                    del self._inflight[key]
         except BaseException as exc:  # noqa: BLE001 - propagate to all waiters
             inflight.error = exc
             with self._lock:
@@ -159,11 +170,6 @@ class ResultCache:
             inflight.event.set()
             raise
 
-        inflight.result = table
-        with self._lock:
-            self._insert_locked(key, table)
-            if self._inflight.get(key) is inflight:
-                del self._inflight[key]
         inflight.event.set()
         return table
 
@@ -203,6 +209,8 @@ class ResultCache:
 
     def _insert_locked(self, key: str, table: pa.Table) -> None:
         nbytes = int(table.nbytes)
+        if nbytes > self._max_bytes:
+            return
 
         # Replace any existing entry (e.g. re-inserted after expiry).
         existing = self._store.pop(key, None)
@@ -216,9 +224,6 @@ class ResultCache:
         self._evict_locked()
 
     def _evict_locked(self) -> None:
-        # Evict least-recently-used entries until within budget. A single entry
-        # larger than max_bytes is kept (evicting it would leave nothing served
-        # for the compute we just paid for); everything else is dropped.
-        while self._total_bytes > self._max_bytes and len(self._store) > 1:
+        while self._total_bytes > self._max_bytes:
             _evicted_key, evicted = self._store.popitem(last=False)
             self._total_bytes -= evicted.nbytes

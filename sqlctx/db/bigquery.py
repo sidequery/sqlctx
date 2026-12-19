@@ -1,7 +1,10 @@
 """BigQuery database adapter."""
 
+from contextlib import contextmanager
+from time import monotonic
 from typing import Any
 
+from sqlctx.db._deadline import cancel_after
 from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier, validate_query_history_params
 
 
@@ -101,6 +104,13 @@ class BigQueryAdapter(BaseDatabaseAdapter):
         """Execute SQL query."""
         query_job = self.client.query(sql)
         return BigQueryResult(query_job)
+
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        deadline = monotonic() + timeout_seconds
+        job = self.client.query(sql, timeout=timeout_seconds)
+        with cancel_after(max(0, deadline - monotonic()), job.cancel):
+            yield BigQueryResult(job)
 
     def executemany(self, sql: str, params: list) -> Any:
         """Execute SQL with multiple parameter sets.

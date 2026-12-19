@@ -1,9 +1,11 @@
 """MotherDuck database adapter."""
 
+from contextlib import contextmanager
 from typing import Any
 
 import duckdb
 
+from sqlctx.db._deadline import cancel_after
 from sqlctx.db._duckdb_compat import fetch_arrow_reader
 from sqlctx.db.base import BaseDatabaseAdapter
 
@@ -41,6 +43,11 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
     def execute(self, sql: str) -> Any:
         """Execute SQL and return DuckDB relation."""
         return self.conn.execute(sql)
+
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        with cancel_after(timeout_seconds, self.conn.interrupt):
+            yield self.execute(sql)
 
     def executemany(self, sql: str, params: list) -> Any:
         """Execute SQL with multiple parameter sets."""

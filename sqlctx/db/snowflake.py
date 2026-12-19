@@ -1,8 +1,10 @@
 """Snowflake database adapter."""
 
+from contextlib import closing, contextmanager
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from sqlctx.db._deadline import submission_budget
 from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier, validate_query_history_params
 
 
@@ -131,6 +133,12 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
         cursor = self.conn.cursor()
         cursor.execute(sql)
         return SnowflakeResult(cursor)
+
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        with closing(self.conn.cursor()) as cursor:
+            cursor.execute(sql, timeout=submission_budget(timeout_seconds))
+            yield SnowflakeResult(cursor)
 
     def executemany(self, sql: str, params: list) -> SnowflakeResult:
         """Execute SQL with multiple parameter sets."""

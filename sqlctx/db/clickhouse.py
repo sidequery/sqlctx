@@ -1,5 +1,6 @@
 """ClickHouse database adapter."""
 
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -93,6 +94,11 @@ class _ClickHouseCursor:
     def execute(self, sql: str) -> ClickHouseResult:
         return self._adapter.execute(sql)
 
+    def execute_bounded(self, sql: str) -> ClickHouseResult:
+        from sqlctx.server.common import remaining_execution_time
+
+        return self._adapter._execute(sql, timeout_seconds=remaining_execution_time())
+
     def fetchone(self, result: ClickHouseResult) -> tuple | None:
         return result.fetchone()
 
@@ -180,8 +186,19 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
             result = self._execute(sql, parameters=param_set)
         return result
 
-    def _execute(self, sql: str, parameters=None) -> ClickHouseResult:
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        yield self._execute(sql, timeout_seconds=timeout_seconds)
+
+    def _execute(self, sql: str, parameters=None, *, timeout_seconds: float | None = None) -> ClickHouseResult:
         from io import BytesIO
+
+        options = {}
+        if timeout_seconds is not None:
+            configured = float(self.client.params.get("max_execution_time") or 0)
+            if configured > 0:
+                timeout_seconds = min(timeout_seconds, configured)
+            options["settings"] = {"max_execution_time": timeout_seconds}
 
         # Only fall back before submitting SQL: a request or decode failure can
         # occur after a mutation has already committed on the server.
@@ -194,10 +211,10 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
 
         if raw_query is None:
             if parameters is None:
-                return ClickHouseResult(self.client.query(sql))
-            return ClickHouseResult(self.client.query(sql, parameters=parameters))
+                return ClickHouseResult(self.client.query(sql, **options))
+            return ClickHouseResult(self.client.query(sql, parameters=parameters, **options))
 
-        data = raw_query(sql, parameters=parameters, fmt="Parquet")
+        data = raw_query(sql, parameters=parameters, fmt="Parquet", **options)
         # Successful commands such as CREATE TABLE AS and INSERT SELECT have
         # no result body. They must not be decoded or submitted a second time.
         table = pq.read_table(BytesIO(data)) if data else pa.table({})

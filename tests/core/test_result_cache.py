@@ -111,6 +111,35 @@ def test_ttl_expiry_via_injected_clock():
     assert calls["n"] == 2
 
 
+def test_oversized_result_preserves_other_cached_results_and_byte_budget():
+    small = _table()
+    cache = ResultCache(max_bytes=small.nbytes)
+    cache.get_or_compute("small", lambda: small)
+    large = _table(2)
+    assert cache.get_or_compute("large", lambda: large) is large
+    assert cache.stats()["bytes"] == small.nbytes
+    assert cache.get_or_compute("small", _table) is small
+    assert cache.get_or_compute("large", lambda: small) is small
+
+
+def test_recursive_compute_does_not_wait_on_itself():
+    cache = ResultCache(max_bytes=1024)
+    errors = []
+
+    def recursive():
+        try:
+            cache.get_or_compute("k", lambda: cache.get_or_compute("k", _table))
+        except RuntimeError as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=recursive, daemon=True)
+    thread.start()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and "recursive" in str(errors[0])
+    assert cache.get_or_compute("k", _table).num_rows == 1
+
+
 def test_invalidate_all():
     cache = ResultCache(max_bytes=10 * 1024 * 1024)
     calls = {"n": 0}
@@ -128,8 +157,9 @@ def test_invalidate_all():
     assert calls["n"] == 2
 
 
-def test_singleflight_runs_compute_once():
-    cache = ResultCache(max_bytes=10 * 1024 * 1024)
+@pytest.mark.parametrize("invalidate,oversized", [(False, False), (True, False), (False, True)])
+def test_singleflight_runs_compute_once(invalidate, oversized):
+    cache = ResultCache(max_bytes=1 if oversized else 10 * 1024 * 1024)
 
     hold = threading.Event()
     entered = threading.Event()
@@ -150,6 +180,9 @@ def test_singleflight_runs_compute_once():
     t1 = threading.Thread(target=worker, args=("t1",))
     t1.start()
     assert entered.wait(timeout=5.0)  # leader is inside compute()
+    if invalidate:
+        # Clearing stored entries does not cancel the current generation.
+        cache.invalidate_all()
 
     t2 = threading.Thread(target=worker, args=("t2",))
     t2.start()
@@ -163,11 +196,14 @@ def test_singleflight_runs_compute_once():
     assert not t1.is_alive() and not t2.is_alive()
     assert calls["n"] == 1
     assert results["t1"] is results["t2"]
+    if oversized:
+        assert cache.stats()["entries"] == 0
+    else:
+        assert cache.get_or_compute("k", compute) is results["t1"]
 
 
-def test_singleflight_compute_raises_propagates_without_deadlock():
-    cache = ResultCache(max_bytes=10 * 1024 * 1024)
-
+@pytest.mark.parametrize("failure", ["compute", "insert"])
+def test_singleflight_failure_propagates_without_deadlock(failure):
     hold = threading.Event()
     entered = threading.Event()
     calls = {"n": 0}
@@ -175,11 +211,20 @@ def test_singleflight_compute_raises_propagates_without_deadlock():
     class BoomError(RuntimeError):
         pass
 
+    def clock():
+        if failure == "insert" and calls["n"] == 1:
+            raise BoomError("insert failed")
+        return time.monotonic()
+
+    cache = ResultCache(max_bytes=10 * 1024 * 1024, clock=clock)
+
     def compute():
         calls["n"] += 1
         entered.set()
         assert hold.wait(timeout=10.0)
-        raise BoomError("compute failed")
+        if failure == "compute" and calls["n"] == 1:
+            raise BoomError("compute failed")
+        return _table()
 
     errors: dict[str, BaseException] = {}
 
@@ -193,7 +238,8 @@ def test_singleflight_compute_raises_propagates_without_deadlock():
     t1.start()
     assert entered.wait(timeout=5.0)
 
-    t2 = threading.Thread(target=worker, args=("t2",))
+    # A stranded waiter must not prevent pytest from exiting on regression.
+    t2 = threading.Thread(target=worker, args=("t2",), daemon=True)
     t2.start()
     try:
         _wait_for_two_misses(cache)
@@ -206,10 +252,12 @@ def test_singleflight_compute_raises_propagates_without_deadlock():
     # The in-flight failure propagates to all waiters of that generation.
     assert calls["n"] == 1
     assert isinstance(errors.get("t1"), BoomError)
-    assert isinstance(errors.get("t2"), BoomError)
+    assert errors.get("t2") is errors["t1"]
+    assert cache.stats()["entries"] == 0
 
     # No deadlock and no poisoned state: a subsequent call recomputes cleanly.
-    ok = cache.get_or_compute("k", lambda: _table())
+    ok = cache.get_or_compute("k", compute)
+    assert calls["n"] == 2
     assert ok.num_rows == 1
 
 

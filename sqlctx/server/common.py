@@ -151,10 +151,22 @@ class ServerLimits:
 _default_limits = ServerLimits()
 request_limits: ContextVar[ServerLimits | None] = ContextVar("server_limits", default=None)
 _query_queue_deadline: ContextVar[float | None] = ContextVar("query_queue_deadline", default=None)
+_execution_deadline: ContextVar[float | None] = ContextVar("execution_deadline", default=None)
 
 
 def current_limits() -> ServerLimits:
     return request_limits.get() or _default_limits
+
+
+def remaining_execution_time() -> float | None:
+    """Seconds left for this driver call, or None outside bounded execution."""
+    deadline = _execution_deadline.get()
+    if deadline is None:
+        return None
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ValueError("Query exceeded server execution deadline")
+    return remaining
 
 
 def bounded_sql(sql: str, dialect: str) -> str:
@@ -187,6 +199,7 @@ def bounded_table(reader: Any) -> Any:
     batches = []
     rows = size = 0
     for batch in reader:
+        remaining_execution_time()
         rows += batch.num_rows
         size += batch.nbytes
         if rows > current_limits().max_rows or size > current_limits().max_bytes:
@@ -219,11 +232,29 @@ async def run_query_in_worker(fn, *args, **kwargs):
         except TimeoutError:
             raise QueryConcurrencyError("Server query concurrency limit reached") from None
 
+    # A direct asyncio.Task.cancel() bypasses run_sync's AnyIO cancel shield.
+    # Dispatch in a child so the parent joins active work before returning the
+    # shared token. Forward the original failure for HTTP error mapping and
+    # worker-raised cancellation, which the task group would otherwise absorb.
+    async def dispatch():
+        nonlocal result, error
+        try:
+            result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=anyio.CapacityLimiter(1))
+        except BaseException as exc:
+            error = exc
+
+    result = error = None
     token = _query_queue_deadline.set(deadline if timeout else None)
     try:
-        # The shared pool token is already reserved. A private dispatch limiter
-        # avoids acquiring it twice, while run_sync still shields active work.
-        return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=anyio.CapacityLimiter(1))
+        # If the event loop was stalled, the limiter can notify us before
+        # the timeout callback runs, even though the deadline already passed.
+        if timeout and monotonic() >= deadline:
+            raise QueryConcurrencyError("Server query concurrency limit reached")
+        async with anyio.create_task_group() as group:
+            group.start_soon(dispatch)
+        if error is not None:
+            raise error
+        return result
     finally:
         _query_queue_deadline.reset(token)
         limiter.release()
@@ -238,51 +269,105 @@ def _acquire_query_slot(limits: ServerLimits) -> bool:
         # Only initial admission includes the worker wait. A later fallback
         # query gets its own queue budget, independent of prior execution time.
         _query_queue_deadline.set(None)
-        timeout = deadline - monotonic()
-        if timeout <= 0:
-            return False
+    elif timeout:
+        deadline = monotonic() + timeout
+    if deadline is None:
+        return limits.slots.acquire(blocking=False)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return limits.slots.acquire(timeout=timeout)
-    # Synchronous callers on an event loop must never wait there for a slot.
-    return limits.slots.acquire(blocking=False)
+        timeout = deadline - monotonic()
+        if timeout <= 0 or not limits.slots.acquire(timeout=timeout):
+            return False
+    else:
+        # Synchronous callers on an event loop must never wait there for a slot.
+        if not limits.slots.acquire(blocking=False):
+            return False
+    # A timed semaphore wait can return successfully after its timeout if
+    # the waiting thread resumes late. Return that grant without executing.
+    if monotonic() >= deadline:
+        limits.slots.release()
+        return False
+    return True
 
 
 def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
-    """Bound transport execution and drain within the cursor lifetime.
-
-    DuckDB's independent cursor supports interrupt. Other adapters still need
-    backend statement timeouts configured by the operator.
-    """
-    import threading
+    """Stop waiting at the deadline, even for a driver that cannot be interrupted."""
+    from concurrent.futures import Future, wait
+    from contextvars import copy_context
 
     limits = current_limits()
+    outcome: Future[Any] = Future()
+
+    def run():
+        # The database thread owns the slot through cursor cleanup, even
+        # after the HTTP/MCP worker has returned its timeout response.
+        try:
+            try:
+                request_limits.set(limits)
+                _execution_deadline.set(deadline)
+                result = _execute_and_drain(layer, query, arrow, deadline)
+            finally:
+                limits.slots.release()
+        except BaseException as exc:
+            # Forward the original worker failure, including cancellation.
+            outcome.set_exception(exc)
+        else:
+            outcome.set_result(result)
+
     if not _acquire_query_slot(limits):
         raise QueryConcurrencyError("Server query concurrency limit reached")
-    cursor = None
-    timer = None
-    expired = threading.Event()
-    finished = threading.Event()
+    started = False
     try:
         query = bounded_sql(sql, layer.dialect)
+        deadline = monotonic() + limits.timeout_seconds
+        # A hung database call must not prevent interpreter shutdown. The
+        # semaphore bounds these threads independently of the HTTP worker pool.
+        worker = threading.Thread(target=copy_context().run, args=(run,), name="sqlctx-query", daemon=True)
+        worker.start()
+        started = True
+    finally:
+        if not started:
+            limits.slots.release()
+
+    # Distinguish the wait deadline from a driver raising its own TimeoutError.
+    done, _ = wait([outcome], timeout=max(0, deadline - monotonic()))
+    if not done or monotonic() >= deadline:
+        raise ValueError("Query exceeded server execution deadline")
+    return outcome.result()
+
+
+def _execute_and_drain(layer: Any, query: str, arrow: bool, deadline: float) -> Any:
+    import duckdb
+
+    limits = current_limits()
+    cursor = None
+    timer = None
+    finished = threading.Event()
+    try:
+        remaining_execution_time()
         cursor = layer.adapter.cursor()
+        remaining_execution_time()
 
         def interrupt():
-            if finished.wait(limits.timeout_seconds):
+            if finished.wait(max(0, deadline - monotonic())):
                 return
-            expired.set()
-            # A one-shot interrupt can race with execute starting (the driver
-            # ignores interrupts while idle). Keep cancelling until draining ends.
+            # An idle driver can ignore or reject an early interrupt.
             while not finished.is_set():
-                cursor.interrupt()
+                try:
+                    cursor.interrupt()
+                except (duckdb.Error, RuntimeError, OSError):
+                    pass
                 finished.wait(0.01)
 
         if callable(getattr(cursor, "interrupt", None)):
-            timer = threading.Thread(target=interrupt, daemon=True)
-            timer.start()
+            watchdog = threading.Thread(target=interrupt, name="sqlctx-watchdog", daemon=True)
+            watchdog.start()
+            timer = watchdog
         execute = getattr(cursor, "execute_bounded", cursor.execute)
+        remaining_execution_time()
         result = execute(query)
+        remaining_execution_time()
         if arrow:
             output = bounded_table(result_to_record_batch_reader(result, layer.adapter))
         else:
@@ -293,6 +378,7 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
             import json
 
             while (row := result.fetchone()) is not None:
+                remaining_execution_time()
                 item = {col: to_json_compatible(value) for col, value in zip(columns, row)}
                 size += len(json.dumps(item).encode())
                 if len(output) >= limits.max_rows or size > current_limits().max_bytes:
@@ -300,13 +386,10 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
                 output.append(item)
         return output
     finally:
-        if timer is not None:
-            finished.set()
-            timer.join()
         try:
+            if timer is not None:
+                finished.set()
+                timer.join()
+        finally:
             if cursor is not None:
                 cursor.close()
-        finally:
-            limits.slots.release()
-            if expired.is_set():
-                raise ValueError("Query exceeded server execution deadline")

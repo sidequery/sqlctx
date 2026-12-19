@@ -17,23 +17,26 @@ Example usage:
     )
 """
 
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from sqlctx.db._deadline import cancel_after, submission_budget
 from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier
 
 
 class ADBCResult:
     """Wrapper for ADBC cursor to match the DuckDB result API."""
 
-    def __init__(self, cursor):
+    def __init__(self, cursor, *, close_after_fetch=True):
         """Initialize result wrapper.
 
         Args:
             cursor: ADBC DB-API cursor object
         """
         self.cursor = cursor
+        self._close_after_fetch = close_after_fetch
         self._description = cursor.description
 
     def fetchone(self) -> tuple | None:
@@ -71,7 +74,8 @@ class ADBCResult:
         """
         # ADBC cursors have native Arrow support
         table = self.cursor.fetch_arrow_table()
-        self.close()
+        if self._close_after_fetch:
+            self.close()
         import pyarrow as pa
 
         return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
@@ -184,6 +188,13 @@ class ADBCAdapter(BaseDatabaseAdapter):
         cursor = self.conn.cursor()
         cursor.execute(_ensure_trailing_newline(sql))
         return ADBCResult(cursor)
+
+    @contextmanager
+    def bounded_execution(self, sql: str, timeout_seconds: float):
+        with closing(self.conn.cursor()) as cursor:
+            with cancel_after(submission_budget(timeout_seconds), getattr(cursor, "adbc_cancel", None)):
+                cursor.execute(_ensure_trailing_newline(sql))
+                yield ADBCResult(cursor, close_after_fetch=False)
 
     def executemany(self, sql: str, params: list) -> ADBCResult:
         """Execute SQL with multiple parameter sets."""
