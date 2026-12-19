@@ -1,0 +1,25 @@
+models: tests/semantic_conformance/fixtures/workloads/activity
+states:
+  baseline: |
+    create table activity_log(raw_session varchar, channel varchar, deleted boolean, tenant integer);
+    insert into activity_log values
+      ('12-a', 'web', false, 1), ('12-b', 'web', false, 1), ('13-c', 'web', false, 1),
+      ('13-d', 'app', false, 1), ('14-e', 'web', true, 1), ('15-f', 'app', false, 2);
+  reassign: |
+    update activity_log set tenant = 2 where raw_session = '12-b';
+    insert into activity_log values ('001-a', null, false, 1), ('1-b', null, false, 1);
+  hidden: update activity_log set deleted = true where tenant = 1
+cases:
+  tenant_sessions:
+    user_attributes: {tenant: 1}
+    query:
+      metrics: [events.sessions, events.hits]
+      dimensions: [events.channel]
+      order_by: [events.channel]
+    sql: |
+      select events.channel, events.sessions, events.hits
+      from metrics order by events.channel nulls first
+    ordered: true
+    reference_sql: |
+      select channel, count(distinct split_part(raw_session, '-', 1)) as sessions, count(*) as hits
+      from activity_log where tenant = 1 and not deleted group by channel order by channel nulls first

@@ -1,0 +1,18 @@
+models:
+  - name: events
+    table: activity_log
+    primary_key: session_id
+    dimensions:
+      - name: session_id
+        type: categorical
+        sql: regexp_extract(raw_session, r'^\d+')
+      - name: channel
+        type: categorical
+    metrics:
+      - name: sessions
+        agg: count_distinct
+      - name: hits
+        agg: count
+    invariant_filters: ["not deleted"]
+    security:
+      row_filters: ["tenant = {{ user.tenant }}"]

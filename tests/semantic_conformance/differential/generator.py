@@ -9,7 +9,29 @@ import random
 from copy import deepcopy
 from datetime import date, timedelta
 
+from . import advanced, policies, rollups, temporal
 from .harness import Case
+
+REFERENCE_GENERATORS = {
+    family: module.generate_case for module in (advanced, policies, temporal, rollups) for family in module.FAMILIES
+}
+INTERACTION_GENERATORS = {
+    family: module.generate_case for module in (advanced, temporal) for family in module.INTERACTIONS
+}
+REFERENCE_FAMILIES = tuple(REFERENCE_GENERATORS)
+INTERACTION_FAMILIES = tuple(INTERACTION_GENERATORS)
+
+
+def generate_reference_case(seed: int, index: int) -> Case:
+    family = REFERENCE_FAMILIES[index % len(REFERENCE_FAMILIES)]
+    return REFERENCE_GENERATORS[family](seed, index, family, 0)
+
+
+def generate_interaction_case(seed: int, index: int) -> Case:
+    # A separate index space preserves all existing reference reproducers.
+    family = INTERACTION_FAMILIES[index % len(INTERACTION_FAMILIES)]
+    return INTERACTION_GENERATORS[family](seed, index, family, 0)
+
 
 FAMILIES = (
     "base",
@@ -26,6 +48,16 @@ FAMILIES = (
     "composite_join",
     "default_time",
 )
+JOIN_FAMILIES = ("dimension_join", "fanout", "multi_source", "double_fanout", "composite_join")
+JOIN_METRICS = ("total", "filtered", "derived", "ratio", "running", "nested")
+CAMPAIGN_CYCLE = len(FAMILIES) * len(JOIN_METRICS)
+
+
+def selected_join_metrics(case: Case) -> set[str]:
+    """Count actual selections, excluding any metrics merely defined in the graph."""
+    if case.family not in JOIN_FAMILIES or not case.models[0].get("relationships"):
+        return set()
+    return {f"{case.family}:{metric}" for metric in JOIN_METRICS if f"facts.{metric}" in case.query["metrics"]}
 
 
 def generate_case(seed: int, index: int) -> Case:
@@ -131,13 +163,11 @@ def generate_case(seed: int, index: int) -> Case:
         "filtered": ["filtered", "rows"],
         "nested_derived": ["nested", "derived"],
     }.get(family, ["total", "rows", "observed"])
-    relational_families = ["dimension_join", "fanout", "multi_source", "double_fanout", "composite_join"]
-    if family in relational_families:
+    if family in JOIN_FAMILIES:
         # Cross metric semantics with relational topology, rather than keeping
         # filtering/windows/ratios isolated in their simplest single-table form.
-        metric_shapes = ["total", "filtered", "derived", "ratio", "running", "nested"]
-        shape_index = (index // len(FAMILIES) + relational_families.index(family)) % len(metric_shapes)
-        selected = [metric_shapes[shape_index], "rows"]
+        shape_index = (index // len(FAMILIES) + JOIN_FAMILIES.index(family)) % len(JOIN_METRICS)
+        selected = [JOIN_METRICS[shape_index], "rows"]
     metrics = [f"facts.{name}" for name in selected]
     global_metrics = []
     features = [family, f"numeric:{numeric_type}", f"aggregation:{aggregation}"]
@@ -288,6 +318,9 @@ def data_variant(case: Case, variant: int) -> Case:
     """Independently seed physical rows without changing any compiler input."""
     if variant == 0:
         return deepcopy(case)
+    generate = REFERENCE_GENERATORS.get(case.family) or INTERACTION_GENERATORS.get(case.family)
+    if generate:
+        return generate(case.seed, case.index, case.family, variant)
     result = deepcopy(case)
     result.data_variant = variant
     rng = random.Random(f"sqlctx-population-v1:{case.seed}:{case.index}:{variant}")

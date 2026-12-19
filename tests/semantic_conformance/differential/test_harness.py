@@ -7,7 +7,18 @@ from decimal import Decimal
 
 import pytest
 
-from .generator import FAMILIES, data_variant, generate_case, population_cases
+from .generator import (
+    CAMPAIGN_CYCLE,
+    FAMILIES,
+    INTERACTION_FAMILIES,
+    REFERENCE_FAMILIES,
+    data_variant,
+    generate_case,
+    generate_interaction_case,
+    generate_reference_case,
+    population_cases,
+    selected_join_metrics,
+)
 from .harness import Case, DifferentialRunner, EngineResult, InvalidCaseError, Outcome, rows_equal, validate_case
 from .minimize import minimize
 
@@ -41,12 +52,54 @@ def test_tolerant_multiset_matching_reassigns_an_earlier_match():
     assert rows_equal([(0.1,), (0.0,)], [(0.0,), (0.2,)], ordered=False, abs_tol=0.11, rel_tol=0)
 
 
+@pytest.mark.parametrize("start", [0, 19, 1560])
+def test_each_cycle_selects_all_join_metric_combinations(start):
+    cases = [generate_case(42, index) for index in range(start, start + CAMPAIGN_CYCLE)]
+    pairs = [pair for case in cases for pair in selected_join_metrics(case)]
+    assert len(pairs) == 30
+    assert set(pairs) == {
+        f"{family}:{metric}"
+        for family in ("dimension_join", "fanout", "multi_source", "double_fanout", "composite_join")
+        for metric in ("total", "filtered", "derived", "ratio", "running", "nested")
+    }
+
+
+@pytest.mark.parametrize(
+    "field,key,reason",
+    [
+        ("join_metric_inputs", "double_fanout:ratio", "Missing inputs"),
+        ("nonempty_join_metric_populations", "multi_source:running", "Only empty results"),
+        ("rewrite_inputs", "cte", "No cte SQL rewrites"),
+        ("reference_inputs", "retention", "Missing reference inputs"),
+        ("nonempty_reference_populations", "rollup_fallback", "Only empty results"),
+        ("reference_inputs", "scoped_conversion", "Missing reference inputs"),
+        ("nonempty_reference_populations", "daily_time_comparison", "Only empty results"),
+    ],
+)
+def test_ci_rejects_lost_coverage_even_if_every_population_matches(field, key, reason):
+    from tests.semantic_conformance.test_generated_differential import check_coverage
+
+    pairs = {pair: 1 for i in range(CAMPAIGN_CYCLE) for pair in selected_join_metrics(generate_case(42, i))}
+    report = {
+        "requested_model_query_cases": CAMPAIGN_CYCLE,
+        "checked": CAMPAIGN_CYCLE,
+        "requested": CAMPAIGN_CYCLE,
+        "join_metric_inputs": pairs.copy(),
+        "nonempty_join_metric_populations": pairs.copy(),
+        "rewrite_inputs": {"direct": 1, "cte": 1},
+        "reference_inputs": dict.fromkeys((*REFERENCE_FAMILIES, *INTERACTION_FAMILIES), 1),
+        "nonempty_reference_populations": dict.fromkeys((*REFERENCE_FAMILIES, *INTERACTION_FAMILIES), 1),
+    }
+    check_coverage(report, minimum_cycles=1)
+    del report[field][key]
+    with pytest.raises(AssertionError, match=reason):
+        check_coverage(report, minimum_cycles=1)
+
+
 def test_seeded_generation_is_valid_replayable_and_varies_definitions(tmp_path):
     cases = [generate_case(20261005, index) for index in range(120)]
     assert {case.family for case in cases} == set(FAMILIES)
     assert len({json.dumps(case.models, sort_keys=True) for case in cases}) > 90
-    joined_metrics = {metric for case in cases[:52] if len(case.models) > 1 for metric in case.query["metrics"]}
-    assert {"facts.filtered", "facts.derived", "facts.ratio", "facts.running", "facts.nested"} <= joined_metrics
     for case in cases:
         if case.family == "default_time":
             assert case.models[0]["default_time_dimension"] == "day"
@@ -248,6 +301,135 @@ def test_engine_planning_cannot_mutate_the_other_request_or_fixture(monkeypatch)
             assert runner._engine(case, "python").error is None
         assert seen == [original["query"], original["query"]]
         assert case.to_dict() == original
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize(
+    "generate,index",
+    [
+        *[pytest.param(generate_reference_case, i, id=name) for i, name in enumerate(REFERENCE_FAMILIES)],
+        *[pytest.param(generate_interaction_case, i, id=name) for i, name in enumerate(INTERACTION_FAMILIES)],
+    ],
+)
+def test_reference_cases_preserve_contract_across_populations_and_replay(generate, index, tmp_path):
+    case = generate(20261219, index)
+    assert case.reference_sql
+    variants = list(population_cases(case, 3))
+    assert len({json.dumps(item.tables, sort_keys=True) for item in variants}) == 3
+    for item in variants:
+        validate_case(item)
+        assert item.reference_sql == case.reference_sql
+        assert DifferentialRunner.compilation_key(item) == DifferentialRunner.compilation_key(case)
+        path = tmp_path / "replay.case.json"
+        item.write(path)
+        assert Case.read(path) == data_variant(case, item.data_variant)
+
+
+def test_physical_reference_catches_shared_wrong_result():
+    pytest.importorskip("sqlctx_rs")
+    case = small_case()
+    case.models[0]["metrics"][0]["agg"] = "max"
+    case.reference_sql = (
+        "select category, sum(amount) as total from generated_facts where category = 'a' group by category"
+    )
+    runner = DifferentialRunner()
+    try:
+        result = runner.evaluate(case)
+        assert result.python.rows == result.rust.rows == [("a", 3)]
+        assert result.reference.rows == [("a", 5)]
+        assert (result.failure_class, result.comparison_route) == ("rows", "reference")
+    finally:
+        runner.close()
+
+
+def test_changing_policy_context_requires_recompile():
+    case = generate_reference_case(42, REFERENCE_FAMILIES.index("tenant_filters"))
+    runner = DifferentialRunner()
+    try:
+        runner._load(case)
+        first = runner._engine(case, "python", reuse_compilation=True)
+        assert first.rows
+        case.user_attributes["tenant"] = -1
+        second = runner._engine(case, "python", reuse_compilation=True)
+        assert not second.compilation_reused
+        assert second.stage == "complete" and second.rows == []
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("family", ["tenant_filters", "joined_policies"])
+@pytest.mark.parametrize("shape", ["direct", "cte"])
+@pytest.mark.parametrize("missing", ["user_attributes", "required_filter"])
+def test_repeated_policy_request_rejects_missing_obligations(family, shape, missing):
+    pytest.importorskip("sqlctx_rs")
+    case = generate_reference_case(43, REFERENCE_FAMILIES.index(family))
+    case.rewrite_shape = shape
+    runner = DifferentialRunner()
+    try:
+        assert runner.evaluate(case, reuse_compilation=True).failure_class is None
+        if missing == "user_attributes":
+            case.user_attributes = None
+            expected = "no user_attributes"
+        else:
+            case.query.pop("filters")
+            expected = "must filter orders.amount"
+        outcome = runner.evaluate(case, reuse_compilation=True)
+        for route in ("python", "rust", "python_rewrite", "rust_rewrite"):
+            result = outcome.routes()[route]
+            assert result.stage == "compile" and expected in result.error
+            assert not result.compilation_reused and result.sql is None
+    finally:
+        runner.close()
+
+
+def test_rollup_contract_detects_silent_raw_fallback():
+    case = generate_reference_case(42, REFERENCE_FAMILIES.index("rollup_exact"))
+    case.query["use_preaggregations"] = False
+    runner = DifferentialRunner()
+    try:
+        runner._load(case)
+        result = runner._engine(case, "python")
+        assert result.stage == "rollup" and "Expected source tables" in result.error
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("index", range(len(INTERACTION_FAMILIES)), ids=INTERACTION_FAMILIES)
+def test_rollup_requests_cannot_outlive_required_filters(index):
+    pytest.importorskip("sqlctx_rs")
+    case = generate_interaction_case(20261222, index)
+    runner = DifferentialRunner()
+    try:
+        assert runner.evaluate(case, reuse_compilation=True).failure_class is None
+        case.query.pop("filters")
+        outcome = runner.evaluate(case, reuse_compilation=True)
+        required = case.models[0]["required_filters"][0]
+        for result in (outcome.python, outcome.rust):
+            assert result.stage == "compile" and f"must filter events.{required}" in result.error
+            assert not result.compilation_reused and result.sql is None
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("family", ["daily_rolling", "scoped_rolling"])
+def test_corrupt_stored_totals_only_affect_eligible_windows(family):
+    pytest.importorskip("sqlctx_rs")
+    case = generate_interaction_case(20261222, INTERACTION_FAMILIES.index(family))
+    runner = DifferentialRunner()
+    try:
+        baseline = runner.evaluate(case, reuse_compilation=True)
+        assert baseline.failure_class is None and baseline.reference.rows
+        materialized = case.tables[1]
+        amount = materialized["columns"].index(["total_raw", "integer"])
+        for row in materialized["rows"]:
+            row[amount] = -99999
+        changed = runner.evaluate(case, reuse_compilation=True)
+        assert changed.reference.rows == baseline.reference.rows
+        if family == "daily_rolling":
+            assert (changed.failure_class, changed.comparison_route) == ("rows", "reference")
+        else:
+            assert changed.failure_class is None
     finally:
         runner.close()
 

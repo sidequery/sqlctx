@@ -30,6 +30,7 @@ HELPERS = {
     "RustSemanticGraphDirectAdapter",
     "LegacyOSIAdapter",
 }
+SHARED_HELPERS = {"compile_graph", "query_rewriter"}
 CONTRACT_FILES = {
     "tests/core/test_runtime_defaults.py",
     "tests/core/test_rust_engine_mode.py",
@@ -50,6 +51,8 @@ def classify(path, scope, kind, source, context):
     if kind == "importorskip":
         return "optional-host", "Dependency availability gate; native Rust must be installed for acceptance."
     if kind in {"skip", "skipif", "xfail"}:
+        if re.search(r"""\bengine\s*(?:==\s*['"]rust['"]|!=\s*['"]python['"])""", text):
+            return "real-gap", "Rust-selected test omitted by engine condition."
         if any(
             s in text
             for s in ("date functions test", "format_date", "cross-model segments", "reparses", "physical keys")
@@ -69,6 +72,8 @@ def classify(path, scope, kind, source, context):
                     "postgres_url",
                     "power bi",
                     "dax formatter",
+                    "ossie_integration_backend",
+                    "cli smoke targets",
                 )
             )
             and "sqlite" not in text
@@ -87,12 +92,18 @@ def classify(path, scope, kind, source, context):
                 "uv is required",
                 "file not found",
                 "could not import",
+                "native file exchange unavailable",
+                "posix directory",
+                "installed typer",
+                "requires the real riffq",
+                "real mcp sdk required",
+                "requires the freshly built rust cli",
             )
         ):
             return "optional-host", "Optional local dependency, artifact, fixture, or emulator compatibility gate."
         if "native" in text or "strict rust" in text:
             return (
-                "intentional-Python-only",
+                "intentional-Rust-only",
                 "Engine-asymmetric contract: skips the Python parameter; Rust still runs. Not a Rust-default blocker by itself.",
             )
         if "postgresql adapter available" in text:
@@ -105,7 +116,7 @@ def classify(path, scope, kind, source, context):
         )
     if kind == "engine-matrix":
         if "'python'" in source or '"python"' in source:
-            if "'rust'" not in source and '"rust"' not in source:
+            if not re.search(r"""['"](?:(?:public|native)_)?rust['"]""", source):
                 if scope.split("::")[-1] in PRIVATE_CONTRACTS:
                     return "intentional-Python-only", PRIVATE_CONTRACTS[scope.split("::")[-1]]
                 return (
@@ -138,26 +149,33 @@ def classify(path, scope, kind, source, context):
                 "real-gap",
                 "OSI legacy adapter shim defaults to Python independently of --test-engine; separate backend override required.",
             )
-        python_pin = bool(re.search(r"engine\s*=\s*['\"]python['\"]", source)) or bool(
-            re.search(r"setenv\(['\"]SQLCTX_ENGINE['\"],\s*['\"]python['\"]", source)
+        python_pin = any(
+            re.search(pattern, source)
+            for pattern in (
+                r"""engine\s*=\s*['"]python['"]""",
+                r"""setenv\(['"]SQLCTX_ENGINE['"],\s*['"]python['"]""",
+                r"""['"]--engine['"],\s*['"]python['"]""",
+                r"""use_rust_rewriter\s*=\s*False""",
+            )
         )
         if not python_pin:
             return None, "Engine route control or default/reset observation; not a Python exclusion."
+        if path == "tests/semantic_conformance/test_yardstick_source_dialects.py" and scope == "result":
+            return None, "Python arm of a paired rewrite, with native rewrite_semantic_input on the other arm."
+        if (path, scope) in {
+            ("tests/test_cli_commands.py", "test_explain_sql_outputs_planner_json"),
+            ("tests/queries/test_rust_query_rewriter_route.py", "test_explicit_python_overrides_legacy_environment"),
+            ("tests/queries/test_semantic_sql_planner.py", "_python_plan"),
+            ("tests/queries/test_semantic_sql_planner.py", "_compiled_semantic_sql"),
+        }:
+            return "intentional-Python-only", "Explicit Python optimizer, reference query or routing contract."
         if path in CONTRACT_FILES or any(
             s in scope for s in ("legacy_python", "rust_modes", "python_engine", "python_mode")
         ):
             return "intentional-Python-only", "Explicit engine selection, legacy fallback, or routing contract."
-        if python_pin:
-            if "ossie_engine_conformance" in path:
-                return None, "Python side of explicit Python/Rust differential oracle."
-            return (
-                "real-gap",
-                "Behavioral test explicitly pins Python; remove pin or establish equivalent Rust coverage.",
-            )
-        return (
-            None,
-            "Engine route control (Rust, dynamic matrix, environment reset, or test double); inspect source and conditions.",
-        )
+        if "ossie_engine_conformance" in path:
+            return None, "Python side of explicit Python/Rust differential oracle."
+        return "real-gap", "Behavioral test explicitly pins Python. Establish equivalent Rust coverage."
     return "external-service", "Selection rule or CI boundary; see exact source."
 
 
@@ -225,6 +243,10 @@ def scan_file(path, replay):
             return sorted(tests)
         if scope in tests:
             return [scope]
+        if symbols is None:
+            enclosing_test = next((test for test in tests if scope.startswith(test + "::")), None)
+            if enclosing_test:
+                return [enclosing_test]
         target = scope.split("::")[-1]
         result = []
         for name, node in tests.items():
@@ -242,8 +264,14 @@ def scan_file(path, replay):
                 result.append(name)
         return sorted(result)
 
-    def assess_helper(test):
+    def assess_helper(test, shared):
         function = tests[test]
+        if shared:
+            return {
+                "test": relative + "::" + test,
+                "category": None,
+                "evidence": "tests/engine_helpers.py selects the direct graph compiler or rewriter with --test-engine and forbids native fallback.",
+            }
         reviewed = replay.get("helper_evidence", {}).get(relative + "::" + test)
         if reviewed is not None:
             detail = reviewed["behavior"]
@@ -402,6 +430,8 @@ def scan_file(path, replay):
                 and any(a.name in HELPERS for a in node.names)
             ):
                 kind = "implementation-import"
+            elif node.module == "tests.engine_helpers" and any(a.name in SHARED_HELPERS for a in node.names):
+                kind = "implementation-import"
             elif node.module == "sqlctx.core.semantic_layer" and any(a.name == "SemanticLayer" for a in node.names):
                 kind = "public-layer-import"
         elif isinstance(node, (ast.Assign, ast.AnnAssign)) and (
@@ -428,12 +458,14 @@ def scan_file(path, replay):
         context = " ".join(conditions)
         category, rationale = classify(relative, scope, kind, segment, context)
         symbols = (
-            {a.asname or a.name for a in node.names if a.name in HELPERS} if kind == "implementation-import" else None
+            {a.asname or a.name for a in node.names if a.name in HELPERS | SHARED_HELPERS}
+            if kind == "implementation-import"
+            else None
         )
         affected_tests = affected(scope, symbols)
         assessments = []
         if kind == "implementation-import" and "rust" not in segment.lower():
-            assessments = [assess_helper(test) for test in affected_tests]
+            assessments = [assess_helper(test, node.module == "tests.engine_helpers") for test in affected_tests]
             categories = {item["category"] for item in assessments}
             category = (
                 "real-gap"
@@ -449,15 +481,10 @@ def scan_file(path, replay):
             direction = "both-engines"
             if kind in {"engine-control", "implementation-import", "engine-matrix", "legacy-adapter-import"}:
                 direction = "rust-coverage-exclusion"
-            elif (
-                "engine == 'python'" in context
-                or 'engine == "python"' in context
-                or "Native" in segment
-                or "Strict Rust" in segment
-                or "reparses" in segment
-                or "physical keys" in segment
-            ):
+            elif category == "intentional-Rust-only":
                 direction = "python-only-exclusion"
+            elif category == "real-gap" and "engine" in (segment + context):
+                direction = "rust-coverage-exclusion"
         records.append(
             {
                 "path": relative,
@@ -477,6 +504,19 @@ def scan_file(path, replay):
     return records, [relative + "::" + name for name in tests]
 
 
+def helper_coverage(records):
+    # A shared call cannot establish coverage for a second, independently
+    # pinned helper in the same test. Keep the least resolved assessment.
+    assessments = {}
+    priority = {None: 0, "intentional-Python-only": 1, "real-gap": 2}
+    for record in records:
+        for item in record["test_assessments"]:
+            previous = assessments.get(item["test"])
+            if previous is None or priority[item["category"]] > priority[previous["category"]]:
+                assessments[item["test"]] = item
+    return assessments
+
+
 def compact_inventory(result):
     """Keep actual exceptions; share repeated scope expansions and explanations."""
     scopes, scope_ids, explanations, explanation_ids = {}, {}, {}, {}
@@ -489,13 +529,13 @@ def compact_inventory(result):
         return explanation_ids[value]
 
     exceptions, helpers = [], {}
+    for assessment in helper_coverage(result["exceptions"]).values():
+        path, test = assessment["test"].split("::", 1)
+        helpers.setdefault(path, {})[test] = {
+            "category": assessment["category"],
+            "evidence": explanation(assessment["evidence"]),
+        }
     for record in result["exceptions"]:
-        for assessment in record["test_assessments"]:
-            path, test = assessment["test"].split("::", 1)
-            helpers.setdefault(path, {})[test] = {
-                "category": assessment["category"],
-                "evidence": explanation(assessment["evidence"]),
-            }
         if not record["is_exception"]:
             continue
         compact = {
@@ -556,6 +596,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--collected-nodeids", type=Path)
     parser.add_argument(
+        "--check-core",
+        action="store_true",
+        help="Fail on unreviewed Python-only semantic query coverage or stale helper evidence.",
+    )
+    parser.add_argument(
         "--junit",
         type=Path,
         help="Optional historical/runtime JUnit evidence; never conflated with static scope counts",
@@ -615,7 +660,18 @@ def main():
         "declared_test_functions": len(declared),
         "collected_nodeids": None if collected is None else len(collected),
     }
-    helper_assessments = {item["test"]: item for record in records for item in record["test_assessments"]}
+    helper_assessments = helper_coverage(records)
+    stale = sorted(set(replay.get("helper_evidence", {})) - helper_assessments.keys())
+    unresolved = [
+        f"{record['path']}:{record['line']}"
+        for record in records
+        if record["category"] == "real-gap"
+        and record["exclusion_direction"] == "rust-coverage-exclusion"
+        and record["kind"] != "legacy-adapter-import"
+        and "SQLCTX_OSI_BACKEND" not in record["source"]
+    ]
+    summary["unresolved_core_exclusions"] = len(unresolved)
+    summary["stale_helper_evidence"] = len(stale)
     summary["direct_helper_tests"] = {
         "native_counterpart_or_route": sum(item["category"] is None for item in helper_assessments.values()),
         "intentional_python_implementation": sum(
@@ -672,7 +728,7 @@ def main():
         "",
         "Generated by `uv run --no-project scripts/audit_engine_exceptions.py`.",
         "",
-        "This is an auditable source inventory, not a passing-test claim. The JSON contains every matched source expression, enclosing condition, qualified scope, and statically affected test function.",
+        "The JSON records the source, enclosing conditions, scope and affected tests for each exclusion. Collection expands test IDs without establishing that they passed.",
         "",
         "## Counts",
         "",
@@ -685,6 +741,8 @@ def main():
         *["- " + item for item in result["limitations"]],
         "",
         "- Missing native Rust is an `optional-host` gate operationally, but unacceptable for a Rust-readiness run.",
+        "- `--check-core` fails for unresolved direct helper coverage, explicit Python pins or stale helper evidence. Legacy OSI format selection and shared database skips are reported separately. They do not select the semantic compiler.",
+        "- `tests/engine_helpers.py` runs direct graph contracts through the selected compiler and rewriter without fallback, including queries over graphs imported by Python adapters.",
         "- `--test-engine rust` selects the public layer. Importing that layer from its implementation module does not pin Python. Direct `SQLGenerator` and `QueryRewriter` use must be assessed separately.",
         "- CI runs Python 3.11–3.14 for Python and 3.12 for Rust. Both shared lanes exclude `integration`; integration.yml supplies separate engine runs. Inspect `selection_rules` for all commands and environment controls.",
         "- Zero executable xfail records means the prose mention of xfail in LookML fixtures is not an active exemption.",
@@ -704,7 +762,7 @@ def main():
         "",
         "The JSON enumerates direct helper imports and their scopes. These are coverage warnings, not assertions that every helper test should be rewritten: implementation-unit contracts can remain Python-specific when their public behavior has independent native coverage. The parity replay in `tests/core/test_pure_rust_python_test_parity.py` selects modules, signatures, and explicit node IDs; it does not replay every Python test. Its monkeypatches and `tests/rust_layer_adapter.py` routing are included in the inventory.",
         "",
-        "To expand to parametrized IDs, save the output of an authorized collect-only run to a file, then pass `--collected-nodeids FILE`. The report does not import tests, install packages, or compile extensions.",
+        "To reproduce the parameter expansion, save `uv run pytest --collect-only -q --no-cov --test-engine rust` output to a file and pass `--collected-nodeids FILE` to the audit. The inventory reflects that environment and excludes deselected tests.",
     ]
     helper_modules = {}
     for item in helper_assessments.values():
@@ -739,6 +797,8 @@ def main():
         lines += [f"| {reason.replace('|', '/')} | {count} |" for reason, count in evidence["skip_reasons"].items()]
     args.markdown.write_text("\n".join(lines) + "\n")
     print(json.dumps(summary, indent=2))
+    if args.check_core and (unresolved or stale):
+        raise SystemExit("Review core coverage or stale helper evidence:\n" + "\n".join(unresolved + stale))
 
 
 if __name__ == "__main__":

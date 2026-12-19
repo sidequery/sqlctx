@@ -97,6 +97,27 @@ jobs:
           uv build --wheel
           unzip -l dist/*.whl | grep -q 'sqlctx/py.typed'
 
+      - name: Check semantic engine coverage exceptions
+        if: matrix.engine == 'rust'
+        run: |
+          uv run python scripts/audit_engine_exceptions.py --check-core \
+            --output "$RUNNER_TEMP/engine-exceptions.json" --markdown "$RUNNER_TEMP/engine-exceptions.md"
+
+      - name: Assign disjoint differential cases to each shared suite
+        env:
+          SHARD: ${{ strategy.job-index }}
+          CASES: "1560" # 20 complete join/metric cycles
+        run: |
+          {
+            echo "SQLCTX_DIFFERENTIAL_REQUIRE_RUST=1"
+            echo "SQLCTX_DIFFERENTIAL_SEED=$GITHUB_RUN_ID"
+            echo "SQLCTX_DIFFERENTIAL_START=$((SHARD * CASES))"
+            echo "SQLCTX_DIFFERENTIAL_CASES=$CASES"
+            echo "SQLCTX_DIFFERENTIAL_MIN_CYCLES=20"
+            echo "SQLCTX_DIFFERENTIAL_DATA_VARIANTS=3"
+            echo "SQLCTX_DIFFERENTIAL_OUTPUT=$RUNNER_TEMP/differential"
+          } >> "$GITHUB_ENV"
+
       - name: Run Python reference suite
         if: matrix.engine == 'python'
         run: uv run --with adbc-driver-sqlite pytest -v --test-engine python --cov-fail-under=76 --junitxml=test-results.xml
@@ -111,6 +132,13 @@ jobs:
         with:
           name: tests-${{ matrix.python-version }}-${{ matrix.engine }}
           path: test-results.xml
+
+      - name: Save differential report and reduced regressions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-${{ matrix.python-version }}-${{ matrix.engine }}
+          path: ${{ runner.temp }}/differential
 
       - name: Run installed-wheel DAX smoke
         run: |
@@ -582,6 +610,14 @@ jobs:
               - 'sqlctx-rs/src/sql/rewriter.rs'
             rust:
               - 'sqlctx-rs/**'
+              - 'sqlctx/runtime.py'
+              - 'sqlctx/testing.py'
+              - 'sqlctx/server/**'
+              - 'sqlctx/api_server.py'
+              - 'sqlctx/mcp_server.py'
+              - 'tests/optional_dep_stubs.py'
+              - 'tests/db/test_duckdb_adapter.py'
+              - 'tests/sqlglot_free/**'
               - 'tests/ossie-fixtures/upstream/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -626,6 +662,9 @@ jobs:
               - 'tests/conftest.py'
               - 'tests/semantic_conformance/**/*.py'
               - 'tests/semantic_conformance/fixtures/**'
+              - 'tests/semantic_conformance/differential/fixtures/**'
+              - 'examples/ecommerce/models/**'
+              - 'examples/headless_dashboard/**'
             duckdb:
               - 'sqlctx-duckdb/**'
               - 'sqlctx-rs/**'
@@ -701,6 +740,64 @@ jobs:
         uses: ./.github/actions/save-build-caches
         with:
           rust-key: ${{ steps.rust-cache.outputs.key }}
+
+  rust-sqlglot-free:
+    name: Rust engine without SQLGlot
+    needs: check-rust-changes
+    if: needs.check-rust-changes.outputs.rust_changed == 'true'
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.13"
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: sqlctx
+          POSTGRES_PASSWORD: sqlctx
+          POSTGRES_DB: sqlctx
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sqlctx"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          suffix: ${{ github.workflow }}-sqlglot-free
+      - uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+          suffix: ${{ github.workflow }}-sqlglot-free
+      - name: Build the local extension without either SQLGlot package
+        run: uv sync --frozen --no-default-groups --extra rust --extra dev --extra postgres --no-install-package sqlglot --no-install-package sqlglotc
+      - name: Exercise the CLI and public API in the isolated environment
+        env:
+          SQLCTX_ENGINE: rust
+          SQLCTX_TEST_POSTGRES_DSN: postgresql://sqlctx:sqlctx@localhost:5432/sqlctx
+        run: |
+          .venv/bin/python - <<'PY'
+          import importlib.util
+          for package in ("sqlglot", "sqlglotc"):
+              assert importlib.util.find_spec(package) is None, package
+          import sqlctx_rs
+          assert callable(sqlctx_rs.inspect_transport_sql)
+          PY
+          .venv/bin/sqlctx query --engine rust --no-fallback --connection duckdb:///:memory: --models examples/ecommerce/models --metric orders.revenue --dry-run
+          .venv/bin/sqlctx query --engine rust --no-fallback --connection duckdb:///:memory: --models examples/ecommerce/models --dry-run "select orders.revenue from orders"
+          .venv/bin/python -m pytest --noconftest -o addopts= -q tests/sqlglot_free tests/db/test_duckdb_adapter.py::test_configured_cursor_restores_temp_table_generated_columns
+          # Reuse Rust cases whose assertions do not depend on a second SQL parser.
+          .venv/bin/python -m pytest --noconftest -o addopts= -q -k rust \
+            tests/semantic_conformance/test_{active_consumption_cli,active_explores,query_catalogs,workloads}.py \
+            tests/semantic_conformance/test_{aggregate_breadth_parity,complete_filters,computed_keys,filtered_count_family}.py \
+            tests/semantic_conformance/test_{conversion_parity,cross_relationship_parity,population_results,special_population}.py \
+            tests/semantic_conformance/test_{nested_policy_sql,policy_aggregate_parity,parameter_filter_runtime,semantic_sql_binding}.py \
+            tests/semantic_conformance/test_{query_timezone_parity,rollup_routing,temporal_rollup_execution,selected_table_calculations}.py
+          .venv/bin/python -m pytest --noconftest -o addopts= -q tests/semantic_conformance/test_prepared_graph.py
+          .venv/bin/python -m pytest --noconftest -o addopts= -q tests/semantic_conformance/test_postgres_policies.py -k 'public_paths_reach_rust or public_null_ordering or normalizes_declared_graph_dialect or explicit_postgres_graph_input'
 
   rust:
     name: Rust (sqlctx-rs)
@@ -821,6 +918,12 @@ jobs:
         working-directory: .
         env:
           SQLCTX_TEST_POSTGRES_DSN: postgresql://sqlctx:sqlctx@localhost:5432/sqlctx
+          SQLCTX_DIFFERENTIAL_REQUIRE_RUST: "1"
+          SQLCTX_DIFFERENTIAL_SEED: "20261005"
+          SQLCTX_DIFFERENTIAL_CASES: "1560"
+          SQLCTX_DIFFERENTIAL_MIN_CYCLES: "20"
+          SQLCTX_DIFFERENTIAL_DATA_VARIANTS: "3"
+          SQLCTX_DIFFERENTIAL_OUTPUT: ${{ runner.temp }}/differential
         run: |
           uv run --extra dev --with "psycopg[binary]" --with ./sqlctx-rs/dist-python/*.whl python - <<'PY'
           import pytest
@@ -831,6 +934,13 @@ jobs:
           assert callable(sqlctx_rs.rewrite_with_semantic_input)
           raise SystemExit(pytest.main(["--no-cov", "-q", "tests/semantic_conformance", "sqlctx-rs/tests/test_duckdb_refresh.py"]))
           PY
+
+      - name: Save fixed-seed differential report and reduced regressions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-native
+          path: ${{ runner.temp }}/differential
 
       - name: Check Python extension ADBC build
         run: uvx maturin build --no-default-features --features python-adbc --out dist-adbc

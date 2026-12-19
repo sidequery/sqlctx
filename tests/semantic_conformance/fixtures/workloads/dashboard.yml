@@ -1,0 +1,39 @@
+models: examples/headless_dashboard
+states:
+  baseline: |
+    create table orders(id integer primary key, created_at date, region varchar, channel varchar,
+                        customer_tier varchar, product_line varchar, amount integer, gross_margin integer);
+    insert into orders values
+      (1, '2024-02-01', 'West', 'Web', 'SMB', 'AI', 20, 5),
+      (2, '2024-02-29', 'West', 'Web', 'SMB', 'AI', 20, 3),
+      (3, '2024-03-01', 'East', 'Web', 'SMB', 'AI', 30, 6);
+  corrections: |
+    update orders set amount = -5, gross_margin = -2 where id = 2;
+    insert into orders values
+      (4, '2024-02-15', 'West', 'Sales', 'SMB', 'AI', null, 0),
+      (5, '2024-03-15', null, 'Web', 'Enterprise', 'Data', 90, null),
+      (6, null, 'East', null, null, null, 10, 1);
+  empty: delete from orders
+cases:
+  revenue_by_region:
+    query:
+      metrics: [orders.revenue]
+      dimensions: [orders.region]
+    sql: SELECT orders.region, orders.revenue FROM orders
+    reference_sql: select region, sum(amount) as revenue from orders group by region
+  orders_by_channel:
+    query:
+      metrics: [orders.order_count]
+      dimensions: [orders.channel]
+    sql: SELECT orders.channel, orders.order_count FROM orders
+    reference_sql: select channel, count(*) as order_count from orders group by channel
+  revenue_explorer:
+    query:
+      metrics: [orders.revenue, orders.gross_margin, orders.order_count]
+      dimensions: [orders.created_at__month, orders.region, orders.channel, orders.customer_tier, orders.product_line]
+      order_by: [orders.created_at__month]
+    order_keys: [created_at__month]
+    reference_sql: |
+      select date_trunc('month', created_at) as created_at__month, region, channel, customer_tier, product_line,
+             sum(amount) as revenue, sum(gross_margin) as gross_margin, count(*) as order_count
+      from orders group by all order by created_at__month nulls first
