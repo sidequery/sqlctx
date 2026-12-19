@@ -15,5 +15,5 @@ export interface SqlctxBackend {
   /** POST /compile — semantic query -> dialect SQL, no execution. */
   compile(query: StructuredQuery): Promise<string>;
   /** POST /query — execute (Arrow preferred, JSON fallback) and return rows + SQL. */
-  runQuery(query: StructuredQuery): Promise<QueryResult>;
+  runQuery(query: StructuredQuery, signal?: AbortSignal): Promise<QueryResult>;
 }

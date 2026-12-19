@@ -283,10 +283,10 @@ export function App() {
   );
   const [boot, setBoot] = useState<{ catalog: Catalog; dashboard: DashboardDocument | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
   const forceExplorer = shouldUseExplorer(window.location.pathname, window.location.search);
 
   useEffect(() => {
+    if (authRequired) return;
     let alive = true;
     Promise.all([backend.getCatalog(), forceExplorer ? Promise.resolve(null) : backend.getDashboard()])
       .then(([catalog, dashboard]) => alive && setBoot({ catalog, dashboard }))
@@ -294,7 +294,7 @@ export function App() {
     return () => {
       alive = false;
     };
-  }, [backend, forceExplorer, reload]);
+  }, [backend, forceExplorer, authRequired]);
 
   if (authRequired) {
     return (
@@ -302,9 +302,9 @@ export function App() {
         <SessionLogin
           backend={backend}
           onAuthenticated={() => {
+            setBoot(null);
             setAuthRequired(false);
             setError(null);
-            setReload((value) => value + 1);
           }}
         />
       </FullScreen>
