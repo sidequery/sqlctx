@@ -836,6 +836,76 @@ fn execute_refresh_statements(
     Ok(())
 }
 
+// The standalone wheel cannot import sqlctx.core.refresh_transaction. Match
+// its DuckDB transaction ownership and guard naming on raw Python handles.
+fn guarded_duckdb_target(connection: &Bound<'_, PyAny>, table: &str) -> PyResult<String> {
+    use polyglot_sql::{expressions::Expression, DialectType};
+
+    // A dot inside a quoted identifier is not a namespace separator.
+    let parsed = polyglot_sql::parse_one(&format!("SELECT * FROM {table}"), DialectType::DuckDB)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let invalid = || PyValueError::new_err(format!("Expected a DuckDB table name: {table}"));
+    let Expression::Select(select) = parsed else {
+        return Err(invalid());
+    };
+    let from = select.from.as_ref().ok_or_else(invalid)?;
+    let [Expression::Table(target)] = from.expressions.as_slice() else {
+        return Err(invalid());
+    };
+    let (mut catalog, mut schema): (String, String) =
+        execute_sql(connection, "SELECT current_database(), current_schema()")?
+            .call_method0("fetchone")?
+            .extract()?;
+    let name = &target.name.name;
+    if let Some(identifier) = &target.schema {
+        let prefix = &identifier.name;
+        if let Some(database) = &target.catalog {
+            catalog = database.name.clone();
+            schema = prefix.clone();
+        } else if !connection
+            .call_method1(
+                "execute",
+                (
+                    "SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower(?)",
+                    vec![prefix],
+                ),
+            )?
+            .call_method0("fetchone")?
+            .is_none()
+        {
+            if !connection
+                .call_method1(
+                    "execute",
+                    (
+                        "SELECT 1 FROM duckdb_schemas() WHERE database_name = current_database() AND lower(schema_name) = lower(?)",
+                        vec![prefix],
+                    ),
+                )?
+                .call_method0("fetchone")?
+                .is_none()
+            {
+                return Err(PyValueError::new_err(format!(
+                    "Ambiguous database or schema '{prefix}'. Qualify the target as database.schema.table."
+                )));
+            }
+            catalog = prefix.clone();
+            schema = "main".to_string();
+        } else {
+            schema = prefix.clone();
+        }
+    }
+    let quote = |value: &str| format!("\"{}\"", value.replace('"', "\"\""));
+    let namespace = format!("{}.{}", quote(&catalog), quote(&schema));
+    let guard = format!(
+        "{namespace}.{}",
+        quote(&format!("{name}__sqlctx_refresh_guard"))
+    );
+    execute_sql(connection, &format!("CREATE TABLE {guard} AS SELECT 1"))?;
+    execute_sql(connection, &format!("DROP TABLE {guard}"))?;
+    // A temporary table may shadow the target as well as its guard.
+    Ok(format!("{namespace}.{}", quote(name)))
+}
+
 /// Execute a pre-aggregation refresh strategy using a Python DB connection.
 #[pyfunction]
 #[pyo3(signature = (
@@ -866,7 +936,6 @@ fn refresh_preaggregation(
     refresh_incremental: bool,
     refresh_every: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    let _ = to_watermark;
     let refresh_plan = plan_preaggregation_refresh_execution_native(
         mode,
         refresh_incremental,
@@ -875,66 +944,124 @@ fn refresh_preaggregation(
     )
     .map_err(map_refresh_planner_error)?;
 
-    let mut normalized_watermark: Option<String> = None;
-    let mut merge_target_table_existed = false;
-    if refresh_plan.requires_prior_watermark {
-        let watermark_column = watermark_column.unwrap_or_default();
-        let mut current_watermark = from_watermark;
-        if current_watermark.is_none() {
-            current_watermark = get_current_watermark(connection, table_name, watermark_column);
-        }
-        if let Some(value) = current_watermark {
-            normalized_watermark = Some(watermark_to_refresh_value(value.bind(py))?);
-        }
-        if refresh_plan.requires_merge_table_existence_check {
-            merge_target_table_existed = table_exists(connection, table_name);
-        }
+    let duckdb = refresh_plan.mode != "engine"
+        && matches!(
+            connection.get_type().module()?.to_str()?,
+            "_duckdb" | "duckdb" | "sqlctx.db.duckdb"
+        );
+    let db = if duckdb && connection.hasattr("raw_connection")? {
+        connection.getattr("raw_connection")?
+    } else {
+        connection.clone()
+    };
+    let transaction_id = || -> PyResult<u64> {
+        execute_sql(&db, "SELECT current_transaction_id()")?
+            .call_method0("fetchone")?
+            .get_item(0)?
+            .extract()
+    };
+    let own_transaction = duckdb && transaction_id()? != transaction_id()?;
+    if own_transaction {
+        db.call_method0("begin")?;
     }
+    let result = (|| {
+        let qualified;
+        let table_name = if duckdb {
+            qualified = guarded_duckdb_target(&db, table_name)?;
+            qualified.as_str()
+        } else {
+            table_name
+        };
+        let mut normalized_watermark: Option<String> = None;
+        let mut merge_target_table_existed = false;
+        if refresh_plan.requires_prior_watermark {
+            let watermark_column = watermark_column.unwrap_or_default();
+            let mut current_watermark = from_watermark;
+            if !duckdb && current_watermark.is_none() {
+                current_watermark = get_current_watermark(connection, table_name, watermark_column);
+            }
+            if let Some(value) = current_watermark {
+                normalized_watermark = Some(watermark_to_refresh_value(value.bind(py))?);
+            }
+            if refresh_plan.requires_merge_table_existence_check {
+                merge_target_table_existed = table_exists(connection, table_name);
+            }
+        }
 
-    let statements = build_preaggregation_refresh_statements_native(
-        &refresh_plan.mode,
-        table_name,
-        source_sql,
-        watermark_column,
-        normalized_watermark.as_deref(),
-        lookback,
-        dialect,
-        refresh_every,
-    )
-    .map_err(map_refresh_planner_error)?;
-    execute_refresh_statements(connection, &statements)?;
+        let statements = if duckdb {
+            let upper = to_watermark
+                .map(|value| watermark_to_refresh_value(value.bind(py)))
+                .transpose()?;
+            crate::runtime::duckdb_refresh_statements(
+                &refresh_plan.mode,
+                table_name,
+                source_sql,
+                watermark_column,
+                normalized_watermark.as_deref(),
+                upper.as_deref(),
+                lookback,
+            )
+        } else {
+            build_preaggregation_refresh_statements_native(
+                &refresh_plan.mode,
+                table_name,
+                source_sql,
+                watermark_column,
+                normalized_watermark.as_deref(),
+                lookback,
+                dialect,
+                refresh_every,
+            )
+        }
+        .map_err(map_refresh_planner_error)?;
+        execute_refresh_statements(connection, &statements)?;
 
-    let full_rows_inserted = if refresh_plan.mode == "full" {
-        let count_cursor = execute_sql(connection, &format!("SELECT COUNT(*) FROM {table_name}"))?;
-        let count_row = count_cursor.call_method0("fetchone")?;
-        if let Some(value) = extract_first_row_value(&count_row)? {
-            py_value_to_i64(value.bind(py))?
+        let full_rows_inserted = if refresh_plan.mode == "full" {
+            let count_cursor =
+                execute_sql(connection, &format!("SELECT COUNT(*) FROM {table_name}"))?;
+            let count_row = count_cursor.call_method0("fetchone")?;
+            if let Some(value) = extract_first_row_value(&count_row)? {
+                py_value_to_i64(value.bind(py))?
+            } else {
+                0
+            }
         } else {
             0
-        }
-    } else {
-        0
-    };
+        };
 
-    let result_shape = shape_preaggregation_refresh_result_native(
-        &refresh_plan.mode,
-        merge_target_table_existed,
-        full_rows_inserted,
-    )
-    .map_err(map_refresh_planner_error)?;
-    let new_watermark = if refresh_plan.include_new_watermark {
-        let watermark_column = watermark_column.unwrap_or_default();
-        get_current_watermark(connection, table_name, watermark_column)
-    } else {
-        None
-    };
-    build_refresh_result_dict(
-        py,
-        &result_shape.mode,
-        result_shape.rows_inserted,
-        result_shape.rows_updated,
-        new_watermark,
-    )
+        let result_shape = shape_preaggregation_refresh_result_native(
+            &refresh_plan.mode,
+            merge_target_table_existed,
+            full_rows_inserted,
+        )
+        .map_err(map_refresh_planner_error)?;
+        let new_watermark = if refresh_plan.include_new_watermark {
+            let watermark_column = watermark_column.unwrap_or_default();
+            if duckdb {
+                let row = execute_sql(
+                    connection,
+                    &format!("SELECT MAX({watermark_column}) FROM {table_name}"),
+                )?
+                .call_method0("fetchone")?;
+                extract_first_row_value(&row)?
+            } else {
+                get_current_watermark(connection, table_name, watermark_column)
+            }
+        } else {
+            None
+        };
+        build_refresh_result_dict(
+            py,
+            &result_shape.mode,
+            result_shape.rows_inserted,
+            result_shape.rows_updated,
+            new_watermark,
+        )
+    })();
+    if own_transaction {
+        db.call_method0(if result.is_ok() { "commit" } else { "rollback" })?;
+    }
+    result
 }
 
 /// Validate models YAML by loading it into a Rust semantic graph.

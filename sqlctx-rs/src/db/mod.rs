@@ -7,8 +7,8 @@ mod url;
 
 #[cfg(feature = "adbc-exec")]
 pub use adbc::{
-    execute_with_adbc, execute_with_adbc_arrow_ipc, write_adbc_arrow_ipc, AdbcArrowIpcResult,
-    AdbcExecutionRequest, AdbcExecutionResult, AdbcExecutor, AdbcValue,
+    execute_with_adbc, execute_with_adbc_arrow_ipc, is_duckdb_driver, write_adbc_arrow_ipc,
+    AdbcArrowIpcResult, AdbcExecutionRequest, AdbcExecutionResult, AdbcExecutor, AdbcValue,
 };
 #[cfg(feature = "adbc-exec")]
 pub use result::ExecutionResult;

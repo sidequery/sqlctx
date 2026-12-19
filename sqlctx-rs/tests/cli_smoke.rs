@@ -1005,6 +1005,127 @@ models:
     fs::remove_dir_all(&dir).expect("temp dir should be removed");
 }
 
+#[cfg(feature = "adbc-exec")]
+#[test]
+fn cli_preagg_refresh_duckdb_rollback_and_retry() {
+    use sqlctx::{execute_with_adbc, AdbcExecutionRequest, AdbcValue};
+    let Ok(driver) = std::env::var("SQLCTX_TEST_ADBC_DUCKDB_DRIVER") else {
+        eprintln!("skipping DuckDB refresh test: SQLCTX_TEST_ADBC_DUCKDB_DRIVER is not set");
+        return;
+    };
+    let dir = unique_temp_dir("sqlctx_refresh_atomic");
+    let path = dir.join("db.duckdb");
+    let models = dir.join("models.yml");
+    fs::write(
+        &models,
+        r#"
+models:
+  - name: orders
+    table: orders
+    primary_key: id
+    dimensions: [{name: dt, type: time}]
+    metrics: [{name: revenue, agg: sum, sql: amount}]
+    pre_aggregations:
+      - {name: daily, time_dimension: dt, granularity: day, measures: [revenue]}
+"#,
+    )
+    .unwrap();
+    let sql = |statement: &str| {
+        execute_with_adbc(AdbcExecutionRequest {
+            driver: driver.clone(),
+            uri: Some(path.display().to_string()),
+            entrypoint: Some("duckdb_adbc_init".into()),
+            sql: statement.into(),
+            database_options: vec![],
+            connection_options: vec![],
+        })
+        .unwrap()
+        .rows
+    };
+    let refresh = |mode: &str, execute: bool| {
+        Command::new(env!("CARGO_BIN_EXE_sqlctx"))
+            .args(["preagg", "refresh", "--models"])
+            .arg(&models)
+            .args([
+                "--mode",
+                mode,
+                "--driver",
+                &driver,
+                "--entrypoint",
+                "duckdb_adbc_init",
+                "--uri",
+            ])
+            .arg(&path)
+            .args(execute.then_some("--execute"))
+            .output()
+            .unwrap()
+    };
+    sql("create table orders as select date '2026-01-01' as dt, 500 as amount");
+    sql("create table orders_preagg_daily(dt_day date, revenue_raw tinyint)");
+    sql("insert into orders_preagg_daily values ('2026-01-01', 10)");
+    sql("create table orders_preagg_daily__refresh_tmp as select 42 as v");
+    let dry_run = refresh("merge", false);
+    assert!(dry_run.status.success());
+    let failed = refresh("merge", true);
+    assert!(!failed.status.success());
+    let stdout = String::from_utf8_lossy(&dry_run.stdout);
+    assert!(stdout.contains("BEGIN TRANSACTION;"));
+    assert_eq!(
+        stdout.split("dry-run:").next().unwrap().trim(),
+        String::from_utf8_lossy(&failed.stdout).trim()
+    );
+    let read =
+        || sql("select cast(revenue_raw as bigint) from orders_preagg_daily order by dt_day");
+    assert_eq!(read(), vec![vec![AdbcValue::I64(10)]]);
+    sql("update orders set amount=20");
+    sql("insert into orders values ('2026-01-02', 30)");
+    for mode in ["merge", "incremental", "incremental"] {
+        let result = refresh(mode, true);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            read(),
+            vec![vec![AdbcValue::I64(20)], vec![AdbcValue::I64(30)]]
+        );
+        if mode == "merge" {
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let statements = stdout.lines().filter(|line| line.ends_with(';')).count();
+            assert!(statements > 1);
+            assert!(stdout.contains(&format!("with {statements} SQL statement(s)")));
+        }
+    }
+    assert_eq!(
+        sql("select v from orders_preagg_daily__refresh_tmp"),
+        vec![vec![AdbcValue::I64(42)]]
+    );
+    let config = fs::read_to_string(&models).unwrap();
+    fs::write(
+        &models,
+        config.replace(
+            "measures: [revenue]}",
+            "measures: [revenue], refresh_key: {incremental: true, update_window: '1 day'}}",
+        ),
+    )
+    .unwrap();
+    sql("update orders set amount = 25 where dt = date '2026-01-01'");
+    for _ in 0..2 {
+        let result = refresh("incremental", true);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            read(),
+            vec![vec![AdbcValue::I64(25)], vec![AdbcValue::I64(30)]]
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn cli_preagg_refresh_generates_sql_plan() {
     let dir = unique_temp_dir("sqlctx_cli_preagg_refresh");

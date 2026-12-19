@@ -233,7 +233,7 @@ fn adbc_error(context: &str, err: impl std::fmt::Display) -> SqlctxError {
     SqlctxError::InvalidConfig(format!("{context}: {err}"))
 }
 
-fn is_duckdb_driver(driver: &str, entrypoint: Option<&str>) -> bool {
+pub fn is_duckdb_driver(driver: &str, entrypoint: Option<&str>) -> bool {
     driver.to_ascii_lowercase().contains("duckdb")
         || entrypoint
             .map(|entrypoint| entrypoint.to_ascii_lowercase().contains("duckdb"))
