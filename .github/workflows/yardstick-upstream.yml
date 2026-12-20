@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       yardstick_ref:
-        description: "Yardstick ref to test against"
-        required: true
-        default: "main"
+        description: "Optional Yardstick ref to override the native suite's pinned revision"
+        required: false
   schedule:
     - cron: "17 10 * * *"
   pull_request:
@@ -15,10 +14,20 @@ on:
       - ".github/workflows/yardstick-upstream.yml"
       - "docs/compatibility/yardstick.md"
       - "sqlctx/adapters/yardstick.py"
+      - "sqlctx/core/required_filters.py"
+      - "sqlctx/core/semantic_layer.py"
       - "sqlctx/sql/aggregation_detection.py"
+      - "sqlctx/sql/native_rewrite.py"
       - "sqlctx/sql/query_rewriter.py"
-      - "tests/queries/test_yardstick_measures_replay.py"
-      - "tests/queries/test_yardstick_query_rewriter.py"
+      - "sqlctx/sql/yardstick_*.py"
+      - "sqlctx-duckdb/test/yardstick_upstream.json"
+      - "sqlctx-rs/src/python/transport.rs"
+      - "sqlctx-rs/src/sql/rewriter.rs"
+      - "sqlctx-rs/src/sql/rewriter/yardstick*.rs"
+      - "tests/fixtures/sql/yardstick/measures.test"
+      - "tests/queries/yardstick_replay_runtime.py"
+      - "tests/queries/test_*yardstick*.py"
+      - "tests/semantic_conformance/test_yardstick*.py"
 
 permissions:
   contents: read
@@ -34,7 +43,7 @@ jobs:
     timeout-minutes: 15
     env:
       SQLCTX_YARDSTICK_UPSTREAM_TESTS: "1"
-      YARDSTICK_UPSTREAM_REF: ${{ github.event.inputs.yardstick_ref || 'main' }}
+      YARDSTICK_UPSTREAM_REF: ${{ github.event.inputs.yardstick_ref || '' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -59,10 +68,15 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
+        id: dependencies
         run: uv sync --extra dev
 
-      - name: Replay upstream Yardstick tests
-        run: uv run pytest -q tests/queries/test_yardstick_measures_replay.py -m yardstick_upstream
+      - name: Replay upstream Yardstick tests with Python
+        run: uv run pytest -q --no-cov --test-engine python tests/queries/test_yardstick_measures_replay.py -m yardstick_upstream
+
+      - name: Replay upstream Yardstick tests with Rust
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: uv run pytest -q --no-cov --test-engine rust tests/queries/test_yardstick_measures_replay.py -m yardstick_upstream
 
       - name: Save completed build caches
         if: ${{ !cancelled() }}

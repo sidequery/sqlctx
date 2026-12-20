@@ -1,6 +1,8 @@
 # Yardstick Compatibility
 
-sqlctx's Yardstick adapter parses SQL files containing `CREATE VIEW` statements that use the `AS MEASURE` syntax from Julian Hyde's ["Measures in SQL" proposal](https://arxiv.org/abs/2307.14009). It maps Yardstick concepts to sqlctx's semantic model (Model, Dimension, Metric) and supports `SEMANTIC SELECT`, optional-prefix `AGGREGATE()`, and `AT` query modifiers for measure-aware SQL queries.
+On DuckDB 2.0.1, [the SQLCtx extension](../../sqlctx-duckdb/README.md#define-measures-directly-on-rows) includes Yardstick. Load `sqlctx` once, declare a view with `AS MEASURE`, then query it directly with SQL such as `SELECT region, AGGREGATE(revenue) FROM sales GROUP BY region`.
+
+This page covers the file adapter and standalone rewriters. The adapter parses `CREATE VIEW` statements using the `AS MEASURE` syntax from [*Measures in SQL*](https://arxiv.org/abs/2406.00251) by Julian Hyde and John Fremlin. It maps Yardstick concepts to sqlctx's semantic model (Model, Dimension, Metric).
 
 Features are marked **supported**, **partial support**, or **unsupported**. Partial support entries include notes explaining the limitation.
 
@@ -31,10 +33,11 @@ The adapter only processes `CREATE VIEW` statements that contain at least one `A
 | `FROM table JOIN ... ON ...` | Supported (full base relation stored as `Model.sql`) |
 | CTE-backed views (`WITH ... AS ... SELECT ...`) | Supported (CTEs included in `Model.sql`) |
 | `FROM` with table alias | Supported (base relation preserved) |
+| View column lists such as `CREATE VIEW sales_v(year, total) AS ...` | Supported for explicit projections. Combining a column list with `*` requires physical column binding and is unsupported by the file adapter. |
 | `SELECT *` (star projections) | Supported (star columns are silently skipped; only explicitly aliased columns become dimensions) |
 | Primary key inference | Supported (defaults to the first dimension's name; falls back to `"id"` if no dimensions) |
 
-The adapter stores the original view SQL in `Model.metadata["yardstick"]["view_sql"]` for reference. When a simple single-table source is detected, the table name is also stored in `metadata["yardstick"]["base_table"]`. For complex base relations, the reconstructed subquery SQL is stored in `metadata["yardstick"]["base_relation_sql"]`.
+The adapter stores the parsed SELECT in `Model.metadata["yardstick"]["view_sql"]`. Measure declarations and their `AT` modifiers are represented separately on metrics. For a simple single-table source, the adapter stores the table name in `metadata["yardstick"]["base_table"]`. For complex base relations, it stores the reconstructed subquery SQL in `metadata["yardstick"]["base_relation_sql"]`.
 
 ---
 
@@ -154,14 +157,14 @@ The default test suite replays a vendored Yardstick `measures.test` fixture for 
 SQLCTX_YARDSTICK_UPSTREAM_TESTS=1 uv run pytest -q tests/queries/test_yardstick_measures_replay.py -m yardstick_upstream
 ```
 
-The same command runs in the `Yardstick Upstream Parity` GitHub Actions workflow. That workflow runs nightly, can be triggered manually with a Yardstick ref override, and runs on pull requests that touch Yardstick-specific code or tests.
+The `Yardstick Upstream Parity` GitHub Actions workflow runs this check with both `--test-engine python` and `--test-engine rust`. It runs nightly and on pull requests that touch Yardstick-specific code or tests. Manual runs can override the Yardstick ref.
 
-The live replay fetches `https://github.com/sidequery/yardstick.git` at `main` by default, checks all upstream `test/sql/*.test` files, and validates both facets:
+The replay defaults to the revision in the [shared inventory](../../sqlctx-duckdb/test/yardstick_upstream.json). At this revision, each standalone rewriter runs 681 statements and 623 queries in the 26 files whose `require-env` prerequisites are met without a native extension. The [DuckDB extension suite](../../sqlctx-duckdb/test/README.md#unchanged-upstream-yardstick-gate) runs all 125 SQL files and the upstream Python tests.
 
 | Facet | Coverage |
 |-------|----------|
 | Model/metric definitions | Checks every parsed `CREATE VIEW ... AS MEASURE`, including definitions within batches, asserting model name, source table/base SQL, primary key, Yardstick metadata, dimension SQL/type/granularity, and metric `agg`/`sql`/`filters`/`type` |
-| Query execution | Replays every upstream query block against sqlctx's Yardstick rewriter and compares result rows |
+| Query execution | Replays each eligible SQLLogicTest record and checks results and expected errors |
 
 The live definition check covers the `CREATE VIEW ... AS MEASURE` definitions used by Yardstick's SQL tests. sqlctx's native SQL definition parser owns `MODEL(...)`, `METRIC(...)`, and `DIMENSION(...)` files separately from the Yardstick adapter; the live upstream replay does not treat Yardstick's top-level `yardstick_definitions.sql` helper file as part of the SQL-test corpus.
 
@@ -215,7 +218,7 @@ AT modifiers control the evaluation context of a measure, enabling semi-additive
 | `measure_name AT (VISIBLE)` | Supported (measure reference with AT modifier, no AGGREGATE wrapper needed) |
 | `{measure_name}` (curly-brace syntax) | Supported (explicit measure reference without AGGREGATE) |
 
-Bare measure names in non-SEMANTIC queries default to evaluating at the full table level (no grouping restriction), whereas `AT (VISIBLE)` constrains evaluation to the outer WHERE context.
+In a non-SEMANTIC query, a bare measure retains the query's grouping keys and uses the filters from its declaration. For example, when grouping by region and filtering on year, `revenue` returns each region's total across the years in the view. Both `AGGREGATE(revenue)` and `revenue AT (VISIBLE)` also apply the caller's year filter.
 
 ### Multi-Fact Joins
 
@@ -239,7 +242,7 @@ Bare measure names in non-SEMANTIC queries default to evaluating at the full tab
 
 ## SQL Dialect
 
-The adapter uses a dynamic dialect factory that extends any sqlglot dialect with `AS MEASURE` alias recognition. The dialect defaults to DuckDB but is configurable via the `dialect` parameter on `YardstickAdapter` (or inherited from `SemanticLayer.dialect` when loaded via `load_from_directory`).
+The adapter recognizes `AS MEASURE` using the selected sqlglot dialect’s tokenizer. The dialect defaults to DuckDB and can be set via the `dialect` parameter on `YardstickAdapter` or inherited from `SemanticLayer.dialect` when loaded via `load_from_directory`.
 
 | Feature | Status |
 |---------|--------|
@@ -248,10 +251,10 @@ The adapter uses a dynamic dialect factory that extends any sqlglot dialect with
 | Snowflake SQL syntax | Supported (`dialect="snowflake"`) |
 | BigQuery SQL syntax | Supported (`dialect="bigquery"`) |
 | Other sqlglot dialects | Supported (any dialect recognized by sqlglot) |
-| Custom `AS MEASURE` token parsing | Supported (extends sqlglot's `_parse_alias`, portable across all dialects) |
+| Custom `AS MEASURE` token parsing | Supported (uses token offsets to identify measure aliases after parsing) |
 | Standard SQL expressions (CASE, subqueries, window functions) | Supported (parsed by sqlglot) |
 
-When a non-default dialect is used, all SQL expressions (dimension SQL, metric SQL, base relation SQL, metadata SQL) are serialized in the specified dialect.
+The adapter serializes parsed expressions in the selected dialect. It preserves Yardstick `AT` formulas separately, applying view column aliases to references within the formula.
 
 ---
 
