@@ -50,6 +50,18 @@ def strict_rust(monkeypatch):
     monkeypatch.setattr(QueryRewriter, "_rewrite_yardstick_query", reject_python)
 
 
+def test_inner_schema_and_correlated_alias_are_distinct(request):
+    layer = request.getfixturevalue("yardstick_layer")
+    layer.adapter.execute("CREATE SCHEMA _inner")
+    layer.adapter.execute("CREATE TABLE _inner.rates(y INTEGER, rate INTEGER)")
+    layer.adapter.execute("INSERT INTO _inner.rates VALUES (2022, 7), (2023, 9)")
+    assert layer.sql(
+        "SELECT _inner.year, AGGREGATE(_inner.revenue), "
+        "(SELECT MAX(r.rate) FROM _inner.rates AS r WHERE r.y = _inner.year) "
+        "FROM sales_yearly AS _inner GROUP BY _inner.year ORDER BY 1"
+    ).fetchall() == [(2022, 150, 7), (2023, 225, 9)]
+
+
 @pytest.mark.parametrize("contract,parameters", list(contract_cases()))
 def test_yardstick_result_contract(contract, parameters, request):
     """Keep original result/error assertions, including nested and AT contexts."""

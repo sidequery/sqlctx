@@ -4,7 +4,7 @@
 """Run the pinned, unchanged Yardstick tests using DuckDB's native evaluator.
 
 `prepare` changes only the native runner's REQUIRE subject binding. `run` uses
-that runner for every SQLLogicTest and unittest for every upstream Python file.
+that runner for every SQLLogicTest and unittest for every upstream test module.
 No SQL, expected result, or test source is translated by this driver.
 """
 
@@ -68,15 +68,25 @@ def verify_fixtures(upstream, specification):
             errors[name] = "upstream artifact checksum differs from the pinned source"
         elif name.endswith(".test") and len(record_headers(path)) != expected["records"]:
             errors[name] = "SQLLogicTest record inventory differs from the manifest"
-    expected_tests = {name for name in specification["files"] if name.endswith((".test", ".py"))}
-    actual_tests = {
+        elif name.endswith(".py") and not is_python_helper(path, expected) and expected.get("tests", 0) < 1:
+            errors[name] = "Python test modules must have a positive test count"
+    actual_files = {
         str(path.relative_to(upstream))
-        for directory, pattern in (("test/sql", "*.test"), ("test/python", "*.py"))
-        for path in (upstream / directory).rglob(pattern)
+        for path in (upstream / "test").rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
     }
-    for extra in sorted(actual_tests - expected_tests):
-        errors[extra] = "unmanifested upstream test; update the pin and full inventory together"
+    for extra in sorted(actual_files - specification["files"].keys()):
+        errors[extra] = "unmanifested upstream artifact; update the pin and full inventory together"
     return errors
+
+
+def is_python_helper(path, expected):
+    return (
+        path.suffix == ".py"
+        and not path.name.startswith("test_")
+        and expected.get("helper")
+        and "tests" not in expected
+    )
 
 
 def prepare(args):
@@ -84,9 +94,14 @@ def prepare(args):
     errors = verify_fixtures(args.upstream, specification)
     if errors:
         raise RuntimeError(json.dumps(errors, indent=2))
-    revision = subprocess.check_output(["git", "-C", str(args.duckdb_source), "rev-parse", "HEAD"], text=True).strip()
-    if revision != specification["duckdb_revision"]:
-        raise RuntimeError(f"Expected DuckDB {specification['duckdb_revision']}, found {revision}")
+    # An upstream git archive has only the checksum-verified fixtures.
+    revisions = [(args.duckdb_source, specification["duckdb_revision"])]
+    if (args.upstream / ".git").exists():
+        revisions.append((args.upstream, specification["revision"]))
+    for root, expected in revisions:
+        revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+        if revision != expected:
+            raise RuntimeError(f"Expected {root} at {expected}, found {revision}")
     relative = "test/sqlite/sqllogic_test_runner.cpp"
     original = subprocess.check_output(["git", "-C", str(args.duckdb_source), "show", f"HEAD:{relative}"], text=True)
     if original.count(REQUIRE_ANCHOR) != 1:
@@ -216,18 +231,32 @@ class RecordingResult(unittest.TextTestResult):
         self.record_result(test, "skipped", reason=reason)
         super().addSkip(test, reason)
 
+    def addExpectedFailure(self, test, error):  # noqa: N802 - unittest callback
+        self.record_result(test, "expected failure")
+        super().addExpectedFailure(test, error)
+
+    def addUnexpectedSuccess(self, test):  # noqa: N802 - unittest callback
+        self.record_result(test, "unexpected success")
+        super().addUnexpectedSuccess(test)
+
 
 def python_file(args):
+    # Each test module runs in a fresh process. Give sibling imports the same
+    # search path as a direct invocation of the upstream file.
+    sys.path.insert(0, str(args.file.parent))
     spec = importlib.util.spec_from_file_location("yardstick_upstream_tests", args.file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     suite = unittest.defaultTestLoader.loadTestsFromModule(module)
     result = unittest.TextTestRunner(verbosity=2, resultclass=RecordingResult).run(suite)
+    # unittest treats an expected failure as a successful run. The upstream
+    # gate requires each test method to pass without exceptions or exclusions.
+    failed = len(result.failures) + len(result.errors) + len(result.expectedFailures) + len(result.unexpectedSuccesses)
     report = {
-        "status": "passed" if result.wasSuccessful() and not result.skipped else "failed",
+        "status": "failed" if failed or result.skipped else "passed",
         "tests_run": result.testsRun,
         "skipped": len(result.skipped),
-        "failed": len(result.failures) + len(result.errors),
+        "failed": failed,
         "records": result.records,
     }
     args.report.write_text(json.dumps(report, indent=2) + "\n")
@@ -248,35 +277,41 @@ def run_python_file(args, relative, expected, environment, scratch):
     return result
 
 
+def verify_extension(runner, repository, extension):
+    # With autoload disabled, the pinned test/unittest resolves REQUIRE from
+    # DUCKDB_BUILD_DIRECTORY/repository, independently of our command line.
+    if repository.resolve() != (runner.resolve().parent.parent / "repository").resolve():
+        raise RuntimeError("Use the repository from the same runner build as test/unittest")
+    candidates = list(repository.rglob("sqlctx.duckdb_extension"))
+    if len(candidates) != 1 or sha256(candidates[0]) != sha256(extension):
+        raise RuntimeError("Runner repository must contain exactly the supplied SQLCtx extension binary")
+    if list(repository.rglob("yardstick.duckdb_extension*")):
+        raise RuntimeError("Runner repository contains the standalone Yardstick extension")
+
+
 def run(args):
     specification = manifest()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     errors = verify_fixtures(args.upstream, specification)
-    extension_candidates = list(args.runner_repository.glob("*/**/sqlctx.duckdb_extension"))
-    if len(extension_candidates) != 1 or sha256(extension_candidates[0]) != sha256(args.extension):
-        raise RuntimeError("Runner repository must contain exactly the supplied SQLCtx extension binary")
-    if list(args.runner_repository.rglob("yardstick.duckdb_extension*")):
-        raise RuntimeError("Runner repository contains the Yardstick measure extension")
+    verify_extension(args.runner, args.runner_repository, args.extension)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("DUCKDB_TEST_")}
     environment.pop("LOCAL_EXTENSION_REPO", None)
     environment.update(
         YARDSTICK_NATIVE_PEG="1",
         YARDSTICK_DUCKDB_CLI=str(args.binary),
         YARDSTICK_EXTENSION=str(args.extension),
+        YARDSTICK_GRAMMAR_TEST_EXTENSION=str(args.grammar_extension),
+        YARDSTICK_DUCKLAKE_EXTENSION=str(args.ducklake_extension),
+        PYTHONDONTWRITEBYTECODE="1",
     )
-    for option, variable in (
-        (args.grammar_extension, "YARDSTICK_GRAMMAR_TEST_EXTENSION"),
-        (args.ducklake_extension, "YARDSTICK_DUCKLAKE_EXTENSION"),
-    ):
-        environment.pop(variable, None)
-        if option is not None:
-            environment[variable] = str(option)
     results = []
     for relative, expected in specification["files"].items():
-        if not relative.endswith((".test", ".py")):
+        if not relative.endswith((".test", ".py")) or is_python_helper(Path(relative), expected):
             continue
         if relative in errors:
             result = {"file": relative, "status": "error", "reason": errors[relative]}
+        elif relative.endswith(".py") and any(name.startswith("test/python/") for name in errors):
+            result = {"file": relative, "status": "error", "reason": "Python fixture verification failed"}
         else:
             with tempfile.TemporaryDirectory(prefix="case-", dir=args.output_dir) as directory:
                 scratch = Path(directory)
@@ -317,10 +352,17 @@ def main():
     prepare_parser.add_argument("--upstream", type=absolute, required=True)
     prepare_parser.add_argument("--duckdb-source", type=absolute, required=True)
     run_parser = commands.add_parser("run", help="execute every upstream artifact, failing on omissions and skips")
-    for argument in ("upstream", "runner", "runner-repository", "binary", "extension", "output-dir"):
+    for argument in (
+        "upstream",
+        "runner",
+        "runner-repository",
+        "binary",
+        "extension",
+        "grammar-extension",
+        "ducklake-extension",
+        "output-dir",
+    ):
         run_parser.add_argument(f"--{argument}", type=absolute, required=True)
-    run_parser.add_argument("--grammar-extension", type=absolute)
-    run_parser.add_argument("--ducklake-extension", type=absolute)
     run_parser.add_argument("--timeout", type=int, default=180)
     python_parser = commands.add_parser("python-file", help=argparse.SUPPRESS)
     python_parser.add_argument("file", type=absolute)

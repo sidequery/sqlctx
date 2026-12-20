@@ -50,6 +50,7 @@ public:
 // The parser has no ClientContext. Once a session selects a store, defer its
 // statements until binding, where the setting and transaction are available.
 bool RouteYardstickDefinitionStatements(const string &query, const ParserOptions &options);
+bool StartsWithSemantic(const std::string &query, std::string &stripped_query);
 bool YardstickDefinitionParsingBypassed();
 bool YardstickDefinitionStoreConfigured(const ClientContext &context);
 bool ReferencesReopenedSqlctxMeasure(ClientContext &context, SQLStatement &statement);
@@ -62,7 +63,7 @@ bool NeedsYardstickBinding(ClientContext &context, const string &sql, const Pars
                            unique_ptr<SQLStatement> &original);
 unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const string &sql,
                                                 const ParserOptions &options, ParserExtensionInfo *parser_info,
-                                                bool report_warnings = true);
+                                                bool report_warnings = true, bool explicit_semantic = false);
 void HandleAggregateWarnings(ClientContext &context, const string &warnings);
 
 struct YardstickDefinitionParseData : ParserExtensionParseData {

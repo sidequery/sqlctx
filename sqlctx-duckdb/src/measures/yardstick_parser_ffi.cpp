@@ -826,10 +826,9 @@ static void FindAggregateCalls(ParsedExpression* expr, std::vector<AggregateCall
     switch (expr->GetExpressionClass()) {
         case ExpressionClass::FUNCTION: {
             auto* func = static_cast<FunctionExpression*>(expr);
-            std::string lower_name = StringUtil::Lower(YsFuncName(*func));
             auto args = YsArgs(*func);
 
-            if (lower_name == "aggregate") {
+            if (IsYardstickMeasureName(*func)) {
                 AggregateCallInfo info;
 
                 // Get measure name from first argument
@@ -1036,19 +1035,17 @@ static void CollectTablesFromTableRef(TableRef* ref, std::vector<YardstickTableR
         case TableReferenceType::BASE_TABLE: {
             auto* base = static_cast<BaseTableRef*>(ref);
             YardstickTableRef t {};
-            auto stored_name = duckdb::YardstickStoredRelationName(*base);
+#if SQLCTX_GRAMMAR_EXTENSION
+            t.schema_qualified = !base->GetQualifiedName().Schema().empty();
+            t.is_subquery = cte_names && !t.schema_qualified &&
+                            cte_names->count(StringUtil::Lower(YsBaseTableName(*base)));
+#endif
+            // Resolving a catalog name also imports its measure definitions.
+            // A CTE that shadows the name must never import the hidden view.
+            auto stored_name = t.is_subquery ? string() : duckdb::YardstickStoredRelationName(*base);
             t.table_name = safe_strdup(stored_name.empty() ? YsBaseTableName(*base) : stored_name);
             t.alias = base->alias.empty() ? nullptr : safe_strdup(YsName(base->alias));
             if (!stored_name.empty() && !t.alias) t.alias = safe_strdup(YsBaseTableName(*base));
-            t.is_subquery = false;
-#if SQLCTX_GRAMMAR_EXTENSION
-            t.schema_qualified = !base->GetQualifiedName().Schema().empty();
-            if (cte_names && base->GetQualifiedName().Schema().empty() &&
-                cte_names->count(StringUtil::Lower(YsBaseTableName(*base)))) {
-                // A local CTE shadows the catalog view with the same name.
-                t.is_subquery = true;
-            }
-#endif
             tables.push_back(t);
             break;
         }
@@ -1067,7 +1064,8 @@ static void CollectTablesFromTableRef(TableRef* ref, std::vector<YardstickTableR
         case TableReferenceType::SUBQUERY: {
             auto* subq = static_cast<SubqueryRef*>(ref);
             YardstickTableRef t {};
-            t.table_name = subq->alias.empty() ? safe_strdup("(subquery)") : safe_strdup(YsName(subq->alias));
+            // The alias identifies this input, never a CTE or catalog source.
+            t.table_name = safe_strdup("(subquery)");
             t.alias = subq->alias.empty() ? nullptr : safe_strdup(YsName(subq->alias));
             t.is_subquery = true;
             tables.push_back(t);
@@ -1136,7 +1134,7 @@ static bool ExpressionContainsMeasureRef(ParsedExpression* expr) {
         case ExpressionClass::FUNCTION: {
             auto* func = static_cast<FunctionExpression*>(expr);
             auto name = StringUtil::Lower(YsFuncName(*func));
-            if ((name == "aggregate" && YsArgs(*func).size() == 1) ||
+            if (IsYardstickMeasureCall(*func) ||
                 name == "__yardstick_at" || name == "__yardstick_measure") {
                 return true;
             }
@@ -1450,7 +1448,7 @@ extern "C" void yardstick_free_aggregate_list(YardstickAggregateCallList* list) 
 }
 
 extern "C" char* yardstick_decorate_measure(
-    const char* expression, const char* call_sql, const char* const* dimension_names,
+    const char* expression, const char* call_sql, bool split_formula, const char* const* dimension_names,
     const char* const* dimension_expressions, size_t dimension_count,
     const char* const* qualifiers, size_t qualifier_count,
     const char* const* binding_ctes, size_t binding_cte_count, char** error) {
@@ -1484,7 +1482,7 @@ extern "C" char* yardstick_decorate_measure(
                 nullptr, std::move(orders), window.Distinct());
         }
         return safe_strdup(DecorateYardstickMeasureExpression(
-            expression, calls[0]->ToString(), dimensions, local_qualifiers, options, is_window));
+            expression, calls[0]->ToString(), dimensions, local_qualifiers, options, is_window, split_formula));
     } catch (const std::exception &exception) {
         if (error) *error = safe_strdup(exception.what());
     }
@@ -1501,7 +1499,7 @@ extern "C" char* yardstick_resolve_measure_reference(const char*, const char*, c
 }
 #endif
 
-extern "C" char* yardstick_window_marker(const char* call_sql, const char* marker_name, char** error) {
+extern "C" char* yardstick_window_marker(const char* call_sql, const char* marker_name, bool split_formula, char** error) {
     if (error) *error = nullptr;
 #if SQLCTX_GRAMMAR_EXTENSION
     try {
@@ -1510,6 +1508,9 @@ extern "C" char* yardstick_window_marker(const char* call_sql, const char* marke
             throw ParserException("Expected one windowed AGGREGATE call");
         }
         auto &window = expressions[0]->Cast<WindowExpression>();
+        if (split_formula && window.Filter()) {
+            window.FilterMutable() = GuardRepeatedDecoration(std::move(window.FilterMutable()));
+        }
         window.SetFunctionName(marker_name);
         window.GetArgumentsMutable().clear();
         window.GetArgumentsMutable().emplace_back(ConstantExpression::FromValue(Value::INTEGER(0)));
@@ -2063,8 +2064,7 @@ static vector<string> NativeSubqueryDimensions(
             auto kind = expr.GetExpressionClass();
             bool window = kind == ExpressionClass::WINDOW;
             bool function = kind == ExpressionClass::FUNCTION;
-            bool measure = function && StringUtil::CIEquals(YsFuncName(expr.Cast<FunctionExpression>()), "aggregate") &&
-                           expr.Cast<FunctionExpression>().GetArguments().size() == 1;
+            bool measure = function && IsYardstickMeasureCall(expr.Cast<FunctionExpression>());
             if (window || measure || (function && IsYardstickAggregate(expr.Cast<FunctionExpression>()))) {
                 auto input = scope;
                 input.aggregate_input = true;
@@ -2085,7 +2085,7 @@ static vector<string> NativeSubqueryDimensions(
             };
             // Preserve the whole call when lifting a captured measure. Its
             // suffix or FILTER must travel with it outside the lambda body.
-            bool measure = StringUtil::CIEquals(YsFuncName(fn), "aggregate") && YsArgs(fn).size() == 1;
+            bool measure = IsYardstickMeasureCall(fn);
             if (resolve_captures && rewrite && fn.GetArguments().size() == 1 &&
                 (YsFuncName(fn) == "__yardstick_at" || measure)) {
                 // A local scalar beside a captured measure does not own the
@@ -2135,8 +2135,7 @@ static vector<string> NativeSubqueryDimensions(
         // evaluated against the contributing rows, not the outer group.
         if (nested_only && !scope.nested && expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &fn = expr.Cast<FunctionExpression>();
-            if (IsYardstickAggregate(fn) ||
-                (StringUtil::CIEquals(YsFuncName(fn), "aggregate") && YsArgs(fn).size() == 1)) return;
+            if (IsYardstickAggregate(fn) || IsYardstickMeasureCall(fn)) return;
         }
         // A correlated row field is a single input. Visiting just the row
         // operand would expand every field and lose the requested grain.
@@ -2800,8 +2799,7 @@ static string UnsupportedMeasureContext(SelectNode &select, const std::vector<Ya
         constexpr auto nested = "Nested AGGREGATE calls are unsupported. Use a separate SELECT for each stage.";
         if (kind == ExpressionClass::WINDOW) {
             auto &window = expr.Cast<WindowExpression>();
-            bool measure = StringUtil::CIEquals(YsName(window.FunctionName()), "aggregate") &&
-                           window.GetArguments().size() == 1;
+            bool measure = IsYardstickMeasureCall(window);
             ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &value) {
                 bool operand = measure && &value == &window.GetArguments()[0].GetExpression();
                 bool simple = simple_operand(value);
@@ -2811,8 +2809,7 @@ static string UnsupportedMeasureContext(SelectNode &select, const std::vector<Ya
         }
         if (kind == ExpressionClass::FUNCTION) {
             auto &fn = expr.Cast<FunctionExpression>();
-            auto &name = YsFuncName(fn);
-            if (StringUtil::CIEquals(name, "aggregate") && fn.GetArguments().size() == 1) {
+            if (IsYardstickMeasureCall(fn)) {
                 auto &value = fn.GetArguments()[0].GetExpression();
                 bool decorated = fn.Distinct() || fn.Filter() || fn.ExportState() ||
                                  (fn.OrderBy() && !fn.OrderBy()->orders.empty());
@@ -3277,7 +3274,7 @@ struct MeasureExpressionEdits {
         while (operand->GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &fn = operand->Cast<FunctionExpression>();
             if (fn.GetArguments().size() != 1 ||
-                (YsFuncName(fn) != "__yardstick_at" && !StringUtil::CIEquals(YsFuncName(fn), "aggregate"))) return;
+                (YsFuncName(fn) != "__yardstick_at" && !IsYardstickMeasureCall(fn))) return;
             operand = &fn.GetArguments()[0].GetExpression();
         }
         if (operand->GetExpressionClass() != ExpressionClass::COLUMN_REF) return;
@@ -3448,8 +3445,7 @@ struct MeasureExpressionEdits {
                 return;
             }
             bool at = name == "__yardstick_at";
-            bool aggregate = StringUtil::CIEquals(name, "aggregate");
-            if (aggregate && args.size() != 1) break; // DuckDB's list scalar function
+            bool aggregate = IsYardstickMeasureCall(function);
             if (!at && !aggregate) {
                 if (IsYardstickAggregate(function)) {
                     ExpandRowInputs(expression);
@@ -3491,7 +3487,7 @@ struct MeasureExpressionEdits {
                     auto &fn = base->Cast<FunctionExpression>();
                     auto children = YsArgs(fn);
                     if (children.size() != 1) break;
-                    if (StringUtil::CIEquals(YsFuncName(fn), "aggregate") &&
+                    if (IsYardstickMeasureCall(fn) &&
                         children[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
                         Visit(*base);
                         RecordCaptureSpan(first, function);
@@ -3911,6 +3907,12 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
         auto cte_names = std::move(enclosing_cte_names);
 #if SQLCTX_GRAMMAR_EXTENSION
         if (result->native_parsed) {
+            // The Rust rewriter sends nested SELECTs without their outer WITH.
+            if (auto bindings = CurrentNativeYardstickCteBindings()) {
+                for (auto &scope : *bindings) {
+                    for (auto &cte : scope->cte_map.map) cte_names.insert(StringUtil::Lower(YsName(cte.first)));
+                }
+            }
             for (auto &cte : select_node->cte_map.map) {
                 cte_names.insert(StringUtil::Lower(YsName(cte.first)));
             }
@@ -4118,8 +4120,8 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                 if (kind == ExpressionClass::SUBQUERY || kind == ExpressionClass::WINDOW ||
                     kind == ExpressionClass::LAMBDA || kind == ExpressionClass::STAR) return;
                 if (kind == ExpressionClass::FUNCTION) {
-                    auto &name = YsFuncName(expr.Cast<FunctionExpression>());
-                    if (IsStandardAggregate(name) || StringUtil::CIEquals(name, "aggregate")) return;
+                    auto &fn = expr.Cast<FunctionExpression>();
+                    if (IsYardstickAggregate(fn) || IsYardstickMeasureCall(fn)) return;
                 }
                 if (kind != ExpressionClass::COLUMN_REF) {
                     ParsedExpressionIterator::EnumerateChildren(expr, visit);
@@ -4977,92 +4979,6 @@ static bool RewriteGroupingCorrelations(unique_ptr<ParsedExpression> &expression
     return removed;
 }
 
-#if SQLCTX_GRAMMAR_EXTENSION
-static bool IsStateConstructor(const string &name) {
-    return StringUtil::CIEquals(name, "sqlctx_state") || StringUtil::CIEquals(name, "yardstick_state");
-}
-
-static bool ProducesMeasureState(const string &name) {
-    return IsStateConstructor(name) || StringUtil::CIEquals(name, "sqlctx_combine") ||
-           StringUtil::CIEquals(name, "yardstick_combine");
-}
-
-// DuckDB's state functions copy their arguments during binding. A bound
-// scalar subquery cannot be copied. Bind each complete operand (including
-// CASE and COALESCE) in the caller's scope before introducing private names.
-// Only synthesized column references can then see the generated projection.
-static bool ProjectMeasureStates(unique_ptr<ParsedExpression> &expression) {
-    auto &function = expression->Cast<FunctionExpression>();
-    auto name = YsFuncName(function);
-    if (!StringUtil::CIEquals(name, "sqlctx_finalize") && !StringUtil::CIEquals(name, "yardstick_finalize") &&
-        !ProducesMeasureState(name)) {
-        return false;
-    }
-    // The constructor's first argument must stay constant at bind time.
-    // Only inspect the operands we can move into the generated projection.
-    auto first_operand = [](const FunctionExpression &call) -> idx_t {
-        return IsStateConstructor(YsFuncName(call)) ? 1 : 0;
-    };
-    bool generated = false;
-    std::function<void(const ParsedExpression &)> inspect = [&](const ParsedExpression &node) {
-        if (generated) return;
-        if (node.GetExpressionClass() == ExpressionClass::FUNCTION) {
-            auto &call = node.Cast<FunctionExpression>();
-            if (YsFuncName(call) == "__yardstick_grouping_context") {
-                generated = true;
-                return;
-            }
-            if (ProducesMeasureState(YsFuncName(call)) || &call == &function) {
-                auto &arguments = call.GetArguments();
-                for (idx_t i = first_operand(call); i < arguments.size(); i++) inspect(arguments[i].GetExpression());
-                return;
-            }
-        }
-        ParsedExpressionIterator::EnumerateChildren(node, inspect);
-    };
-    inspect(function);
-    if (!generated) return false;
-    auto inputs = make_uniq<SelectNode>();
-    vector<Identifier> names;
-    std::function<void(FunctionExpression &)> visit = [&](FunctionExpression &call) {
-        auto &arguments = call.GetArgumentsMutable();
-        for (idx_t i = first_operand(call); i < arguments.size(); i++) {
-            auto &value = arguments[i].GetExpressionMutable();
-            // Leave literal NULL untyped so the state binder can infer its type.
-            if (value->GetExpressionClass() == ExpressionClass::CONSTANT) continue;
-            if (value->GetExpressionClass() == ExpressionClass::FUNCTION &&
-                ProducesMeasureState(YsFuncName(value->Cast<FunctionExpression>()))) {
-                visit(value->Cast<FunctionExpression>());
-                continue;
-            }
-            Identifier column("__yardstick_state_" + std::to_string(inputs->select_list.size()));
-            // A SELECT alias can itself be captured by the next operand.
-            // Name the columns only at the derived table boundary.
-            names.push_back(column);
-            inputs->select_list.push_back(std::move(value));
-            value = make_uniq<ColumnRefExpression>(column, Identifier("__yardstick_states"));
-        }
-    };
-    visit(function);
-    if (inputs->select_list.empty()) return false;
-    inputs->from_table = make_uniq<EmptyTableRef>();
-    auto rows = make_uniq<SelectStatement>();
-    rows->node = std::move(inputs);
-    auto projection = make_uniq<SelectNode>();
-    projection->from_table = make_uniq<SubqueryRef>(std::move(rows), Identifier("__yardstick_states"));
-    projection->from_table->column_name_alias = std::move(names);
-    auto result = make_uniq<SubqueryExpression>();
-    result->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
-    result->SubqueryMutable() = make_uniq<SelectStatement>();
-    result->SetAlias(expression->GetAlias());
-    expression->ClearAlias();
-    projection->select_list.push_back(std::move(expression));
-    result->SubqueryMutable()->node = std::move(projection);
-    expression = std::move(result);
-    return true;
-}
-#endif
-
 static bool RewriteGroupingSetContexts(SelectNode &select) {
     vector<unique_ptr<ParsedExpression>> dimensions;
     // Without a bind context the FROM schema is unknown and SELECT aliases
@@ -5096,12 +5012,6 @@ static bool RewriteGroupingSetContexts(SelectNode &select) {
         }
         if (expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &function = expression->Cast<FunctionExpression>();
-#if SQLCTX_GRAMMAR_EXTENSION
-            if (ProjectMeasureStates(expression)) {
-                rewrite(expression, grouped_context);
-                return;
-            }
-#endif
             if (YsFuncName(function) == "__yardstick_grouping_context" && YsArgs(function).size() == 1) {
                 auto original = YsArgs(function)[0]->Copy();
                 auto alias = expression->GetAlias();

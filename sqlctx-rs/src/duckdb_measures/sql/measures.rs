@@ -3880,16 +3880,12 @@ fn star_view_row_correlation(
     ))
 }
 
-struct JoinedFilter {
-    predicate: String,
-    inner_alias: String,
-}
-
 #[derive(Clone, Copy)]
 struct JoinedInput<'a> {
     sql: &'a str,
     outer_where: Option<&'a str>,
     from: &'a FromClauseInfo,
+    inner_alias: &'a str,
 }
 
 impl FromClauseInfo {
@@ -3926,6 +3922,26 @@ fn query_from_body(sql: &str) -> Option<&str> {
     Some(sql[from_start..from_end].trim())
 }
 
+// The recomputation scan must not shadow the caller's grouping keys.
+// A collision would silently turn the correlation into a self-comparison.
+fn measure_scan_alias(from: &FromClauseInfo, sql: &str) -> String {
+    let mut alias = "_inner".to_string();
+    if from
+        .tables
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case(&alias))
+    {
+        // A correlated reference can also cross a nested SELECT with
+        // its own table aliases. Reserve the replacement throughout.
+        let lower = sql.to_ascii_lowercase();
+        alias.push('_');
+        while lower.contains(&alias) {
+            alias.push('_');
+        }
+    }
+    alias
+}
+
 fn visible_join_filter(
     input: Option<JoinedInput<'_>>,
     call_sql: &mut String,
@@ -3933,11 +3949,12 @@ fn visible_join_filter(
     resolved: &ResolvedMeasure,
     group_keys: &[String],
     grouping: &mut Vec<String>,
-) -> Option<JoinedFilter> {
+) -> Option<String> {
     let JoinedInput {
         sql,
         outer_where,
         from,
+        inner_alias,
     } = input?;
     let predicate = outer_where.unwrap_or("TRUE");
     let from_body = query_from_body(sql)?;
@@ -3951,14 +3968,6 @@ fn visible_join_filter(
     // name, and the binder can supply individual dimensions of a star.
     let projection = parser_ffi::parse_select(&query).ok()?;
     let mut inputs = String::new();
-    let mut inner_alias = "_inner".to_string();
-    while from
-        .tables
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case(&inner_alias))
-    {
-        inner_alias.push('_');
-    }
     let mut star = "NULL".to_string();
     if projection
         .items
@@ -3967,7 +3976,7 @@ fn visible_join_filter(
     {
         // Keep the generated correlation separate from the caller's predicate.
         // It refers to the enclosing scan and cannot bind inside a replay probe.
-        star = star_view_row_correlation(&resolved.source_view, &source_alias, &inner_alias)?;
+        star = star_view_row_correlation(&resolved.source_view, &source_alias, inner_alias)?;
     } else {
         for item in projection.items {
             let dimension = projection_name(&item);
@@ -4019,10 +4028,7 @@ fn visible_join_filter(
     let filter = take_call_filter(call_sql).unwrap_or_else(|| "TRUE".to_string());
     let predicate = format!("__yardstick_visible_join('{}', '{inner_alias}', EXISTS (SELECT ({filter}){inputs} FROM {} WHERE ({predicate})), {star}{keys})",
         source_alias_name.replace('\'', "''"), from_body);
-    Some(JoinedFilter {
-        predicate,
-        inner_alias,
-    })
+    Some(predicate)
 }
 
 /// Extract WHERE clause from SQL query
@@ -6579,21 +6585,20 @@ fn resolve_query_measure_source(
         .map(|table| table.name.as_str())
         .or(qualifier.as_deref())
         .unwrap_or(default_table);
-    if matches!(lowering, MeasureLowering::Grouped(_))
-        && qualifier.is_some()
-        && table.is_none()
-        && from_info
-            .tables
-            .values()
-            .any(|source| source.name.eq_ignore_ascii_case(relation))
-    {
-        // A relation alias hides its original name. Leave the reference
-        // intact so DuckDB can diagnose it in the calling SELECT.
+    if matches!(lowering, MeasureLowering::Grouped(_)) && qualifier.is_some() && table.is_none() {
+        // AT can generate a fresh FROM, so leaving a missing qualifier in
+        // the rewritten SQL can accidentally read a same-named catalog view.
+        FILTER_REWRITE_ERROR.with(|slot| {
+            *slot.borrow_mut() = Some(format!("Referenced table \"{relation}\" not found"));
+        });
         return ordinary_aggregate_source(relation);
     }
+    let local_projection = matches!(lowering, MeasureLowering::Grouped(inputs) if inputs
+        .iter()
+        .any(|input| input.is_subquery && input.table_name.eq_ignore_ascii_case(relation)));
     // Explicit registered origins also carry inherited PIVOT provenance. Do
     // not reinterpret those columns through the consuming CTE's projection.
-    if let Some(view) = get_measure_view(relation) {
+    if let Some(view) = get_measure_view(relation).filter(|_| !local_projection) {
         if view
             .measures
             .iter()
@@ -6656,6 +6661,12 @@ fn resolve_query_measure_source(
                 return resolved;
             }
         }
+    }
+    // The native frontend already traces projected measures to a registered
+    // source. An ordinary projected column cannot acquire a formula merely
+    // because the shared definition store contains a same-named measure.
+    if local_projection {
+        return ordinary_aggregate_source(relation);
     }
     let mut resolved = resolve_measure_source(&column, relation);
     // The name matched a view this query does not read: the measure arrived
@@ -6759,6 +6770,10 @@ fn is_expression_dim(dim: &str) -> bool {
 /// schema-qualified function calls (`s.bucket(ts)`) and struct field
 /// dereferences are preserved even when the qualifier matches `table_name`.
 fn strip_table_qualifier(expr: &str, table_name: &str) -> String {
+    change_table_qualifier(expr, table_name, None)
+}
+
+fn change_table_qualifier(expr: &str, table_name: &str, replacement: Option<&str>) -> String {
     let mut result = String::new();
     let mut chars = expr.chars().peekable();
 
@@ -6846,7 +6861,10 @@ fn strip_table_qualifier(expr: &str, table_name: &str) -> String {
                     result.push_str(&next_ident);
                     result.push_str(&ws_after);
                 } else {
-                    // Table-qualified column: drop qualifier, keep column
+                    if let Some(alias) = replacement {
+                        result.push_str(alias);
+                        result.push('.');
+                    }
                     result.push_str(&next_ident);
                     result.push_str(&ws_after);
                 }
@@ -6957,10 +6975,35 @@ fn correlation_exprs_for_dim(
 
 fn rebind_inner_expression(expression: String, alias: &str) -> String {
     if alias == "_inner" {
-        expression
-    } else {
-        qualify_where_for_outer(&strip_table_qualifier(&expression, "_inner"), alias)
+        return expression;
     }
+    // Dropping the qualifier before qualifying again lets a nested table
+    // capture its parent's columns. Rename generated references in place,
+    // skipping any SELECT with its own local binding of the same name.
+    let rename = |part: &str| change_table_qualifier(part, "_inner", Some(alias));
+    if !expression.to_ascii_lowercase().contains("select") {
+        return rename(&expression);
+    }
+    let query = format!("SELECT {expression}");
+    let mut output = String::new();
+    let mut pos = "SELECT ".len();
+    for scope in parser_ffi::find_query_scopes(&query).unwrap_or_default() {
+        if scope.start < pos {
+            continue;
+        }
+        let body = &query[scope.start..scope.end];
+        if extract_from_clause_info_ffi(body)
+            .tables
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("_inner"))
+        {
+            output.push_str(&rename(&query[pos..scope.start]));
+            output.push_str(body);
+            pos = scope.end;
+        }
+    }
+    output.push_str(&rename(&query[pos..]));
+    output
 }
 
 fn grouping_correlation(
@@ -7019,7 +7062,7 @@ impl OccurrenceOrder {
         };
         // Use the native decorator to bind only the caller's ordering,
         // without declaration-specific tie breakers from individual leaves.
-        let bound = parser_ffi::decorate_measure("first(1)", call, dimensions, qualifiers)?;
+        let bound = parser_ffi::decorate_measure("first(1)", call, dimensions, qualifiers, false)?;
         let left = find_top_level_open_paren(&bound, 0).ok_or("Missing ordered aggregate")?;
         let right = find_matching_paren_sql(&bound, left).ok_or("Invalid ordered aggregate")?;
         let args = &bound[left + 1..right];
@@ -7091,7 +7134,7 @@ fn evaluate_measure_formula(
                 outer_alias,
                 group_by_cols,
                 dimension_exprs,
-                visible.from,
+                visible,
             )
         } else {
             expand_non_decomposable_to_sql(
@@ -7206,7 +7249,7 @@ fn expand_non_decomposable_default_context(
     outer_alias: Option<&str>,
     group_by_cols: &[String],
     dimension_exprs: &HashMap<String, String>,
-    from: Option<&FromClauseInfo>,
+    visible: VisibleContext<'_>,
 ) -> String {
     let base_relation = base_relation_for_subquery(base_relation_sql);
 
@@ -7214,13 +7257,17 @@ fn expand_non_decomposable_default_context(
         return format!("(SELECT {expression} FROM {base_relation})");
     }
 
+    let inner_alias = visible.inner_alias.unwrap_or("_inner");
+    let expression = rebind_inner_expression(expression.to_string(), inner_alias);
     let where_clauses: Vec<_> = group_by_cols
         .iter()
-        .map(|col| grouping_correlation(col, dimension_exprs, outer_alias, "_inner", from).0)
+        .map(|col| {
+            grouping_correlation(col, dimension_exprs, outer_alias, inner_alias, visible.from).0
+        })
         .collect();
 
     format!(
-        "(SELECT {} FROM {} _inner WHERE {})",
+        "(SELECT {} FROM {} {inner_alias} WHERE {})",
         expression,
         base_relation,
         where_clauses.join(" AND ")
@@ -7271,7 +7318,9 @@ struct SharedAssignments {
 #[derive(Clone, Copy, Default)]
 struct VisibleContext<'a> {
     where_clause: Option<&'a str>,
-    joined_filter: Option<&'a JoinedFilter>,
+    repeated_where: bool,
+    joined_filter: Option<&'a str>,
+    inner_alias: Option<&'a str>,
     from: Option<&'a FromClauseInfo>,
     shared_assignments: Option<&'a SharedAssignments>,
     caller_keys: Option<&'a [String]>,
@@ -7626,9 +7675,7 @@ fn expand_non_decomposable_to_sql(
     dimension_exprs: &HashMap<String, String>,
 ) -> String {
     let base_relation = base_relation_for_subquery(base_relation_sql);
-    let inner_alias = visible
-        .joined_filter
-        .map_or("_inner", |join| join.inner_alias.as_str());
+    let inner_alias = visible.inner_alias.unwrap_or("_inner");
     let mut predicates = group_by_cols
         .iter()
         .map(|dimension| {
@@ -7864,9 +7911,7 @@ fn expand_non_decomposable_to_sql(
                     None
                 };
                 let sql = if predicate.rebind_visible {
-                    visible
-                        .joined_filter
-                        .map_or(predicate.sql.as_str(), |join| join.predicate.as_str())
+                    visible.joined_filter.unwrap_or(&predicate.sql)
                 } else {
                     &predicate.sql
                 };
@@ -7883,6 +7928,16 @@ fn expand_non_decomposable_to_sql(
                         sql.to_string()
                     }
                 });
+                let condition = if predicate.rebind_visible && visible.joined_filter.is_none() {
+                    let condition = rebind_inner_expression(condition, inner_alias);
+                    if visible.repeated_where {
+                        format!("system.main.__yardstick_repeatable_decoration({condition})")
+                    } else {
+                        condition
+                    }
+                } else {
+                    condition
+                };
                 format!("({condition})")
             }
         })
@@ -7915,11 +7970,7 @@ fn expand_non_decomposable_to_sql(
                 }
             }
         }
-        let expression = if inner_alias == "_inner" {
-            expression.to_string()
-        } else {
-            strip_table_qualifier(expression, "_inner")
-        };
+        let expression = rebind_inner_expression(expression.to_string(), inner_alias);
         format!("(SELECT {expression} FROM {inputs}{base_relation} {inner_alias} WHERE {filter})")
     }
 }
@@ -9161,7 +9212,11 @@ fn has_row_dependent_set(modifiers: &[ContextModifier], context_sql: &str) -> bo
 // until we know the consuming grouping or window frame.
 fn map_formula_leaves(
     expression: &str,
-    mut map: impl FnMut(&str, Option<&parser_ffi::AggregateCall>) -> std::result::Result<String, String>,
+    mut map: impl FnMut(
+        &str,
+        Option<&parser_ffi::AggregateCall>,
+        bool,
+    ) -> std::result::Result<String, String>,
 ) -> std::result::Result<String, String> {
     if expression.contains("AGGREGATE(") {
         let mut sql = format!("SELECT {expression}");
@@ -9169,13 +9224,13 @@ fn map_formula_leaves(
         // A nested SELECT can capture a generated leaf even without AT.
         if !calls.is_empty() {
             for leaf in calls.iter().rev() {
-                let replacement = map(&leaf.measure_name, Some(leaf))?;
+                let replacement = map(&leaf.measure_name, Some(leaf), calls.len() > 1)?;
                 sql.replace_range(leaf.start_pos as usize..leaf.end_pos as usize, &replacement);
             }
             return Ok(sql["SELECT ".len()..].to_string());
         }
     }
-    map(expression, None)
+    map(expression, None, false)
 }
 
 fn decorate_formula(
@@ -9200,8 +9255,9 @@ fn decorate_formula(
         }
         occurrence_order.bind(id, &mut call_sql, dimensions, qualifiers)?;
     }
-    map_formula_leaves(expression, |formula, leaf| {
-        let decorated = parser_ffi::decorate_measure(formula, &call_sql, dimensions, qualifiers)?;
+    map_formula_leaves(expression, |formula, leaf, split| {
+        let decorated =
+            parser_ffi::decorate_measure(formula, &call_sql, dimensions, qualifiers, split)?;
         let Some(leaf) = leaf else {
             return Ok(decorated);
         };
@@ -9312,7 +9368,7 @@ fn expand_window_measure_query(
                 .as_deref()
                 .ok_or("Missing native window expression")?;
             let qualifiers = [source_alias, resolved.source_view.clone()];
-            let marked = map_formula_leaves(&resolved.expression, |formula, leaf| {
+            let marked = map_formula_leaves(&resolved.expression, |formula, leaf, split| {
                 let mut marker_index = windows.len();
                 let marker = loop {
                     let candidate = format!("__yardstick_window_call_{marker_index}");
@@ -9337,10 +9393,11 @@ fn expand_window_measure_query(
                         call_sql,
                         &resolved.dimension_exprs,
                         &qualifiers,
+                        split,
                     )?,
                     modifiers,
                 });
-                parser_ffi::window_marker(call_sql, &marker)
+                parser_ffi::window_marker(call_sql, &marker, split)
             })?;
             replacements.push((call.start_pos as usize, call.end_pos as usize, marked));
         }
@@ -9753,16 +9810,14 @@ fn expand_aggregate_query_impl(
     // A measure matched by name must come from a relation in this SELECT's own
     // FROM clause. Text-based FROM extraction also sees tables nested inside
     // derived tables, so ask the parser; without it, relations are not traced.
-    let from_relations = if native_scope {
-        parser_ffi::parse_select(context_sql)
-            .ok()
-            .map(|info| info.tables)
+    let caller = if native_scope {
+        parser_ffi::parse_select(context_sql).ok()
     } else {
         None
     };
-    let lowering = from_relations
-        .as_deref()
-        .map_or(MeasureLowering::Legacy, MeasureLowering::Grouped);
+    let lowering = caller.as_ref().map_or(MeasureLowering::Legacy, |info| {
+        MeasureLowering::Grouped(&info.tables)
+    });
 
     // Extract outer WHERE clause for VISIBLE semantics
     let outer_where = extract_where_clause(context_sql);
@@ -9854,11 +9909,26 @@ fn expand_aggregate_query_impl(
         || from_info.tables.len() > 1
         || find_top_level_keyword(context_sql, "JOIN", 0).is_some();
     let join_context_sql = context_sql.to_string();
+    let inner_alias = measure_scan_alias(&from_info, context_sql);
     let joined_input = joined.then_some(JoinedInput {
         sql: &join_context_sql,
         outer_where: outer_where_ref,
         from: &from_info,
+        inner_alias: &inner_alias,
     });
+    // A lone scalar recomputation needs no rows from the global outer
+    // group. Other aggregates, grouping keys and independent measure scans
+    // consume the same predicate again. Check it only if VISIBLE survives
+    // subsequent modifiers, after the predicate has its final bindings.
+    let repeated_where = |resolved: &ResolvedMeasure| {
+        native_scope
+            && !joined
+            && outer_where_ref.is_some()
+            && (caller.as_ref().is_some_and(|info| info.has_aggregate)
+                || !effective_group_by_cols.is_empty()
+                || native_calls.len() > 1
+                || resolved.expression.contains("AGGREGATE("))
+    };
     let sampled_input_error = || AggregateExpandResult {
         had_aggregate: true,
         expanded_sql: join_context_sql.clone(),
@@ -10005,7 +10075,9 @@ fn expand_aggregate_query_impl(
         };
         let visible = VisibleContext {
             where_clause: outer_where_ref,
-            joined_filter: joined_visibility.as_ref(),
+            repeated_where: repeated_where(&resolved),
+            joined_filter: joined_visibility.as_deref(),
+            inner_alias: Some(&inner_alias),
             from: joined.then_some(&from_info),
             shared_assignments: None,
             caller_keys: joined.then_some(&effective_group_by_cols),
@@ -10206,7 +10278,9 @@ fn expand_aggregate_query_impl(
         };
         let visible = VisibleContext {
             where_clause: outer_where_ref,
-            joined_filter: joined_visibility.as_ref(),
+            repeated_where: repeated_where(&resolved),
+            joined_filter: joined_visibility.as_deref(),
+            inner_alias: Some(&inner_alias),
             from: joined.then_some(&from_info),
             shared_assignments: None,
             caller_keys: joined.then_some(&effective_group_by_cols),

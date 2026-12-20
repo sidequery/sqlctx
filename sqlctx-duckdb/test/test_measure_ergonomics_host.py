@@ -115,6 +115,41 @@ def test_window_measure_names_and_unknown_context_dimension(native_measure_gramm
     )
 
 
+@pytest.mark.parametrize(("choices", "total"), [("'west'", 50), ("'east', 'west'", 60), ("'west', 'west'", 50)])
+def test_sqlctx_grammar_window_set_in(choices, total, native_measure_grammar):
+    if not native_measure_grammar:
+        pytest.skip("Native measure windows require DuckDB 2")
+    setup = SETUP + "set active_grammar_extensions = ['sqlctx']; set allow_parser_override_extension = 'default';"
+    assert execute(
+        f"select distinct aggregate(revenue) over () at (set region in ({choices})) as revenue from sales_v;",
+        setup=setup,
+    ) == [[{"revenue": total}]]
+
+
+@pytest.mark.parametrize("modifier", ["all nope", "set nope = 1", "set nope in (1, 2)"])
+def test_sqlctx_grammar_window_validates_context_targets(modifier, native_measure_grammar):
+    if not native_measure_grammar:
+        pytest.skip("Native measure windows require DuckDB 2")
+    execute(
+        f"select distinct aggregate(revenue) over () at ({modifier}) from sales_v;",
+        setup=SETUP + "set active_grammar_extensions = ['sqlctx']; set allow_parser_override_extension = 'default';",
+        error="Unknown dimension 'nope'",
+    )
+
+
+def test_current_remembers_set_choice_without_matching_rows(native_measure_grammar):
+    if not native_measure_grammar:
+        pytest.skip("Native measure windows require DuckDB 2")
+    query = """
+        select distinct aggregate(revenue) over () at (
+            set region in ('missing')
+            set region = if(current region = 'missing', 'west', 'east')
+        ) as revenue from sales_v;
+    """
+    for grammar in ("", "set active_grammar_extensions = ['sqlctx']; set allow_parser_override_extension = 'default';"):
+        assert execute(query, setup=SETUP + grammar) == [[{"revenue": 50}]]
+
+
 @pytest.mark.parametrize("route", ["direct", "yardstick", "rewrite", "explain"])
 def test_native_measure_helper_capability_matches_host(route, native_measure_grammar):
     # Route through the compiler on both pins. The legacy binder checks FILTER

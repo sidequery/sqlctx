@@ -6,6 +6,8 @@ set(TARGET_NAME sqlctx)
 set(EXTENSION_NAME ${TARGET_NAME}_extension)
 set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 
+# Inherit DuckDB's C++ standard. DuckDB 1.5 defines constexpr members out
+# of line, which conflicts with C++17 inline variables on ELF.
 project(${TARGET_NAME})
 include_directories(src/include)
 
@@ -158,6 +160,9 @@ if(NOT CARGO_EXECUTABLE)
 endif()
 
 set(SQLCTX_CARGO_BUILD_ARGS rustc --locked --manifest-path "${SQLCTX_RS_DIR}/Cargo.toml" --lib --crate-type staticlib)
+if(SQLCTX_GRAMMAR_EXTENSION)
+    list(APPEND SQLCTX_CARGO_BUILD_ARGS --features duckdb-measures)
+endif()
 if(SQLCTX_CARGO_TARGET)
     list(APPEND SQLCTX_CARGO_BUILD_ARGS --target "${SQLCTX_CARGO_TARGET}")
 endif()
@@ -167,27 +172,28 @@ elseif(NOT SQLCTX_CARGO_PROFILE STREQUAL "debug")
     list(APPEND SQLCTX_CARGO_BUILD_ARGS --profile "${SQLCTX_CARGO_PROFILE}")
 endif()
 
-file(GLOB_RECURSE SQLCTX_RUST_SOURCES
-     "${SQLCTX_RS_DIR}/src/*.rs"
-     "${SQLCTX_RS_DIR}/schemas/ossie/*.json"
-     "${SQLCTX_RS_DIR}/include/*.h")
-
-add_custom_command(
-    OUTPUT "${SQLCTX_LIB}"
+# The compatibility and native frontends share an archive path but request
+# different Cargo features. Let Cargo check its fingerprints on each build,
+# including when switching DuckDB versions with no changes to Rust sources.
+add_custom_target(sqlctx_rust_staticlib
+    BYPRODUCTS "${SQLCTX_LIB}"
     COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${SQLCTX_CARGO_TARGET_DIR}" "${CARGO_EXECUTABLE}" ${SQLCTX_CARGO_BUILD_ARGS}
     WORKING_DIRECTORY "${SQLCTX_RS_DIR}"
-    DEPENDS "${SQLCTX_RS_DIR}/Cargo.toml" "${SQLCTX_RS_DIR}/Cargo.lock" ${SQLCTX_RUST_SOURCES}
-    COMMENT "Building sqlctx-rs static library"
+    COMMENT "Updating sqlctx-rs static library"
     VERBATIM)
-
-add_custom_target(sqlctx_rust_staticlib DEPENDS "${SQLCTX_LIB}")
 
 # Include Rust library headers
 include_directories(${SQLCTX_INCLUDE})
 
 set(EXTENSION_SOURCES src/sqlctx_extension.cpp src/sqlctx_parser.cpp src/sqlctx_grammar.cpp src/sqlctx_catalog.cpp src/sqlctx_api.cpp src/sqlctx_discovery.cpp src/sqlctx_semantic_input.cpp src/sqlctx_explain.cpp src/sqlctx_warnings.cpp src/sqlctx_aggregate_state.cpp src/sqlctx_aggregate_decorations.cpp src/sqlctx_measure_binding.cpp src/sqlctx_measure_catalog.cpp src/sqlctx_pivot.cpp)
 
-list(APPEND EXTENSION_SOURCES src/sqlctx_measure_windows.cpp src/sqlctx_context_predicates.cpp)
+list(APPEND EXTENSION_SOURCES src/sqlctx_context_predicates.cpp)
+if(SQLCTX_GRAMMAR_EXTENSION)
+    list(APPEND EXTENSION_SOURCES
+        src/measures/measure_sql.cpp src/measures/yardstick_parser_ffi.cpp
+        src/measures/frontend_peg.cpp src/measures/definition_store.cpp
+        src/measures/measure_windows.cpp src/measures/aggregate_decorations.cpp)
+endif()
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

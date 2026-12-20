@@ -130,7 +130,14 @@ def test_ordinary_view_does_not_replay_definition_warnings(tmp_path):
 
 
 @pytest.mark.parametrize("reference", ["aov", "plain.aov"])
-def test_ordinary_view_cannot_recompute_a_projected_measure(reference):
+def test_projected_measure_lineage_matches_host_grammar(reference):
+    if execute("select version() as v", setup="")[0][0]["v"].startswith("v2"):
+        # The native binder tracks the source and original facts through SELECT *.
+        assert execute(
+            f"select aggregate({reference}) as total from sales_rows plain;",
+            setup=SETUP + "create view sales_rows as select * from sales;",
+        ) == [[{"total": 40}]]
+        return
     execute(
         f"select aggregate({reference}) from sales_rows plain;",
         setup=SETUP + "create view sales_rows as select * from sales;",

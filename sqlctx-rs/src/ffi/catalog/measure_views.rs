@@ -711,8 +711,9 @@ mod tests {
         let sql = compile(&snapshot, "SELECT AGGREGATE(revenue) FROM sales v WHERE len(list_filter(['east'], lambda region: region = v.region)) = 1").unwrap();
         assert!(sql.contains("region = _inner.region"), "{sql}");
         assert!(!sql.contains("_inner.region = _inner.region"), "{sql}");
-        let error = compile(&snapshot, "SELECT AGGREGATE(revenue) FROM sales o WHERE EXISTS (SELECT 1 FROM raw_orders _inner WHERE _inner.region = o.region)").unwrap_err();
-        assert!(error.contains("Conflicting recomputation alias"), "{error}");
+        let sql = compile(&snapshot, "SELECT AGGREGATE(revenue) FROM sales o WHERE EXISTS (SELECT 1 FROM raw_orders _inner WHERE _inner.region = o.region)").unwrap();
+        assert!(sql.contains("__ys_outer.region = _inner.region"), "{sql}");
+        assert!(sql.contains("__ys_outer.region = o.region"), "{sql}");
         assert!(compile(&snapshot, "SELECT AGGREGATE(revenue) FROM sales o WHERE EXISTS (SELECT 1 FROM raw_orders _inner WHERE _inner.amount = 50)").is_ok());
     }
 

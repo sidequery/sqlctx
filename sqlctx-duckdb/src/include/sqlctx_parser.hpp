@@ -8,10 +8,12 @@
 
 namespace duckdb {
 class ExtensionLoader;
+struct SqlctxDefinitionStore;
 
 struct SqlctxParserInfo : ParserExtensionInfo {
     explicit SqlctxParserInfo(DatabaseInstance &database_p) : database(database_p) {}
     DatabaseInstance &database;
+    shared_ptr<ParserExtensionInfo> measures;
 };
 
 struct SqlctxParseData : ParserExtensionParseData {
@@ -41,6 +43,9 @@ SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string
 void CheckSqlctxMeasureScope(const string &sql);
 unique_ptr<SQLStatement> WrapSqlctxQuery(unique_ptr<SQLStatement> statement, bool explicit_semantic = false,
                                        const string &source_override = "", const ParserOptions *parser_options = nullptr);
+#if SQLCTX_GRAMMAR_EXTENSION
+void DeferSqlctxMeasureSelect(SelectStatement &query, const string &sql, const ParserOptions &options);
+#endif
 
 ParserOverrideResult sqlctx_parser_override(ParserExtensionInfo *, const string &, ParserOptions &);
 #if SQLCTX_TOKEN_PARSE_FN
@@ -51,6 +56,13 @@ ParserExtensionParseResult sqlctx_parse(ParserExtensionInfo *, const string &);
 ParserExtensionPlanResult sqlctx_plan(ParserExtensionInfo *, ClientContext &,
                                          unique_ptr<ParserExtensionParseData>);
 BoundStatement sqlctx_bind(ClientContext &, Binder &, OperatorExtensionInfo *, SQLStatement &);
+unique_ptr<SQLStatement> CompileSqlctxModelStatement(ClientContext &context, SQLStatement &statement,
+                                                   const string &source_sql = "", bool report_warnings = true,
+                                                   bool explicit_semantic = false);
+bool HasSqlctxModelSource(ClientContext &context, SQLStatement &statement,
+                          SqlctxDefinitionStore *definitions = nullptr, bool explicit_semantic = false);
+unique_ptr<SQLStatement> ParseSqlctxModelStatement(ParserExtensionInfo *info, const string &sql,
+                                                  const ParserOptions &options);
 void RegisterSqlctxRouting(DatabaseInstance &db);
 void RegisterSqlctxQueryCarrier(ExtensionLoader &loader);
 
@@ -71,7 +83,7 @@ struct SqlctxOperatorExtension : OperatorExtension {
 // On hosts with the native grammar API, LOAD registers a composable grammar.
 // Parsing retains an explicitly selected caller grammar and never changes it.
 shared_ptr<ParserExtensionInfo> RegisterSqlctxGrammar(DatabaseInstance &db);
-void EnsureSqlctxGrammarAlias(ParserExtensionInfo *info);
+shared_ptr<ParserExtensionInfo> RegisterMeasureSQL(ExtensionLoader &loader);
 bool ParseSqlctxGrammar(ParserExtensionInfo *, const string &, const ParserOptions &,
                            vector<unique_ptr<SQLStatement>> &statements);
 

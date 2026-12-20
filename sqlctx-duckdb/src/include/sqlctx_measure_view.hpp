@@ -23,7 +23,8 @@ struct SqlctxMeasureDefinition {
 SqlctxMeasureTarget SqlctxMeasureViewTarget(const string &sql);
 SqlctxMeasureDefinition LowerSqlctxMeasureView(ClientContext &context, const string &sql, const string &model_key);
 unique_ptr<SqlctxParseData> ParseSqlctxStoredDefinition(const string &sql, const string &model_key,
-                                                       const string &old_catalog = "", const string &new_catalog = "");
+                                                       const string &old_catalog = "", const string &new_catalog = "",
+                                                       ClientContext *shared_context = nullptr);
 ParserExtensionPlanResult PlanSqlctxMeasureView(ClientContext &context, const string &sql, bool batch_temporary = false,
                                                 idx_t batch_remaining_queries = 1);
 

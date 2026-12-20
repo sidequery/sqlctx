@@ -1,46 +1,101 @@
 {
   "repository": "https://github.com/sidequery/yardstick",
-  "revision": "2b1318402b6be22b6417de5c83523f4b558c621f",
+  "revision": "afa1d9d2257e9d1132fcf3a68e9442b4897bc933",
   "duckdb_revision": "8d78114e90a53823803660bf821f6073ac87da8c",
   "files": {
     "test/extension/yardstick_test_grammar.cpp": {
       "sha256": "4952b08c5272728fa28e655d9b6f156baa66b49d7c2118041218a88307371fa7"
     },
+    "test/python/fuzz_measures.md": {
+      "sha256": "f0e3449927911e1d0bc77102649fda9b59ac91d53475536625effc13b581cb33"
+    },
+    "test/python/fuzz_measures.py": {
+      "sha256": "f15dae1226cb4658ca1173cb4735115f6ad0d1a8993ca3906156112bc7d7ea00",
+      "helper": true
+    },
     "test/python/test_definition_store.py": {
-      "sha256": "4d026975e67ac63cd2d16525cf80efbf6e18944e4189227c0d6be47a5bd023c6",
-      "tests": 12
+      "sha256": "ca4eadf82cb4237d89cdf53ffccba8dbf30ad4ce277001abc70be4ce2f953bf1",
+      "tests": 15
+    },
+    "test/python/test_fuzz_measures.py": {
+      "sha256": "a198c500564e166c633399140bae18fd1c07cd4286e9c3d642a69432cbd085a0",
+      "tests": 4
+    },
+    "test/sql/catalog_source_resolution.test": {
+      "sha256": "2f94c443acb16388584d4c99ae6872106d1836ccabba068e1517ba16966e4880",
+      "records": 21
+    },
+    "test/sql/catalog_view_identity.test": {
+      "sha256": "e0290663086aa1c20b6671654a0c91453258bb5c0f7c58978960aa511143a21c",
+      "records": 14
+    },
+    "test/sql/definition_ducklake_transactions.test": {
+      "sha256": "882b151e8b53cf6cbde9ea3e59238f978412a1e9fabf58343d383c0b828e2ceb",
+      "records": 27
+    },
+    "test/sql/definition_guard_transactions.test": {
+      "sha256": "e135e6593420c1906b926073184ac285b0cff714998ded35544cb90542b540f3",
+      "records": 48
     },
     "test/sql/definition_store.test": {
       "sha256": "0253674f6952a02041835a2d973b9eae3b4a46984f67d6b95f671cce9144b896",
       "records": 104
     },
+    "test/sql/derived_measure_context.test": {
+      "sha256": "855f708cdf7b11eb518fcf5852d1c6d0384d1d97322f5ef17dc4ee987b125003",
+      "records": 8
+    },
     "test/sql/issue_extension_regressions.test": {
-      "sha256": "adc7fd4e9f1ae4a0887368aca868c142a93196e857740a307c1df9c86d264e5b",
-      "records": 29
+      "sha256": "0283901b8d11149cd9b4d3b012e156ce86ef2499beccf9404d767e1008b127c1",
+      "records": 31
     },
     "test/sql/issue_grouping_sets.test": {
       "sha256": "cd5df0c2a51debbf07dd6ad579b518d99fdda8278a50c4d980280df7ead8b8ed",
       "records": 9
+    },
+    "test/sql/issue_measure_syntax_errors.test": {
+      "sha256": "c74b59bdc86cb2b99543dce23e1eb078f979cf0cdb1167d97c77f2e05553222f",
+      "records": 5
     },
     "test/sql/issue_pivot.test": {
       "sha256": "df3c3f6f7f3d93e6c453cc7bb8801ae08d4aa58703e3b118ae68fc784d50cde9",
       "records": 37
     },
     "test/sql/issue_rewrite_regressions.test": {
-      "sha256": "19c39d272dc029c82105ebb097cb25c0f4fc56ea9928c3b1a967729cb93bf6d7",
+      "sha256": "7afd4cfc554aa5a72b226b4dc9e3a065256ca510c7f27aa8e4a2f10c776e8516",
+      "records": 38
+    },
+    "test/sql/issue_scalar_measure_scan.test": {
+      "sha256": "07e8d7639e06f4fcac8907049eea19d21af4d3e1ef66d4d8157947696c6e4668",
       "records": 38
     },
     "test/sql/issue_star_grouping.test": {
       "sha256": "21a6039dbe7f9c35738ed29ce9fee39bbc9fb5ca9d800886f95f23dc7c59b291",
       "records": 7
     },
+    "test/sql/legacy_catalog_transactions.test": {
+      "sha256": "ee5cccd0fc752d14367b727bb3e57aaf652912acaf0b926dce6889ba5770d725",
+      "records": 45
+    },
+    "test/sql/measure_context_expressions.test": {
+      "sha256": "6dcbac0e1eba0f4497082917a0d48c16451b813241bbb1182df1e5e90d500007",
+      "records": 10
+    },
+    "test/sql/measure_join_visibility.test": {
+      "sha256": "2f8c03734068f61ba5f2afef7a35706d82d070b95693ff06939a59e5db741dcf",
+      "records": 17
+    },
     "test/sql/measures.test": {
-      "sha256": "b9fa195f8fab4e0b681cde3dae83d0c07b1485480a2948ae7008e3ff54ecbd11",
+      "sha256": "39153bf5c7b717c368fe0fc8dc8f6a40b5b1fc1a8cb6c36928011e13173d4f34",
       "records": 450
     },
+    "test/sql/mixed_batch_lexing.test": {
+      "sha256": "1f53b1ca3b4b145d6459af075befb2587207c8b288bb5e418d6821c84e9853f6",
+      "records": 9
+    },
     "test/sql/native_aggregate_decorations.test": {
-      "sha256": "c96249d7704923b1e75418308a6a173f3fe42bfe4c257e1a7e982fbdc7fd4044",
-      "records": 33
+      "sha256": "80ce39bb015820752ffed6960cde8c35b8942ddb0d78dedd8986500c5f420df1",
+      "records": 36
     },
     "test/sql/native_aggregate_detection.test": {
       "sha256": "08c9a2f51680af517dabfddcb7bfe7032d888ce780e4ecd1e59f81bc13f2c282",
@@ -51,8 +106,8 @@
       "records": 34
     },
     "test/sql/native_aggregate_state_helpers.test": {
-      "sha256": "23ef57339fdfbb59b7dd4b8e56332b153e9d716ffc065d39df73a160ae6fdce8",
-      "records": 29
+      "sha256": "485b0707183d85f6f102fdb3fb427520e92482464025e4ea1b1ca89e96e4534e",
+      "records": 28
     },
     "test/sql/native_aggregate_statements.test": {
       "sha256": "2ee614903f0ba8ed29fca394be4768a3cbb5eaa3d79807a696e06c5213d41078",
@@ -62,33 +117,161 @@
       "sha256": "697b150c89f698ee2616aa23a7cff8b365890665a7c738e9bc3ae1d6669ecbd1",
       "records": 87
     },
+    "test/sql/native_catalog_isolation.test": {
+      "sha256": "622fa474224e9a500ec5e4ebab344c9d088f34f238638953c96a1f19263878d7",
+      "records": 39
+    },
+    "test/sql/native_catalog_snapshot.test": {
+      "sha256": "705032b6a6633ba0f4e87b365a87a0a00e99a867bf67a74266f2bb4d6d967909",
+      "records": 35
+    },
     "test/sql/native_combined_grammar.test": {
-      "sha256": "62e8f145ca011e573c1e448eb7f25e8c9534f7b0dd2c68cf10b2eac2a54a592a",
-      "records": 18
+      "sha256": "07c381ddd7f6b8bdaf7e2839fbd2d50c57111a733988ad6e8d19559c549e4cdf",
+      "records": 24
     },
     "test/sql/native_current.test": {
       "sha256": "c5401d081d2b9957fac16fdc74660fe7bbed91361746a20099fb679c78d6f008",
       "records": 30
     },
     "test/sql/native_definition_store.test": {
-      "sha256": "9b228867c3fa2f06a014f37f118e1014a6f6b11a1d116636f0801dc1ec6d1c98",
-      "records": 15
+      "sha256": "fe97a5e17523c1150e251b401c0732adb905e1368d99c8a41d3e8e6cb5e0c646",
+      "records": 21
+    },
+    "test/sql/native_derived_measures.test": {
+      "sha256": "aa069a2935e2cea524651d9c75d1269aa28730993caf37eed3e8e2cd724f3b24",
+      "records": 12
+    },
+    "test/sql/native_fifth_catalog.test": {
+      "sha256": "e0976e947b5e11453f2231439dd27861617b59582f7dfcab649d7551027afad7",
+      "records": 46
+    },
+    "test/sql/native_fifth_columns.test": {
+      "sha256": "2a87c6ebcd9771887ecddea5efdb1d2679ab31a791813442ef856f8beae1a806",
+      "records": 30
+    },
+    "test/sql/native_fifth_current.test": {
+      "sha256": "59c9e9d182c46ded0dfe53f20dd75e78bb287e5684e65b0dfce18daf255d4e07",
+      "records": 25
+    },
+    "test/sql/native_fifth_formulas.test": {
+      "sha256": "6a1cfb2d60797ec2ee3cb10b1dcd2d216f2bce124a8b394a95c84be5e3a2bdbb",
+      "records": 30
+    },
+    "test/sql/native_fifth_grain.test": {
+      "sha256": "d088fee46b97254b50eef62730fa13949de2e125d8523f9d9bbe3d39ee49650f",
+      "records": 52
+    },
+    "test/sql/native_fifth_joins.test": {
+      "sha256": "7ef0f45a06cf7e5bf8b508d2d8b51fb3ae71e1a35e9dc40a0dc5d0fa4c100c2b",
+      "records": 19
+    },
+    "test/sql/native_fifth_replay.test": {
+      "sha256": "702b94a584e9005c94c187827ad33b47c0506bd86031d67ca03ecde4cb70ca05",
+      "records": 80
+    },
+    "test/sql/native_fifth_routing.test": {
+      "sha256": "010b3d52009e34d41e072bb241bc07c4f89b9127edb7c0473f3e74998a0b09e3",
+      "records": 71
+    },
+    "test/sql/native_fifth_scopes.test": {
+      "sha256": "8ec6d8283fc58372b13ecc7f4dbf90fb48386efffa161db22c9d56aaf37e1e99",
+      "records": 34
+    },
+    "test/sql/native_fifth_states.test": {
+      "sha256": "38e7067edee3a6ae6f71627d47045f6c7548f81d374cb8b1d0d86f00a0c61a8b",
+      "records": 16
+    },
+    "test/sql/native_fifth_temporary.test": {
+      "sha256": "b40420be278a76b45881d43cd0ed254a87927d2d156f72f19439f946cb8e4b49",
+      "records": 32
+    },
+    "test/sql/native_fifth_validation.test": {
+      "sha256": "6a42e0d280781f7e4dcf93386e2bfe3b3bc28197a835fb999b2e094c0aa92eca",
+      "records": 30
+    },
+    "test/sql/native_fourth_catalog.test": {
+      "sha256": "130511e7838e90c330dfd2b4060f7b53720e6240432d4ce8fb68220827280775",
+      "records": 87
+    },
+    "test/sql/native_fourth_columns.test": {
+      "sha256": "0b8e9084cfd0aa18073de590d77954817ed21d1e01aea39d96b5f7e25fd9a688",
+      "records": 42
+    },
+    "test/sql/native_fourth_current.test": {
+      "sha256": "f4ec6c40130269d175e73c1379e390be1437c260566b879617d7d8423a091ce1",
+      "records": 25
+    },
+    "test/sql/native_fourth_formulas.test": {
+      "sha256": "ed8a3465a099667c27d33c959ae1ffa911aca7a4099dba5d9b81cf5ee3306488",
+      "records": 32
+    },
+    "test/sql/native_fourth_grain.test": {
+      "sha256": "edbf2648151c259bdc008dc4da28f91e2df275945f642f620f0eb51b144849f8",
+      "records": 63
+    },
+    "test/sql/native_fourth_joins.test": {
+      "sha256": "063a925cd01c1f8f4b8df3fe1288d4abb7ddfce30b93b89580c08d2516d97ecd",
+      "records": 30
+    },
+    "test/sql/native_fourth_replay.test": {
+      "sha256": "3a8ca1eb92ee24fe228fd80cef4896efbf3cae48b0c8c8c2a579e1543cf2592f",
+      "records": 26
+    },
+    "test/sql/native_fourth_routing.test": {
+      "sha256": "105b50989c4fb09dbff92f090802e6debf36c581c48bc67065553ebc138c89b9",
+      "records": 61
+    },
+    "test/sql/native_fourth_scopes.test": {
+      "sha256": "e056e3e7ab51da32a2a3118f1585b4465de4eb26f67f5008b1902c9f8fc32e8e",
+      "records": 45
+    },
+    "test/sql/native_fourth_states.test": {
+      "sha256": "f3aea8fbe0ae55d0b5172c856a8ea6d91dc8f8ec3dec1aa7e93c0bdb3f6f081a",
+      "records": 7
+    },
+    "test/sql/native_fourth_temporary.test": {
+      "sha256": "60585a5f487bdec7816910288dae84ee7d616a042b7b518020e5cfde84ce9ae9",
+      "records": 27
+    },
+    "test/sql/native_fourth_volatile.test": {
+      "sha256": "e2022e0a5f24a74a81f70f3837972006bbcd9e2a5717c53c6a8ba4b39a87fbe1",
+      "records": 36
+    },
+    "test/sql/native_fourth_windows.test": {
+      "sha256": "87f46792593f1fafe189072e4e753fe5be38160dd737197e124e7042439e0fdb",
+      "records": 24
     },
     "test/sql/native_implicit_measures.test": {
       "sha256": "ae6dc30afe0a420a25fc42e539f08d2272aa11966210f4e5309770e372707848",
       "records": 23
     },
     "test/sql/native_measure_declarations.test": {
-      "sha256": "452518d7f59d9f56455d4f6db9b2735c1f6cfc99f7fa15cc9420c2288926ae87",
-      "records": 34
+      "sha256": "7bd5d76a195ba1cdc38ecd89f218d07efb16059dc1857143dd1d6cc8bdf88bd5",
+      "records": 36
+    },
+    "test/sql/native_measure_expressions.test": {
+      "sha256": "63a9fd2db3adcce3c3885bcf51a193bba40df606aa7163a384a59d1b4ab7338d",
+      "records": 20
+    },
+    "test/sql/native_measure_relations.test": {
+      "sha256": "92bb0cadff9bd744550c1595178beaf752ca35fc7047eb6c102fbfe688726af9",
+      "records": 29
     },
     "test/sql/native_mixed_aggregate.test": {
       "sha256": "9623f9d67b20b3a393544cf2e8e878dc93a492c9ebf8ff8a940128d58c156421",
       "records": 12
     },
+    "test/sql/native_mixed_transactions.test": {
+      "sha256": "56ef1281382c70f22cff5ac17d5d3676a328615ef745c3606a513cfb14f82198",
+      "records": 59
+    },
+    "test/sql/native_modifier_composition.test": {
+      "sha256": "993d9c65a4565ac03f1e43b11f4afbaca96adad9e6630783ae52e0294351952e",
+      "records": 16
+    },
     "test/sql/native_modifier_dimensions.test": {
-      "sha256": "8d5abc0037ac1be9c942fe210e0a491aeb14b814e1651f32e05ba05809160eab",
-      "records": 25
+      "sha256": "0906816f25c3462cfc07b1eae8ed4aec0c452d6ed3afa4f7ab85659216c433f9",
+      "records": 29
     },
     "test/sql/native_parser_settings.test": {
       "sha256": "546591f4a9b1962fad9fbbfaa6e77d7d05a6592ac34b2b768b10775645c8c9b4",
@@ -98,21 +281,177 @@
       "sha256": "bb6fc9771a44dee8ebc503f937eec16c4f09e5df7fa32599f7594766b1d286c8",
       "records": 35
     },
+    "test/sql/native_prepared_resolution.test": {
+      "sha256": "e0651a9a9bd8649f5551fc691fb2e38090d76e41afaed0064bbf83f3611dd884",
+      "records": 59
+    },
     "test/sql/native_query_scopes.test": {
-      "sha256": "13f7cdbac572b514e6b5b05cda66f91a00d89c362e2b465f503658d96ff87829",
-      "records": 31
+      "sha256": "a902761ace5a12771c9676c22f1f643d54382e682cb4298c5b93470cf4d21907",
+      "records": 32
+    },
+    "test/sql/native_repair_catalog.test": {
+      "sha256": "de0f8ee418e7eddead315391ebba2ecfd64a3d38ff70623870f058d48090ad19",
+      "records": 53
+    },
+    "test/sql/native_repair_formulas.test": {
+      "sha256": "078f41ec8ca336f2bd050677d2249bf1621128fd504440033f67aaac999b837b",
+      "records": 15
+    },
+    "test/sql/native_repair_grouping.test": {
+      "sha256": "676a28295c7d8174c9228173727fc2b8a5f340cf350efc3bc5da58ced160183f",
+      "records": 24
+    },
+    "test/sql/native_repair_inheritance.test": {
+      "sha256": "0e36e577fa301c308a155e7dff191cb451cbe24d8818d022554a59596938fe66",
+      "records": 30
+    },
+    "test/sql/native_repair_join_visibility.test": {
+      "sha256": "5b879e277d86329fddb761d5a64a4a5edd94ebcdb48ec687e75448b163340fd6",
+      "records": 3
+    },
+    "test/sql/native_repair_lineage.test": {
+      "sha256": "be489e03a94d055c23f0a5750ccaf6013923889b0f39caa00d6a92ff83df01aa",
+      "records": 22
+    },
+    "test/sql/native_repair_modifiers.test": {
+      "sha256": "7dce522de87884927d592652769866fcb3e2108863e77c267f7fd91efb0aa6d6",
+      "records": 5
+    },
+    "test/sql/native_repair_ownership.test": {
+      "sha256": "756fc5f1a21ec5c83ea6413fa9eef2e71f06f24fbd3735cd077507c1e06d620b",
+      "records": 25
+    },
+    "test/sql/native_repair_predicates.test": {
+      "sha256": "0409830d88b2596c5ba82e7060f15b784e25884e4719c1c711f91cdc902fc753",
+      "records": 28
+    },
+    "test/sql/native_repair_stars.test": {
+      "sha256": "49abff717edaadf65f64ac75043a1372f403dd6d07808a0e7ef0fa13a72614d0",
+      "records": 26
+    },
+    "test/sql/native_repair_unions.test": {
+      "sha256": "1727dc7f56626ea0d057f1ade3f5af5cc8b14eaf8bd95a2ef6e7ddbbbf1acfac",
+      "records": 22
+    },
+    "test/sql/native_second_aliases.test": {
+      "sha256": "2603f3ac656c205c8f2708b8253c643df0e1c80e592c7e40243f4c88f4e4c053",
+      "records": 36
+    },
+    "test/sql/native_second_captures.test": {
+      "sha256": "62471dd9608eb19f189ea71e7efc534f8e3004080eaf96e0bd46bc10c9209786",
+      "records": 16
+    },
+    "test/sql/native_second_catalog.test": {
+      "sha256": "1cffec03fd5f45a37b3a950932ca16f3f58a345309f6b98df8dab6a67dffa9b4",
+      "records": 46
+    },
+    "test/sql/native_second_current.test": {
+      "sha256": "234f86f52bfb78de560e0f5f1ca0378391eab8f99f930a557be06c805d428930",
+      "records": 12
+    },
+    "test/sql/native_second_evaluation.test": {
+      "sha256": "d3ded8d7f076f5d683b76aeff15549ee1e674f54ff32b811013653e8b4152b6a",
+      "records": 10
+    },
+    "test/sql/native_second_formulas.test": {
+      "sha256": "136f9ee2378a2b34a3fd5878440b0c7a714165cd16bf7e056f69d768c168ace4",
+      "records": 22
+    },
+    "test/sql/native_second_grain.test": {
+      "sha256": "82a67584a4a011de2fa2f7449753e4ae02ceda23b0c02a6d99271f459a3d3eb6",
+      "records": 29
+    },
+    "test/sql/native_second_lineage.test": {
+      "sha256": "767ee8ec7bb0afcb03f38703ee5b885d13bb3bc0434e5096fe66d98dd7e65526",
+      "records": 25
+    },
+    "test/sql/native_second_stars.test": {
+      "sha256": "16cc4b43c2c626cb08b4d857b2be8a2a8c475278c2444ef8a464a2e3e1f093b7",
+      "records": 47
+    },
+    "test/sql/native_second_temporary.test": {
+      "sha256": "d54a55fdb09ed044122c5f33a429bd7e450fde80d049bedf3b48a08fde8e17b7",
+      "records": 17
+    },
+    "test/sql/native_second_unions.test": {
+      "sha256": "a59ee50319282eed72993d0431fae758a8e9e742de043a21bced78e9d10bbb10",
+      "records": 12
     },
     "test/sql/native_star_view_aliases.test": {
-      "sha256": "4b15d5e1c2c569eefae7d842279fbd1f03ee13cf973e3c7ab6e3c9ab9ae2c230",
-      "records": 45
+      "sha256": "1f69e34b81039111395da81e681512e32905b5a75cad3a611d462a40411648a2",
+      "records": 46
     },
     "test/sql/native_subquery_dimensions.test": {
       "sha256": "7ea3547f9f9ce9489718ac78364ddb1a1a83cda22bd4e659949c7829d0dfa7a9",
       "records": 16
     },
+    "test/sql/native_temp_lifecycle.test": {
+      "sha256": "1b4fc78e330c09c84e502a122a2725649f578b35d607474b142f32d2f1a9eafd",
+      "records": 49
+    },
+    "test/sql/native_third_catalog.test": {
+      "sha256": "b068ea517cc46fa9ce737c7afb7e9a5a03e539d36e16891b8234fcfa85d79f0d",
+      "records": 84
+    },
+    "test/sql/native_third_choices.test": {
+      "sha256": "9e3d01de473d8a86b9e85d506b483a7c84584071b2622a05a110e2d398136c29",
+      "records": 19
+    },
+    "test/sql/native_third_clauses.test": {
+      "sha256": "3c7f3629bb31006e10edcf7262153f9059053ef1b2110d3f5a827f6469007846",
+      "records": 40
+    },
+    "test/sql/native_third_columns.test": {
+      "sha256": "25a02181751baa1142a9c91dca7f8cb61b2e7e8cdecb2c76e212412c8ce1f835",
+      "records": 30
+    },
+    "test/sql/native_third_current.test": {
+      "sha256": "5deae032d04f428292b449aca8b48317da81ccf01bd39102fd7aea88fdda43e9",
+      "records": 28
+    },
+    "test/sql/native_third_declarations.test": {
+      "sha256": "1cabb1bca26f05f1ec93b0accd3241a6238797179a05d701b09ab6294be0c8ac",
+      "records": 39
+    },
+    "test/sql/native_third_dimensions.test": {
+      "sha256": "38455c79466ff6d4bb32451f9c1a45862dd0cd1cf4f9b7563d06e1bb307055d6",
+      "records": 29
+    },
+    "test/sql/native_third_joins.test": {
+      "sha256": "049c63bbeb8980f1ff14caf331f673f4f3cdc48ff0f9224ad9ef74b00b0f8ac7",
+      "records": 26
+    },
+    "test/sql/native_third_lineage.test": {
+      "sha256": "12ac97df97e12a8231a85d7fc9f4d3ee6c1aec79eecd1912c9ddfe19b3a83c72",
+      "records": 43
+    },
+    "test/sql/native_third_replay.test": {
+      "sha256": "845ba41b0e416b209832d9c29aec0cb8195ab0895322372d83d30c9dbc1aef0a",
+      "records": 39
+    },
+    "test/sql/native_third_routing.test": {
+      "sha256": "07ac26d089629812afb096467f058fdaa8702edac415c7a2eb1f11af10486593",
+      "records": 60
+    },
+    "test/sql/native_third_rows.test": {
+      "sha256": "5366230f5e89a87f1aa6ede39038bf33473add60a250c56fb7db4d60dce7f423",
+      "records": 43
+    },
+    "test/sql/native_third_scopes.test": {
+      "sha256": "57e3b28bdb1828e2e44a9982cbeb1714b152bc24d249e10c4a5fedcdc4b35e80",
+      "records": 35
+    },
+    "test/sql/native_third_states.test": {
+      "sha256": "def6ec7291676f79c769fae25b16abd0f59078141464540360a86abab8e84cc9",
+      "records": 10
+    },
+    "test/sql/native_third_temporary.test": {
+      "sha256": "4f511b5a6cf59ac2de41a04bdc398a60911a3d2317b63c0cb68793e099705ad5",
+      "records": 25
+    },
     "test/sql/native_view_column_aliases.test": {
-      "sha256": "bac781e351cc09a30722716ec691d15acd1e17e379cf65a7c2cf6d7f789580b4",
-      "records": 42
+      "sha256": "f74467fe8ab16181d8805a66513321b4169fb7111db6d06b62041b3f2d34475e",
+      "records": 43
     },
     "test/sql/no_semantic_prefix.test": {
       "sha256": "7ca9ad5eaa65a12326cf7ad4402c7296fe01a498920faa93629658c4e9668581",
@@ -126,12 +465,24 @@
       "sha256": "a95288d887364f9f520cc684b4d3a3ba723a19f700ded940fdb55105782ef17f",
       "records": 7
     },
+    "test/sql/repair_fact_grain.test": {
+      "sha256": "6b5c874f4e73b9b74f84d148bcec84157ede9cae673576abdc85d902e820748f",
+      "records": 23
+    },
+    "test/sql/repair_join_visibility.test": {
+      "sha256": "711caa77a427cee40e9eac4519d06362ae2c1dcb16c5efc481525a9b34288b19",
+      "records": 27
+    },
+    "test/sql/repair_modifiers.test": {
+      "sha256": "779307d10183baee31eab27984d7bb7afcf539cb10b79666b6589e7d0bcc9475",
+      "records": 12
+    },
     "test/sql/review_grouping_alias_settings.test": {
-      "sha256": "abff92d1504b7228fa8e4cf7dad05b3cb1b2b9679aa3adf0103284d320218d04",
-      "records": 55
+      "sha256": "7c1374694e63272c8ef2d7a802656247e83c5f4b869424f6a8cf086203c8ab9a",
+      "records": 61
     },
     "test/sql/review_modifier_regressions.test": {
-      "sha256": "0014241017ff2530033a9104258f0f181f2af76c8c2e868329090717e71b1842",
+      "sha256": "f829b51c22c1194b1972ef1b441cbeca7d1d3edddae541688e37227d1c67d677",
       "records": 27
     },
     "test/sql/review_pivot_regressions.test": {
@@ -149,6 +500,22 @@
     "test/sql/scalar_context_collapse.test": {
       "sha256": "76ea211b4e32148762799fa468093041940a123970fa35d6dd012028959c07de",
       "records": 10
+    },
+    "test/sql/second_current.test": {
+      "sha256": "4bae00c433282b223ec73cf374812a26f22805b53aa8adc720c91a94e81a3f4a",
+      "records": 20
+    },
+    "test/sql/second_joins.test": {
+      "sha256": "1d3f99aaea5828a1938f2a2c27ce26652983558735f080f931de4266726f08b2",
+      "records": 20
+    },
+    "test/sql/second_replay.test": {
+      "sha256": "8412b9fd68402bad3b72e713600ca323ea8b3197c43c1051d67e7ac7b8effe7e",
+      "records": 9
+    },
+    "test/sql/second_replay_volatility.test": {
+      "sha256": "392237decbe76f3e5053ccdf7c81069b38ff8991ecad20c43986b7ef3e1ac30c",
+      "records": 17
     },
     "test/sql/yardstick_column_names.test": {
       "sha256": "97cff910062fb4636a35099994bf3316ebfbcc7d389b1a31e6ab4974fa3f3d4d",

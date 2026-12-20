@@ -5,7 +5,6 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/config.hpp"
-#include "duckdb/main/extension_manager.hpp"
 #if SQLCTX_SHELL_GRAMMAR_CONTEXT
 #include "duckdb/main/client_config.hpp"
 #endif
@@ -39,26 +38,6 @@ public:
     string ToString() const override { return "semantic definition property"; }
 };
 
-// Yardstick installs its own AS MEASURE transformer when present. Keep the
-// standalone declaration local to SQLCtx without changing AliasedExpression.
-class StandaloneMeasureMatcher final : public AtomicMatcher {
-public:
-    explicit StandaloneMeasureMatcher(DatabaseInstance &db) : AtomicMatcher(MatcherType::CUSTOM), db(db) {}
-    MatcherResult MatchAtomic(MatchState &state) const override {
-        auto token = state.token_iterator.Current();
-        if (!token || !StringUtil::CIEquals(token->text, "MEASURE") ||
-            ExtensionManager::Get(db).ExtensionIsLoaded("yardstick")) return MatcherResult::Failure();
-        auto result = state.AllocateParseResult<KeywordParseResult>(token->text, token->offset, token->length);
-        state.token_iterator.Advance();
-        state.UpdateMaxTokenIndex();
-        return result;
-    }
-    SuggestionType AddSuggestionInternal(MatchState &) const override { return SuggestionType::OPTIONAL; }
-    string ToString() const override { return "MEASURE"; }
-private:
-    DatabaseInstance &db;
-};
-
 // CURRENT is a normal identifier in SQL. Its prefix form belongs only to the
 // value side of an enclosing AT clause, and never to a nested query's scope.
 class ContextCurrentMatcher final : public AtomicMatcher {
@@ -88,7 +67,7 @@ public:
                 auto &scope = scopes.back();
                 if (word == "SET") { scope.assignment = true; scope.value = false; }
                 else if (word == "WHERE") { scope.assignment = false; scope.value = true; }
-                else if (word == "=" && scope.assignment) scope.value = true;
+                else if ((word == "=" || word == "IN") && scope.assignment) scope.value = true;
                 else if (word == "ALL" || word == "VISIBLE") { scope.assignment = false; scope.value = false; }
             }
             previous = word;
@@ -128,13 +107,6 @@ static auto StartFinalizer(PEGTransformer &transformer, ParseResult &result, Fin
 #endif
 }
 
-static void RequireCompatibilityOverride(PEGTransformer &transformer) {
-    if (transformer.grammar.GetRule("SqlctxYardstickCompatibility") &&
-        transformer.options.parser_override_setting == AllowParserOverride::DEFAULT_OVERRIDE) {
-        throw ParserException("Yardstick syntax must be processed by the Yardstick parser override");
-    }
-}
-
 static auto TransformDefinition(PEGTransformer &transformer, ParseResult &result) {
     auto location = result.GetLocation();
     string source(location.length, ' ');
@@ -150,10 +122,7 @@ static auto TransformDefinition(PEGTransformer &transformer, ParseResult &result
         source.replace(token.offset - location.offset, token.length, token.text);
     }
     auto definition = ParseSqlctxDefinition(source);
-    if (!definition || definition->operation == "declare_measure_view") {
-        RequireCompatibilityOverride(transformer);
-        if (!definition) throw ParserException("AS MEASURE declarations must be in the top-level CREATE VIEW projection");
-    }
+    if (!definition) throw ParserException("AS MEASURE declarations must be in the top-level CREATE VIEW projection");
     return StatementResult(transformer, SqlctxStatement(std::move(definition)));
 }
 
@@ -187,6 +156,16 @@ static string ContextClauseSQL(PEGTransformer &transformer, ParseResult &result,
     if (keyword == "WHERE") return "WHERE " + ContextExpression(transformer, list.GetChild(1), expressions);
     if (keyword == "SET") {
         auto dimension = ContextExpression(transformer, list.GetChild(1), expressions);
+        if (list.GetChildren().size() == 7) {
+            auto values = ContextExpression(transformer, list.GetChild(4), expressions);
+            auto &rest = list.Child<OptionalParseResult>(5);
+            if (rest.HasResult()) {
+                for (auto &tail : rest.GetResult().Cast<RepeatParseResult>().GetChildren()) {
+                    values += ", " + ContextExpression(transformer, tail.get().Cast<ListParseResult>().GetChild(1), expressions);
+                }
+            }
+            return "SET " + dimension + " IN (" + values + ")";
+        }
         auto value = ContextExpression(transformer, list.GetChild(3), expressions);
         return "SET " + dimension + " = " + value;
     }
@@ -212,7 +191,6 @@ static string ContextClauseSQL(PEGTransformer &transformer, ParseResult &result,
 }
 
 static auto TransformContext(PEGTransformer &transformer, ParseResult &result) {
-    RequireCompatibilityOverride(transformer);
     auto &clauses = result.Cast<ListParseResult>().Child<RepeatParseResult>(2);
     vector<string> modifiers;
     vector<unique_ptr<ParsedExpression>> expressions;
@@ -292,9 +270,8 @@ static auto StartExplain(PEGTransformer &transformer, ParseResult &result) {
 
 class SqlctxGrammar final : public GrammarExtension {
 public:
-    explicit SqlctxGrammar(DatabaseInstance &db, bool compatibility = false)
-        : GrammarExtension(compatibility ? "yardstick" : "sqlctx", "Semantic models, metrics, dimensions, segments and queries"),
-          db(db), compatibility(compatibility) {}
+    SqlctxGrammar()
+        : GrammarExtension("sqlctx", "Semantic models, metrics, dimensions, segments and queries") {}
     vector<GrammarChange> GetChanges() const override {
         vector<GrammarChange> changes {
             GrammarChange::AddRule("SqlctxAtom <- Identifier"),
@@ -310,11 +287,7 @@ public:
             GrammarChange::AddRule("SqlctxItem <- ('METRIC' / 'DIMENSION' / 'SEGMENT') (SqlctxBlock / SqlctxSource ('AS' Expression / SqlctxBlock))"),
             GrammarChange::AddRule("SqlctxDefinition <- 'SEMANTIC'? ('CREATE' ('OR' 'REPLACE')?)? (SqlctxModel / SqlctxItem)", StartDefinition),
             GrammarChange::AddRule("SqlctxView <- 'CREATE' ('OR' 'REPLACE')? 'SEMANTIC' 'VIEW' ColIdOrString 'AS' SelectStatement", StartDefinition),
-            GrammarChange::AddRule("SqlctxMeasureKeyword <- Identifier"),
-            GrammarChange::AddTerminalRuleOverride("SqlctxMeasureKeyword", [this](const PEGKeywordHelper &) {
-                return make_uniq<StandaloneMeasureMatcher>(db);
-            }),
-            GrammarChange::AddRule("SqlctxMeasuredField <- Expression 'AS' SqlctxMeasureKeyword ColIdOrString"),
+            GrammarChange::AddRule("SqlctxMeasuredField <- Expression 'AS' 'MEASURE' ColIdOrString"),
             GrammarChange::AddRule("SqlctxMeasureSelect <- WithClause? 'SELECT' (AliasedExpression ',')* SqlctxMeasuredField (',' (SqlctxMeasuredField / AliasedExpression))* ','? ('FROM' SqlctxBody+)?"),
             GrammarChange::AddRule("SqlctxMeasureView <- 'SEMANTIC'? 'CREATE' ('OR' 'REPLACE')? ('TEMPORARY' / 'TEMP')? 'VIEW' ('IF' 'NOT' 'EXISTS')? SqlctxSource ColumnAliases? 'AS' SqlctxMeasureSelect", StartDefinition),
             GrammarChange::AddRule("SqlctxDropView <- 'DROP' 'SEMANTIC' 'VIEW' ('IF' 'EXISTS')? ColIdOrString", StartDefinition),
@@ -331,10 +304,11 @@ public:
             GrammarChange::AddRule("SqlctxCurrent <- SqlctxCurrentKeyword ColumnReference", StartCurrent),
             GrammarChange::PrependChoice("SingleExpression", "SqlctxCurrent"),
             GrammarChange::AddRule("SqlctxContext <- 'AT' '(' SqlctxContextClause+ ')'", StartContext),
-            GrammarChange::AddRule("SqlctxContextClause <- SqlctxContextAll / SqlctxContextSet / SqlctxContextWhere / 'VISIBLE'"),
+            GrammarChange::AddRule("SqlctxContextClause <- SqlctxContextAll / SqlctxContextSet / SqlctxContextSetIn / SqlctxContextWhere / 'VISIBLE'"),
             GrammarChange::AddRule("SqlctxContextAll <- 'ALL' SqlctxContextAllTail?"),
             GrammarChange::AddRule("SqlctxContextAllTail <- SqlctxContextClause / BaseExpression SqlctxContextAllTail?"),
             GrammarChange::AddRule("SqlctxContextSet <- 'SET' BaseExpression '=' Expression"),
+            GrammarChange::AddRule("SqlctxContextSetIn <- 'SET' BaseExpression 'IN' '(' Expression (',' Expression)* ')'"),
             GrammarChange::AddRule("SqlctxContextWhere <- 'WHERE' Expression"),
             GrammarChange::PrependChoice("Indirection", "SqlctxContext"),
             GrammarChange::AddRule("SqlctxPreparable <- SqlctxShow / SqlctxDescribe / SqlctxExport / SqlctxImport / SqlctxDropView / SqlctxDrop / SqlctxView / SqlctxMeasureView / SqlctxDefinition / SqlctxQuery"),
@@ -349,45 +323,25 @@ public:
             GrammarChange::PrependChoice("Statement", "SqlctxExport"),
             GrammarChange::PrependChoice("Statement", "SqlctxImport"),
             GrammarChange::PrependChoice("Statement", "SqlctxQuery"),
-            // The generic SEMANTIC CREATE branch can accept "AS measure" as
-            // an ordinary alias before reaching the measure's public name.
+            // Explicit grammar mode can disable the parser override entirely.
             GrammarChange::PrependChoice("Statement", "SqlctxMeasureView"),
             GrammarChange::PrependChoice("Statement", "SqlctxPrepare"),
             GrammarChange::PrependChoice("Statement", "SqlctxExplain"),
         };
-        if (compatibility) {
-            changes.push_back(GrammarChange::AddRule("SqlctxYardstickCompatibility <- 'SQLCTX_YARDSTICK_COMPATIBILITY'"));
-            changes.push_back(GrammarChange::AddRule("SqlctxMisplacedMeasure <- SqlctxMeasureSelect", StartDefinition));
-            changes.push_back(GrammarChange::PrependChoice("Statement", "SqlctxMisplacedMeasure"));
-        }
         return changes;
     }
-private:
-    DatabaseInstance &db;
-    bool compatibility;
 };
 
 struct SqlctxGrammarInfo : public SqlctxParserInfo {
     explicit SqlctxGrammarInfo(DatabaseInstance &database) : SqlctxParserInfo(database) {}
     shared_ptr<CompiledGrammar> default_grammar;
     shared_ptr<CompiledGrammar> grammar;
-    mutex alias_lock;
 };
 
 } // namespace
 
-void EnsureSqlctxGrammarAlias(ParserExtensionInfo *info) {
-    auto native = dynamic_cast<SqlctxGrammarInfo *>(info);
-    if (!native || ExtensionManager::Get(native->database).ExtensionIsLoaded("yardstick")) return;
-    lock_guard<mutex> guard(native->alias_lock);
-    auto &callbacks = DBConfig::GetConfig(native->database).GetCallbackManager();
-    if (!callbacks.FindGrammarExtension("yardstick")) {
-        GrammarExtension::Register(native->database, make_shared_ptr<SqlctxGrammar>(native->database, true));
-    }
-}
-
 shared_ptr<ParserExtensionInfo> RegisterSqlctxGrammar(DatabaseInstance &db) {
-    auto extension = make_shared_ptr<SqlctxGrammar>(db);
+    auto extension = make_shared_ptr<SqlctxGrammar>();
     GrammarExtension::Register(db, extension);
     auto info = make_shared_ptr<SqlctxGrammarInfo>(db);
     info->default_grammar = db.GetParserCache().GetMatcher();
@@ -439,7 +393,6 @@ bool ParseSqlctxGrammar(ParserExtensionInfo *info, const string &sql, const Pars
 } // namespace duckdb
 #else
 namespace duckdb {
-void EnsureSqlctxGrammarAlias(ParserExtensionInfo *) {}
 shared_ptr<ParserExtensionInfo> RegisterSqlctxGrammar(DatabaseInstance &db) {
     return make_shared_ptr<SqlctxParserInfo>(db);
 }

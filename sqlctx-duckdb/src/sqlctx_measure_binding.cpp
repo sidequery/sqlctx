@@ -1,9 +1,10 @@
 // CTE probe binding adapted from sidequery/yardstick (MIT), revision
 // 2b1318402b6be22b6417de5c83523f4b558c621f, src/frontend_peg.cpp.
 #include "sqlctx_aggregate_decorations.hpp"
-#include "sqlctx_measure_windows.hpp"
 
 #if SQLCTX_GRAMMAR_EXTENSION
+#include "measures/measure_windows.hpp"
+#include "measures/frontend_peg.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -238,6 +239,7 @@ unique_ptr<QueryNode> LowerWindowPayload(FunctionExpression &function, const Par
             if (kind == "ALL") modifier.type = WindowContextType::ALL;
             else if (kind == "ALL_GLOBAL") modifier.type = WindowContextType::ALL_GLOBAL;
             else if (kind == "SET") modifier.type = WindowContextType::SET;
+            else if (kind == "SET_IN") modifier.type = WindowContextType::SET_IN;
             else if (kind == "WHERE") modifier.type = WindowContextType::WHERE;
             else if (kind == "VISIBLE") modifier.type = WindowContextType::VISIBLE;
             else throw BinderException("Unknown SQLCtx window context modifier");
@@ -255,7 +257,16 @@ unique_ptr<QueryNode> LowerWindowPayload(FunctionExpression &function, const Par
             for (auto &entry : scope->cte_map.map) visible_ctes.push_back(entry.first.GetIdentifierName());
         }
     }
-    auto rewritten = RewriteSqlctxMeasureWindows(scope_sql, sources, calls, visible_ctes, binding_ctes, options);
+    // Lower model-specific decorations with the consumer CTEs in scope, then
+    // use the same frame, choice and CURRENT semantics as direct measure SQL.
+    vector<pair<string, string>> probe_sources;
+    for (auto &source : sources) probe_sources.emplace_back(source.relation_name, source.clean_select_sql);
+    SqlctxMeasureSourceBindScope source_scope(probe_sources, options);
+    auto &query = *scope_parser.statements[0]->Cast<SelectStatement>().node;
+    LowerSqlctxAggregateDecorations(*active_context, query);
+    NativeYardstickBindScope binding(*active_context);
+    auto rewritten = RewriteNativeMeasureWindows(query.ToString(), sources, calls, visible_ctes, binding_ctes,
+                                                 options, active_sources);
     Parser parser(options);
     parser.ParseQuery(rewritten);
     if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {

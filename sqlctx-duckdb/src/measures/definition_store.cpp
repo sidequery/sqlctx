@@ -878,9 +878,26 @@ pair<idx_t, idx_t> BaseTableSpan(const string &sql, const vector<SimplifiedToken
 
 optional_ptr<CatalogEntry> PermanentMeasure(ClientContext &context, ViewName name);
 
+// A shared definition has no native catalog entry. Under a TEMP shadow,
+// resolve main.v against the same permanent key as discovery and DROP.
+bool StoredMainView(ClientContext &context, ViewName name) {
+    if (!name.catalog.empty() || !StringUtil::CIEquals(name.schema, DEFAULT_SCHEMA) ||
+        SqlctxDefinitionStoreBypassed() || DefinitionTable(context).empty()) return false;
+    name.catalog = NameString(DatabaseManager::GetDefaultDatabase(context));
+    if (FindNativeEntry(context, name)) return false;
+    if (active_definitions && &active_definitions->context == &context) {
+        return active_definitions->Find(name) != nullptr;
+    }
+    // NeedsYardstickBinding can run before the statement's definition scope.
+    auto store = ReadSqlctxDefinitionStore(context);
+    return FindSqlctxStoredView(context, store, name.catalog, name.schema, name.name) != nullptr;
+}
+
 optional_ptr<CatalogEntry> ViewSource(ClientContext &context, const ViewName &name) {
     if (auto permanent = PermanentMeasure(context, name)) return permanent;
-    return FindNativeEntry(context, name);
+    auto entry = FindNativeEntry(context, name);
+    if (entry && entry->temporary && StoredMainView(context, name)) return nullptr;
+    return entry;
 }
 
 // Persist resolved source names, so USE/search_path changes in a later session
@@ -917,8 +934,7 @@ string QualifyDefinitionSources(ClientContext &context, optional_ptr<DefinitionS
     visitor.visit_function = [&](FunctionExpression &function, TableFunctionRef *table_function, const auto &) {
         auto &name = function.GetQualifiedName();
         auto location = table_function ? table_function->query_location : function.GetQueryLocation();
-        if (function.IsOperator() || !location.IsValid() ||
-            (function.FunctionName() == "aggregate" && function.GetArguments().size() == 1)) return;
+        if (function.IsOperator() || !location.IsValid() || IsYardstickMeasureCall(function)) return;
         auto type = table_function ? CatalogType::TABLE_FUNCTION_ENTRY : CatalogType::SCALAR_FUNCTION_ENTRY;
         auto lookup = name;
         Binder::BindSchemaOrCatalog(context, lookup);
@@ -1010,7 +1026,7 @@ string QualifyDefinitionSources(ClientContext &context, optional_ptr<DefinitionS
             if (node.GetExpressionClass() == ExpressionClass::FUNCTION) {
                 auto &call = node.Cast<FunctionExpression>();
                 changed |= qualified_calls.count(&call) != 0;
-                semantic |= call.FunctionName() == "__yardstick_at" || call.FunctionName() == "aggregate";
+                semantic |= call.FunctionName() == "__yardstick_at" || IsYardstickMeasureCall(call);
             }
             ParsedExpressionIterator::EnumerateChildren(node, inspect);
         };
@@ -1100,7 +1116,7 @@ bool YardstickDefinitionStoreConfigured(const ClientContext &context) { return !
 
 unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const string &sql,
                                                 const ParserOptions &options, ParserExtensionInfo *parser_info,
-                                                bool report_warnings) {
+                                                bool report_warnings, bool explicit_semantic) {
     if (DefinitionTable(context).empty()) return nullptr;
     ParsingBypass bypass;
 #if SQLCTX_GRAMMAR_EXTENSION
@@ -1108,7 +1124,7 @@ unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const s
     NativeYardstickParseScope parse_scope(parser_info, options);
 #endif
     unique_ptr<SQLStatement> original;
-    if (!NeedsYardstickBinding(context, sql, options, original)) {
+    if (!NeedsYardstickBinding(context, sql, options, original) && !explicit_semantic) {
         // A parameterized SELECT can come through this bind-replace path
         // even when all of its inputs are ordinary native tables.
         auto statements = Parse(sql, options);
@@ -1122,8 +1138,8 @@ unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const s
         local_definitions = make_uniq<DefinitionScope>(context, options);
     }
     if (original && original->type == StatementType::SELECT_STATEMENT &&
-        HasSqlctxModelSource(context, *original, &active_definitions->store)) {
-        if (auto model = CompileSqlctxModelStatement(context, *original, sql, report_warnings)) {
+        HasSqlctxModelSource(context, *original, &active_definitions->store, explicit_semantic)) {
+        if (auto model = CompileSqlctxModelStatement(context, *original, sql, report_warnings, explicit_semantic)) {
             return make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(model)));
         }
     }
@@ -1487,8 +1503,9 @@ void QualifyPermanentViewReferences(ClientContext &context, SQLStatement &statem
     if (!query) return;
     DefinitionSourceVisitor visitor([&](BaseTableRef &ref, const DefinitionSourceVisitor::CteNames &) {
         auto name = GetName(ref);
-        if (!PermanentMeasure(context, name)) return;
+        if (!name.catalog.empty() || !StringUtil::CIEquals(name.schema, DEFAULT_SCHEMA)) return;
         if (!FindNativeEntry(context, {"temp", "main", name.name})) return;
+        if (!PermanentMeasure(context, name) && !StoredMainView(context, name)) return;
         name.catalog = NameString(DatabaseManager::GetDefaultDatabase(context));
 #if SQLCTX_NEW_EXPRESSION_API
         ref.SetQualifiedName(Identifier(name.catalog), DEFAULT_SCHEMA, Identifier(name.name));
@@ -2011,7 +2028,7 @@ bool NeedsYardstickBinding(ClientContext &context, SQLStatement &statement, bool
     sources.visit_function = [&](FunctionExpression &function, TableFunctionRef *table, const auto &) {
         auto &name = function.FunctionName();
         semantic |= name == "__yardstick_measure" || name == "__yardstick_at" ||
-                    (name == "aggregate" && function.GetArguments().size() == 1);
+                    IsYardstickMeasureCall(function);
         if (!semantic && SemanticMacroSource(retriever, function, table != nullptr, saved)) semantic = true;
         if (table && !semantic && (name == "query" || name == "query_table")) {
             // Without a visible name, a dynamic input may expose the
@@ -2369,8 +2386,11 @@ BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &
         return child;
     }
     unique_ptr<SQLStatement> original;
-    if (!NeedsYardstickBinding(context, data.sql, data.options, original)) {
-        return BindSQL(context, parent, data.sql, data.options);
+    string body;
+    bool explicit_semantic = StartsWithSemantic(data.sql, body);
+    const auto &sql = explicit_semantic ? body : data.sql;
+    if (!NeedsYardstickBinding(context, sql, data.options, original)) {
+        return BindSQL(context, parent, sql, data.options);
     }
     parent.GetStatementProperties().always_require_rebind = true;
     unique_ptr<DefinitionScope> local_definitions;
@@ -2380,18 +2400,18 @@ BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &
     auto &definitions = *active_definitions;
     // The configured store defers even plain MODEL queries. Resolve them
     // against the caller's current catalog after checking stored names.
-    if (original && !yardstick_has_as_measure(data.sql.c_str()) &&
-        HasSqlctxModelSource(context, *original, &definitions.store)) {
-        if (auto model = CompileSqlctxModelStatement(context, *original, data.sql)) {
+    if (original && !yardstick_has_as_measure(sql.c_str()) &&
+        HasSqlctxModelSource(context, *original, &definitions.store, explicit_semantic)) {
+        if (auto model = CompileSqlctxModelStatement(context, *original, sql, true, explicit_semantic)) {
             return Binder::CreateBinder(context, &parent)->Bind(*model);
         }
     }
     // Context modifiers need semantic lowering before the builtin parser can
     // accept them. Only view DDL needs inspection before that lowering.
-    auto keyword = FirstKeyword(data.sql);
+    auto keyword = FirstKeyword(sql);
     bool inspect_ddl = keyword == "CREATE" || keyword == "DROP";
     if (!inspect_ddl) {
-        return BindSQL(context, parent, LowerStatement(context, data.sql), data.options);
+        return BindSQL(context, parent, LowerStatement(context, sql), data.options);
     }
 #if SQLCTX_GRAMMAR_EXTENSION
     // TABLE shorthand has no source span on its synthetic input. Normalize
@@ -2509,7 +2529,7 @@ BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &
             auto name = GetName(drop);
             // A native temporary view can shadow a stored permanent view.
             // Match DuckDB's target precedence before deleting a durable row.
-            if (FindNativeEntry(context, name)) {
+            if (ViewSource(context, name)) {
                 return BindYardstickUnstoredStatement(context, parent, data.sql, data.options, plan_only);
             }
             auto definition = definitions.Find(name);

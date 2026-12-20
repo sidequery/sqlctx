@@ -449,8 +449,8 @@ public:
         // m is captured, retaining FILTER and ORDER BY on that call.
         if (include_measure_calls && expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &function = expression->Cast<FunctionExpression>();
-            if ((function.FunctionName() == "aggregate" || function.FunctionName() == "__yardstick_at") &&
-                function.GetArguments().size() == 1) {
+            if (IsYardstickMeasureCall(function) ||
+                (function.FunctionName() == "__yardstick_at" && function.GetArguments().size() == 1)) {
                 // Keep a compound operand, its modifiers and its decorations
                 // together. Descending only to its columns would leave an
                 // executable AGGREGATE or AT marker in the scalar subquery.
@@ -2317,7 +2317,7 @@ string FilterProjectedFacts(const string &formula, const string &present) {
     Walk(select.select_list[0], [&](unique_ptr<ParsedExpression> &node) {
         if (node->GetExpressionClass() != ExpressionClass::FUNCTION) return true;
         auto &function = node->Cast<FunctionExpression>();
-        if (function.FunctionName() == "aggregate" || !IsYardstickAggregate(function)) return true;
+        if (IsYardstickMeasureCall(function) || !IsYardstickAggregate(function)) return true;
         auto location = node->GetQueryLocation();
         if (!location.IsValid() || location.Start() < prefix.size() || location.End() > sql.size()) {
             throw ParserException("Missing projected aggregate location");

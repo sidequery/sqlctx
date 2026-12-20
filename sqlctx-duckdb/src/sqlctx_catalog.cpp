@@ -226,21 +226,6 @@ static optional_ptr<CatalogEntry> FindCatalogMacro(ClientContext &context, Catal
 }
 
 SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &catalog_name) {
-    if (catalog_name.empty() && !SqlctxDefinitionStoreBypassed() && !SqlctxDefinitionTable(context).empty()) {
-        SqlctxCatalogSnapshot snapshot;
-        snapshot.catalog = SqlctxName(DatabaseManager::GetDefaultDatabase(context));
-        snapshot.definitions = make_shared_ptr<SqlctxDefinitionStore>(ReadSqlctxDefinitionStore(context));
-        for (auto &view : snapshot.definitions->views) {
-            auto declaration = ParseSqlctxStoredDefinition(view.definition_sql, view.key);
-            if (!declaration) continue;
-            SnapshotResultOwner applied(sqlctx_snapshot_apply(snapshot.payload.c_str(), "", declaration->operation.c_str(),
-                                                               declaration->content.c_str(), false));
-            snapshot.payload = applied.Get().payload;
-            snapshot.measure_names[view.key] = view.name;
-        }
-        AppendSqlctxNativeMeasureViews(context, snapshot, true);
-        return snapshot;
-    }
     auto &catalog = SemanticCatalog(context, catalog_name);
     auto state = Session(context);
     auto entry = FindCatalogMacro(context, catalog, CATALOG_MACRO);
@@ -285,7 +270,34 @@ SqlctxCatalogSnapshot ReadSqlctxCatalog(ClientContext &context, const string &ca
         snapshot.active_model = active->second;
     }
     snapshot.catalog = SqlctxName(catalog.GetName());
-    if (catalog_name.empty() && !SqlctxDefinitionStoreBypassed()) AppendSqlctxNativeMeasureViews(context, snapshot);
+    if (!catalog_name.empty() || SqlctxDefinitionStoreBypassed()) return snapshot;
+
+    // Selecting a shared store changes the source of permanent measure views.
+    // MODEL definitions and the active model still belong to this catalog.
+    if (!SqlctxDefinitionTable(context).empty()) {
+        snapshot.definitions = make_shared_ptr<SqlctxDefinitionStore>(ReadSqlctxDefinitionStore(context));
+        for (auto &view : snapshot.definitions->views) {
+            try {
+                auto declaration = ParseSqlctxStoredDefinition(view.definition_sql, view.key, "", "", &context);
+                if (!declaration) continue;
+                SnapshotResultOwner applied(sqlctx_snapshot_apply(snapshot.payload.c_str(), "", declaration->operation.c_str(),
+                                                                   declaration->content.c_str(), false));
+                snapshot.payload = applied.Get().payload;
+                snapshot.measure_names[view.key] = view.name;
+            } catch (const std::exception &exception) {
+#if SQLCTX_GRAMMAR_EXTENSION
+                // As for native view tags, an inline or inherited measure may
+                // only be representable by Yardstick. Bind it on direct use
+                // without disabling discovery of unrelated models.
+                auto type = ErrorData(exception).Type();
+                if (type == ExceptionType::PARSER || type == ExceptionType::BINDER || type == ExceptionType::CATALOG ||
+                    type == ExceptionType::INVALID_INPUT || type == ExceptionType::NOT_IMPLEMENTED) continue;
+#endif
+                throw;
+            }
+        }
+    }
+    AppendSqlctxNativeMeasureViews(context, snapshot, snapshot.definitions != nullptr);
     return snapshot;
 }
 
@@ -789,8 +801,13 @@ bool SameStoredName(const SqlctxStoredView &left, const SqlctxStoredView &right)
 }
 
 string StoredKeyPredicate(const SqlctxStoredView &view) {
-    return "lower(view_catalog) = lower(" + StoreLiteral(view.catalog) + ") AND lower(view_schema) = lower(" +
-           StoreLiteral(view.schema) + ") AND lower(view_name) = lower(" + StoreLiteral(view.name) + ")";
+    // Use the exact spelling selected by DuckDB's identifier lookup. SQL
+    // collation and Unicode lowercasing can match unrelated catalog keys.
+    auto matches = [](const string &column, const string &value) {
+        return "system.main.encode(" + column + ") = system.main.encode(" + StoreLiteral(value) + ")";
+    };
+    return matches("view_catalog", view.catalog) + " AND " + matches("view_schema", view.schema) +
+           " AND " + matches("view_name", view.name);
 }
 
 void SetSqlctxDefinitionTable(ClientContext &, SetScope scope, Value &value) {
@@ -859,16 +876,15 @@ void ExecuteDefinitionWrite(ClientContext &context, const SqlctxDefinitionStore 
         ExecuteDefinitionSQL(context, "DELETE FROM " + store.table + " WHERE " + StoredKeyPredicate(view));
         return;
     }
-    bool existing = false;
-    for (auto &entry : store.views) existing |= SameStoredName(entry, view);
-    if (existing) {
+    for (auto &entry : store.views) {
+        if (!SameStoredName(entry, view)) continue;
         ExecuteDefinitionSQL(context, "UPDATE " + store.table + " SET definition_sql = " +
-            StoreLiteral(view.definition_sql) + " WHERE " + StoredKeyPredicate(view));
-    } else {
-        ExecuteDefinitionSQL(context, "INSERT INTO " + store.table +
-            " (view_catalog, view_schema, view_name, definition_sql) VALUES (" + StoreLiteral(view.catalog) + ", " +
-            StoreLiteral(view.schema) + ", " + StoreLiteral(view.name) + ", " + StoreLiteral(view.definition_sql) + ")");
+            StoreLiteral(view.definition_sql) + " WHERE " + StoredKeyPredicate(entry));
+        return;
     }
+    ExecuteDefinitionSQL(context, "INSERT INTO " + store.table +
+        " (view_catalog, view_schema, view_name, definition_sql) VALUES (" + StoreLiteral(view.catalog) + ", " +
+        StoreLiteral(view.schema) + ", " + StoreLiteral(view.name) + ", " + StoreLiteral(view.definition_sql) + ")");
 }
 
 unique_ptr<FunctionData> BindDefinitionWriteFunction(ClientContext &context, TableFunctionBindInput &input,
@@ -972,7 +988,7 @@ SqlctxDefinitionStore ReadSqlctxDefinitionStore(ClientContext &context) {
     if (!store.exists) return store;
     auto rows = ExecuteDefinitionSQL(context,
         "SELECT view_catalog, view_schema, view_name, definition_sql FROM " + store.table +
-        " ORDER BY lower(view_catalog), lower(view_schema), lower(view_name)");
+        " ORDER BY system.main.lower(view_catalog), system.main.lower(view_schema), system.main.lower(view_name)");
     for (auto &row : rows) {
         for (auto &value : row) {
             if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {

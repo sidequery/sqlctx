@@ -247,16 +247,6 @@ static void DropContextDimensions(unique_ptr<ParsedExpression> &expression,
 }
 
 #if SQLCTX_GRAMMAR_EXTENSION
-void RemoveSqlctxContextDimensions(unique_ptr<ParsedExpression> &expression,
-                                           const vector<unique_ptr<ParsedExpression>> &dimensions,
-                                           const string &source_alias) {
-    vector<unique_ptr<ParsedExpression>> canonical;
-    for (auto &dimension : dimensions) {
-        canonical.push_back(ContextDimensionReference(*dimension, source_alias));
-    }
-    DropContextDimensions(expression, canonical, source_alias);
-}
-
 unique_ptr<ParsedExpression> LowerSqlctxVisibleJoin(const string &source_alias, const string &query_sql,
                                                   const vector<string> &excluded_dimensions,
                                                   const ParserOptions &options) {

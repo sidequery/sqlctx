@@ -6,6 +6,8 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -426,18 +428,50 @@ bool IsYardstickAggregate(const FunctionExpression &function) {
     return IsYardstickStandardAggregate(function.FunctionName().GetIdentifierName());
 }
 
-void ApplyYardstickAggregateDecorations(FunctionExpression &function, const FunctionExpression &call) {
+void RegisterYardstickDecorationGuard(ExtensionLoader &loader) {
+    ScalarFunction guard("__yardstick_repeatable_decoration", {LogicalType::ANY}, LogicalType::ANY, nullptr);
+    guard.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+    guard.SetBindCallback([](BindScalarFunctionInput &input) -> unique_ptr<FunctionData> {
+        auto &value = *input.GetArguments()[0];
+        if (value.IsVolatile()) {
+            throw BinderException("Cannot repeat a volatile AGGREGATE FILTER, ORDER BY or visible WHERE predicate");
+        }
+        input.GetBoundFunction().SetReturnType(value.GetReturnType());
+        return nullptr;
+    });
+    guard.SetBindExpressionCallback([](FunctionBindExpressionInput &input) {
+        return std::move(input.children[0]);
+    });
+    loader.RegisterFunction(std::move(guard));
+}
+
+// Copied decorations must choose the same rows and ordering for every
+// aggregate leaf. For macros and subqueries the bound expression is the
+// first place where DuckDB can prove this in the actual input scope.
+unique_ptr<ParsedExpression> GuardRepeatedDecoration(unique_ptr<ParsedExpression> expression) {
+    if (ContextExpressionCanRepeat(*expression)) return expression;
+    vector<unique_ptr<ParsedExpression>> args;
+    args.push_back(std::move(expression));
+    return make_uniq<FunctionExpression>(
+        QualifiedName(Identifier("system"), Identifier("main"), Identifier("__yardstick_repeatable_decoration")),
+        std::move(args));
+}
+
+void ApplyYardstickAggregateDecorations(FunctionExpression &function, const FunctionExpression &call, bool repeated) {
+    auto copy = [repeated](const ParsedExpression &expr) {
+        return repeated ? GuardRepeatedDecoration(expr.Copy()) : expr.Copy();
+    };
     function.DistinctMutable() |= call.Distinct();
     if (call.Filter()) {
         function.FilterMutable() = function.Filter()
             ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-                  std::move(function.FilterMutable()), call.Filter()->Copy())
-            : call.Filter()->Copy();
+                  std::move(function.FilterMutable()), copy(*call.Filter()))
+            : copy(*call.Filter());
     }
     if (call.OrderBy() && !call.OrderBy()->orders.empty()) {
         auto ordering = make_uniq<OrderModifier>();
         for (auto &order : call.OrderBy()->orders) {
-            ordering->orders.emplace_back(order.type, order.null_order, order.expression->Copy());
+            ordering->orders.emplace_back(order.type, order.null_order, copy(*order.expression));
         }
         // The caller chooses primary ordering; declaration ordering
         // remains deterministic for ties in those call-level keys.
@@ -453,7 +487,7 @@ void ApplyYardstickAggregateDecorations(FunctionExpression &function, const Func
 namespace {
 class AggregateDecorator {
 public:
-    explicit AggregateDecorator(FunctionExpression &call) : call(call) {
+    AggregateDecorator(FunctionExpression &call, bool split_formula) : call(call), split_formula(split_formula) {
     }
 
     void Expression(unique_ptr<ParsedExpression> &expression) {
@@ -462,7 +496,7 @@ public:
         if (expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &function = expression->Cast<FunctionExpression>();
             if (IsYardstickAggregate(function)) {
-                ApplyYardstickAggregateDecorations(function, call);
+                ApplyYardstickAggregateDecorations(function, call, split_formula || aggregate_count > 0);
                 aggregate_count++;
                 if (call.ExportState()) {
                     if (function.ExportState()) {
@@ -485,13 +519,14 @@ public:
 
 private:
     FunctionExpression &call;
+    bool split_formula;
 };
 } // namespace
 
 string DecorateYardstickMeasureExpression(const string &measure_expression, const string &call_sql,
                                          const vector<pair<string, string>> &dimensions,
                                          const vector<string> &local_qualifiers, const ParserOptions &options,
-                                         bool preserve_dimension_qualifiers) {
+                                         bool preserve_dimension_qualifiers, bool split_formula) {
     auto expression = ParseOne(measure_expression, options);
     auto parsed_call = ParseOne(call_sql, options);
     if (parsed_call->GetExpressionClass() != ExpressionClass::FUNCTION) {
@@ -509,7 +544,7 @@ string DecorateYardstickMeasureExpression(const string &measure_expression, cons
     }
     bool direct_aggregate = expression->GetExpressionClass() == ExpressionClass::FUNCTION &&
         IsYardstickAggregate(expression->Cast<FunctionExpression>());
-    AggregateDecorator decorator(call);
+    AggregateDecorator decorator(call, split_formula);
     decorator.Expression(expression);
     if (!decorator.aggregate_count) {
         throw ParserException("Decorated AGGREGATE requires a measure containing aggregate functions");

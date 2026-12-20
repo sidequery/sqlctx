@@ -1,4 +1,5 @@
 #include "sqlctx_pivot.hpp"
+#include "measures/frontend_peg.hpp"
 #include "sqlctx_aggregate_decorations.hpp"
 #include "sqlctx_measure_catalog.hpp"
 #include "sqlctx.h"
@@ -119,7 +120,7 @@ private:
         find_measure = [&](const ParsedExpression &expr) {
             if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
                 auto &function = expr.Cast<FunctionExpression>();
-                measure |= function.FunctionName() == "aggregate" && function.GetArguments().size() == 1;
+                measure |= IsYardstickMeasureCall(function);
             }
             ParsedExpressionIterator::EnumerateChildren(expr, find_measure);
         };
@@ -211,7 +212,7 @@ private:
             if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
                 auto &function = expr->Cast<FunctionExpression>();
                 auto name = function.FunctionName().GetIdentifierName();
-                bool measure = StringUtil::CIEquals(name, "aggregate") && function.GetArguments().size() == 1;
+                bool measure = IsYardstickMeasureCall(function);
                 // AT is a parser node, not a registered aggregate. Its operand
                 // becomes the window; the modifier stays outside that window.
                 if (measure || (name != "__sqlctx_at" && IsSqlctxMeasureAggregate(name))) {

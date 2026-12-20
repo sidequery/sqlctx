@@ -123,7 +123,8 @@ def test_scalar_export_state_preserves_type_and_grouped_view_visibility():
         create view sales as select region, sum(amount) as measure revenue, count(*) as measure n from orders;
         """,
     )
-    assert results == [[{"total": 120}], [{"n": 0}], [{"n": None}]]
+    # The global group exists on empty input, so its COUNT state finalizes to zero.
+    assert results == [[{"total": 120}], [{"n": 0}], [{"n": 0}]]
 
 
 def test_star_preserves_interleaved_view_fields():
@@ -188,14 +189,29 @@ def test_declaration_wildcards_preserve_expressions_and_qualifiers(tmp_path, pro
     assert execute(query, setup="", database=database, readonly=True) == results
 
 
-def test_bi_sum_recomputes_additive_measure_at_requested_grain():
+def test_bare_sum_requires_explicit_measure_evaluation_after_reopen(tmp_path):
+    database = tmp_path / "sales.duckdb"
+    execute(
+        "select sum(revenue) from sales;",
+        setup=ORDERS + "create view sales as select region, sum(amount) as measure revenue from orders;",
+        database=database,
+        error="Use AGGREGATE(",
+    )
+    execute("select sum(revenue) from sales;", setup="", database=database, readonly=True, error="Use AGGREGATE(")
+    assert (
+        int(execute("select aggregate(revenue) as total from sales;", setup="", database=database)[0][0]["total"])
+        == 120
+    )
+
+
+def test_aggregate_recomputes_measures_at_requested_grain():
     results = execute(
         """
-        select region, sum(revenue) as total from sales group by region order by region;
-        select sum(revenue) as total from sales;
-        select region, sum(revenue) as total from sales where region='west' group by region;
-        select region, sum(revenue) as total from sales group by rollup(region) order by region nulls last;
-        select sum(revenue)/sum(units) as average from sales;
+        select region, aggregate(revenue) as total from sales group by region order by region;
+        select aggregate(revenue) as total from sales;
+        select region, aggregate(revenue) as total from sales where region='west' group by region;
+        select region, aggregate(revenue) as total from sales group by rollup(region) order by region nulls last;
+        select aggregate(revenue)/aggregate(units) as average from sales;
         """,
         setup=ORDERS
         + "create view sales as select region, sum(amount) as measure revenue, sum(1) as measure units from orders;",
@@ -240,7 +256,7 @@ def test_ordinary_aggregates_over_explicit_result_grain_remain_composable():
         """
         select sum(total) as total from (select region, aggregate(revenue) as total from sales group by region);
         select avg(value) as average_of_regions from (select region, aggregate(aov) as value from sales group by region);
-        select sum(revenue) as total from regional_sales;
+        select aggregate(revenue) as total from regional_sales;
         select sum(amount) as total from orders;
         """,
         setup=ORDERS

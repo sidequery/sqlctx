@@ -6,6 +6,14 @@
 namespace duckdb {
 
 class CatalogEntry;
+struct CreateViewInfo;
+constexpr const char *SQLCTX_MEASURE_CATALOG_TAG = "sqlctx_measure_catalog";
+#if SQLCTX_GRAMMAR_EXTENSION
+inline constexpr const char *SQLCTX_NATIVE_MEASURE = "sqlctx_native_measure";
+void PersistSqlctxMeasureProjection(BoundStatement &bound, const string &name, const string &declaration);
+#endif
+
+void PersistSqlctxMeasureMetadata(ClientContext &context, BoundStatement &bound, const string &declaration);
 
 // Only views carrying SQLCtx's declaration metadata are semantic relations.
 // All other tables/views retain DuckDB's ordinary namespace precedence.

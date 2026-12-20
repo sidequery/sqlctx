@@ -17,10 +17,12 @@ bool AddYardstickLambdaBindings(const LambdaExpression &lambda, std::unordered_s
 bool BindDeclarationDecorations(FunctionExpression &call, const SelectNode &projection);
 void BindDeclarationDimension(unique_ptr<ParsedExpression> &expression, const SelectNode &projection);
 bool IsYardstickAggregate(const FunctionExpression &function);
-void ApplyYardstickAggregateDecorations(FunctionExpression &function, const FunctionExpression &call);
+void RegisterYardstickDecorationGuard(ExtensionLoader &loader);
+unique_ptr<ParsedExpression> GuardRepeatedDecoration(unique_ptr<ParsedExpression> expression);
+void ApplyYardstickAggregateDecorations(FunctionExpression &function, const FunctionExpression &call, bool repeated);
 string DecorateYardstickMeasureExpression(const string &measure_expression, const string &call_sql,
                                          const vector<pair<string, string>> &dimensions,
                                          const vector<string> &local_qualifiers, const ParserOptions &options,
-                                         bool preserve_dimension_qualifiers = false);
+                                         bool preserve_dimension_qualifiers, bool split_formula);
 #endif
 } // namespace duckdb
