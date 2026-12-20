@@ -2457,6 +2457,7 @@ static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &quer
             DeferSqlctxMeasureSelect(parser.statements[0]->Cast<SelectStatement>(), sql, options);
             append_statement(std::move(parser.statements[0]));
         } else {
+            if (explicit_semantic[i]) sql = "SEMANTIC " + sql;
             auto data = make_uniq<YardstickDeferredParseData>(sql, options, temporary_batch);
             if (temporary_batch) batch_statements.push_back(data.get());
             auto statement = make_uniq<YardstickDefinitionStatement>(YardstickParserExtension(),
@@ -2886,7 +2887,8 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
     NativeCatalogBinding catalog(context);
     string sql = data.sql;
     string semantic_stripped;
-    if (StartsWithSemantic(sql, semantic_stripped)) {
+    bool explicit_semantic = StartsWithSemantic(sql, semantic_stripped);
+    if (explicit_semantic) {
         sql = std::move(semantic_stripped);
     }
     try {
@@ -2900,14 +2902,15 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
             !(data.temporary_batch && IsTemporaryCreateViewStatement(sql)) &&
             (!NeedsYardstickBinding(context, *original_parser.statements[0]) ||
              ReferencesReopenedSqlctxMeasure(context, *original_parser.statements[0]) ||
-             (!yardstick_has_as_measure(sql.c_str()) && HasSqlctxModelSource(context, *original_parser.statements[0])) ||
+             (!yardstick_has_as_measure(sql.c_str()) &&
+              HasSqlctxModelSource(context, *original_parser.statements[0], nullptr, explicit_semantic)) ||
              original_parser.statements[0]->type == StatementType::DROP_STATEMENT)) {
             auto binder = Binder::CreateBinder(context, &parent);
             // A live measure view elsewhere can defer a plain MODEL query.
             // Resolve it in this transaction before falling back to DuckDB.
             if (auto model = CompileSqlctxModelStatement(context, *original_parser.statements[0],
                     ReferencesReopenedSqlctxMeasure(context, *original_parser.statements[0]) ||
-                    yardstick_has_aggregate(sql.c_str()) ? sql : "")) {
+                    yardstick_has_aggregate(sql.c_str()) ? sql : "", true, explicit_semantic)) {
                 return binder->Bind(*model);
             }
             if (original_parser.statements[0]->type != StatementType::DROP_STATEMENT) {

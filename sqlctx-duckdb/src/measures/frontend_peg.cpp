@@ -697,7 +697,7 @@ static string ExpandDeclarationReferences(const SyntaxCapture &capture, idx_t in
             return;
         }
         if (expr.GetExpressionClass() == ExpressionClass::WINDOW &&
-            StringUtil::CIEquals(expr.Cast<WindowExpression>().FunctionName().GetIdentifierName(), "aggregate")) {
+            IsYardstickMeasureCall(expr.Cast<WindowExpression>())) {
             throw ParserException("AGGREGATE OVER is unsupported inside AS MEASURE declarations");
         }
         if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
@@ -739,7 +739,7 @@ static string ExpandDeclarationReferences(const SyntaxCapture &capture, idx_t in
                     return;
                 }
             }
-            if (StringUtil::CIEquals(name, "aggregate") && function.GetArguments().size() == 1) {
+            if (IsYardstickMeasureCall(function)) {
                 check_parameters(function);
                 if (in_call) {
                     throw ParserException("Nested AGGREGATE is unsupported inside AS MEASURE declarations");
@@ -1778,8 +1778,7 @@ bool ContainsPivotMeasure(const ParsedExpression &expression) {
     if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) return false;
     if (expression.GetExpressionClass() == ExpressionClass::FUNCTION) {
         auto &function = expression.Cast<FunctionExpression>();
-        if (StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "aggregate") &&
-            function.GetArguments().size() == 1) {
+        if (IsYardstickMeasureCall(function)) {
             return true;
         }
     }
@@ -1823,8 +1822,7 @@ string PivotMeasureExpression(const ParsedExpression &expression, const string &
                 return;
             }
             if (!window_clause.empty()) {
-                bool aggregate = StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "aggregate") &&
-                                 function.GetArguments().size() == 1;
+                bool aggregate = IsYardstickMeasureCall(function);
                 if (!aggregate) {
                     auto context = CurrentNativeYardstickClientContext();
                     EntryLookupInfo lookup(CatalogType::AGGREGATE_FUNCTION_ENTRY, function.GetQualifiedName());
@@ -2005,8 +2003,7 @@ string StagePivotMeasures(PivotRef &pivot, const string &sql, const SyntaxCaptur
     auto window_clause = grouping.empty() ? " OVER ()" :
         " OVER (PARTITION BY " + StringUtil::Join(grouping, ", ") + ")";
     auto qualify_inherited_measure = [&](FunctionExpression &function) {
-        if (!StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "aggregate") ||
-            function.GetArguments().size() != 1) return;
+        if (!IsYardstickMeasureCall(function)) return;
         auto &argument = function.GetArgumentsMutable()[0].GetExpressionMutable();
         if (argument->GetExpressionClass() != ExpressionClass::COLUMN_REF) return;
         PivotMeasureOrigin origin;
@@ -2538,8 +2535,7 @@ static string UnionMeasureExpression(const SyntaxCapture &capture, const SyntaxC
         }
         if (scope == Scope::FORMULA && node->GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &function = node->Cast<FunctionExpression>();
-            if (StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "aggregate") &&
-                function.GetArguments().size() == 1) {
+            if (IsYardstickMeasureCall(function)) {
                 auto &operand = function.GetArguments()[0].GetExpression();
                 ParsedExpressionIterator::EnumerateChildren(*node, [&](unique_ptr<ParsedExpression> &child) {
                     if (child.get() == &operand) {
@@ -2994,7 +2990,7 @@ YardstickAggregateCallList *FindNativeYardstickAggregates(const char *sql_p) {
             bool export_state = false;
             if (base->GetExpressionClass() == ExpressionClass::FUNCTION) {
                 auto &function = base->Cast<FunctionExpression>();
-                if (StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "aggregate")) {
+                if (IsYardstickMeasureCall(function)) {
                     arguments = &function.GetArguments();
                     export_state = function.ExportState();
                     has_decorations = function.Distinct() || function.Filter() || export_state ||
@@ -3002,13 +2998,13 @@ YardstickAggregateCallList *FindNativeYardstickAggregates(const char *sql_p) {
                 }
             } else if (base->GetExpressionClass() == ExpressionClass::WINDOW) {
                 auto &window = base->Cast<WindowExpression>();
-                if (StringUtil::CIEquals(window.FunctionName().GetIdentifierName(), "aggregate")) {
+                if (IsYardstickMeasureCall(window)) {
                     arguments = &window.GetArguments();
                     is_window = true;
                     has_decorations = true;
                 }
             }
-            bool is_measure_call = arguments && arguments->size() == 1;
+            bool is_measure_call = arguments != nullptr;
             if (is_measure_call) {
                 found_decorated_call |= has_decorations;
                 auto call_location = source_range(*base);

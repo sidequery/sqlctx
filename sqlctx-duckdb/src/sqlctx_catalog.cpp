@@ -988,7 +988,7 @@ SqlctxDefinitionStore ReadSqlctxDefinitionStore(ClientContext &context) {
     if (!store.exists) return store;
     auto rows = ExecuteDefinitionSQL(context,
         "SELECT view_catalog, view_schema, view_name, definition_sql FROM " + store.table +
-        " ORDER BY lower(view_catalog), lower(view_schema), lower(view_name)");
+        " ORDER BY system.main.lower(view_catalog), system.main.lower(view_schema), system.main.lower(view_name)");
     for (auto &row : rows) {
         for (auto &value : row) {
             if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {

@@ -18,6 +18,26 @@ string CurrentSingletonSQL(const string &domain);
 class Parser;
 class SQLStatement;
 
+// DuckDB resolves qualified calls as catalog functions or list methods.
+template <class T>
+bool IsYardstickMeasureName(const T &call) {
+#if SQLCTX_NEW_EXPRESSION_API
+    auto &name = call.GetQualifiedName();
+    return name.Name() == "aggregate" && name.Schema().empty() && name.Catalog().empty();
+#else
+    return call.function_name == "aggregate" && call.schema.empty() && call.catalog.empty();
+#endif
+}
+
+template <class T>
+bool IsYardstickMeasureCall(const T &call) {
+#if SQLCTX_NEW_EXPRESSION_API
+    return IsYardstickMeasureName(call) && call.GetArguments().size() == 1;
+#else
+    return IsYardstickMeasureName(call) && call.children.size() == 1;
+#endif
+}
+
 #if SQLCTX_GRAMMAR_EXTENSION
 // ALL targets are absent from the ordinary expression tree. Keep their
 // owning AT marker so each target resolves against its own SELECT.

@@ -54,6 +54,31 @@ def test_aggregate_routes_by_model_source_and_rebinds_after_metric_change():
     assert [int(row["n"]) for result in rows for row in result if "n" in row] == [5, 2, 1, 50, 50]
 
 
+def test_mixed_scopes_preserve_model_with_same_name_as_source():
+    setup = FACTS + MODEL.replace("model sales", "model facts") + MEASURE
+    rows = execute(
+        """
+        select aggregate(total) as n from semantic.facts
+        union all select aggregate(total) as n from measured order by n;
+        select (select aggregate(total) from semantic.facts) as a,
+               (select aggregate(total) from measured) as b;
+        """,
+        setup=setup,
+    )
+    assert [int(row["n"]) for row in rows[0]] == [5, 50]
+    assert (int(rows[1][0]["a"]), int(rows[1][0]["b"])) == (5, 50)
+
+
+def test_temporary_batch_preserves_explicit_semantic_source():
+    rows = execute(
+        "create temp view interim as select sum(amount) as measure t from facts; "
+        "create table materialized as select aggregate(t) as n from interim; "
+        "semantic select aggregate(total) as n from facts;",
+        setup=FACTS + MODEL.replace("model sales", "model facts"),
+    )
+    assert int(rows[-1][0]["n"]) == 5
+
+
 def test_model_aggregate_preserves_qualified_source_and_context():
     rows = execute(
         """

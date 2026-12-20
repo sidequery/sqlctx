@@ -32,10 +32,10 @@ inline string MeasureName(const ParsedExpression &expression) {
         if (call.GetArguments().size() != 1) return {};
         argument = &call.GetArguments()[0].GetExpression();
         if (call.FunctionName() == "__yardstick_at") return MeasureName(*argument);
-        if (call.FunctionName() != "aggregate") return {};
+        if (!IsYardstickMeasureCall(call)) return {};
     } else if (expression.GetExpressionClass() == ExpressionClass::WINDOW) {
         auto &call = expression.Cast<WindowExpression>();
-        if (call.FunctionName() != "aggregate" || call.GetArguments().size() != 1) return {};
+        if (!IsYardstickMeasureCall(call)) return {};
         argument = &call.GetArguments()[0].GetExpression();
     } else {
         return {};

@@ -1,5 +1,6 @@
 #include "measures/yardstick_parser_extension.hpp"
 #include "measures/definition_store.hpp"
+#include "measures/frontend_peg.hpp"
 #include "sqlctx_parser.hpp"
 #include "sqlctx_catalog.hpp"
 #include "sqlctx_measure_view.hpp"
@@ -1323,7 +1324,8 @@ private:
         std::function<void(ParsedExpression &)> check = [&](ParsedExpression &expression) {
             if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY ||
                 expression.GetExpressionClass() == ExpressionClass::WINDOW) return;
-            if (expression.GetExpressionClass() == ExpressionClass::FUNCTION && FunctionName(expression) == "aggregate") {
+            if (expression.GetExpressionClass() == ExpressionClass::FUNCTION &&
+                IsYardstickMeasureCall(expression.Cast<FunctionExpression>())) {
                 auto &function = expression.Cast<FunctionExpression>();
 #if SQLCTX_NEW_EXPRESSION_API
                 auto &arguments = function.GetArgumentsMutable();
@@ -2064,7 +2066,15 @@ unique_ptr<SQLStatement> CompileSemanticStatement(ClientContext &context, SQLSta
     // leaving the qualified fact reads produced above as physical tables.
     if (relations.measure_bindings && HasSqlctxModelSource(context, statement, snapshot.definitions.get())) {
         auto local = ReadSqlctxCatalog(context, snapshot.catalog);
-        query->node = CompileSemanticSelect(context, local, query->ToString(), validate_view_warnings, compile);
+        // The first pass can also have expanded a MODEL using an unqualified
+        // fact table of the same name. Qualify physical reads and compile
+        // again only if unresolved model references remain.
+        ModelListOwner local_models(local.payload);
+        unordered_set<const TableRef *> compiled;
+        SemanticReferences remaining(context, local_models.list, local, false, compiled);
+        if (remaining.Query(*query->node)) {
+            query->node = CompileSemanticSelect(context, local, query->ToString(), validate_view_warnings, compile);
+        }
     }
     UpdateCompiledViewSQL(*rewritten);
     return rewritten;
@@ -2160,7 +2170,8 @@ struct RoutingReferences {
     }
 
     void Expression(ParsedExpression &expr) {
-        if (expr.GetExpressionClass() == ExpressionClass::FUNCTION && FunctionName(expr) == "aggregate") {
+        if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+            IsYardstickMeasureCall(expr.Cast<FunctionExpression>())) {
             aggregate = true;
         }
         if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -3618,7 +3629,14 @@ ParserExtensionPlanResult sqlctx_plan(ParserExtensionInfo *, ClientContext &cont
                                          unique_ptr<ParserExtensionParseData> parsed) {
     auto &data = static_cast<SqlctxParseData &>(*parsed);
     if (data.operation == "stored_ddl") return PlanSqlctxStoredDDL(context, data.content);
-    if (data.operation == "declare_measure_view") {
+    bool stored_measure = false;
+#if SQLCTX_GRAMMAR_EXTENSION
+    // PREPARE can deliver a declaration through SQLCtx's grammar. Bind it
+    // exactly like direct shared DDL, including source pinning and TEMP checks.
+    stored_measure = data.operation == "declare_measure_view" && YardstickDefinitionStoreConfigured(context) &&
+                     !SqlctxMeasureViewTarget(data.content).temporary;
+#endif
+    if (data.operation == "declare_measure_view" && !stored_measure) {
         return PlanSqlctxMeasureView(context, data.content, data.batch_temporary, data.batch_remaining_queries);
     }
     if (data.operation == "export") return PlanSqlctxCatalog("export", "", "");
@@ -3626,7 +3644,7 @@ ParserExtensionPlanResult sqlctx_plan(ParserExtensionInfo *, ClientContext &cont
     if (StringUtil::StartsWith(data.operation, "show_")) {
         return PlanSqlctxCatalog(data.operation.substr(5), data.content, "");
     }
-    if (!data.operation.empty()) {
+    if (!data.operation.empty() && !stored_measure) {
         return PlanSqlctxMutation(context, data.operation, data.content, data.replace);
     }
     context.registered_state->Remove("sqlctx_bind");
@@ -3651,6 +3669,17 @@ BoundStatement sqlctx_bind(ClientContext &context, Binder &binder, OperatorExten
     // Take ownership before a nested bind can replace the registered state.
     auto parsed = std::move(state->data);
     auto &data = static_cast<SqlctxParseData &>(*parsed);
+#if SQLCTX_GRAMMAR_EXTENSION
+    if (data.operation == "declare_measure_view") {
+        for (auto &parser : DBConfig::GetConfig(context).GetCallbackManager().ParserExtensions()) {
+            if (parser.plan_function != sqlctx_plan) continue;
+            auto &info = static_cast<SqlctxParserInfo &>(*parser.parser_info);
+            return BindYardstickDefinitionStatement(context, binder,
+                YardstickDefinitionParseData(data.content, YardstickContextParserOptions(context)), info.measures.get());
+        }
+        throw InternalException("Missing SQLCtx measure parser");
+    }
+#endif
     if (!data.statement) throw InternalException("sqlctx query statement is missing");
     RegisterSqlctxCatalogRead(context, binder.GetStatementProperties());
     auto snapshot = ReadSqlctxCatalog(context);
