@@ -53,7 +53,6 @@ fn bind_expression(model: &Model, owner: &str, sql: &str) -> crate::error::Resul
 fn measure_source(model: &Model, requested: &[String]) -> CatalogResult<Option<String>> {
     if measure_views::is_measure_view(model)
         || views::definition(model)?.is_some()
-        || model.metrics.is_empty()
         || model.security.is_some()
         || !model.required_filters.is_empty()
         || !model.required_filters_or_groups.is_empty()

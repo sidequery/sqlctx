@@ -1154,7 +1154,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
     unordered_set<const ParsedExpression *> semantic_columns;
     bool measure_view = false;
     DefinitionSourceVisitor qualifiers([&](BaseTableRef &ref, const auto &ctes) {
-        if (aggregate || measure_view) return;
+        if (measure_view) return;
         auto input = GetName(ref);
         if (input.catalog.empty() && input.schema.empty() && ctes.count(StringUtil::Lower(input.name))) return;
         SqlctxMeasureTarget target;
@@ -1182,7 +1182,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
     vector<Edit> edits;
     auto tokens = Parser::Tokenize(sql);
     case_insensitive_map_t<case_insensitive_set_t> metrics;
-    auto fields = sqlctx_snapshot_catalog(snapshot.payload.c_str(), "metric", nullptr, nullptr);
+    auto fields = sqlctx_snapshot_catalog(snapshot.payload.c_str(), "", nullptr, nullptr);
     if (fields.error) {
         string message(fields.error);
         sqlctx_free_catalog_entries(fields);
@@ -1190,7 +1190,10 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
     }
     for (idx_t i = 0; i < fields.count; ++i) {
         auto &field = fields.entries[i];
-        if (field.model_name) metrics[field.model_name].insert(field.name);
+        // A dimensions-only MODEL is still a semantic relation. Its join
+        // keys and filters must use its declared projection and source.
+        if (string(field.kind) == "model") metrics.try_emplace(field.name);
+        if (field.model_name && string(field.kind) == "metric") metrics[field.model_name].insert(field.name);
     }
     sqlctx_free_catalog_entries(fields);
 
@@ -1290,7 +1293,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
             if (!error.empty()) throw BinderException("sqlctx: %s", SqlctxErrorText(error));
             if (source.empty() || !ref.query_location.IsValid() || base.at_clause || !base.column_name_alias.empty()) {
                 unsupported = input.name;
-                if (select.from_table->type == TableReferenceType::JOIN) {
+                if (measure_view && select.from_table->type == TableReferenceType::JOIN) {
                     throw BinderException("sqlctx: MODEL %s cannot be evaluated over input rows in a measure join", unsupported);
                 }
                 return;
@@ -1349,7 +1352,9 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
         }
     };
     scopes.Query(*query);
-    if (!translated_model) return nullptr;
+    // The ordinary model compiler must see the entire statement if any
+    // model needs advanced planning. Never submit a partially edited join.
+    if (!translated_model || (!unsupported.empty() && !measure_view)) return nullptr;
     if (!unsupported.empty()) throw BinderException("sqlctx: cannot combine MODEL %s with inline measures", unsupported);
     std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) { return a.start > b.start; });
     auto translated = sql;

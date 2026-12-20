@@ -86,6 +86,35 @@ def test_join_visibility_and_explicit_context_reset(store, orders):
 
 
 @pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
+@pytest.mark.parametrize("orders", [ORDERS, ORDER_VIEW], ids=["model", "view"])
+def test_dimension_only_model_is_resolved_in_measure_joins(store, orders):
+    setup = (
+        FACTS
+        + store
+        + orders
+        + """
+        create table raw_customers as select * from (values (1,'a'), (3,'b')) c(id, label);
+        model customers from raw_customers (
+            primary key (id)
+            id
+            upper(label) as code
+        );
+        """
+    )
+    total, filtered, qualified = execute(
+        """
+        select aggregate(o.revenue)::bigint as total from orders o join customers c on o.id=c.id;
+        select aggregate(o.revenue)::bigint as total from customers c join orders o on o.id=c.id where c.code='B';
+        with raw_customers as (select 2 as id, 'x' as label)
+        select aggregate(o.revenue)::bigint as total from orders o join semantic.customers c on o.id=c.id;
+        """,
+        setup=setup,
+    )
+    assert total == qualified == [{"total": 170}]
+    assert filtered == [{"total": 70}]
+
+
+@pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
 def test_model_and_measure_filter_contexts(store):
     setup = FACTS + store + ORDERS + LINE_VIEW
     query = (
