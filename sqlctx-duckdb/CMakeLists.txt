@@ -157,7 +157,7 @@ if(NOT CARGO_EXECUTABLE)
     message(FATAL_ERROR "cargo is required to build the sqlctx DuckDB extension")
 endif()
 
-set(SQLCTX_CARGO_BUILD_ARGS build --locked --manifest-path "${SQLCTX_RS_DIR}/Cargo.toml" --lib)
+set(SQLCTX_CARGO_BUILD_ARGS rustc --locked --manifest-path "${SQLCTX_RS_DIR}/Cargo.toml" --lib --crate-type staticlib)
 if(SQLCTX_CARGO_TARGET)
     list(APPEND SQLCTX_CARGO_BUILD_ARGS --target "${SQLCTX_CARGO_TARGET}")
 endif()

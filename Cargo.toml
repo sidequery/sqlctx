@@ -1,10 +1,20 @@
 [workspace]
 members = [
     "sqlctx-rs",
+    "crates/sqlctx-pyo3",
     "crates/dax-parser",
     "crates/dax-pyo3",
 ]
 resolver = "2"
+
+# Trim DWARF in dev/test builds: workspace crates keep file:line backtraces,
+# while heavy dependencies (such as polyglot-sql) omit debuginfo so rlib,
+# staticlib, and incremental artifacts stay small.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
 
 # Size-optimized profile for the browser WASM bundle only. Kept separate from
 # the default release profile so the pyo3 extension crates are unaffected

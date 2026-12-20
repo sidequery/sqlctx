@@ -35,8 +35,8 @@ RUN --mount=type=cache,target=/tmp/riffq-target \
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY sqlctx-rs/ sqlctx-rs/
-RUN uv tool run --from 'maturin>=1.7,<2' maturin build --locked --release --compatibility linux \
-    --manifest-path sqlctx-rs/Cargo.toml --out /tmp/wheels \
+RUN cd sqlctx-rs && uv tool run --from 'maturin>=1.7,<2' maturin build --locked --release --compatibility linux \
+    --out /tmp/wheels \
     && uv pip install --system --no-cache --no-deps /tmp/wheels/sqlctx_rs-*.whl
 
 COPY README.md LICENSE ./

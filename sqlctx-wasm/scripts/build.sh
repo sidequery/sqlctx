@@ -28,12 +28,13 @@ else
   WASM_PATH="$TARGET_DIR/wasm32-unknown-unknown/debug/sqlctx.wasm"
 fi
 
-cargo build \
+cargo rustc \
   --manifest-path "$ROOT_DIR/sqlctx-rs/Cargo.toml" \
   --target-dir "$TARGET_DIR" \
   --target wasm32-unknown-unknown \
   --features wasm \
   --lib \
+  --crate-type cdylib \
   "${CARGO_PROFILE_ARGS[@]}"
 
 rm -rf "$OUT_DIR"

@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 requires-python = ">=3.11"
 
 [tool.maturin]
+manifest-path = "../crates/sqlctx-pyo3/Cargo.toml"
 module-name = "sqlctx_rs"
 features = ["python"]
 
@@ -20,6 +21,8 @@ cache-keys = [
     { file = "Cargo.toml" },
     { file = "../Cargo.toml" },
     { file = "../Cargo.lock" },
+    { file = "../crates/sqlctx-pyo3/Cargo.toml" },
+    { file = "../crates/sqlctx-pyo3/src/**/*" },
     { file = "build.rs" },
     { file = "src/**/*" },
     { file = "schemas/**/*" },

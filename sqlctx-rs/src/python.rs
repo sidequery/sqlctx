@@ -1684,9 +1684,8 @@ fn ossie_select_scope(
     serde_json::to_string(&scope).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-/// Python module entrypoint.
-#[pymodule]
-fn sqlctx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+/// Register the Python module contents into the `sqlctx_rs` cdylib wrapper.
+pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     clock::register(m)?;
     consumption::register(m)?;
     metrics::register(m)?;

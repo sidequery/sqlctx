@@ -164,6 +164,7 @@ exclude = [
   "/crates/dax-pyo3/dist",
   "/crates/dax-pyo3/target",
   "/crates/dax-parser/target",
+  "/crates/sqlctx-pyo3",
   "/dist",
   "/docs",
   "/tests",

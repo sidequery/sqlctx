@@ -611,7 +611,7 @@ def load_graph_from_directory_with_rust(directory: str | Path) -> SemanticGraph:
         raise ValueError(
             "Rust backend requires a sqlctx_rs build with load_graph_from_directory. "
             "Rebuild it with: uv run --with maturin maturin develop "
-            "--manifest-path sqlctx-rs/Cargo.toml --features python-adbc"
+            "--manifest-path crates/sqlctx-pyo3/Cargo.toml --features python-adbc"
         )
     payload = json.loads(rust_module.load_graph_from_directory(str(directory)))
     return _graph_from_loaded_payload(payload)
