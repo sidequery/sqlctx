@@ -38,6 +38,8 @@ pub mod adapters;
 pub mod config;
 pub mod core;
 pub mod db;
+#[cfg(feature = "duckdb-measures")]
+pub mod duckdb_measures;
 pub mod error;
 pub mod ffi;
 #[cfg(feature = "python")]

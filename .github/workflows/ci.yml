@@ -885,8 +885,8 @@ jobs:
       - name: Run cargo clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Run cargo test
-        run: cargo test
+      - name: Run Rust tests including DuckDB measures
+        run: cargo test --features duckdb-measures
         env:
           RUST_MIN_STACK: 16777216
 
