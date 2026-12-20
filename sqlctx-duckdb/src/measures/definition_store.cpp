@@ -1116,7 +1116,7 @@ bool YardstickDefinitionStoreConfigured(const ClientContext &context) { return !
 
 unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const string &sql,
                                                 const ParserOptions &options, ParserExtensionInfo *parser_info,
-                                                bool report_warnings) {
+                                                bool report_warnings, bool explicit_semantic) {
     if (DefinitionTable(context).empty()) return nullptr;
     ParsingBypass bypass;
 #if SQLCTX_GRAMMAR_EXTENSION
@@ -1124,7 +1124,7 @@ unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const s
     NativeYardstickParseScope parse_scope(parser_info, options);
 #endif
     unique_ptr<SQLStatement> original;
-    if (!NeedsYardstickBinding(context, sql, options, original)) {
+    if (!NeedsYardstickBinding(context, sql, options, original) && !explicit_semantic) {
         // A parameterized SELECT can come through this bind-replace path
         // even when all of its inputs are ordinary native tables.
         auto statements = Parse(sql, options);
@@ -1138,8 +1138,8 @@ unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const s
         local_definitions = make_uniq<DefinitionScope>(context, options);
     }
     if (original && original->type == StatementType::SELECT_STATEMENT &&
-        HasSqlctxModelSource(context, *original, &active_definitions->store)) {
-        if (auto model = CompileSqlctxModelStatement(context, *original, sql, report_warnings)) {
+        HasSqlctxModelSource(context, *original, &active_definitions->store, explicit_semantic)) {
+        if (auto model = CompileSqlctxModelStatement(context, *original, sql, report_warnings, explicit_semantic)) {
             return make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(model)));
         }
     }
@@ -2386,8 +2386,11 @@ BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &
         return child;
     }
     unique_ptr<SQLStatement> original;
-    if (!NeedsYardstickBinding(context, data.sql, data.options, original)) {
-        return BindSQL(context, parent, data.sql, data.options);
+    string body;
+    bool explicit_semantic = StartsWithSemantic(data.sql, body);
+    const auto &sql = explicit_semantic ? body : data.sql;
+    if (!NeedsYardstickBinding(context, sql, data.options, original)) {
+        return BindSQL(context, parent, sql, data.options);
     }
     parent.GetStatementProperties().always_require_rebind = true;
     unique_ptr<DefinitionScope> local_definitions;
@@ -2397,18 +2400,18 @@ BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &
     auto &definitions = *active_definitions;
     // The configured store defers even plain MODEL queries. Resolve them
     // against the caller's current catalog after checking stored names.
-    if (original && !yardstick_has_as_measure(data.sql.c_str()) &&
-        HasSqlctxModelSource(context, *original, &definitions.store)) {
-        if (auto model = CompileSqlctxModelStatement(context, *original, data.sql)) {
+    if (original && !yardstick_has_as_measure(sql.c_str()) &&
+        HasSqlctxModelSource(context, *original, &definitions.store, explicit_semantic)) {
+        if (auto model = CompileSqlctxModelStatement(context, *original, sql, true, explicit_semantic)) {
             return Binder::CreateBinder(context, &parent)->Bind(*model);
         }
     }
     // Context modifiers need semantic lowering before the builtin parser can
     // accept them. Only view DDL needs inspection before that lowering.
-    auto keyword = FirstKeyword(data.sql);
+    auto keyword = FirstKeyword(sql);
     bool inspect_ddl = keyword == "CREATE" || keyword == "DROP";
     if (!inspect_ddl) {
-        return BindSQL(context, parent, LowerStatement(context, data.sql), data.options);
+        return BindSQL(context, parent, LowerStatement(context, sql), data.options);
     }
 #if SQLCTX_GRAMMAR_EXTENSION
     // TABLE shorthand has no source span on its synthetic input. Normalize

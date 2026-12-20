@@ -10,9 +10,14 @@ create macro custom.aggregate(x) as x + 99;
 """
 
 
-@pytest.mark.parametrize("function", ["custom.aggregate", "memory.custom.aggregate", '"custom"."aggregate"'])
+@pytest.mark.parametrize(
+    "function", ["custom.aggregate", "memory.custom.aggregate", '"custom"."aggregate"', "main.aggregate"]
+)
 def test_qualified_macro_preserves_rows(function):
-    (rows,) = execute(f"select {function}(id) as n from facts order by n;", setup=FACTS)
+    (rows,) = execute(
+        f"select {function}(id) as n from facts order by n;",
+        setup=FACTS + "create macro main.aggregate(x) as x + 99;",
+    )
     assert rows == [{"n": 100}, {"n": 101}]
 
 

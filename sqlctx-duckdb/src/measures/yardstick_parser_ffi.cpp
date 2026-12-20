@@ -1035,19 +1035,17 @@ static void CollectTablesFromTableRef(TableRef* ref, std::vector<YardstickTableR
         case TableReferenceType::BASE_TABLE: {
             auto* base = static_cast<BaseTableRef*>(ref);
             YardstickTableRef t {};
-            auto stored_name = duckdb::YardstickStoredRelationName(*base);
+#if SQLCTX_GRAMMAR_EXTENSION
+            t.schema_qualified = !base->GetQualifiedName().Schema().empty();
+            t.is_subquery = cte_names && !t.schema_qualified &&
+                            cte_names->count(StringUtil::Lower(YsBaseTableName(*base)));
+#endif
+            // Resolving a catalog name also imports its measure definitions.
+            // A CTE that shadows the name must never import the hidden view.
+            auto stored_name = t.is_subquery ? string() : duckdb::YardstickStoredRelationName(*base);
             t.table_name = safe_strdup(stored_name.empty() ? YsBaseTableName(*base) : stored_name);
             t.alias = base->alias.empty() ? nullptr : safe_strdup(YsName(base->alias));
             if (!stored_name.empty() && !t.alias) t.alias = safe_strdup(YsBaseTableName(*base));
-            t.is_subquery = false;
-#if SQLCTX_GRAMMAR_EXTENSION
-            t.schema_qualified = !base->GetQualifiedName().Schema().empty();
-            if (cte_names && base->GetQualifiedName().Schema().empty() &&
-                cte_names->count(StringUtil::Lower(YsBaseTableName(*base)))) {
-                // A local CTE shadows the catalog view with the same name.
-                t.is_subquery = true;
-            }
-#endif
             tables.push_back(t);
             break;
         }
@@ -1066,7 +1064,8 @@ static void CollectTablesFromTableRef(TableRef* ref, std::vector<YardstickTableR
         case TableReferenceType::SUBQUERY: {
             auto* subq = static_cast<SubqueryRef*>(ref);
             YardstickTableRef t {};
-            t.table_name = subq->alias.empty() ? safe_strdup("(subquery)") : safe_strdup(YsName(subq->alias));
+            // The alias identifies this input, never a CTE or catalog source.
+            t.table_name = safe_strdup("(subquery)");
             t.alias = subq->alias.empty() ? nullptr : safe_strdup(YsName(subq->alias));
             t.is_subquery = true;
             tables.push_back(t);
@@ -1449,7 +1448,7 @@ extern "C" void yardstick_free_aggregate_list(YardstickAggregateCallList* list) 
 }
 
 extern "C" char* yardstick_decorate_measure(
-    const char* expression, const char* call_sql, const char* const* dimension_names,
+    const char* expression, const char* call_sql, bool split_formula, const char* const* dimension_names,
     const char* const* dimension_expressions, size_t dimension_count,
     const char* const* qualifiers, size_t qualifier_count,
     const char* const* binding_ctes, size_t binding_cte_count, char** error) {
@@ -1483,7 +1482,7 @@ extern "C" char* yardstick_decorate_measure(
                 nullptr, std::move(orders), window.Distinct());
         }
         return safe_strdup(DecorateYardstickMeasureExpression(
-            expression, calls[0]->ToString(), dimensions, local_qualifiers, options, is_window));
+            expression, calls[0]->ToString(), dimensions, local_qualifiers, options, is_window, split_formula));
     } catch (const std::exception &exception) {
         if (error) *error = safe_strdup(exception.what());
     }
@@ -1500,7 +1499,7 @@ extern "C" char* yardstick_resolve_measure_reference(const char*, const char*, c
 }
 #endif
 
-extern "C" char* yardstick_window_marker(const char* call_sql, const char* marker_name, char** error) {
+extern "C" char* yardstick_window_marker(const char* call_sql, const char* marker_name, bool split_formula, char** error) {
     if (error) *error = nullptr;
 #if SQLCTX_GRAMMAR_EXTENSION
     try {
@@ -1509,6 +1508,9 @@ extern "C" char* yardstick_window_marker(const char* call_sql, const char* marke
             throw ParserException("Expected one windowed AGGREGATE call");
         }
         auto &window = expressions[0]->Cast<WindowExpression>();
+        if (split_formula && window.Filter()) {
+            window.FilterMutable() = GuardRepeatedDecoration(std::move(window.FilterMutable()));
+        }
         window.SetFunctionName(marker_name);
         window.GetArgumentsMutable().clear();
         window.GetArgumentsMutable().emplace_back(ConstantExpression::FromValue(Value::INTEGER(0)));
@@ -3905,6 +3907,12 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
         auto cte_names = std::move(enclosing_cte_names);
 #if SQLCTX_GRAMMAR_EXTENSION
         if (result->native_parsed) {
+            // The Rust rewriter sends nested SELECTs without their outer WITH.
+            if (auto bindings = CurrentNativeYardstickCteBindings()) {
+                for (auto &scope : *bindings) {
+                    for (auto &cte : scope->cte_map.map) cte_names.insert(StringUtil::Lower(YsName(cte.first)));
+                }
+            }
             for (auto &cte : select_node->cte_map.map) {
                 cte_names.insert(StringUtil::Lower(YsName(cte.first)));
             }

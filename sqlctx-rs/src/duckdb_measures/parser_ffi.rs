@@ -685,6 +685,7 @@ type FnFreeString = unsafe extern "C" fn(*mut c_char);
 type FnDecorateMeasure = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
+    bool,
     *const *const c_char,
     *const *const c_char,
     usize,
@@ -695,7 +696,7 @@ type FnDecorateMeasure = unsafe extern "C" fn(
     *mut *mut c_char,
 ) -> *mut c_char;
 type FnWindowMarker =
-    unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_char) -> *mut c_char;
+    unsafe extern "C" fn(*const c_char, *const c_char, bool, *mut *mut c_char) -> *mut c_char;
 type FnRewriteMeasureWindows = unsafe extern "C" fn(
     *const c_char,
     *const YardstickWindowSource,
@@ -888,6 +889,7 @@ pub fn decorate_measure(
     call_sql: &str,
     dimensions: &std::collections::HashMap<String, String>,
     qualifiers: &[String],
+    split_formula: bool,
 ) -> Result<String, String> {
     let function = FN_DECORATE_MEASURE.load(Ordering::SeqCst);
     if function.is_null() {
@@ -925,6 +927,7 @@ pub fn decorate_measure(
         let result = function(
             expression.as_ptr(),
             call_sql.as_ptr(),
+            split_formula,
             names.as_ptr(),
             values.as_ptr(),
             names.len(),
@@ -938,7 +941,7 @@ pub fn decorate_measure(
     }
 }
 
-pub fn window_marker(call_sql: &str, marker: &str) -> Result<String, String> {
+pub fn window_marker(call_sql: &str, marker: &str, split_formula: bool) -> Result<String, String> {
     let function = FN_WINDOW_MARKER.load(Ordering::SeqCst);
     if function.is_null() {
         return Err("Native window rewrite is unavailable".to_string());
@@ -948,7 +951,12 @@ pub fn window_marker(call_sql: &str, marker: &str) -> Result<String, String> {
     unsafe {
         let function: FnWindowMarker = std::mem::transmute(function);
         let mut error = ptr::null_mut();
-        let result = function(call_sql.as_ptr(), marker.as_ptr(), &mut error);
+        let result = function(
+            call_sql.as_ptr(),
+            marker.as_ptr(),
+            split_formula,
+            &mut error,
+        );
         owned_rewrite_result(result, error)
     }
 }

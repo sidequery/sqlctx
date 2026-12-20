@@ -23,7 +23,8 @@ def native_parser():
 
 
 @pytest.mark.parametrize("grammar", ["", "set active_grammar_extensions=['sqlctx'];"])
-def test_explicit_model_still_wins_over_same_named_table_after_measure_declaration(grammar):
+@pytest.mark.parametrize("store", ["", "set yardstick_definition_table='memory.main.definitions';"])
+def test_explicit_model_still_wins_over_same_named_table_after_measure_declaration(grammar, store):
     rows = execute(
         f"""
         semantic select total from facts;
@@ -33,9 +34,24 @@ def test_explicit_model_still_wins_over_same_named_table_after_measure_declarati
         select aggregate(total) as total from facts;
         select total from facts order by id;
         """,
-        setup=grammar + FACTS + MODEL.replace("model sales", "model facts"),
+        setup=grammar + store + FACTS + MODEL.replace("model sales", "model facts"),
     )
     assert [[int(row["total"]) for row in result] for result in rows] == [[5], [5], [5], [198], [99, 99]]
+
+
+@pytest.mark.parametrize("store", ["", "set yardstick_definition_table='memory.main.definitions';"])
+@pytest.mark.parametrize("helper", ["sqlctx_query", "sqlctx_query_scoped", "yardstick", "yardstick_scoped"])
+def test_query_helpers_preserve_explicit_model_selection(store, helper):
+    rows = execute(
+        f"""
+        select * from {helper}('semantic select total as n from facts');
+        select * from {helper}('semantic select aggregate(total) as n from facts');
+        select * from {helper}('select aggregate(total) as n from facts');
+        select * from {helper}('semantic select aggregate(total) as n from measured');
+        """,
+        setup=store + FACTS + MODEL.replace("model sales", "model facts") + MEASURE,
+    )
+    assert [[int(row["n"]) for row in result] for result in rows] == [[5], [5], [198], [50]]
 
 
 def test_aggregate_routes_by_model_source_and_rebinds_after_metric_change():
@@ -69,12 +85,13 @@ def test_mixed_scopes_preserve_model_with_same_name_as_source():
     assert (int(rows[1][0]["a"]), int(rows[1][0]["b"])) == (5, 50)
 
 
-def test_temporary_batch_preserves_explicit_semantic_source():
+@pytest.mark.parametrize("store", ["", "set yardstick_definition_table='memory.main.definitions';"])
+def test_temporary_batch_preserves_explicit_semantic_source(store):
     rows = execute(
         "create temp view interim as select sum(amount) as measure t from facts; "
         "create table materialized as select aggregate(t) as n from interim; "
         "semantic select aggregate(total) as n from facts;",
-        setup=FACTS + MODEL.replace("model sales", "model facts"),
+        setup=store + FACTS + MODEL.replace("model sales", "model facts"),
     )
     assert int(rows[-1][0]["n"]) == 5
 

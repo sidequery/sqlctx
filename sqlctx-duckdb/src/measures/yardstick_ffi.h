@@ -106,11 +106,11 @@ typedef struct {
 } YardstickWindowCall;
 
 char* yardstick_decorate_measure(
-    const char* expression, const char* call_sql,
+    const char* expression, const char* call_sql, bool split_formula,
     const char* const* dimension_names, const char* const* dimension_expressions, size_t dimension_count,
     const char* const* qualifiers, size_t qualifier_count,
     const char* const* binding_ctes, size_t binding_cte_count, char** error);
-char* yardstick_window_marker(const char* call_sql, const char* marker_name, char** error);
+char* yardstick_window_marker(const char* call_sql, const char* marker_name, bool split_formula, char** error);
 /* Trace a measure column through a CTE to the view that defines it. Returns
  * "view.column", or NULL when the relation is not a CTE. A result together with
  * an error means a relation on the path removed rows. */

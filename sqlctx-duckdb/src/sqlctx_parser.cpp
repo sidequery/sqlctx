@@ -2671,9 +2671,9 @@ unique_ptr<LogicalOperator> BindQueryCarrier(ClientContext &context, TableFuncti
     }
     bool forwarded = false;
 #if SQLCTX_GRAMMAR_EXTENSION
-    if (compatibility && !statement && YardstickDefinitionStoreConfigured(context)) {
-        // The shared store retains full native SQL, including projections
-        // and scoped formulas that have no equivalent MODEL declaration.
+    if (compatibility && !statement) {
+        // Both public spellings use the native binder. It resolves SEMANTIC
+        // and shared definitions before applying the ordinary table fallback.
         Parser parser(SqlctxBuiltinParserOptions());
         auto sql = SqlctxLiteral(input.inputs[0].GetValue<string>());
         if (input.inputs.size() > 1) sql += ", " + SqlctxLiteral(input.inputs[1].GetValue<string>());

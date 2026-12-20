@@ -18,12 +18,19 @@ string CurrentSingletonSQL(const string &domain);
 class Parser;
 class SQLStatement;
 
-// DuckDB resolves qualified calls as catalog functions or list methods.
+// Yardstick also accepts main.aggregate unless a user macro owns the name.
+#if SQLCTX_GRAMMAR_EXTENSION
+bool MainAggregateIsMacro();
+#endif
 template <class T>
 bool IsYardstickMeasureName(const T &call) {
 #if SQLCTX_NEW_EXPRESSION_API
     auto &name = call.GetQualifiedName();
-    return name.Name() == "aggregate" && name.Schema().empty() && name.Catalog().empty();
+    if (name.Name() != "aggregate" || !name.Catalog().empty()) return false;
+#if SQLCTX_GRAMMAR_EXTENSION
+    if (name.Schema() == "main") return !MainAggregateIsMacro();
+#endif
+    return name.Schema().empty();
 #else
     return call.function_name == "aggregate" && call.schema.empty() && call.catalog.empty();
 #endif

@@ -406,7 +406,9 @@ fn expand_bindings(views: &HashMap<String, Binding>, sql: &str) -> CatalogResult
             if let Some(binding) = &binding {
                 table["name"] = serde_json::to_value(Identifier::quoted(&binding.source)).unwrap();
                 table["alias"] = serde_json::to_value(Identifier::quoted(&alias)).unwrap();
-                table["schema"] = Value::Null;
+                // The view's source was resolved at declaration time. A CTE
+                // at the call site can shadow a view, but never its source.
+                table["schema"] = serde_json::to_value(Identifier::quoted("semantic")).unwrap();
             }
             scope.local.insert(alias.to_ascii_lowercase(), binding);
             return Ok(());

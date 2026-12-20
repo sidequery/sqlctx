@@ -504,8 +504,12 @@ static string DeclarationClause(const SyntaxCapture &capture, const NativeAtClau
 }
 
 struct DeclarationExpansion {
+    struct Decoration {
+        const FunctionExpression *call;
+        idx_t first_aggregate;
+    };
     vector<idx_t> active;
-    vector<const FunctionExpression *> decorations;
+    vector<Decoration> decorations;
     idx_t aggregate_count = 0;
 };
 
@@ -762,7 +766,7 @@ static string ExpandDeclarationReferences(const SyntaxCapture &capture, idx_t in
                     bound_call = function.Copy();
                     auto &decoration = bound_call->Cast<FunctionExpression>();
                     if (capture.projection) shifted |= BindDeclarationDecorations(decoration, *capture.projection);
-                    state.decorations.push_back(&decoration);
+                    state.decorations.push_back({&decoration, state.aggregate_count});
                 }
                 auto before = state.aggregate_count;
                 in_call = true;
@@ -780,10 +784,11 @@ static string ExpandDeclarationReferences(const SyntaxCapture &capture, idx_t in
                 capture.input.local_aggregate = true;
                 auto aggregate = expr.Copy();
                 for (auto it = state.decorations.rbegin(); it != state.decorations.rend(); ++it) {
-                    if ((*it)->Distinct() && function.GetArguments().empty()) {
+                    if (it->call->Distinct() && function.GetArguments().empty()) {
                         throw ParserException("DISTINCT in AS MEASURE requires an aggregate with arguments");
                     }
-                    ApplyYardstickAggregateDecorations(aggregate->Cast<FunctionExpression>(), **it);
+                    ApplyYardstickAggregateDecorations(aggregate->Cast<FunctionExpression>(), *it->call,
+                                                       state.aggregate_count > it->first_aggregate + 1);
                 }
                 bool rebound = false;
                 if (capture.input_table) {
@@ -1165,6 +1170,14 @@ const FunctionExpression *FilteredStar(const ParsedExpression &expression) {
 
 ClientContext *CurrentNativeYardstickClientContext() {
     return active_bind_context;
+}
+
+bool MainAggregateIsMacro() {
+    if (!active_bind_context) return false;
+    QualifiedName name(Identifier(), Identifier("main"), Identifier("aggregate"));
+    auto entry = Catalog::GetEntry(*active_bind_context, EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
+                                   OnEntryNotFound::RETURN_NULL);
+    return entry && entry->type == CatalogType::MACRO_ENTRY;
 }
 
 namespace {
@@ -2359,16 +2372,17 @@ extern "C" char *yardstick_resolve_measure_reference(const char *relation, const
         if (auto bindings = CurrentNativeYardstickCteBindings()) {
             for (auto &scope : *bindings) scopes.push_back(scope.get());
         }
+        // This fallback traces CTE lineage only. Looking up an arbitrary
+        // relation here could import a view the SELECT never reads.
+        auto name = Identifier(relation);
+        if (std::none_of(scopes.begin(), scopes.end(), [&](QueryNode *scope) {
+                return scope->cte_map.map.contains(name);
+            })) return nullptr;
         auto source = make_uniq<BaseTableRef>();
-        source->SetTable(Identifier(relation));
+        source->SetTable(name);
         PivotMeasureOrigin origin;
         if (!PivotSourceColumnIsMeasure(*source, Identifier(column), scopes, scopes.size(), &origin)) {
-            for (auto *scope : scopes) {
-                if (scope->cte_map.map.find(Identifier(relation)) != scope->cte_map.map.end()) {
-                    throw BinderException("Measure %s is not exposed by CTE %s", column, relation);
-                }
-            }
-            return nullptr;
+            throw BinderException("Measure %s is not exposed by CTE %s", column, relation);
         }
         auto reference = make_uniq<ColumnRefExpression>(origin.column, origin.view)->ToString();
         if (origin.removes_rows && error) {

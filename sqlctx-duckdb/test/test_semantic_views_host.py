@@ -82,6 +82,24 @@ def test_named_view_nested_selection_and_star():
     assert rows[-1] == [{"gross": 7}]
 
 
+def test_caller_cte_cannot_capture_semantic_view_source():
+    rows = execute(
+        """
+        with orders as (select 3 as revenue) select gross from sales;
+        with orders as (select 3 as revenue) select * from sales order by country;
+        with orders as (select 3 as revenue)
+        select (select revenue from orders) as local_value, (select gross from sales) as total;
+        """,
+        setup=SETUP,
+    )
+    assert rows[0] == [{"gross": 120}]
+    assert rows[1] == [
+        {"country": "CA", "gross": 80, "paid": 80, "aov": 80},
+        {"country": "US", "gross": 40, "paid": 10, "aov": 20},
+    ]
+    assert rows[2] == [{"local_value": 3, "total": 120}]
+
+
 def test_bare_stars_route_models_and_views_without_a_named_field():
     rows = execute(
         """

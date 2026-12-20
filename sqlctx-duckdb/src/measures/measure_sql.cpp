@@ -145,9 +145,8 @@ extern "C" {
         char* (*rewrite_visible_filter)(const char*, const char*, const char* const*, const char* const*, size_t,
                                         const char* const*, size_t, const char* const*, size_t,
                                         const char* const*, size_t, char**, char**),
-        char* (*decorate_measure)(const char*, const char*, const char* const*, const char* const*, size_t,
-                                  const char* const*, size_t, const char* const*, size_t, char**),
-        char* (*window_marker)(const char*, const char*, char**),
+        decltype(&yardstick_decorate_measure) decorate_measure,
+        decltype(&yardstick_window_marker) window_marker,
         char* (*rewrite_measure_windows)(const char*, const YardstickWindowSource*, size_t,
                                          const YardstickWindowCall*, size_t, const char* const*, size_t,
                                          const char* const*, size_t, char**),
@@ -204,7 +203,7 @@ struct DeferredMeasureFunctionInfo : public TableFunctionInfo {
 //=============================================================================
 
 // Check if query starts with SEMANTIC keyword (case insensitive)
-static bool StartsWithSemantic(const std::string &query, std::string &stripped_query) {
+bool StartsWithSemantic(const std::string &query, std::string &stripped_query) {
     size_t start = 0;
     while (start < query.size() && std::isspace(query[start])) {
         start++;
@@ -2505,10 +2504,14 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
         auto &deferred_options = options;
 #endif
         vector<std::pair<string, idx_t>> declarations;
+        vector<bool> explicit_semantic(batch.size(), false);
         for (idx_t index = 0; index < batch.size(); index++) {
             auto &sql = batch[index];
             string body;
-            if (StartsWithSemantic(sql.substr(SkipWhitespaceAndComments(sql, 0)), body)) sql = std::move(body);
+            if (StartsWithSemantic(sql.substr(SkipWhitespaceAndComments(sql, 0)), body)) {
+                sql = std::move(body);
+                explicit_semantic[index] = SQLCTX_GRAMMAR_EXTENSION;
+            }
             auto name = BatchTemporaryMeasureName(sql);
             if (!name.empty()) declarations.emplace_back(std::move(name), index);
         }
@@ -2525,10 +2528,6 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
             auto &sql = batch[i];
             StringUtil::Trim(sql);
             if (SkipWhitespaceAndComments(sql, 0) == sql.size()) continue;
-            string definition_body;
-            if (StartsWithSemantic(sql.substr(SkipWhitespaceAndComments(sql, 0)), definition_body)) {
-                sql = std::move(definition_body);
-            }
             auto pos = SkipWhitespaceAndComments(sql, 0);
             auto prepare_pos = pos;
             bool is_prepare = ConsumeKeyword(sql, prepare_pos, "PREPARE");
@@ -2564,6 +2563,7 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
                 if (ParseNativeYardstickQuery(sql, syntax) && syntax.statements.size() == 1 &&
                     syntax.statements[0]->type == StatementType::SELECT_STATEMENT &&
                     syntax.statements[0]->named_param_map.empty()) {
+                    if (explicit_semantic[i]) sql = "SEMANTIC " + sql;
                     DeferSqlctxMeasureSelect(syntax.statements[0]->Cast<SelectStatement>(), sql, deferred_options);
                     statements.push_back(std::move(syntax.statements[0]));
                     continue;
@@ -2571,6 +2571,10 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
             }
 #endif
             auto statement = MakeDefinitionStatement(sql, deferred_options);
+            if (explicit_semantic[i]) {
+                auto &body = static_cast<YardstickDefinitionParseData &>(*statement->parse_data).sql;
+                sql = body = "SEMANTIC " + body;
+            }
             statement->query = sql;
             statement->stmt_location = QueryLocation(0, sql.size());
             if (temporary_batch || is_prepare) {
@@ -3152,8 +3156,8 @@ static unique_ptr<TableRef> DeferredMeasureSelectBindReplace(ClientContext &cont
         }
     }
     if (YardstickDefinitionStoreConfigured(context)) {
-        return YardstickDefinitionQueryRef(context, sql,
-                                           YardstickContextParserOptions(context), info.parser_info.get(), report_warnings);
+        return YardstickDefinitionQueryRef(context, sql, YardstickContextParserOptions(context),
+                                           info.parser_info.get(), report_warnings, explicit_semantic);
     }
     NativeCatalogBinding catalog(context);
     Parser ordinary(*CurrentNativeYardstickParserOptions());
@@ -3512,6 +3516,7 @@ static void PruneUnusedMeasureGrouping(LogicalOperator &op) {
 shared_ptr<ParserExtensionInfo> RegisterMeasureSQL(ExtensionLoader &loader) {
 #if SQLCTX_GRAMMAR_EXTENSION
     RegisterYardstickCurrentDomain(loader);
+    RegisterYardstickDecorationGuard(loader);
 #endif
     // Initialize parser FFI function pointers before registering query entry points.
     yardstick_init_parser_ffi(
