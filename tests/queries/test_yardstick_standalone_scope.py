@@ -100,6 +100,53 @@ def test_distinct_combines_input_groups_before_limit(measure_layer):
     assert layer.sql("select parity, count(*), aggregate(m) from v group by parity").fetchall() == [(1, 1, 40)]
 
 
+@pytest.mark.parametrize("group", ["2", "rollup(2)", "grouping sets ((2), ())"])
+def test_imported_group_ordinal_uses_declared_projection(measure_layer, group):
+    layer = measure_layer(f"select sum(x) as measure m, y from f group by {group}")
+    expected = [(1, 10), (2, 20), (3, 30)]
+    if group != "2":
+        expected.append((None, 60))
+    assert layer.sql("select y, aggregate(m) from v group by y order by y nulls last").fetchall() == expected
+
+
+@pytest.mark.parametrize("group", ["", "group by 2"])
+def test_imported_order_ordinal_selects_the_intended_facts(measure_layer, group):
+    layer = measure_layer(f"select sum(x) as measure m, -y as k from f {group} order by 2 limit 1")
+    assert layer.sql("select k, aggregate(m) from v group by k").fetchall() == [(-3, 30)]
+
+
+@pytest.mark.parametrize("ordering", ["m", "1"])
+@pytest.mark.parametrize("distinct", ["", "distinct"])
+def test_imported_measure_order_uses_the_group_value(measure_layer, ordering, distinct):
+    layer = measure_layer(
+        f"select {distinct} sum(x) as measure m, y from f group by y order by {ordering} desc limit 1"
+    )
+    layer.adapter.execute("insert into f values (1, 25)")
+    assert layer.sql("select y, aggregate(m) from v group by y").fetchall() == [(1, 35)]
+
+
+def test_imported_having_measure_alias_filters_whole_groups(measure_layer):
+    layer = measure_layer("select y, sum(x) as measure m from f group by y having m > 10")
+    assert layer.sql("select count(*), aggregate(m), aggregate(m) at(all) from v").fetchall() == [(2, 50, 50)]
+    layer.adapter.execute("insert into f values (1, 1)")
+    assert layer.sql("select count(*), aggregate(m) from v").fetchall() == [(3, 61)]
+
+
+def test_imported_having_preserves_subquery_and_aggregate_input_names(measure_layer):
+    layer = measure_layer(
+        "select y, sum(x) as measure m, m + 5 as measure boosted from (select *, 1 as m from f) t "
+        "group by y having boosted * 2 > (select m from (values (45)) a(m)) and sum(m) = 1"
+    )
+    assert layer.sql("select y, aggregate(m) from v group by y order by y").fetchall() == [(2, 20), (3, 30)]
+
+
+def test_imported_having_without_group_uses_global_aggregate(measure_layer):
+    layer = measure_layer("select sum(x) as measure m from f having m > 60")
+    assert layer.sql("select count(*), aggregate(m) from v").fetchall() == [(0, None)]
+    layer.adapter.execute("insert into f values (4, 1)")
+    assert layer.sql("select count(*), aggregate(m) from v").fetchall() == [(1, 61)]
+
+
 @pytest.mark.parametrize("projection", ["*", "v.*"])
 def test_projected_star_does_not_expose_private_membership(measure_layer, projection):
     layer = measure_layer("select y%2 as parity, sum(x) as measure m from f")

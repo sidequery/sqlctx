@@ -176,6 +176,60 @@ def _bind_view_columns(create: exp.Create, dialect: str) -> None:
     create.expression.set("expressions", projections)
 
 
+def _bind_visible_clauses(select: exp.Select) -> None:
+    """Bind references to the declared projection before replacing measures with fact IDs."""
+    items = select.expressions
+    measures = {item.alias.lower(): item for item in items if item.args.get("yardstick_measure")}
+
+    def expand(node: exp.Expression, active: tuple[str, ...] = ()) -> exp.Expression:
+        # Aggregates consume physical inputs and subqueries have their own aliases.
+        if isinstance(node, (exp.AggFunc, exp.Filter, exp.Query)):
+            return node.copy()
+        if not isinstance(node, exp.Column) or node.table or node.name.lower() not in measures:
+            return node
+        name = node.name.lower()
+        declaration = measures[name]
+        if name in active:
+            raise ValueError(f"Circular measure reference in view clause: {name}")
+        if declaration.args.get("yardstick_formula"):
+            raise NotImplementedError(f"A view clause cannot evaluate a shifted measure: {name}")
+        value = declaration.this.transform(lambda child: expand(child, (*active, name)))
+        return exp.Paren(this=value)
+
+    def bind_ordinal(node: exp.Expression) -> exp.Expression:
+        if isinstance(
+            node, (exp.Group, exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple, exp.Paren, exp.Order, exp.Ordered)
+        ):
+            return node
+        if not isinstance(node, exp.Literal) or not node.is_int:
+            # Only a complete grouping or ordering item can be positional.
+            return node.copy()
+        position = int(node.this)
+        removed = 0
+        after_star = False
+        for index, item in enumerate(items[:position], start=1):
+            after_star |= item.is_star
+            if not item.args.get("yardstick_measure"):
+                continue
+            if after_star:
+                raise NotImplementedError("A view ordinal after a star and measure requires physical column binding")
+            if index == position:
+                if node.find_ancestor(exp.Group):
+                    raise ValueError("Cannot group a measure view by a measure ordinal")
+                return exp.Column(this=item.args["alias"].copy())
+            removed += 1
+        if position < 1 or (position > len(items) and not after_star):
+            raise ValueError(f"View projection ordinal out of range: {position}")
+        return exp.Literal.number(position - removed)
+
+    for key in ("group", "order"):
+        if clause := select.args.get(key):
+            clause.transform(bind_ordinal, copy=False)
+    for key in ("order", "having", "qualify", "distinct"):
+        if clause := select.args.get(key):
+            clause.transform(expand, copy=False)
+
+
 class YardstickAdapter(BaseAdapter):
     """Adapter for Yardstick SQL definitions.
 
@@ -436,7 +490,7 @@ class YardstickAdapter(BaseAdapter):
                 name += "_"
             return name
 
-        grouped = bool(select.args.get("group")) or any(
+        grouped = bool(select.args.get("group") or select.args.get("having")) or any(
             aggregate.find_ancestor(exp.Window, exp.Subquery) is None
             for field in fields
             for aggregate in field.find_all(exp.AggFunc)
@@ -457,6 +511,7 @@ class YardstickAdapter(BaseAdapter):
         # physical column hidden behind a star, never the occurrence ID.
         facts = f"SELECT ROW_NUMBER() OVER () AS {id_name}, * FROM {source}"
         visible = select.copy()
+        _bind_visible_clauses(visible)
         original = select.args["from_"].this
         # Column lists such as t(y, x) already apply inside the base relation.
         alias = exp.TableAlias(this=exp.to_identifier(original.alias_or_name or "__ys_input"))
@@ -486,12 +541,22 @@ class YardstickAdapter(BaseAdapter):
                 for key in ("order", "limit", "offset"):
                     outer.set(key, visible.args.pop(key, None))
                 visible.set("distinct", None)
+                hidden = [fact_id.copy()]
+                # A grouped measure used solely for sorting needs its
+                # aggregate inputs here, before DISTINCT hides them.
+                if order := outer.args.get("order"):
+                    for index, ordered in enumerate(order.expressions):
+                        if ordered.this.find(exp.AggFunc, exp.Window):
+                            name = private_name(f"__ys_sort_{index}")
+                            outputs.append(exp.alias_(ordered.this, name))
+                            hidden.append(exp.column(name))
+                            ordered.set("this", exp.column(name))
                 # A DISTINCT key can represent several input groups. Carry
                 # every group's facts into the key before applying LIMIT.
                 group_facts = exp.alias_(exp.ArrayAgg(this=fact_id.copy()), id_name) if grouped else fact_id.copy()
                 visible.set("expressions", [*outputs, group_facts])
                 visible = outer.from_(visible.subquery(alias.copy()))
-                outputs = [exp.Star(except_=[fact_id.copy()])]
+                outputs = [exp.Star(except_=hidden)]
             keys = [
                 exp.Anonymous(this="ROW", expressions=[exp.Columns(this=item.copy(), unpack=True)])
                 if item.is_star
