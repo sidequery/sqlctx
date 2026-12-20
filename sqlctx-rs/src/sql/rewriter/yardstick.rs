@@ -3784,6 +3784,35 @@ mod tests {
     }
 
     #[test]
+    fn inner_alias_keeps_catalog_paths_and_unrelated_scopes() {
+        let protect = |sql| membership::protect_input_alias(sql, DialectType::DuckDB).unwrap();
+        assert_eq!(
+            protect("SELECT AGGREGATE(o.revenue) FROM _inner.orders_v o JOIN orders_v AS _inner ON o.year = _inner.year"),
+            "SELECT AGGREGATE(o.revenue) FROM _inner.orders_v o JOIN orders_v AS __ys_outer ON o.year = __ys_outer.year"
+        );
+        assert_eq!(
+            protect("SELECT _inner.year, (SELECT MAX(v.x) FROM db.\"_inner\".facts v WHERE v.y=_inner.year) FROM orders_v _inner"),
+            "SELECT __ys_outer.year, (SELECT MAX(v.x) FROM db.\"_inner\".facts v WHERE v.y=__ys_outer.year) FROM orders_v __ys_outer"
+        );
+        assert_eq!(
+            protect("SELECT _inner.x FROM structs UNION ALL SELECT _inner.x FROM facts AS _inner"),
+            "SELECT _inner.x FROM structs UNION ALL SELECT __ys_outer.x FROM facts AS __ys_outer"
+        );
+        assert_eq!(
+            protect("SELECT _inner.x, (SELECT MAX(_inner.x) FROM facts AS _inner) FROM orders_v AS _inner"),
+            "SELECT __ys_outer.x, (SELECT MAX(__ys_outer_1.x) FROM facts AS __ys_outer_1) FROM orders_v AS __ys_outer"
+        );
+        assert_eq!(
+            protect("WITH q AS (SELECT _inner.x FROM structs) SELECT _inner.x FROM q AS _inner"),
+            "WITH q AS (SELECT _inner.x FROM structs) SELECT __ys_outer.x FROM q AS __ys_outer"
+        );
+        assert_eq!(
+            protect("SELECT _inner.rates.x, _inner.payload.x, EXTRACT(YEAR FROM _inner.t) FROM _inner.rates JOIN orders_v _inner ON _inner.t IS DISTINCT FROM _inner.x"),
+            "SELECT _inner.rates.x, __ys_outer.payload.x, EXTRACT(YEAR FROM __ys_outer.t) FROM _inner.rates JOIN orders_v __ys_outer ON __ys_outer.t IS DISTINCT FROM __ys_outer.x"
+        );
+    }
+
+    #[test]
     fn imported_join_with_literal_values_preserves_grain_and_visible_rows() {
         let graph = at_graph();
         let sql = QueryRewriter::new(&graph)
