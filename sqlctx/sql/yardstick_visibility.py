@@ -22,13 +22,23 @@ def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str]
     if not source:
         return
     group = source.this
-    if isinstance(group, exp.Subquery) and not group.alias and isinstance(group.this, exp.Table):
-        table = group.this
-        joins = table.args.get("joins", [])
-        if joins:
-            table.set("joins", None)
-            source.set("this", table)
-            select.set("joins", [*joins, *(select.args.get("joins") or [])])
+    unwrapped_joins = []
+    while isinstance(group, exp.Subquery) and not group.alias:
+        inner = group.this
+        layer_joins = list(group.args.get("joins") or [])
+        if isinstance(inner, exp.Subquery):
+            group.set("joins", None)
+            unwrapped_joins = [*layer_joins, *unwrapped_joins]
+            group = inner
+            continue
+        if isinstance(inner, exp.Table):
+            table_joins = list(inner.args.get("joins") or [])
+            combined = [*table_joins, *layer_joins, *unwrapped_joins]
+            if combined:
+                inner.set("joins", None)
+                source.set("this", inner)
+                select.set("joins", [*combined, *(select.args.get("joins") or [])])
+        break
 
     # The aggregate subquery always uses _inner, including when the caller
     # groups a single measure source. A caller alias must stay correlated.

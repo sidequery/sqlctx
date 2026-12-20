@@ -4,6 +4,9 @@
 #include "sqlctx_measure_view.hpp"
 #include "sqlctx_measure_catalog.hpp"
 #include "sqlctx_compat.hpp"
+#if SQLCTX_GRAMMAR_EXTENSION
+#include "measures/definition_store.hpp"
+#endif
 #include "sqlctx.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -957,6 +960,9 @@ public:
 } // namespace
 
 string SqlctxDefinitionTable(const ClientContext &context) {
+#if SQLCTX_GRAMMAR_EXTENSION
+    if (!YardstickDefinitionStoreConfigured(context)) return "";
+#endif
     Value value;
     if (!context.TryGetCurrentSetting(DEFINITION_TABLE_SETTING, value) || value.IsNull()) return "";
     return value.GetValue<string>();

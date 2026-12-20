@@ -2605,9 +2605,12 @@ public:
 #if SQLCTX_GRAMMAR_EXTENSION
         // A join may use a measure view exclusively for membership. No
         // AGGREGATE call is then present to trigger native parser routing.
-        if (!refs.aggregate && refs.sources.size() > 1 && measure_views &&
+        if (!refs.aggregate && refs.sources.size() > 1 &&
+            (measure_views || NeedsYardstickBinding(context, statement)) &&
             HasSqlctxModelSource(context, statement, snapshot.definitions.get())) {
-            if (auto native = CompileNativeModelQuery(context, statement.ToString(), false, true)) return native;
+            bool report_warnings = statement.type != StatementType::EXPLAIN_STATEMENT ||
+                                   statement.Cast<ExplainStatement>().explain_type == ExplainType::EXPLAIN_ANALYZE;
+            if (auto native = CompileNativeModelQuery(context, statement.ToString(), false, report_warnings)) return native;
         }
 #endif
         return CompileSemanticStatement(context, statement, snapshot, false, &models->list);
@@ -3100,11 +3103,15 @@ void InspectMetricUses(ClientContext &context, const SqlctxCatalogSnapshot &snap
                 for (auto field : source.metrics) {
                     if (!field->column_index) continue;
                     QualifiedColumnName column(SqlctxIdentifier(source.alias), SqlctxIdentifier(field->name));
+                    QualifiedColumnName unqualified(SqlctxIdentifier(""), SqlctxIdentifier(field->name));
 #if SQLCTX_NEW_EXPRESSION_API
                     if (star.IsColumns() || star.ExcludeList().count(column) ||
+                        star.ExcludeList().count(unqualified) ||
                         star.ReplaceList().count(column.column)) continue;
 #else
-                    if (star.columns || star.exclude_list.count(column) || star.replace_list.count(column.column)) continue;
+                    if (star.columns || star.exclude_list.count(column) ||
+                        star.exclude_list.count(unqualified) ||
+                        star.replace_list.count(column.column)) continue;
 #endif
                     record(source, field->name, false);
                 }
@@ -3637,10 +3644,15 @@ static bool BatchDropsTemporary(SQLStatement &statement, const string &name) {
     auto &catalog = drop.catalog;
     auto &schema = drop.schema;
 #endif
+    auto is_temp = [](const string &id) {
+        return StringUtil::CIEquals(id, "temp") || StringUtil::CIEquals(id, "temporary") ||
+               StringUtil::CIEquals(id, "pg_temp");
+    };
+    bool temp_scope = (catalog.empty() && (schema.empty() || is_temp(schema))) ||
+                      (is_temp(catalog) && (schema.empty() || StringUtil::CIEquals(schema, DEFAULT_SCHEMA)));
     return drop.type == CatalogType::VIEW_ENTRY &&
            StringUtil::CIEquals(target_name, name) &&
-           (catalog.empty() || StringUtil::CIEquals(catalog, "temp")) &&
-           (schema.empty() || StringUtil::CIEquals(schema, "temp"));
+           temp_scope;
 }
 
 static bool BatchReadsTemporary(SQLStatement &statement, const string &name) {

@@ -302,3 +302,16 @@ def test_quoted_model_metric_uses_caller_context(store):
     )
     assert list(rows[0]) == ["Gross Sales", "sales"]
     assert tuple(map(int, rows[0].values())) == (100, 10)
+
+
+def test_three_part_struct_access_not_wrapped_as_model_metric():
+    (rows,) = execute(
+        "select t.o.revenue as nested, aggregate(o.revenue) as metric "
+        "from orders o join (select 1 as id, {'revenue': 7} as o) t on o.id = t.id;",
+        setup=FACTS + ORDERS + LINE_VIEW,
+    )
+    assert [(int(r["nested"]), int(r["metric"])) for r in rows] == [(7, 100)]
+
+
+def test_yardstick_table_function_rejects_null_sql():
+    execute("select * from yardstick(NULL);", error="cannot be NULL")

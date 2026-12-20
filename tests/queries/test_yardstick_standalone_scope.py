@@ -266,5 +266,116 @@ def test_plain_aggregate_on_model_uses_structured_planner(request):
             "from orders group by 1 order by 1"
         ).fetchall()
         assert with_at == [("E", 50, 220), ("W", 170, 220)]
+
+        # HAVING-only AGGREGATE stays on Yardstick and evaluates over raw rows
+        having_ord = layer.sql(
+            "select region from orders group by 1 having aggregate(revenue) > 100 order by region"
+        ).fetchall()
+        assert having_ord == [("W",)]
+
+        # Windowed AGGREGATE(...) must NOT be unwrapped into SUM(revenue) OVER ()
+        windowed = layer.sql(
+            "select region, sum(aggregate(revenue)) over () as grand_total from orders group by region order by region"
+        ).fetchall()
+        assert windowed == [("E", 220), ("W", 220)]
+
+        # GROUP BY ALL stays off the plain unwrap path and still produces valid results
+        group_all = layer.sql(
+            "select region, aggregate(revenue) as rev from orders group by all order by region"
+        ).fetchall()
+        assert group_all == [("E", 50), ("W", 170)]
+
+        # CTE shadowing a model name must NOT hijack the plain MODEL unwrap or Yardstick path
+        with pytest.raises(Exception, match="known semantic model"):
+            layer.sql(
+                "with orders as (select 'X' as region, 42 as revenue) "
+                "select region, aggregate(revenue) as rev from orders group by 1"
+            ).fetchall()
+    finally:
+        layer.adapter.close()
+
+
+def test_yardstick_current_foreign_table_and_multiple_between(request):
+    from sqlctx import Dimension, Metric, Model
+
+    engine = request.config.getoption("--test-engine")
+    layer = SemanticLayer(connection="duckdb:///:memory:", engine=engine, fallback=False)
+    try:
+        layer.adapter.execute(
+            """
+            create table sales_facts(yr int, grp int, amount int);
+            insert into sales_facts values
+                (2023, 1, 10),
+                (2024, 1, 20),
+                (2024, 2, 30),
+                (2025, 1, 40);
+            create table dim_years(yr int, grp int);
+            insert into dim_years values (2024, 1), (2025, 1);
+            """
+        )
+        layer.add_model(
+            Model(
+                name="sales_m",
+                table="sales_facts",
+                metadata={"yardstick": {"view_name": "sales_m"}},
+                dimensions=[
+                    Dimension(name="yr", type="categorical"),
+                    Dimension(name="grp", type="categorical"),
+                ],
+                metrics=[Metric(name="rev", agg="sum", sql="amount")],
+            )
+        )
+
+        # Multiple BETWEEN clauses whose intersection is a singleton prove CURRENT(yr)
+        kissing = layer.sql(
+            "select aggregate(rev) at (set yr = current(yr) - 1) as prev_rev "
+            "from sales_m where yr between 2020 and 2024 and yr between 2024 and 2025"
+        ).fetchall()
+        assert kissing == [(10,)]
+
+        narrower_second = layer.sql(
+            "select aggregate(rev) at (set yr = current(yr) - 1) as prev_rev "
+            "from sales_m where yr between 2020 and 2025 and yr between 2024 and 2024"
+        ).fetchall()
+        assert narrower_second == [(10,)]
+
+        # Foreign-table predicate (d.yr = 2024) must NOT prove CURRENT(s.yr) when s.yr is unconstrained
+        foreign = layer.sql(
+            "select aggregate(s.rev) at (all grp set yr = current(yr)) as scoped "
+            "from sales_m s join dim_years d on s.grp = d.grp where d.yr = 2024"
+        ).fetchall()
+        assert foreign == [(None,)]
+    finally:
+        layer.adapter.close()
+
+
+def test_yardstick_catalog_nested_subquery_volatile_join_rejected():
+    from sqlctx import Dimension, Metric, Model
+    from sqlctx.sql.yardstick_catalog import validate_join_replay
+
+    layer = SemanticLayer(connection="duckdb:///:memory:")
+    try:
+        layer.adapter.execute(
+            """
+            create table facts(id int, amount int);
+            insert into facts values (1, 10);
+            create view volatile_v as select id, random() as r from facts;
+            """
+        )
+        layer.add_model(
+            Model(
+                name="m",
+                table="facts",
+                metadata={"yardstick": {"view_name": "m"}},
+                dimensions=[Dimension(name="id", type="categorical")],
+                metrics=[Metric(name="rev", agg="sum", sql="amount")],
+            )
+        )
+        with pytest.raises(Exception, match="volatile|random"):
+            validate_join_replay(
+                layer.adapter,
+                layer.graph,
+                "select (select aggregate(m.rev) from m join volatile_v v on m.id = v.id) as x",
+            )
     finally:
         layer.adapter.close()

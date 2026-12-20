@@ -2660,6 +2660,14 @@ string ProjectSource(TableRef &ref, vector<QueryNode *> scopes, std::unordered_m
     for (auto *scope : scopes) descriptor += "\n" + scope->ToString();
     auto inserted = cache.emplace(descriptor, "");
     if (!inserted.second) return inserted.first->second;
+    struct PendingCacheGuard {
+        std::unordered_map<string, string> &map;
+        string key;
+        bool committed = false;
+        ~PendingCacheGuard() {
+            if (!committed) map.erase(key);
+        }
+    } guard {cache, descriptor};
     auto key = "__yardstick_projection_" + std::to_string(cache.size());
     if (!query->cte_map.map.empty()) scopes.push_back(query.get());
     auto resolve_source = [&](TableRef &input) -> string {
@@ -2699,13 +2707,20 @@ string ProjectSource(TableRef &ref, vector<QueryNode *> scopes, std::unordered_m
         };
         find_source(select.from_table);
     }
-    if (source.empty()) return "";
+    if (source.empty()) {
+        guard.committed = true;
+        return "";
+    }
     std::unique_ptr<char, decltype(&yardstick_free)> definition(yardstick_measure_query(source.c_str()), yardstick_free);
-    if (!definition) return "";
+    if (!definition) {
+        guard.committed = true;
+        return "";
+    }
     if (!joined_source && aliases.empty() && select.select_list.size() == 1 &&
         select.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
         select.select_list[0]->ToString() == "*" && !select.where_clause && !select.having &&
         !select.qualify && !select.sample && !IsGrouped(select) && select.modifiers.empty()) {
+        guard.committed = true;
         return cache[descriptor] = source;
     }
     ExpandStars(select, scopes);
@@ -2717,8 +2732,9 @@ string ProjectSource(TableRef &ref, vector<QueryNode *> scopes, std::unordered_m
         names = BindContext::AliasColumnNames(Identifier(key), names, cte_header);
         aliases = BindContext::AliasColumnNames(Identifier(key), names, aliases);
     }
-    return cache[descriptor] = ProjectMeasureRows(source, definition.get(), select, aliases, key, nullptr, scopes,
-                                                  joined_source);
+    auto projected = ProjectMeasureRows(source, definition.get(), select, aliases, key, nullptr, scopes, joined_source);
+    guard.committed = true;
+    return cache[descriptor] = std::move(projected);
 }
 } // namespace
 

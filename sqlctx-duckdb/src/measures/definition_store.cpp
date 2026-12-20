@@ -1163,6 +1163,16 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
         string key;
         measure_view = (active_definitions && active_definitions->Find(input)) ||
                        ResolveSqlctxMeasureView(context, input.catalog, input.schema, input.name, target, key);
+        if (!measure_view) {
+            if (auto entry = ViewSource(context, input); entry && entry->type == CatalogType::VIEW_ENTRY) {
+                auto &view = entry->Cast<ViewCatalogEntry>();
+                measure_view = dynamic_cast<const MeasureQuery *>(view.query.get()) != nullptr
+#if SQLCTX_GRAMMAR_EXTENSION
+                    || view.tags.contains(SQLCTX_NATIVE_MEASURE)
+#endif
+                    ;
+            }
+        }
     });
     qualifiers.visit_column = [&](ColumnRefExpression &column) {
         auto &parts = column.ColumnNames();
@@ -1226,6 +1236,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
         std::function<void(ParsedExpression &, bool)> collect = [&](ParsedExpression &expr, bool bare) {
             auto kind = expr.GetExpressionClass();
             if (kind == ExpressionClass::SUBQUERY || kind == ExpressionClass::LAMBDA) return;
+            if (kind == ExpressionClass::STAR) star = true;
             if (kind == ExpressionClass::COLUMN_REF) {
                 columns.push_back({expr.Cast<ColumnRefExpression>(), bare});
                 return;
@@ -1304,11 +1315,17 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
                 }
             }
             if (!metrics.count(input.name)) return;
+            auto matches_alias = [&](const ColumnRefExpression &col, const string &target_alias) {
+                auto &parts = col.ColumnNames();
+                return (parts.size() == 2 && StringUtil::CIEquals(NameString(parts[0]), target_alias)) ||
+                       (parts.size() == 3 && semantic_columns.count(&col) &&
+                        StringUtil::CIEquals(NameString(parts[1]), target_alias));
+            };
             auto alias = ref.alias.empty() ? input.name : NameString(ref.alias);
             vector<const char *> requested;
             for (auto &column : columns) {
                 auto &parts = column.column.ColumnNames();
-                if (parts.size() == 1 || StringUtil::CIEquals(NameString(parts[parts.size() - 2]), alias)) {
+                if (parts.size() == 1 || matches_alias(column.column, alias)) {
                     requested.push_back(parts.back().GetIdentifierName().c_str());
                 }
             }
@@ -1368,7 +1385,12 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
             if (i >= projections && parts.size() == 1 && aliases.count(field)) continue;
             bool wrap = false;
             for (auto &model : models) {
-                if (parts.size() > 1 && !StringUtil::CIEquals(NameString(parts[parts.size() - 2]), model.first)) continue;
+                if (parts.size() > 1) {
+                    bool alias_match = (parts.size() == 2 && StringUtil::CIEquals(NameString(parts[0]), model.first)) ||
+                                       (parts.size() == 3 && semantic_columns.count(&ref) &&
+                                        StringUtil::CIEquals(NameString(parts[1]), model.first));
+                    if (!alias_match) continue;
+                }
                 // Compact MODEL declarations retain quotes on field aliases.
                 auto &names = metrics.at(model.second);
                 wrap |= columns[i].bare && (names.count(field) || names.count(QuoteIdentifier(field)));
@@ -2469,6 +2491,14 @@ string YardstickStoredRelationName(const BaseTableRef &ref) {
             auto stamp = "view:" + key;
             auto inserted = cache->emplace(stamp, "");
             if (inserted.second) {
+                struct PendingProjectionGuard {
+                    std::unordered_map<string, string> *map;
+                    string key;
+                    bool committed = false;
+                    ~PendingProjectionGuard() {
+                        if (!committed && map) map->erase(key);
+                    }
+                } guard {cache, stamp};
                 NativeYardstickCteBindScope clear_ctes(nullptr);
                 Definition definition {name, *declaration, key, ""};
                 if (!query && entry->tags.contains(SQLCTX_MEASURE_CATALOG_TAG)) {
@@ -2478,6 +2508,7 @@ string YardstickStoredRelationName(const BaseTableRef &ref) {
                 string lowered;
                 RegisterDefinition(*context, definition, lowered, *CurrentNativeYardstickParserOptions());
                 (*cache)[stamp] = key;
+                guard.committed = true;
             } else if (inserted.first->second.empty()) {
                 throw BinderException("Cyclic Yardstick view dependency at %s", name.name);
             }

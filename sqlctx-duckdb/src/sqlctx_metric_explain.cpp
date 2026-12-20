@@ -58,7 +58,7 @@ void RememberExplainSource(PlannerExtensionInput &input, SQLStatement &statement
         // setup. Decode only the options here, keeping the statement and its
         // transaction-visible TEMP bindings on their normal execution path.
         Parser parser(SqlctxBuiltinParserOptions());
-        parser.ParseQuery(statement.query.substr(0, statement.query.size() - body.size()) + "SELECT true");
+        parser.ParseQuery(statement.query.substr(0, statement.query.size() - body.size()) + " SELECT true");
         auto &explain = parser.statements.at(0)->Cast<ExplainStatement>();
         if (explain.explain_type == ExplainType::EXPLAIN_ANALYZE) {
             QueryProfiler::Get(input.context).StartQuery(statement.query, true);

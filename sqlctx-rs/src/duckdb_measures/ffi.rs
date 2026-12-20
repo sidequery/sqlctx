@@ -558,7 +558,12 @@ pub extern "C" fn yardstick_restore_measure_view_snapshot(
     snapshot: *mut c_void,
 ) {
     catch_or((), || {
-        if view_name.is_null() || snapshot.is_null() {
+        if snapshot.is_null() {
+            return;
+        }
+
+        let snapshot = unsafe { Box::from_raw(snapshot as *mut Option<MeasureView>) };
+        if view_name.is_null() {
             return;
         }
 
@@ -569,7 +574,6 @@ pub extern "C" fn yardstick_restore_measure_view_snapshot(
             }
         };
 
-        let snapshot = unsafe { Box::from_raw(snapshot as *mut Option<MeasureView>) };
         match *snapshot {
             Some(view) => restore_measure_view(view),
             None => {
@@ -665,17 +669,23 @@ pub extern "C" fn yardstick_process_create_view(sql: *const c_char) -> Yardstick
 
             let result = process_create_view(sql_str);
 
+            let clean_sql = to_c_string(&result.clean_sql);
+            let error = if let Some(err) = result.error {
+                to_c_string(&err)
+            } else if clean_sql.is_null() {
+                to_c_string("Error: rewritten view SQL contains an interior NUL byte")
+            } else {
+                ptr::null_mut()
+            };
+
             YardstickCreateViewResult {
                 is_measure_view: result.is_measure_view,
                 view_name: result
                     .view_name
                     .map(|s| to_c_string(&s))
                     .unwrap_or(ptr::null_mut()),
-                clean_sql: to_c_string(&result.clean_sql),
-                error: result
-                    .error
-                    .map(|s| to_c_string(&s))
-                    .unwrap_or(ptr::null_mut()),
+                clean_sql,
+                error,
             }
         },
     )
@@ -735,13 +745,19 @@ fn expand_sql(
 
             let result = expand(sql_str);
 
+            let expanded_sql = to_c_string(&result.expanded_sql);
+            let error = if let Some(err) = result.error {
+                to_c_string(&err)
+            } else if expanded_sql.is_null() {
+                to_c_string("Error: expanded SQL contains an interior NUL byte")
+            } else {
+                ptr::null_mut()
+            };
+
             YardstickAggregateResult {
                 had_aggregate: result.had_aggregate,
-                expanded_sql: to_c_string(&result.expanded_sql),
-                error: result
-                    .error
-                    .map(|s| to_c_string(&s))
-                    .unwrap_or(ptr::null_mut()),
+                expanded_sql,
+                error,
                 warnings: if result.warnings.is_empty() {
                     ptr::null_mut()
                 } else {
@@ -899,5 +915,47 @@ mod tests {
         let msg = catch_result(|err| err, || panic!("unexpected state"));
         assert!(msg.contains("yardstick compiler panicked"), "{msg}");
         assert!(msg.contains("unexpected state"), "{msg}");
+    }
+
+    #[test]
+    fn restore_snapshot_reclaims_box_when_view_name_is_invalid() {
+        let snap1 = yardstick_empty_measure_view_snapshot();
+        assert!(!snap1.is_null());
+        yardstick_restore_measure_view_snapshot(ptr::null(), snap1);
+
+        let snap2 = yardstick_empty_measure_view_snapshot();
+        assert!(!snap2.is_null());
+        let bad_utf8: [u8; 2] = [0xff, 0x00];
+        yardstick_restore_measure_view_snapshot(bad_utf8.as_ptr() as *const c_char, snap2);
+    }
+
+    #[test]
+    fn import_measure_view_replaces_case_insensitively() {
+        use crate::duckdb_measures::sql::measures::{
+            import_measure_view, pop_measure_view_namespace, push_measure_view_namespace,
+        };
+        push_measure_view_namespace();
+        let make_view = |name: &str, expr: &str| MeasureView {
+            view_name: name.to_owned(),
+            base_query: format!("SELECT SUM({expr}) AS revenue FROM facts"),
+            metadata_query_sql: None,
+            base_table: Some("facts".to_owned()),
+            base_relation_sql: None,
+            projected_fact_id: None,
+            retained_fact_id: None,
+            volatile_projection: false,
+            dimension_exprs: std::collections::HashMap::new(),
+            group_by_cols: vec![],
+            measures: vec![crate::duckdb_measures::sql::ViewMeasure {
+                column_name: "revenue".to_owned(),
+                expression: format!("SUM({expr})"),
+                is_decomposable: true,
+            }],
+        };
+        import_measure_view("Sales", make_view("Sales", "a"));
+        import_measure_view("sales", make_view("sales", "b"));
+        let view = get_measure_view("SALES").expect("case-insensitive lookup");
+        assert_eq!(view.measures[0].expression, "SUM(b)");
+        pop_measure_view_namespace();
     }
 }

@@ -256,12 +256,20 @@ fn join_key(probe: &Select, owner: &Option<String>, name: &str) -> bool {
             .iter()
             .any(|key| key.name.eq_ignore_ascii_case(name))
             || join.on.as_ref().is_some_and(|on| {
-                on.dfs().any(|node| {
-                    reference(node).is_some_and(|(table, field)| {
+                let Ok(mut encoded) = encode(on) else {
+                    return false;
+                };
+                let mut matched = false;
+                let _ = map_columns(&mut encoded, &mut |node| {
+                    if reference(&node).is_some_and(|(table, field)| {
                         field.eq_ignore_ascii_case(name)
                             && (table == *owner || table.is_none() || owner.is_none())
-                    })
-                })
+                    }) {
+                        matched = true;
+                    }
+                    Ok(node)
+                });
+                matched
             })
     })
 }
@@ -480,12 +488,20 @@ impl Lowerer<'_, '_> {
             if let Some(key) = key {
                 Ok(key)
             } else if let Some(table) = probe.joins.iter().find_map(|join| {
-                join.on.as_ref()?.dfs().find_map(|term| {
-                    let (owner, field) = reference(term)?;
-                    (field.eq_ignore_ascii_case(&name))
-                        .then_some(owner)
-                        .flatten()
-                })
+                let on = join.on.as_ref()?;
+                let mut encoded = encode(on).ok()?;
+                let mut found = None;
+                let _ = map_columns(&mut encoded, &mut |term| {
+                    if found.is_none() {
+                        if let Some((Some(owner), field)) = reference(&term) {
+                            if field.eq_ignore_ascii_case(&name) {
+                                found = Some(owner);
+                            }
+                        }
+                    }
+                    Ok(term)
+                });
+                found
             }) {
                 self.remap(node, &[], &table, true)
             } else {

@@ -2401,7 +2401,7 @@ impl Lowerer<'_, '_> {
         let implicit_visible = call.visible && call.modifiers.is_empty();
         let mut ambient = HashMap::new();
         if let Some(predicate) = outer_where {
-            self.fixed_context(&predicate.this, &HashMap::new(), &mut ambient)?;
+            self.fixed_context(&predicate.this, &model.name, alias, &HashMap::new(), &mut ambient)?;
         }
         let mut filters: Vec<ContextFilter> = Vec::new();
         let mut set_predicates = std::collections::BTreeMap::<String, String>::new();
@@ -2440,7 +2440,13 @@ impl Lowerer<'_, '_> {
                 let mut candidates = Vec::new();
                 for filter in &filters {
                     let mut fixed = HashMap::new();
-                    self.fixed_context(&filter.predicate, &filter.current_bindings, &mut fixed)?;
+                    self.fixed_context(
+                        &filter.predicate,
+                        &model.name,
+                        alias,
+                        &filter.current_bindings,
+                        &mut fixed,
+                    )?;
                     for (key, expr) in fixed {
                         if !filter.removed.contains(&key) {
                             candidates.push((filter.position, key, expr));
@@ -3016,23 +3022,42 @@ impl Lowerer<'_, '_> {
     fn fixed_context(
         &self,
         expression: &Expression,
+        model_name: &str,
+        alias: &str,
         bindings: &HashMap<String, Expression>,
         fixed: &mut HashMap<String, Expression>,
     ) -> Result<()> {
+        let belongs_to_source = |expr: &Expression| {
+            let mut foreign = false;
+            for node in expr.dfs() {
+                if let Some((Some(table), _)) = reference(node) {
+                    if !table.eq_ignore_ascii_case(model_name)
+                        && !table.eq_ignore_ascii_case(alias)
+                        && !table.eq_ignore_ascii_case("_inner")
+                    {
+                        foreign = true;
+                        break;
+                    }
+                }
+            }
+            !foreign
+        };
         match expression {
-            Expression::Paren(paren) => self.fixed_context(&paren.this, bindings, fixed)?,
+            Expression::Paren(paren) => {
+                self.fixed_context(&paren.this, model_name, alias, bindings, fixed)?
+            }
             Expression::And(and) => {
-                self.fixed_context(&and.left, bindings, fixed)?;
-                self.fixed_context(&and.right, bindings, fixed)?;
+                self.fixed_context(&and.left, model_name, alias, bindings, fixed)?;
+                self.fixed_context(&and.right, model_name, alias, bindings, fixed)?;
             }
             Expression::Eq(eq) => {
-                if Self::fixed_value(&eq.right, bindings) {
+                if Self::fixed_value(&eq.right, bindings) && belongs_to_source(&eq.left) {
                     fixed.insert(
                         self.signature(eq.left.clone())?,
                         self.replace_current(eq.right.clone(), bindings)?,
                     );
                 }
-                if Self::fixed_value(&eq.left, bindings) {
+                if Self::fixed_value(&eq.left, bindings) && belongs_to_source(&eq.right) {
                     fixed.insert(
                         self.signature(eq.right.clone())?,
                         self.replace_current(eq.left.clone(), bindings)?,
@@ -3651,170 +3676,490 @@ impl Lowerer<'_, '_> {
                 return Ok(None);
             }
         }
+        // Reject if any placeholder appears inside an aggregate, window, or filter.
+        fn placeholder_wrapped(
+            value: &Value,
+            calls: &HashMap<String, Call>,
+            in_wrapper: bool,
+        ) -> bool {
+            match value {
+                Value::Object(fields) => {
+                    if let Some((None, name)) = fields
+                        .get("column")
+                        .and_then(|_| decode::<Expression>(value.clone()).ok())
+                        .and_then(|expr| reference(&expr))
+                    {
+                        if calls.contains_key(&name) {
+                            return in_wrapper;
+                        }
+                    }
+                    let wraps = in_wrapper
+                        || fields.contains_key("window")
+                        || fields.contains_key("filter")
+                        || [
+                            "sum",
+                            "avg",
+                            "count",
+                            "min",
+                            "max",
+                            "array_agg",
+                            "string_agg",
+                            "stddev",
+                            "variance",
+                            "median",
+                            "quantile",
+                            "percentile_cont",
+                            "percentile_disc",
+                            "any_value",
+                            "arg_min",
+                            "arg_max",
+                            "bit_and",
+                            "bit_or",
+                            "bit_xor",
+                            "bool_and",
+                            "bool_or",
+                            "product",
+                            "list",
+                            "mode",
+                        ]
+                        .iter()
+                        .any(|kind| fields.contains_key(*kind));
+                    fields
+                        .values()
+                        .any(|child| placeholder_wrapped(child, calls, wraps))
+                }
+                Value::Array(items) => items
+                    .iter()
+                    .any(|child| placeholder_wrapped(child, calls, in_wrapper)),
+                _ => false,
+            }
+        }
+        if placeholder_wrapped(&encode(statement)?, &self.calls, false) {
+            return Ok(None);
+        }
         let is_measure_model = |model: &crate::core::Model| {
             model.metadata.as_ref().is_some_and(|meta| {
                 meta.get("yardstick").is_some() || meta.get("sqlctx_measure_view").is_some()
             })
         };
-        let mut eligible = true;
-        let mut found_call = false;
-        for node in statement.dfs() {
-            let Expression::Select(select) = node else {
-                continue;
-            };
-            // Never unwrap if any Yardstick/measure view participates anywhere.
-            for leaf in lineage::relation_leaves(select) {
-                if let Some((name, _)) = table_name_and_alias(leaf) {
-                    if self
-                        .rewriter
-                        .graph
-                        .get_model(&name)
-                        .is_some_and(is_measure_model)
-                    {
-                        return Ok(None);
-                    }
-                }
-            }
+        let total_placeholders = statement
+            .dfs()
+            .filter(|node| {
+                reference(node).is_some_and(|(table, name)| {
+                    table.is_none() && self.calls.contains_key(&name)
+                })
+            })
+            .count();
+        if total_placeholders == 0 {
+            return Ok(None);
+        }
+        fn select_scope_placeholders(
+            select: &Select,
+            calls: &HashMap<String, Call>,
+        ) -> Result<(Vec<String>, bool)> {
             let mut scope_placeholders = Vec::new();
-            let mut collect_scope = |expr: &Expression| -> Result<()> {
+            let mut outside_select_list = false;
+            let mut collect_scope = |expr: &Expression, in_select_list: bool| -> Result<()> {
                 let mut encoded = encode(expr)?;
                 map_columns(&mut encoded, &mut |col| {
                     if let Some((None, name)) = reference(&col) {
-                        if self.calls.contains_key(&name) {
+                        if calls.contains_key(&name) {
                             scope_placeholders.push(name);
+                            if !in_select_list {
+                                outside_select_list = true;
+                            }
                         }
                     }
                     Ok(col)
                 })
             };
             for expr in &select.expressions {
-                collect_scope(expr)?;
+                collect_scope(expr, true)?;
             }
             if let Some(where_clause) = &select.where_clause {
-                collect_scope(&where_clause.this)?;
+                collect_scope(&where_clause.this, false)?;
             }
             if let Some(having) = &select.having {
-                collect_scope(&having.this)?;
-            }
-            if let Some(qualify) = &select.qualify {
-                collect_scope(&qualify.this)?;
+                collect_scope(&having.this, false)?;
             }
             if let Some(order) = &select.order_by {
                 for item in &order.expressions {
-                    collect_scope(&item.this)?;
+                    collect_scope(&item.this, false)?;
                 }
             }
             if let Some(group) = &select.group_by {
                 for expr in &group.expressions {
-                    collect_scope(expr)?;
+                    collect_scope(expr, false)?;
                 }
             }
-            if scope_placeholders.is_empty() {
-                continue;
-            }
-            found_call = true;
-            if !select.joins.is_empty() {
-                eligible = false;
-                break;
-            }
-            if let Some(group) = &select.group_by {
-                let encoded_group = encode(group)?;
-                if ["rollup", "cube", "grouping_sets"]
-                    .iter()
-                    .any(|kind| contains_kind(&encoded_group, kind))
-                {
-                    eligible = false;
-                    break;
-                }
-            }
-            let Some([source]) = select.from.as_ref().map(|from| from.expressions.as_slice())
-            else {
-                eligible = false;
-                break;
-            };
-            let Some((from_name, from_alias)) = table_name_and_alias(source) else {
-                eligible = false;
-                break;
-            };
-            let from_alias = from_alias.unwrap_or_else(|| from_name.clone());
-            let virtual_metrics = from_name.eq_ignore_ascii_case("metrics");
-            let from_model = (!virtual_metrics)
-                .then(|| self.rewriter.graph.get_model(&from_name))
-                .flatten();
-            if !virtual_metrics && from_model.is_none() {
-                eligible = false;
-                break;
-            }
-            for placeholder in scope_placeholders {
-                let Some((qualifier, metric_name)) = reference(&self.calls[&placeholder].argument)
-                else {
-                    eligible = false;
-                    break;
-                };
-                let resolved = match qualifier {
-                    None => {
-                        if let Some(model) = from_model {
-                            model.get_metric(&metric_name).is_some()
-                        } else {
-                            self.rewriter.graph.get_metric(&metric_name).is_some()
-                        }
-                    }
-                    Some(q) => {
-                        if let Some(model) = from_model.filter(|_| {
-                            q.eq_ignore_ascii_case(&from_alias)
-                                || q.eq_ignore_ascii_case(&from_name)
-                        }) {
-                            model.get_metric(&metric_name).is_some()
-                        } else {
-                            self.rewriter
-                                .graph
-                                .get_model(&q)
-                                .is_some_and(|model| {
-                                    !is_measure_model(model)
-                                        && model.get_metric(&metric_name).is_some()
-                                })
-                        }
-                    }
-                };
-                if !resolved {
-                    eligible = false;
-                    break;
-                }
-            }
-            if !eligible {
-                break;
-            }
+            Ok((scope_placeholders, outside_select_list))
         }
-        if !eligible || !found_call {
+
+        // Collect all CTE names lexically visible at each Select node.
+        let mut eligible = true;
+        let mut validated_placeholders = 0usize;
+        let mut visited_selects: HashSet<*const Select> = HashSet::new();
+
+        fn visit_node<'a>(
+            lowerer: &Lowerer<'_, '_>,
+            node: &'a Expression,
+            ctes: &HashSet<String>,
+            is_measure_model: &impl Fn(&crate::core::Model) -> bool,
+            eligible: &mut bool,
+            validated_placeholders: &mut usize,
+            visited_selects: &mut HashSet<*const Select>,
+        ) -> Result<()> {
+            if !*eligible {
+                return Ok(());
+            }
+            let with_clause = match node {
+                Expression::Select(s) => s.with.as_ref(),
+                Expression::Union(u) => u.with.as_ref(),
+                Expression::Intersect(i) => i.with.as_ref(),
+                Expression::Except(e) => e.with.as_ref(),
+                _ => None,
+            };
+            let mut local_ctes = ctes.clone();
+            if let Some(with) = with_clause {
+                if with.recursive {
+                    for cte in &with.ctes {
+                        local_ctes.insert(cte.alias.name.to_ascii_lowercase());
+                    }
+                }
+                for cte in &with.ctes {
+                    visit_node(
+                        lowerer,
+                        &cte.this,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    )?;
+                    local_ctes.insert(cte.alias.name.to_ascii_lowercase());
+                }
+            }
+            match node {
+                Expression::Union(u) => {
+                    visit_node(
+                        lowerer,
+                        &u.left,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    )?;
+                    visit_node(
+                        lowerer,
+                        &u.right,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    )?;
+                    return Ok(());
+                }
+                Expression::Intersect(i) => {
+                    visit_node(
+                        lowerer,
+                        &i.left,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    )?;
+                    visit_node(
+                        lowerer,
+                        &i.right,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    )?;
+                    return Ok(());
+                }
+                Expression::Except(e) => {
+                    visit_node(
+                        lowerer,
+                        &e.left,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    )?;
+                    visit_node(
+                        lowerer,
+                        &e.right,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    )?;
+                    return Ok(());
+                }
+                Expression::Subquery(sub) => {
+                    return visit_node(
+                        lowerer,
+                        &sub.this,
+                        &local_ctes,
+                        is_measure_model,
+                        eligible,
+                        validated_placeholders,
+                        visited_selects,
+                    );
+                }
+                Expression::Select(select) => {
+                    if !visited_selects.insert(select.as_ref() as *const Select) {
+                        return Ok(());
+                    }
+                    // Never unwrap if any Yardstick/measure view participates anywhere.
+                    for leaf in lineage::relation_leaves(select) {
+                        if let Expression::Table(table) = leaf {
+                            let shadowed = table.schema.is_none()
+                                && table.catalog.is_none()
+                                && local_ctes.contains(&table.name.name.to_ascii_lowercase());
+                            if !shadowed
+                                && lowerer
+                                    .rewriter
+                                    .graph
+                                    .get_model(&table.name.name)
+                                    .is_some_and(is_measure_model)
+                            {
+                                *eligible = false;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    // Visit nested subqueries inside FROM/JOIN/expressions/clauses.
+                    for leaf in lineage::relation_leaves(select) {
+                        if let Expression::Subquery(sub) = leaf {
+                            visit_node(
+                                lowerer,
+                                &sub.this,
+                                &local_ctes,
+                                is_measure_model,
+                                eligible,
+                                validated_placeholders,
+                                visited_selects,
+                            )?;
+                        }
+                    }
+                    for expr in select
+                        .expressions
+                        .iter()
+                        .chain(select.where_clause.iter().map(|w| &w.this))
+                        .chain(select.having.iter().map(|h| &h.this))
+                        .chain(select.qualify.iter().map(|q| &q.this))
+                        .chain(
+                            select
+                                .order_by
+                                .iter()
+                                .flat_map(|o| o.expressions.iter().map(|item| &item.this)),
+                        )
+                        .chain(select.joins.iter().filter_map(|j| j.on.as_ref()))
+                    {
+                        for child in expr.dfs() {
+                            if let Expression::Subquery(sub) = child {
+                                visit_node(
+                                    lowerer,
+                                    &sub.this,
+                                    &local_ctes,
+                                    is_measure_model,
+                                    eligible,
+                                    validated_placeholders,
+                                    visited_selects,
+                                )?;
+                            }
+                        }
+                    }
+                    if !*eligible {
+                        return Ok(());
+                    }
+
+                    let (scope_placeholders, outside_select_list) =
+                        select_scope_placeholders(select, &lowerer.calls)?;
+                    if scope_placeholders.is_empty() {
+                        return Ok(());
+                    }
+                    if outside_select_list {
+                        *eligible = false;
+                        return Ok(());
+                    }
+                    // Verify SELECT shape is supported by compile_semantic_select.
+                    let mut remainder = select.as_ref().clone();
+                    remainder.with = None;
+                    remainder.expressions.clear();
+                    remainder.from = None;
+                    remainder.joins.clear();
+                    remainder.where_clause = None;
+                    remainder.having = None;
+                    remainder.group_by = None;
+                    remainder.order_by = None;
+                    remainder.limit = None;
+                    remainder.offset = None;
+                    remainder.distinct = false;
+                    remainder.leading_comments.clear();
+                    remainder.post_select_comments.clear();
+                    if remainder != Select::new() || !select.joins.is_empty() {
+                        *eligible = false;
+                        return Ok(());
+                    }
+                    if let Some(group) = &select.group_by {
+                        if group.all == Some(true) || group.totals {
+                            *eligible = false;
+                            return Ok(());
+                        }
+                        let encoded_group = encode(group)?;
+                        if ["rollup", "cube", "grouping_sets"]
+                            .iter()
+                            .any(|kind| contains_kind(&encoded_group, kind))
+                        {
+                            *eligible = false;
+                            return Ok(());
+                        }
+                    }
+                    let Some([Expression::Table(table)]) =
+                        select.from.as_ref().map(|from| from.expressions.as_slice())
+                    else {
+                        *eligible = false;
+                        return Ok(());
+                    };
+                    let qualified_table = table.schema.is_some() || table.catalog.is_some();
+                    if qualified_table && !lowerer.rewriter.names_model(table) {
+                        *eligible = false;
+                        return Ok(());
+                    }
+                    let from_name = table.name.name.clone();
+                    if !qualified_table && local_ctes.contains(&from_name.to_ascii_lowercase()) {
+                        *eligible = false;
+                        return Ok(());
+                    }
+                    let virtual_metrics = from_name.eq_ignore_ascii_case("metrics");
+                    if virtual_metrics && qualified_table {
+                        *eligible = false;
+                        return Ok(());
+                    }
+                    let from_alias = table
+                        .alias
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| from_name.clone());
+                    let from_model = (!virtual_metrics)
+                        .then(|| lowerer.rewriter.graph.get_model(&from_name))
+                        .flatten();
+                    if !virtual_metrics && from_model.is_none() {
+                        *eligible = false;
+                        return Ok(());
+                    }
+                    for placeholder in &scope_placeholders {
+                        let Some((qualifier, metric_name)) =
+                            reference(&lowerer.calls[placeholder].argument)
+                        else {
+                            *eligible = false;
+                            return Ok(());
+                        };
+                        let resolved = match qualifier {
+                            None => {
+                                if let Some(model) = from_model {
+                                    model.get_metric(&metric_name).is_some()
+                                } else {
+                                    lowerer.rewriter.graph.get_metric(&metric_name).is_some()
+                                }
+                            }
+                            Some(q) => {
+                                if let Some(model) = from_model.filter(|_| {
+                                    q.eq_ignore_ascii_case(&from_alias)
+                                        || q.eq_ignore_ascii_case(&from_name)
+                                }) {
+                                    model.get_metric(&metric_name).is_some()
+                                } else {
+                                    lowerer.rewriter.graph.get_model(&q).is_some_and(|model| {
+                                        !is_measure_model(model)
+                                            && model.get_metric(&metric_name).is_some()
+                                    })
+                                }
+                            }
+                        };
+                        if !resolved {
+                            *eligible = false;
+                            return Ok(());
+                        }
+                    }
+                    *validated_placeholders += scope_placeholders.len();
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        visit_node(
+            self,
+            statement,
+            &HashSet::new(),
+            &is_measure_model,
+            &mut eligible,
+            &mut validated_placeholders,
+            &mut visited_selects,
+        )?;
+        if !eligible || validated_placeholders != total_placeholders {
             return Ok(None);
         }
-        let unwrapped = polyglot_sql::traversal::transform_all(statement.clone(), &|node| {
-            if let Some((None, name)) = reference(&node) {
-                if let Some(call) = self.calls.get(&name) {
-                    return Ok(call.argument.clone());
-                }
-            }
-            if let Expression::Select(mut select) = node {
-                if let Some(group) = &mut select.group_by {
-                    for expr in &mut group.expressions {
-                        if let Some(polyglot_sql::expressions::Literal::Number(raw)) =
-                            crate::core::literal(expr)
-                        {
-                            if let Ok(ordinal) = raw.parse::<usize>() {
-                                if let Some(target) =
-                                    ordinal.checked_sub(1).and_then(|i| select.expressions.get(i))
+        // First expand GROUP BY ordinals on scopes that directly contain placeholders,
+        // before placeholders are replaced, so traversal order cannot affect detection.
+        let with_expanded_ordinals =
+            polyglot_sql::traversal::transform_all(statement.clone(), &|node| {
+                if let Expression::Select(mut select) = node {
+                    if !select_scope_placeholders(&select, &self.calls)
+                        .map(|(items, _)| items)
+                        .unwrap_or_default()
+                        .is_empty()
+                    {
+                        if let Some(group) = &mut select.group_by {
+                            for expr in &mut group.expressions {
+                                if let Some(polyglot_sql::expressions::Literal::Number(raw)) =
+                                    crate::core::literal(expr)
                                 {
-                                    let inner = match target {
-                                        Expression::Alias(alias) => &alias.this,
-                                        other => other,
-                                    };
-                                    *expr = inner.clone();
+                                    if let Ok(ordinal) = raw.parse::<usize>() {
+                                        let star_before = ordinal >= 1
+                                            && select
+                                                .expressions
+                                                .iter()
+                                                .take(ordinal)
+                                                .any(|item| matches!(item, Expression::Star(_)));
+                                        if !star_before {
+                                            if let Some(target) =
+                                                ordinal.checked_sub(1).and_then(|i| {
+                                                    select.expressions.get(i)
+                                                })
+                                            {
+                                                let inner = match target {
+                                                    Expression::Alias(alias) => &alias.this,
+                                                    other => other,
+                                                };
+                                                *expr = inner.clone();
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    return Ok(Expression::Select(select));
                 }
-                return Ok(Expression::Select(select));
+                Ok(node)
+            })
+            .map_err(|error| invalid(error.to_string()))?;
+        let unwrapped = polyglot_sql::traversal::transform_all(with_expanded_ordinals, &|node| {
+            if let Some((None, name)) = reference(&node) {
+                if let Some(call) = self.calls.get(&name) {
+                    return Ok(call.argument.clone());
+                }
             }
             Ok(node)
         })

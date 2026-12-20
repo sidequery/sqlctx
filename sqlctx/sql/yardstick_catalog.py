@@ -44,11 +44,12 @@ _QUERY_LITERAL = re.compile(rb"'((?:[^']|'')*)'|(\$\w*\$)(.*?)\2", re.DOTALL)
 def _references(tokens: list[str], *, replay_only: bool = False) -> tuple[set[str], set[str], bool]:
     functions = set()
     relations = set()
-    # Track [in_from_list, is_query_scope] per parenthesis depth so FROM inside
-    # EXTRACT/TRIM/SUBSTRING or IS DISTINCT FROM never starts a FROM list.
-    scopes: list[list[bool]] = [[False, True]]
+    # Track [in_from_list, is_query_scope, replayed] per parenthesis depth so FROM
+    # inside EXTRACT/TRIM/SUBSTRING or IS DISTINCT FROM never starts a FROM list,
+    # and nested subqueries inside outer SELECT/HAVING/QUALIFY/ORDER BY still track
+    # their own replayed FROM/JOIN clauses.
+    scopes: list[list[bool]] = [[False, True, True]]
     joined = False
-    replayed = True
     for index, name in enumerate(tokens):
         if not name:
             continue
@@ -56,13 +57,13 @@ def _references(tokens: list[str], *, replay_only: bool = False) -> tuple[set[st
         is_from_clause = name == "from" and prev != "distinct" and (len(scopes) == 1 or scopes[-1][1] or prev == "(")
         # Outer sorting and result projections are never part of a membership
         # probe. Inside a joined subquery those clauses can select its rows.
-        if replay_only and len(scopes) == 1:
+        if replay_only:
             if is_from_clause:
-                replayed = True
-            elif name in {"group", "having", "qualify", "order", "limit", "union", "select"}:
-                replayed = False
+                scopes[-1][2] = True
+            elif len(scopes) == 1 and name in {"group", "having", "qualify", "order", "limit", "union", "select"}:
+                scopes[-1][2] = False
         if name == "(":
-            scopes.append([False, False])
+            scopes.append([False, False, scopes[-1][2]])
         elif name == ")" and len(scopes) > 1:
             scopes.pop()
         elif name == "select":
@@ -74,9 +75,9 @@ def _references(tokens: list[str], *, replay_only: bool = False) -> tuple[set[st
         elif name in {"where", "group", "having", "qualify", "order", "limit", "union"}:
             scopes[-1][0] = False
         elif name == "join" or (name == "," and scopes[-1][0]):
-            if replayed:
+            if scopes[-1][2]:
                 joined = True
-        if not replayed:
+        if not scopes[-1][2]:
             continue
         if index + 1 < len(tokens) and tokens[index + 1] == "(":
             functions.add(name)
@@ -108,9 +109,16 @@ def validate_join_replay(adapter, graph, query: str) -> None:
         return
     models = {name.lower(): model for name, model in graph.models.items() if "yardstick" in (model.metadata or {})}
     functions, relations, joined = _references(tokens, replay_only=True)
-    if not joined or not relations.intersection(models):
+    matched_models = relations.intersection(models)
+    if not joined or not matched_models:
         return
-    if "aggregate" not in tokens and "visible" not in tokens:
+    token_set = set(tokens)
+    has_measure_ref = (
+        "aggregate" in token_set
+        or "visible" in token_set
+        or any(metric.name.lower() in token_set for name in matched_models for metric in models[name].metrics)
+    )
+    if not has_measure_ref:
         return
 
     # Follow dependencies by name, including qualified and quoted references.

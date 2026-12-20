@@ -3685,7 +3685,11 @@ class QueryRewriter:
         if not calls and not allow_plain_measures:
             if not has_semantic_prefix and transformed_sql == original_sql:
                 return transformed_sql
-            return self._rewrite_python(transformed_sql, strict=strict)
+            return self._rewrite_python(
+                transformed_sql,
+                strict=strict,
+                user_attributes=getattr(self, "_rewrite_user_attributes", None),
+            )
 
         try:
             parsed = parse_fragment(transformed_sql, self.dialect)
@@ -3699,7 +3703,11 @@ class QueryRewriter:
         call_map = {call.placeholder: call for call in calls}
         placeholder_names = set(call_map)
         if unwrapped := self._try_unwrap_plain_model_aggregates(parsed, call_map):
-            return self._rewrite_python(unwrapped, strict=strict)
+            return self._rewrite_python(
+                unwrapped,
+                strict=strict,
+                user_attributes=getattr(self, "_rewrite_user_attributes", None),
+            )
         rewritten_root: exp.Expression = parsed
         # Rewrite innermost SELECT scopes first so nested Yardstick placeholders are
         # resolved in their own FROM/JOIN context before outer scopes are processed.
@@ -3746,13 +3754,32 @@ class QueryRewriter:
         models_by_lower = {name.lower(): model for name, model in self.graph.models.items()}
         graph_metrics_lower = {name.lower() for name in self.graph.metrics}
 
-        # Never unwrap if any Yardstick/measure view participates anywhere.
+        def visible_ctes_for(node: exp.Expression) -> set[str]:
+            names: set[str] = set()
+            current: exp.Expression | None = node
+            while current is not None:
+                with_clause = current.args.get("with_")
+                if with_clause is not None:
+                    for cte in with_clause.expressions:
+                        if cte.alias:
+                            names.add(cte.alias.lower())
+                current = current.parent
+            return names
+
+        # Never unwrap if any non-shadowed Yardstick/measure view participates anywhere.
         for table in parsed.find_all(exp.Table):
+            if not table.db and not table.catalog and table.name.lower() in visible_ctes_for(table):
+                continue
             model = models_by_lower.get(table.name.lower())
             if model is not None and is_measure_model(model):
                 return None
 
-        found_call = False
+        total_placeholders = sum(1 for col in parsed.find_all(exp.Column) if not col.table and col.name in call_map)
+        if not total_placeholders:
+            return None
+
+        validated_placeholders = 0
+        unwrapped_scopes: set[int] = set()
         for select_scope in parsed.find_all(exp.Select):
             scope_placeholders = [
                 column
@@ -3761,23 +3788,45 @@ class QueryRewriter:
             ]
             if not scope_placeholders:
                 continue
-            found_call = True
-            if select_scope.args.get("joins"):
+            select_list_placeholders = {
+                id(column)
+                for expr in select_scope.expressions
+                for column in self._columns_without_nested_scopes(expr)
+                if not column.table and column.name in call_map
+            }
+            if len(select_list_placeholders) != len(scope_placeholders):
+                return None
+            if (
+                select_scope.args.get("joins")
+                or select_scope.args.get("qualify")
+                or select_scope.args.get("windows")
+                or (select_scope.args.get("distinct") and select_scope.args["distinct"].args.get("on"))
+            ):
                 return None
             group = select_scope.args.get("group")
-            if group and (group.args.get("grouping_sets") or group.args.get("cube") or group.args.get("rollup")):
+            if group and (
+                group.args.get("grouping_sets")
+                or group.args.get("cube")
+                or group.args.get("rollup")
+                or group.args.get("all")
+                or group.args.get("totals")
+            ):
                 return None
             from_clause = select_scope.args.get("from_")
             if not from_clause or not isinstance(from_clause.this, exp.Table):
                 return None
+            if from_clause.this.db or from_clause.this.catalog:
+                return None
             from_name = from_clause.this.name
+            if from_name.lower() in visible_ctes_for(select_scope):
+                return None
             from_alias = from_clause.this.alias or from_name
             virtual_metrics = from_name.lower() == "metrics"
-            from_model = None if virtual_metrics else models_by_lower.get(from_name.lower())
+            from_model = None if virtual_metrics else self.graph.models.get(from_name)
             if not virtual_metrics and from_model is None:
                 return None
             for col in scope_placeholders:
-                if isinstance(col.parent, (exp.Window, exp.Filter)):
+                if col.find_ancestor(exp.AggFunc, exp.Window, exp.Filter) is not None:
                     return None
                 arg = parsed_args[col.name]
                 qualifier = arg.table
@@ -3791,7 +3840,7 @@ class QueryRewriter:
                 elif from_model is not None and qualifier.lower() in {from_alias.lower(), from_name.lower()}:
                     resolved = from_model.get_metric(metric_name) is not None
                 else:
-                    target = models_by_lower.get(qualifier.lower())
+                    target = self.graph.models.get(qualifier)
                     resolved = (
                         target is not None
                         and not is_measure_model(target)
@@ -3799,15 +3848,21 @@ class QueryRewriter:
                     )
                 if not resolved:
                     return None
+            validated_placeholders += len(scope_placeholders)
+            unwrapped_scopes.add(id(select_scope))
 
-        if not found_call:
+        if validated_placeholders != total_placeholders:
             return None
         unwrapped = parsed.copy()
-        for column in list(unwrapped.find_all(exp.Column)):
-            if not column.table and column.name in parsed_args:
-                column.replace(parsed_args[column.name].copy())
-        for select_scope in unwrapped.find_all(exp.Select):
-            group = select_scope.args.get("group")
+        orig_selects = list(parsed.find_all(exp.Select))
+        copy_selects = list(unwrapped.find_all(exp.Select))
+        for orig_scope, copy_scope in zip(orig_selects, copy_selects):
+            if id(orig_scope) not in unwrapped_scopes:
+                continue
+            for column in list(self._columns_without_nested_scopes(copy_scope)):
+                if not column.table and column.name in parsed_args:
+                    column.replace(parsed_args[column.name].copy())
+            group = copy_scope.args.get("group")
             if not group:
                 continue
             resolved_groups = []
@@ -3815,8 +3870,10 @@ class QueryRewriter:
             for expr in group.expressions:
                 if isinstance(expr, exp.Literal) and expr.is_int:
                     ordinal = int(expr.this)
-                    if 1 <= ordinal <= len(select_scope.expressions):
-                        resolved_groups.append(select_scope.expressions[ordinal - 1].unalias().copy())
+                    if 1 <= ordinal <= len(copy_scope.expressions) and not any(
+                        item.is_star for item in copy_scope.expressions[:ordinal]
+                    ):
+                        resolved_groups.append(copy_scope.expressions[ordinal - 1].unalias().copy())
                         changed = True
                         continue
                 resolved_groups.append(expr)
@@ -4496,12 +4553,28 @@ class QueryRewriter:
             return False
         return isinstance(argument, exp.Column)
 
+    @staticmethod
+    def _visible_cte_names(node: exp.Expression) -> set[str]:
+        names: set[str] = set()
+        current: exp.Expression | None = node
+        while current is not None:
+            with_clause = current.args.get("with_")
+            if with_clause is not None:
+                for cte in with_clause.expressions:
+                    if cte.alias:
+                        names.add(cte.alias.lower())
+            current = current.parent
+        return names
+
     def _extract_source_models_from_select(self, select: exp.Select) -> dict[str, str]:
         """Map SQL source aliases to semantic model names."""
         alias_to_model: dict[str, str] = {}
+        visible_ctes = self._visible_cte_names(select)
 
         def add_table(table_expr: exp.Expression | None) -> None:
             if not isinstance(table_expr, exp.Table):
+                return
+            if not table_expr.db and not table_expr.catalog and table_expr.name.lower() in visible_ctes:
                 return
             model_name = table_expr.name
             if model_name not in self.graph.models:
@@ -4535,9 +4608,12 @@ class QueryRewriter:
 
     def _rewrite_source_model_relations(self, select: exp.Select) -> exp.Select:
         """Replace semantic model names in FROM/JOIN with their physical source relation."""
+        visible_ctes = self._visible_cte_names(select)
 
         def replace_table(table_expr: exp.Expression | None) -> exp.Expression | None:
             if not isinstance(table_expr, exp.Table):
+                return table_expr
+            if not table_expr.db and not table_expr.catalog and table_expr.name.lower() in visible_ctes:
                 return table_expr
 
             model_name = table_expr.name
