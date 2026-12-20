@@ -249,7 +249,7 @@ class YardstickVisibility:
     def _join(self, join: exp.Join, alias: str, excluded: set[str]) -> exp.Join:
         if join.method == "POSITIONAL":
             raise YardstickBindingError("Cannot replay a POSITIONAL join to determine visible facts")
-        if join.method == "ASOF" and join.this.alias_or_name == alias:
+        if join.method == "ASOF" and join.this.alias_or_name.lower() == alias.lower():
             raise YardstickBindingError("Cannot replay a measure on the right of an ASOF join")
         result = join.copy()
         # SET and ALL <key> release that key's equality but keep unrelated
@@ -265,7 +265,7 @@ class YardstickVisibility:
                     term
                     for term in self.rewriter._yardstick_conjuncts(on)
                     if not any(
-                        (not column.table or column.table == alias)
+                        (not column.table or column.table.lower() == alias.lower())
                         and self.rewriter._expr_signature_without_tables(column) in excluded
                         for column in self.rewriter._columns_without_nested_scopes(term)
                     )
@@ -292,7 +292,7 @@ class YardstickVisibility:
             source = next(
                 item
                 for item in (self.select.args["from_"].this, *(join.this for join in self.joins))
-                if item.alias_or_name == alias
+                if item.alias_or_name.lower() == alias.lower()
             )
             probe = exp.select().from_(source.copy())
         if predicate is not None:
@@ -325,7 +325,7 @@ class YardstickVisibility:
                 marker += "_"
             payload = f"{quoted}.{marker}"
             for item in (probe.args["from_"], *(probe.args.get("joins") or [])):
-                if item.this.alias_or_name == alias:
+                if item.this.alias_or_name.lower() == alias.lower():
                     row = parse_fragment(f"ROW(TRUE, *COLUMNS({quoted}.*))", "duckdb")
                     # DuckDB suffixes duplicate field names. Put our marker
                     # first even when * hides a physical column of this name.

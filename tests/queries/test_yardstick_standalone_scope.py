@@ -154,3 +154,117 @@ def test_projected_star_does_not_expose_private_membership(measure_layer, projec
         (0, 20),
         (1, 40),
     ]
+
+
+def test_extract_and_distinct_from_do_not_trigger_join_replay_errors(measure_layer):
+    from sqlctx.sql.yardstick_catalog import _references, _tokens
+
+    # Single-table query with EXTRACT(... FROM ...) and a volatile SELECT expression
+    # is not a join and must not be rejected by join replay validation.
+    layer = measure_layer("select date '2025-01-01' + interval (y) day as dt, sum(x) as measure m from f")
+    rows = layer.sql("select extract(year from dt) as yr, random() * 0, aggregate(m) from v group by 1").fetchall()
+    assert rows == [(2025, 0.0, 60)]
+
+    _, relations, joined = _references(
+        _tokens("select extract(year from dt), aggregate(m) from v where dt is distinct from date '2020-01-01'"),
+        replay_only=True,
+    )
+    assert not joined
+    assert relations == {"v"}
+
+    functions, relations, joined = _references(
+        _tokens("with c as (select random() as r, 1 as y) select aggregate(m) from v join c on v.y = c.y"),
+        replay_only=True,
+    )
+    assert joined
+    assert "random" in functions
+    assert {"v", "c"}.issubset(relations)
+
+
+def test_mixed_case_join_alias_releases_excluded_keys(measure_layer):
+    layer = measure_layer("select y, sum(x) as measure m from f")
+    rows = layer.sql(
+        "select s.y, aggregate(s.m), aggregate(s.m) at (all y) "
+        "from v as S join (values (1), (2)) d(id) on s.y = d.id "
+        "group by s.y order by s.y"
+    ).fetchall()
+    assert rows == [(1, 10, 60), (2, 20, 60)]
+
+
+def test_plain_aggregate_on_model_uses_structured_planner(request):
+    from sqlctx import Dimension, Metric, Model, PreAggregation, Relationship, SemanticLayer
+
+    engine = request.config.getoption("--test-engine")
+    layer = SemanticLayer(engine=engine, fallback=False, use_preaggregations=True)
+    try:
+        layer.adapter.execute(
+            """
+            create table raw_customers(id int, tier varchar);
+            insert into raw_customers values (1, 'pro'), (2, 'free');
+            create table raw_orders(id int, customer_id int, region varchar, order_date date, status varchar, amount int);
+            insert into raw_orders values
+                (1, 1, 'W', date '2025-01-15', 'paid', 100),
+                (2, 1, 'E', date '2025-01-20', 'void', 50),
+                (3, 2, 'W', date '2025-02-05', 'paid', 70);
+            create table orders_preagg_by_region as
+                select 'W' as region, 999 as revenue_raw union all select 'E', 888;
+            """
+        )
+        layer.add_model(
+            Model(
+                name="customers",
+                table="raw_customers",
+                primary_key="id",
+                dimensions=[
+                    Dimension(name="id", type="categorical"),
+                    Dimension(name="tier", type="categorical"),
+                ],
+            )
+        )
+        layer.add_model(
+            Model(
+                name="orders",
+                table="raw_orders",
+                primary_key="id",
+                dimensions=[
+                    Dimension(name="id", type="categorical"),
+                    Dimension(name="customer_id", type="categorical"),
+                    Dimension(name="region", type="categorical"),
+                    Dimension(name="order_date", type="time", granularity="day"),
+                ],
+                metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+                relationships=[
+                    Relationship(name="customers", type="many_to_one", foreign_key="customer_id", primary_key="id")
+                ],
+                pre_aggregations=[
+                    PreAggregation(name="by_region", measures=["revenue"], dimensions=["region"]),
+                ],
+            )
+        )
+
+        # Implicit relationship join (grouping + filtering on related model)
+        by_tier = layer.sql(
+            "select customers.tier, aggregate(orders.revenue) as rev from orders group by 1 order by 1"
+        ).fetchall()
+        assert by_tier == [("free", 70), ("pro", 150)]
+        pro_only = layer.sql("select aggregate(revenue) as rev from orders where customers.tier = 'pro'").fetchall()
+        assert pro_only == [(150,)]
+
+        # Time grain suffix
+        by_month = layer.sql(
+            "select order_date__month, aggregate(revenue) as rev from orders group by 1 order by 1"
+        ).fetchall()
+        assert [(str(m)[:10], r) for m, r in by_month] == [("2025-01-01", 150), ("2025-02-01", 70)]
+
+        # Pre-aggregation rollup routing (reads seeded rollup table values)
+        rolled = layer.sql("select region, aggregate(revenue) as rev from orders group by 1 order by region").fetchall()
+        assert rolled == [("E", 888), ("W", 999)]
+
+        # AT modifier still stays on the Yardstick evaluation path over raw rows
+        with_at = layer.sql(
+            "select region, aggregate(revenue) as rev, aggregate(revenue) at (all) as total "
+            "from orders group by 1 order by 1"
+        ).fetchall()
+        assert with_at == [("E", 50, 220), ("W", 170, 220)]
+    finally:
+        layer.adapter.close()

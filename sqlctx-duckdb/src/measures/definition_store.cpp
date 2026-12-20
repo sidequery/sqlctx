@@ -26,6 +26,7 @@
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
@@ -1137,6 +1138,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
                                                   bool explicit_semantic, bool report_warnings) {
     if (MaskMeasureDeclarations(sql) != sql) return nullptr;
     bool aggregate = yardstick_has_aggregate(sql.c_str());
+    bool has_at = yardstick_has_at_syntax(sql.c_str());
     auto options = CurrentNativeYardstickParserOptions();
     if (!options) return nullptr;
     unique_ptr<DefinitionScope> definitions;
@@ -1164,7 +1166,9 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
     });
     qualifiers.visit_column = [&](ColumnRefExpression &column) {
         auto &parts = column.ColumnNames();
-        if (parts.size() >= 3 && parts[parts.size() - 3] == "semantic") semantic_columns.insert(&column);
+        if (parts.size() >= 3 && StringUtil::CIEquals(NameString(parts[parts.size() - 3]), "semantic")) {
+            semantic_columns.insert(&column);
+        }
     };
     qualifiers.Query(*query);
     if (!aggregate && !measure_view) return nullptr;
@@ -1207,7 +1211,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
         if (!select.from_table) return;
         if (!aggregate && select.from_table->type != TableReferenceType::JOIN) return;
         case_insensitive_map_t<string> models;
-        case_insensitive_set_t aliases, semantic_views;
+        case_insensitive_set_t aliases, semantic_views, from_aliases;
         for (auto &item : select.select_list) {
             if (item->HasAlias()) aliases.insert(NameString(item->GetAlias()));
         }
@@ -1216,7 +1220,9 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
             bool bare;
         };
         vector<Reference> columns;
+        vector<string> using_columns;
         bool star = false;
+        bool decorated_measure = false;
         std::function<void(ParsedExpression &, bool)> collect = [&](ParsedExpression &expr, bool bare) {
             auto kind = expr.GetExpressionClass();
             if (kind == ExpressionClass::SUBQUERY || kind == ExpressionClass::LAMBDA) return;
@@ -1224,8 +1230,15 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
                 columns.push_back({expr.Cast<ColumnRefExpression>(), bare});
                 return;
             }
-            if (kind == ExpressionClass::WINDOW ||
-                (kind == ExpressionClass::FUNCTION && IsYardstickMeasureCall(expr.Cast<FunctionExpression>()))) {
+            if (kind == ExpressionClass::WINDOW) {
+                if (IsYardstickMeasureCall(expr.Cast<WindowExpression>())) decorated_measure = true;
+                bare = false;
+            } else if (kind == ExpressionClass::FUNCTION && IsYardstickMeasureCall(expr.Cast<FunctionExpression>())) {
+                auto &fn = expr.Cast<FunctionExpression>();
+                if (fn.Distinct() || fn.Filter() || fn.ExportState() ||
+                    (fn.OrderBy() && !fn.OrderBy()->orders.empty())) {
+                    decorated_measure = true;
+                }
                 bare = false;
             }
             ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { collect(child, bare); });
@@ -1241,10 +1254,26 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
             [&](unique_ptr<ParsedExpression> &expr) { collect(*expr, true); });
         if (select.where_clause) collect(*select.where_clause, false);
         for (auto &item : select.groups.group_expressions) collect(*item, false);
-        std::function<void(TableRef &)> translate = [&](TableRef &ref) {
+        std::function<void(TableRef &)> collect_from = [&](TableRef &ref) {
             if (ref.type == TableReferenceType::JOIN) {
                 auto &join = ref.Cast<JoinRef>();
                 if (join.condition) collect(*join.condition, false);
+                for (auto &column : join.using_columns) using_columns.push_back(NameString(column));
+                collect_from(*join.left);
+                collect_from(*join.right);
+                return;
+            }
+            if (ref.type == TableReferenceType::BASE_TABLE) {
+                auto input = GetName(ref.Cast<BaseTableRef>());
+                from_aliases.insert(ref.alias.empty() ? input.name : NameString(ref.alias));
+            } else if (!ref.alias.empty()) {
+                from_aliases.insert(NameString(ref.alias));
+            }
+        };
+        collect_from(*select.from_table);
+        std::function<void(TableRef &)> translate = [&](TableRef &ref) {
+            if (ref.type == TableReferenceType::JOIN) {
+                auto &join = ref.Cast<JoinRef>();
                 translate(*join.left);
                 translate(*join.right);
                 return;
@@ -1277,16 +1306,17 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
             if (!metrics.count(input.name)) return;
             auto alias = ref.alias.empty() ? input.name : NameString(ref.alias);
             vector<const char *> requested;
-            if (!star) {
-                for (auto &column : columns) {
-                    auto &parts = column.column.ColumnNames();
-                    if (parts.size() == 1 || parts[parts.size() - 2] == Identifier(alias)) {
-                        requested.push_back(parts.back().GetIdentifierName().c_str());
-                    }
+            for (auto &column : columns) {
+                auto &parts = column.column.ColumnNames();
+                if (parts.size() == 1 || StringUtil::CIEquals(NameString(parts[parts.size() - 2]), alias)) {
+                    requested.push_back(parts.back().GetIdentifierName().c_str());
                 }
             }
+            for (auto &column : using_columns) requested.push_back(column.c_str());
+            bool prefer_rollups =
+                !measure_view && !has_at && !decorated_measure && select.from_table->type == TableReferenceType::BASE_TABLE;
             auto result = sqlctx_snapshot_measure_source(snapshot.payload.c_str(), input.name.c_str(),
-                                                         requested.data(), requested.size());
+                                                         requested.data(), requested.size(), star, prefer_rollups);
             string source = result.sql ? result.sql : "";
             string error = result.error ? result.error : "";
             sqlctx_free_result(result);
@@ -1313,6 +1343,19 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
             translated_model = true;
         };
         translate(*select.from_table);
+        // Implicit relationship joins reference another semantic MODEL without
+        // naming it in FROM. Let the MODEL compiler handle those queries.
+        if (!models.empty() && !measure_view) {
+            for (auto &column : columns) {
+                auto &parts = column.column.ColumnNames();
+                if (parts.size() < 2) continue;
+                auto qualifier = NameString(parts[parts.size() - 2]);
+                if (!from_aliases.count(qualifier) && metrics.count(qualifier)) {
+                    unsupported = qualifier;
+                    return;
+                }
+            }
+        }
         unordered_set<const ParsedExpression *> implicit;
         // Bare MODEL metrics use caller context, including in HAVING. Leave
         // unqualified references unqualified for DuckDB's ambiguity checks.
@@ -1325,7 +1368,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
             if (i >= projections && parts.size() == 1 && aliases.count(field)) continue;
             bool wrap = false;
             for (auto &model : models) {
-                if (parts.size() > 1 && parts[parts.size() - 2] != Identifier(model.first)) continue;
+                if (parts.size() > 1 && !StringUtil::CIEquals(NameString(parts[parts.size() - 2]), model.first)) continue;
                 // Compact MODEL declarations retain quotes on field aliases.
                 auto &names = metrics.at(model.second);
                 wrap |= columns[i].bare && (names.count(field) || names.count(QuoteIdentifier(field)));

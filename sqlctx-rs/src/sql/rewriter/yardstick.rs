@@ -641,8 +641,9 @@ impl Lowerer<'_, '_> {
         map_free_columns(&mut value, &mut |node, local_aliases| {
             if let Expression::Column(mut column) = node {
                 let table = column.table.as_ref().map(|table| table.name.as_str());
-                if table.is_some_and(|table| aliases.contains(&table))
-                    || (table.is_none() && unqualified)
+                if table.is_some_and(|table| {
+                    aliases.iter().any(|alias| alias.eq_ignore_ascii_case(table))
+                }) || (table.is_none() && unqualified)
                 {
                     if local_aliases.contains(&target.to_ascii_lowercase()) {
                         return Err(SqlctxError::YardstickBinding(format!(
@@ -718,9 +719,10 @@ impl Lowerer<'_, '_> {
         let matches = sources
             .iter()
             .filter(|(model, alias)| {
-                qualifier
-                    .as_ref()
-                    .is_none_or(|qualifier| qualifier == alias || (!implicit && qualifier == model))
+                qualifier.as_ref().is_none_or(|qualifier| {
+                    qualifier.eq_ignore_ascii_case(alias)
+                        || (!implicit && qualifier.eq_ignore_ascii_case(model))
+                })
                     && self.rewriter.graph.get_model(model).is_some_and(|model| {
                         (!implicit
                             || model
@@ -2208,8 +2210,8 @@ impl Lowerer<'_, '_> {
                             }
                         }
                         if table.as_ref().is_none_or(|table| {
-                            table == model_name
-                                || table == alias
+                            table.eq_ignore_ascii_case(model_name)
+                                || table.eq_ignore_ascii_case(alias)
                                 || (raw_aggregate && table == "_inner")
                         }) && model.get_metric(&dependency).is_some()
                         {
@@ -2644,10 +2646,10 @@ impl Lowerer<'_, '_> {
                             let mut right = encode(eq.right)?;
                             map_columns(&mut right, &mut |node| {
                                 if let Some((table, name)) = reference(&node) {
-                                    if table
-                                        .as_deref()
-                                        .is_none_or(|table| table == alias || table == model_name)
-                                    {
+                                    if table.as_deref().is_none_or(|table| {
+                                        table.eq_ignore_ascii_case(alias)
+                                            || table.eq_ignore_ascii_case(model_name)
+                                    }) {
                                         if let Some(dimension) = model
                                             .get_dimension(&name)
                                             .filter(|_| !membership::projected(model))
@@ -3623,6 +3625,204 @@ fn split_modifiers(sql: &str, dialect: DialectType) -> Result<Vec<String>> {
         .collect())
 }
 
+impl Lowerer<'_, '_> {
+    /// Unwrap plain `AGGREGATE(metric)` calls targeting non-Yardstick MODELs so
+    /// the structured MODEL planner can apply rollups, segments, grains, and
+    /// implicit relationship joins.
+    fn unwrap_plain_model_aggregates(&self, statement: &Expression) -> Result<Option<String>> {
+        if self.calls.is_empty()
+            || !matches!(
+                statement,
+                Expression::Select(_)
+                    | Expression::Union(_)
+                    | Expression::Intersect(_)
+                    | Expression::Except(_)
+            )
+        {
+            return Ok(None);
+        }
+        for call in self.calls.values() {
+            if !call.visible
+                || !call.modifiers.is_empty()
+                || call.decoration.is_some()
+                || call.window.is_some()
+                || reference(&call.argument).is_none()
+            {
+                return Ok(None);
+            }
+        }
+        let is_measure_model = |model: &crate::core::Model| {
+            model.metadata.as_ref().is_some_and(|meta| {
+                meta.get("yardstick").is_some() || meta.get("sqlctx_measure_view").is_some()
+            })
+        };
+        let mut eligible = true;
+        let mut found_call = false;
+        for node in statement.dfs() {
+            let Expression::Select(select) = node else {
+                continue;
+            };
+            // Never unwrap if any Yardstick/measure view participates anywhere.
+            for leaf in lineage::relation_leaves(select) {
+                if let Some((name, _)) = table_name_and_alias(leaf) {
+                    if self
+                        .rewriter
+                        .graph
+                        .get_model(&name)
+                        .is_some_and(is_measure_model)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            let mut scope_placeholders = Vec::new();
+            let mut collect_scope = |expr: &Expression| -> Result<()> {
+                let mut encoded = encode(expr)?;
+                map_columns(&mut encoded, &mut |col| {
+                    if let Some((None, name)) = reference(&col) {
+                        if self.calls.contains_key(&name) {
+                            scope_placeholders.push(name);
+                        }
+                    }
+                    Ok(col)
+                })
+            };
+            for expr in &select.expressions {
+                collect_scope(expr)?;
+            }
+            if let Some(where_clause) = &select.where_clause {
+                collect_scope(&where_clause.this)?;
+            }
+            if let Some(having) = &select.having {
+                collect_scope(&having.this)?;
+            }
+            if let Some(qualify) = &select.qualify {
+                collect_scope(&qualify.this)?;
+            }
+            if let Some(order) = &select.order_by {
+                for item in &order.expressions {
+                    collect_scope(&item.this)?;
+                }
+            }
+            if let Some(group) = &select.group_by {
+                for expr in &group.expressions {
+                    collect_scope(expr)?;
+                }
+            }
+            if scope_placeholders.is_empty() {
+                continue;
+            }
+            found_call = true;
+            if !select.joins.is_empty() {
+                eligible = false;
+                break;
+            }
+            if let Some(group) = &select.group_by {
+                let encoded_group = encode(group)?;
+                if ["rollup", "cube", "grouping_sets"]
+                    .iter()
+                    .any(|kind| contains_kind(&encoded_group, kind))
+                {
+                    eligible = false;
+                    break;
+                }
+            }
+            let Some([source]) = select.from.as_ref().map(|from| from.expressions.as_slice())
+            else {
+                eligible = false;
+                break;
+            };
+            let Some((from_name, from_alias)) = table_name_and_alias(source) else {
+                eligible = false;
+                break;
+            };
+            let from_alias = from_alias.unwrap_or_else(|| from_name.clone());
+            let virtual_metrics = from_name.eq_ignore_ascii_case("metrics");
+            let from_model = (!virtual_metrics)
+                .then(|| self.rewriter.graph.get_model(&from_name))
+                .flatten();
+            if !virtual_metrics && from_model.is_none() {
+                eligible = false;
+                break;
+            }
+            for placeholder in scope_placeholders {
+                let Some((qualifier, metric_name)) = reference(&self.calls[&placeholder].argument)
+                else {
+                    eligible = false;
+                    break;
+                };
+                let resolved = match qualifier {
+                    None => {
+                        if let Some(model) = from_model {
+                            model.get_metric(&metric_name).is_some()
+                        } else {
+                            self.rewriter.graph.get_metric(&metric_name).is_some()
+                        }
+                    }
+                    Some(q) => {
+                        if let Some(model) = from_model.filter(|_| {
+                            q.eq_ignore_ascii_case(&from_alias)
+                                || q.eq_ignore_ascii_case(&from_name)
+                        }) {
+                            model.get_metric(&metric_name).is_some()
+                        } else {
+                            self.rewriter
+                                .graph
+                                .get_model(&q)
+                                .is_some_and(|model| {
+                                    !is_measure_model(model)
+                                        && model.get_metric(&metric_name).is_some()
+                                })
+                        }
+                    }
+                };
+                if !resolved {
+                    eligible = false;
+                    break;
+                }
+            }
+            if !eligible {
+                break;
+            }
+        }
+        if !eligible || !found_call {
+            return Ok(None);
+        }
+        let unwrapped = polyglot_sql::traversal::transform_all(statement.clone(), &|node| {
+            if let Some((None, name)) = reference(&node) {
+                if let Some(call) = self.calls.get(&name) {
+                    return Ok(call.argument.clone());
+                }
+            }
+            if let Expression::Select(mut select) = node {
+                if let Some(group) = &mut select.group_by {
+                    for expr in &mut group.expressions {
+                        if let Some(polyglot_sql::expressions::Literal::Number(raw)) =
+                            crate::core::literal(expr)
+                        {
+                            if let Ok(ordinal) = raw.parse::<usize>() {
+                                if let Some(target) =
+                                    ordinal.checked_sub(1).and_then(|i| select.expressions.get(i))
+                                {
+                                    let inner = match target {
+                                        Expression::Alias(alias) => &alias.this,
+                                        other => other,
+                                    };
+                                    *expr = inner.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(Expression::Select(select));
+            }
+            Ok(node)
+        })
+        .map_err(|error| invalid(error.to_string()))?;
+        self.sql(&unwrapped).map(Some)
+    }
+}
+
 impl QueryRewriter<'_> {
     pub(super) fn rewrite_yardstick(
         &self,
@@ -3639,12 +3839,13 @@ impl QueryRewriter<'_> {
         };
         let renamed = membership::protect_input_alias(sql, input)?;
         let (normalized, semantic) = lowerer.normalize(&renamed)?;
+        let has_table_function = tokens(sql, input)?.iter().any(|token| {
+            MEASURE_TABLE_FUNCTIONS
+                .iter()
+                .any(|name| token.text.eq_ignore_ascii_case(name))
+        });
         if lowerer.calls.is_empty()
-            && !tokens(sql, input)?.iter().any(|token| {
-                MEASURE_TABLE_FUNCTIONS
-                    .iter()
-                    .any(|name| token.text.eq_ignore_ascii_case(name))
-            })
+            && !has_table_function
             && !self.graph.models().any(|model| {
                 model
                     .metadata
@@ -3663,6 +3864,13 @@ impl QueryRewriter<'_> {
         let mut statements = parse_sql_with_dialect(&normalized, DialectType::DuckDB)?;
         if statements.len() != 1 {
             return Err(invalid("Yardstick requires a single statement"));
+        }
+        if !has_table_function {
+            if let Some(unwrapped) = lowerer.unwrap_plain_model_aggregates(&statements[0])? {
+                return self
+                    .rewrite_with_output_dialect(&unwrapped, DialectType::DuckDB, output)
+                    .map(Some);
+            }
         }
         let statement = lowerer.rename_payload_ctes(statements.remove(0))?;
         let mut value = encode(statement)?;

@@ -3698,6 +3698,8 @@ class QueryRewriter:
 
         call_map = {call.placeholder: call for call in calls}
         placeholder_names = set(call_map)
+        if unwrapped := self._try_unwrap_plain_model_aggregates(parsed, call_map):
+            return self._rewrite_python(unwrapped, strict=strict)
         rewritten_root: exp.Expression = parsed
         # Rewrite innermost SELECT scopes first so nested Yardstick placeholders are
         # resolved in their own FROM/JOIN context before outer scopes are processed.
@@ -3716,6 +3718,111 @@ class QueryRewriter:
                 rewritten_root = rewritten_scope
 
         return rewritten_root.sql(dialect=self.dialect)
+
+    def _try_unwrap_plain_model_aggregates(
+        self,
+        parsed: exp.Expression,
+        call_map: dict[str, _YardstickAggregateCall],
+    ) -> str | None:
+        """Unwrap plain AGGREGATE(metric) on non-Yardstick MODELs into the structured MODEL planner."""
+        if not call_map or not isinstance(parsed, (exp.Select, exp.SetOperation)):
+            return None
+        parsed_args: dict[str, exp.Column] = {}
+        for placeholder, call in call_map.items():
+            if call.modifiers or not call.include_visible_default:
+                return None
+            try:
+                arg = parse_fragment(call.argument_sql, self.dialect)
+            except SqlglotError:
+                return None
+            if not isinstance(arg, exp.Column):
+                return None
+            parsed_args[placeholder] = arg
+
+        def is_measure_model(model: Model) -> bool:
+            meta = model.metadata or {}
+            return isinstance(meta, dict) and ("yardstick" in meta or "sqlctx_measure_view" in meta)
+
+        models_by_lower = {name.lower(): model for name, model in self.graph.models.items()}
+        graph_metrics_lower = {name.lower() for name in self.graph.metrics}
+
+        # Never unwrap if any Yardstick/measure view participates anywhere.
+        for table in parsed.find_all(exp.Table):
+            model = models_by_lower.get(table.name.lower())
+            if model is not None and is_measure_model(model):
+                return None
+
+        found_call = False
+        for select_scope in parsed.find_all(exp.Select):
+            scope_placeholders = [
+                column
+                for column in self._columns_without_nested_scopes(select_scope)
+                if not column.table and column.name in call_map
+            ]
+            if not scope_placeholders:
+                continue
+            found_call = True
+            if select_scope.args.get("joins"):
+                return None
+            group = select_scope.args.get("group")
+            if group and (group.args.get("grouping_sets") or group.args.get("cube") or group.args.get("rollup")):
+                return None
+            from_clause = select_scope.args.get("from_")
+            if not from_clause or not isinstance(from_clause.this, exp.Table):
+                return None
+            from_name = from_clause.this.name
+            from_alias = from_clause.this.alias or from_name
+            virtual_metrics = from_name.lower() == "metrics"
+            from_model = None if virtual_metrics else models_by_lower.get(from_name.lower())
+            if not virtual_metrics and from_model is None:
+                return None
+            for col in scope_placeholders:
+                if isinstance(col.parent, (exp.Window, exp.Filter)):
+                    return None
+                arg = parsed_args[col.name]
+                qualifier = arg.table
+                metric_name = arg.name
+                if not qualifier:
+                    resolved = (
+                        from_model.get_metric(metric_name) is not None
+                        if from_model is not None
+                        else metric_name.lower() in graph_metrics_lower
+                    )
+                elif from_model is not None and qualifier.lower() in {from_alias.lower(), from_name.lower()}:
+                    resolved = from_model.get_metric(metric_name) is not None
+                else:
+                    target = models_by_lower.get(qualifier.lower())
+                    resolved = (
+                        target is not None
+                        and not is_measure_model(target)
+                        and target.get_metric(metric_name) is not None
+                    )
+                if not resolved:
+                    return None
+
+        if not found_call:
+            return None
+        unwrapped = parsed.copy()
+        for column in list(unwrapped.find_all(exp.Column)):
+            if not column.table and column.name in parsed_args:
+                column.replace(parsed_args[column.name].copy())
+        for select_scope in unwrapped.find_all(exp.Select):
+            group = select_scope.args.get("group")
+            if not group:
+                continue
+            resolved_groups = []
+            changed = False
+            for expr in group.expressions:
+                if isinstance(expr, exp.Literal) and expr.is_int:
+                    ordinal = int(expr.this)
+                    if 1 <= ordinal <= len(select_scope.expressions):
+                        resolved_groups.append(select_scope.expressions[ordinal - 1].unalias().copy())
+                        changed = True
+                        continue
+                resolved_groups.append(expr)
+            if changed:
+                group.set("expressions", resolved_groups)
+        return unwrapped.sql(dialect=self.dialect)
 
     def _rewrite_yardstick_select_scope(
         self,
@@ -4840,17 +4947,28 @@ class QueryRewriter:
         source_alias = arg_expr.table
 
         if source_alias:
-            if source_alias in source_models:
-                model_name = source_models[source_alias]
-                model_alias = source_alias
-            elif source_alias in self.graph.models:
-                model_name = source_alias
-                aliases = [alias for alias, model in source_models.items() if model == model_name]
-                if not aliases:
-                    raise YardstickBindingError(f"Model '{model_name}' is not present in query FROM/JOIN")
-                model_alias = aliases[0]
+            matched_alias = next(
+                (alias for alias in source_models if alias.lower() == source_alias.lower()),
+                None,
+            )
+            if matched_alias is not None:
+                model_name = source_models[matched_alias]
+                model_alias = matched_alias
             else:
-                raise YardstickBindingError(f"Unknown table/model alias '{source_alias}' in AGGREGATE({argument_sql})")
+                matched_model = next(
+                    (name for name in self.graph.models if name.lower() == source_alias.lower()),
+                    None,
+                )
+                if matched_model is not None:
+                    model_name = matched_model
+                    aliases = [alias for alias, model in source_models.items() if model == model_name]
+                    if not aliases:
+                        raise YardstickBindingError(f"Model '{model_name}' is not present in query FROM/JOIN")
+                    model_alias = aliases[0]
+                else:
+                    raise YardstickBindingError(
+                        f"Unknown table/model alias '{source_alias}' in AGGREGATE({argument_sql})"
+                    )
 
             model = self.graph.get_model(model_name)
             if not model.get_metric(measure_name):

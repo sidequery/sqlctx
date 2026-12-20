@@ -44,36 +44,43 @@ _QUERY_LITERAL = re.compile(rb"'((?:[^']|'')*)'|(\$\w*\$)(.*?)\2", re.DOTALL)
 def _references(tokens: list[str], *, replay_only: bool = False) -> tuple[set[str], set[str], bool]:
     functions = set()
     relations = set()
-    # A comma starts a relation only in the FROM list, not in a call,
-    # projection, or GROUP BY. Track that distinction in nested queries too.
-    from_lists = [False]
+    # Track [in_from_list, is_query_scope] per parenthesis depth so FROM inside
+    # EXTRACT/TRIM/SUBSTRING or IS DISTINCT FROM never starts a FROM list.
+    scopes: list[list[bool]] = [[False, True]]
     joined = False
     replayed = True
     for index, name in enumerate(tokens):
         if not name:
             continue
+        prev = tokens[index - 1] if index else ""
+        is_from_clause = name == "from" and prev != "distinct" and (len(scopes) == 1 or scopes[-1][1] or prev == "(")
         # Outer sorting and result projections are never part of a membership
         # probe. Inside a joined subquery those clauses can select its rows.
-        if replay_only and len(from_lists) == 1:
-            if name == "from":
+        if replay_only and len(scopes) == 1:
+            if is_from_clause:
                 replayed = True
             elif name in {"group", "having", "qualify", "order", "limit", "union", "select"}:
                 replayed = False
         if name == "(":
-            from_lists.append(False)
-        elif name == ")" and len(from_lists) > 1:
-            from_lists.pop()
-        elif name == "from":
-            from_lists[-1] = True
-        elif name in {"where", "group", "having", "qualify", "order", "limit", "union", "select"}:
-            from_lists[-1] = False
-        elif name == "join" or (name == "," and from_lists[-1]):
-            joined = True
+            scopes.append([False, False])
+        elif name == ")" and len(scopes) > 1:
+            scopes.pop()
+        elif name == "select":
+            scopes[-1][0] = False
+            scopes[-1][1] = True
+        elif is_from_clause:
+            scopes[-1][0] = True
+            scopes[-1][1] = True
+        elif name in {"where", "group", "having", "qualify", "order", "limit", "union"}:
+            scopes[-1][0] = False
+        elif name == "join" or (name == "," and scopes[-1][0]):
+            if replayed:
+                joined = True
         if not replayed:
             continue
         if index + 1 < len(tokens) and tokens[index + 1] == "(":
             functions.add(name)
-        if name in {"from", "join"} or (name == "," and from_lists[-1]):
+        if is_from_clause or name == "join" or (name == "," and scopes[-1][0]):
             first = index + 1
             while first < len(tokens) and tokens[first] in {"(", "lateral"}:
                 first += 1
@@ -97,11 +104,10 @@ def validate_join_replay(adapter, graph, query: str) -> None:
         validate_join_replay(adapter, graph, inner)
     if "from" not in tokens:
         return
-    source = tokens[tokens.index("from") :]
-    if "join" not in source and "," not in source:
+    if "join" not in tokens and "," not in tokens:
         return
     models = {name.lower(): model for name, model in graph.models.items() if "yardstick" in (model.metadata or {})}
-    functions, relations, joined = _references(source, replay_only=True)
+    functions, relations, joined = _references(tokens, replay_only=True)
     if not joined or not relations.intersection(models):
         return
     if "aggregate" not in tokens and "visible" not in tokens:
