@@ -30,8 +30,12 @@ fn python_extension_metadata_targets_the_expected_module_and_feature() {
 #[test]
 fn library_crate_types_cover_rust_c_abi_and_python_wasm_artifacts() {
     let cargo_toml = include_str!("../Cargo.toml");
+    let pyo3_cargo_toml = include_str!("../../crates/sqlctx-pyo3/Cargo.toml");
+    let pyproject = include_str!("../pyproject.toml");
 
-    assert!(cargo_toml.contains("crate-type = [\"rlib\", \"staticlib\", \"cdylib\"]"));
+    assert!(cargo_toml.contains("crate-type = [\"rlib\"]"));
+    assert!(pyo3_cargo_toml.contains("crate-type = [\"cdylib\"]"));
+    assert!(pyproject.contains("manifest-path = \"../crates/sqlctx-pyo3/Cargo.toml\""));
 }
 
 #[test]

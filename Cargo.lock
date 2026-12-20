@@ -2501,6 +2501,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlctx-pyo3"
+version = "0.14.0"
+dependencies = [
+ "pyo3",
+ "sqlctx",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

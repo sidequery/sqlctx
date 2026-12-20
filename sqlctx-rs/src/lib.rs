@@ -41,7 +41,7 @@ pub mod db;
 pub mod error;
 pub mod ffi;
 #[cfg(feature = "python")]
-mod python;
+pub mod python;
 pub mod runtime;
 pub mod semantic_input;
 pub mod sql;

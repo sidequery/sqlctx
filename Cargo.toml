@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "sqlctx-rs",
+    "crates/sqlctx-pyo3",
     "crates/dax-parser",
     "crates/dax-pyo3",
 ]

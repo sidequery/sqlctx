@@ -8,7 +8,7 @@ repository = "https://github.com/sidequery/sqlctx"
 homepage = "https://github.com/sidequery/sqlctx"
 
 [lib]
-crate-type = ["rlib", "staticlib", "cdylib"]
+crate-type = ["rlib"]
 
 [features]
 default = []

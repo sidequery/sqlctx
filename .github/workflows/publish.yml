@@ -149,6 +149,7 @@ jobs:
               Path("crates/dax-pyo3/pyproject.toml"),
               Path("sqlctx-rs/pyproject.toml"),
               Path("crates/dax-pyo3/Cargo.toml"),
+              Path("crates/sqlctx-pyo3/Cargo.toml"),
           )
           for path in version_files:
               lines = path.read_text().splitlines()
@@ -229,7 +230,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml sqlctx/__init__.py sqlctx/man/sqlctx.1 sqlctx-rs/pyproject.toml crates/dax-pyo3/pyproject.toml crates/dax-pyo3/Cargo.toml Cargo.lock uv.lock
+          git add pyproject.toml sqlctx/__init__.py sqlctx/man/sqlctx.1 sqlctx-rs/pyproject.toml crates/dax-pyo3/pyproject.toml crates/dax-pyo3/Cargo.toml crates/sqlctx-pyo3/Cargo.toml Cargo.lock uv.lock
           git diff --exit-code
           git commit -m "Bump version to $VERSION" -m "Release-Run: $GITHUB_RUN_ID"
           git tag -a "v$VERSION" -m "Release v$VERSION"
@@ -330,8 +331,9 @@ jobs:
       - name: Build abi3 wheel
         uses: PyO3/maturin-action@v1
         with:
+          working-directory: sqlctx-rs
           command: build
-          args: --release --locked --manifest-path sqlctx-rs/Cargo.toml --out sqlctx-rs/dist
+          args: --release --locked --out dist
           manylinux: ${{ matrix.manylinux || 'auto' }}
           target: ${{ matrix.target }}
 

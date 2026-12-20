@@ -1,0 +1,21 @@
+[package]
+name = "sqlctx-pyo3"
+version = "0.14.0"
+edition = "2021"
+description = "PyO3 cdylib wrapper for sqlctx-rs"
+license = "AGPL-3.0-only"
+repository = "https://github.com/sidequery/sqlctx"
+publish = false
+
+[lib]
+name = "sqlctx_rs"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+python = ["sqlctx/python", "dep:pyo3"]
+python-adbc = ["sqlctx/python-adbc", "dep:pyo3"]
+
+[dependencies]
+sqlctx = { path = "../../sqlctx-rs", default-features = false }
+pyo3 = { version = "0.29", optional = true, features = ["abi3-py311", "extension-module"] }

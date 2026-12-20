@@ -635,6 +635,7 @@ jobs:
               - 'sqlctx-rs/src/sql/rewriter.rs'
             rust:
               - 'sqlctx-rs/**'
+              - 'crates/sqlctx-pyo3/**'
               - 'sqlctx/runtime.py'
               - 'sqlctx/testing.py'
               - 'sqlctx/server/**'
@@ -909,13 +910,13 @@ jobs:
 
       - name: Smoke C ABI header and static library
         run: |
-          cargo build --release --lib
+          cargo rustc --release --lib --crate-type staticlib
           SQLCTX_STATICLIB="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release/libsqlctx.a"
           cc -std=c11 -Wall -Wextra -I include tests/c_abi_smoke.c "$SQLCTX_STATICLIB" -lpthread -ldl -lm -lrt -o /tmp/sqlctx_c_abi_smoke
           /tmp/sqlctx_c_abi_smoke
 
       - name: Build WASM host module
-        run: cargo build --no-default-features --features wasm --target wasm32-unknown-unknown --lib
+        run: cargo rustc --no-default-features --features wasm --target wasm32-unknown-unknown --lib --crate-type cdylib
 
       - name: Install wasm-bindgen test runner
         run: |
