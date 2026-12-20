@@ -26,6 +26,7 @@ from sqlctx.core.parameter import Parameter
 from sqlctx.core.registry import reset_current_layer, set_current_layer
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.core.table_calculation import TableCalculation
+from sqlctx.interchange.ossie.documents import thaw_json
 from sqlctx.validation import validate_model
 
 RUNTIME_VENDOR = "SQLCTX"
@@ -56,8 +57,12 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+def _extension_key(semantic_model: Mapping[str, object]) -> str:
+    return "nonportable_extensions" if semantic_model.get("version") == "0.3.0.dev0" else "custom_extensions"
+
+
 def _core_hash(semantic_model: Mapping[str, object]) -> str:
-    core = {key: value for key, value in semantic_model.items() if key != "custom_extensions"}
+    core = {key: thaw_json(value) for key, value in semantic_model.items() if key != _extension_key(semantic_model)}
     return hashlib.sha256(_json(core).encode()).hexdigest()
 
 
@@ -156,7 +161,7 @@ def encode_runtime_extension(
     semantic_model: Mapping[str, object],
     *,
     expression_dialect: str,
-) -> dict[str, str]:
+) -> dict[str, object]:
     """Capture declarative graph state without connection or request/user state."""
     payload = {
         "format": _FORMAT,
@@ -165,10 +170,16 @@ def encode_runtime_extension(
         "core_sha256": _core_hash(semantic_model),
         "graph": _graph_data(graph),
     }
-    extension = {"vendor_name": RUNTIME_VENDOR, "data": _json(payload)}
+    key = _extension_key(semantic_model)
+    # Detach mutable graph metadata and reject non-JSON values before publication.
+    serialized = _json(payload)
+    extension = {
+        "vendor_name": RUNTIME_VENDOR,
+        "data": json.loads(serialized) if key == "nonportable_extensions" else serialized,
+    }
     # Exercise exactly the same validation before publishing native state.
     decode_runtime_extension(
-        {**semantic_model, "custom_extensions": [extension]},
+        {**semantic_model, key: [extension]},
         target_dialect=expression_dialect,
     )
     return extension
@@ -185,9 +196,10 @@ def _object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, obj
 
 def decode_runtime_extension(semantic_model: Mapping[str, object], *, target_dialect: str) -> SemanticGraph | None:
     """Restore native state, refusing malformed, unsupported, or stale payloads."""
-    extensions = semantic_model.get("custom_extensions", [])
+    key = _extension_key(semantic_model)
+    extensions = semantic_model.get(key, [])
     if not isinstance(extensions, (list, tuple)):
-        raise ValueError("custom_extensions must be an array")
+        raise ValueError(f"{key} must be an array")
     recognized = [
         item
         for item in extensions
@@ -200,17 +212,23 @@ def decode_runtime_extension(semantic_model: Mapping[str, object], *, target_dia
     if len(recognized) != 1:
         raise ValueError("Exactly one sqlctx runtime extension is allowed per scope")
     extension = recognized[0]
-    if set(extension) != {"vendor_name", "data"} or not isinstance(extension.get("data"), str):
+    structured = key == "nonportable_extensions"
+    if set(extension) != {"vendor_name", "data"} or not isinstance(
+        extension.get("data"), Mapping if structured else str
+    ):
         raise ValueError("Malformed sqlctx runtime extension envelope")
     payload = _RuntimePayload.model_validate(
-        json.loads(extension["data"], object_pairs_hook=_object_without_duplicates)
+        thaw_json(extension["data"])
+        if structured
+        else json.loads(extension["data"], object_pairs_hook=_object_without_duplicates)
     )
     if payload.format != _READABLE_FORMATS[extension["vendor_name"]] or payload.version != _VERSION:
         raise ValueError("Unsupported sqlctx runtime extension format or version")
     dialect = payload.expression_dialect
-    if dialect not in {"ANSI_SQL", "BIGQUERY", "DATABRICKS", "SNOWFLAKE"}:
+    if dialect not in {"ANSI_SQL", "BIGQUERY", "DATABRICKS", "SNOWFLAKE", "DUCKDB", "POSTGRES"}:
         raise ValueError(f"Unsupported runtime expression dialect {dialect!r}")
-    if dialect != "ANSI_SQL" and dialect.lower() != target_dialect.lower():
+    target = target_dialect.strip().lower()
+    if dialect != "ANSI_SQL" and dialect.lower() != ("postgres" if target == "postgresql" else target):
         raise ValueError(f"Runtime extension requires target dialect {dialect!r}, received {target_dialect!r}")
     if payload.core_sha256 != _core_hash(semantic_model):
         raise ValueError("sqlctx runtime extension is stale: the Ossie core projection was edited")

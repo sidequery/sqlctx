@@ -29,9 +29,10 @@ independent choices. sqlctx supports these explicit contracts:
 | `ossie-core` | `0.2.0.dev0` | Ontology | `ontology-0.2.0.dev0` | `831f48e582731cf1ee2e65380ca5abf8157869c7` |
 | `ossie-core` | `0.2.0.dev0` | October logical | `logical-0.2.0.dev0-b6c702e` | `b6c702ed1c07e91382a69e870c875cbd19570828` |
 | `ossie-core` | `0.2.0.dev0` | October ontology | `ontology-0.2.0.dev0-b6c702e` | `b6c702ed1c07e91382a69e870c875cbd19570828` |
-| `ossie-core` | `0.2.0.dev0` | Latest pinned logical | `logical-0.2.0.dev0-172a3e5` | `172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1` |
+| `ossie-core` | `0.2.0.dev0` | November logical | `logical-0.2.0.dev0-172a3e5` | `172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1` |
 | `ossie-core` | `0.2.0.dev0` | Latest pinned ontology | `ontology-0.2.0.dev0-172a3e5` | `172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1` |
 | `ossie-core` | `0.2.0.dev0` | Standalone mapping | `mapping-0.2.0.dev0-172a3e5` | `172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1` |
+| `ossie-core` | `0.3.0.dev0` | Logical | `logical-0.3.0.dev0-aaa49bc` | `aaa49bc0b9aeef121d537ec2d83dcc623db1a49b` |
 | `dbt-1.12` | `0.1.0` | Logical compatibility alias | Pinned `logical-0.1.1`; the retained document still declares `0.1.0` | `faf581054dcf7964d5fe0ceae7d6f415c8ce32a5` |
 | `dbt-1.12` | `0.1.1` | Logical | `logical-0.1.1` | `faf581054dcf7964d5fe0ceae7d6f415c8ce32a5` |
 
@@ -56,13 +57,22 @@ The November 4 snapshot adds portable `expression.sql`, dataset-scoped metrics,
 open dialect names, and standalone ontology mappings. Historical snapshots
 retain their original schema assets and checksums.
 
-Parsing infers the logical snapshot from its shape. Current ontology markers
+The [pinned Apache converters](https://github.com/apache/ossie-converters/tree/20af762ca6d1dc73a4691d020b24df2729cd12b7)
+use the `0.3.0.dev0` logical schema at
+`aaa49bc`. Python selects this revision for that version. It preserves
+`display_name` and `extended_metadata` on fields and metrics. A hidden field
+remains queryable. Each entry in the `nonportable_extensions` array holds a
+`vendor_name` and a `data` object. Graph conversion reports omitted vendor
+annotations, AI context and alternate expressions for the selected scope.
+Use `--ossie-preserve-document` to retain the full document through conversion.
+
+For `0.2.0.dev0`, parsing infers the logical snapshot from its shape. Current ontology markers
 also select the newer snapshot; ambiguous ontology sources retain the older
 default unless `OssieParseOptions(schema_revision=...)` selects a pinned commit.
 The profile and preserved document carry that selection through serialization.
 The mutable development version alone does not identify a schema revision.
 
-New logical markers (`expression.sql`, dataset metrics, or an additional dialect
+Within `0.2.0.dev0`, logical markers (`expression.sql`, dataset metrics, or an additional dialect
 name) select the November snapshot. An ambiguous flat document keeps its
 October interpretation. Use `OssieParseOptions(schema_revision=...)` or
 `sqlctx convert --ossie-input-schema-revision 172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1`
@@ -70,6 +80,7 @@ to validate such a source explicitly against the newer contract. The separate
 `--ossie-schema-revision` option selects the synthesized output revision.
 `LATEST_OSSIE_SCHEMA_COMMIT` identifies the November pin; the existing
 `CURRENT_OSSIE_SCHEMA_COMMIT` constant retains its October value for compatibility.
+`DRAFT_OSSIE_SCHEMA_COMMIT` identifies the `0.3.0.dev0` pin.
 
 ## Pinned upstream validator gate
 
@@ -158,9 +169,17 @@ use the same dataset or metric names without colliding.
 
 ## Target-aware expression selection
 
-Executable import requires a target dialect. For each field or metric,
-sqlctx selects the exact matching Ossie expression when Ossie defines a
-label for that target: `BIGQUERY`, `SNOWFLAKE`, or `DATABRICKS`. Otherwise it
+For `0.3.0.dev0`, only `expression.sql` supplies portable SQL. It takes
+precedence over `nonportable_dialects`. Without it, Python looks for a known
+target SQL dialect, an explicitly supplied source dialect, then `ANSI_SQL`.
+A tagged `OSSIE_SQL_2026` entry alone remains opaque. Model metrics can use
+`AGG(dataset.metric)` to evaluate dataset metrics. In a dataset metric,
+`source.amount` reads the physical column while `amount` reads the logical
+field. A source measure in `AGG(source.measure)` requires row identity that
+sqlctx cannot establish from the document alone, so execution is refused.
+
+For the earlier profiles, sqlctx selects an exact matching expression for
+`BIGQUERY`, `SNOWFLAKE`, `DATABRICKS`, `CLICKHOUSE` or `SPARK` when available. Otherwise it
 lowers an `OSSIE_SQL_2026` variant when present, then falls back to an explicit
 `ANSI_SQL` variant. If none exists, the construct is
 diagnosed and excluded; sqlctx does not select an arbitrary first variant,
@@ -192,12 +211,13 @@ queries and nested subqueries, CTEs, set operations, query clauses, DDL, DML,
 commands, projection aliases, malformed text, and multiple statements are
 rejected. Dataset fields also reject aggregates outside a window. The gate does
 not impose an ANSI function allowlist on vendor-dialect variants. Current target
-parsers are BigQuery, Databricks, DuckDB, Postgres, Snowflake, and Spark.
+parsers are BigQuery, ClickHouse, Databricks, DuckDB, Postgres, Snowflake, and Spark.
 `BIGQUERY` is supported both for target-aware import and explicit graph
 synthesis.
 
-`source_dialect` is separate and is used only when classifying a dataset
-`source` as a table reference or SQL query. It is part of compilation identity.
+`source_dialect` controls how Python classifies a dataset `source` as a table
+reference or SQL query. For `0.3.0.dev0` it can also select a fallback SQL
+variant for translation to the target dialect. It is part of compilation identity.
 
 Semantic identifiers follow the pinned proposal's comparison rules. Regular
 identifiers are resolved case-insensitively after uppercasing. Double-quoted
@@ -219,16 +239,17 @@ executable lowering.
 | `primary_key` and `unique_keys` | Imported only when explicitly declared and structurally usable; no default `id` or other fabricated key |
 | Dataset fields | Become dimensions only with a selected, valid target expression; datatype and explicit time-role information are retained where representable |
 | Metrics | Become graph-level scalar SQL metrics only with a selected, valid target expression |
-| Dataset-scoped metrics (November profile) | Retain the owning dataset and are queried by `dataset.metric`; local fields and `source.column` retain their distinct meanings |
-| Relationships | Become many-to-one runtime edges only when identity, endpoints, key arrays, fields, arity, and target uniqueness are all verified |
+| Dataset-scoped metrics (November and 0.3 profiles) | Retain the owning dataset and are queried by `dataset.metric`. Local fields and `source.column` retain their distinct meanings |
+| Relationships | Default to many-to-one. The 0.3 profile also represents one-to-many and one-to-one, with ordered key pairs and checks on declared keys on the one side. |
 
 Relationship `name` is the edge identity. It is retained as `edge_id` so
 multiple edges between the same datasets remain distinguishable. Import never
-invents relationship names or missing key columns. The target columns must
-match the normalized column set of an explicitly declared primary or unique
-key, irrespective of declaration order. The original ordered source/target pairs
-are preserved when constructing the join; an unsafe relationship is
-preserved in the source document but excluded from executable topology.
+invents relationship names or missing key columns. Earlier profiles require
+the target columns to match the normalized column set of a declared primary
+or unique key, irrespective of declaration order. In `0.3.0.dev0`, keys are
+optional. Python issues a warning when a dataset required to be unique
+declares keys and the join columns cover none of them. In both cases joins preserve the
+order of the source and target column pairs.
 
 Both query engines evaluate declared logical fields before using them as keys or
 aggregate inputs. Independent dataset aggregates keep their own entity grain;
@@ -288,7 +309,12 @@ creation-time relation bindings; missing database views remove stale recipes.
 
 ## Wide-table query interface
 
-The strict Layer 3 binding accepts only `dimensions`, `metrics`, and one `filter`.
+The strict Layer 3 binding accepts `dimensions`, `metrics` and an optional
+row predicate. The November profile accepts one string under `filter`.
+The `aaa49bc` profile accepts an array under `filters` with zero or one
+expression. More than one produces `E_DEFERRED_MULTIPLE_FILTERS`.
+This profile allows duplicate output names. Use aliases to distinguish them
+when consuming rows by name.
 Use `--ossie-wide` with a JSON argument or `-` for stdin:
 
 ```bash
@@ -365,7 +391,14 @@ Exporting a runtime graph creates a new logical document. It requires both:
 - `expression_dialect`: the exact label for emitted SQL. Supported values are
   `ANSI_SQL`, `BIGQUERY`, `DATABRICKS`, and `SNOWFLAKE`.
 
-`schema_version` may also be selected explicitly; the current default is
+`--ossie-official-compatible` selects `0.3.0.dev0` by default. To request
+the same schema for an ordinary export, use `--ossie-schema-version 0.3.0.dev0`.
+This profile also accepts `DUCKDB`, `POSTGRES`, and `OSSIE_SQL_2026`.
+Only the last label writes the portable `sql` key. Other labels remain
+explicit dialect variants. The [conversion guide](conversion.md) covers
+the legacy converter switch.
+
+The ordinary graph export default remains
 `0.2.0.dev0` at revision `172a3e5`, producing the flat root. Pass
 `schema_revision="b6c702ed1c07e91382a69e870c875cbd19570828"` to target the October
 snapshot, or
@@ -392,7 +425,9 @@ time and window metrics, inheritance, security restrictions, private fields,
 custom or inactive joins, and relationship role aliases. Python sqlctx restores
 these definitions on import; security templates are evaluated for each query's
 user context. The extension records its SQL dialect and a fingerprint of the
-core projection. Unsupported versions, malformed payloads, incompatible dialects,
+core projection. The runtime extension requires a concrete SQL dialect or
+`ANSI_SQL`. Reserve `OSSIE_SQL_2026` for core expression export.
+Unsupported versions, malformed payloads, incompatible dialects,
 and edits that make the projection stale are rejected.
 
 Extension-dependent documents contain only an empty placeholder dataset in
@@ -414,8 +449,10 @@ Graph synthesis cannot create ontology documents or recover source-only fields.
 
 Directory loading recognizes explicit `*.ossie.json`, `*.ossie.yaml`, and
 `*.ossie.yml` files anywhere in the source tree, plus both logical YAML shapes.
-Arbitrarily named JSON documents discovered in a directory follow the dbt
-`OSI/` convention; an explicitly selected JSON file is inspected directly.
+The model loader recognizes flat JSON documents with `version`, `name` and
+`datasets` throughout a directory. For arbitrarily named JSON files using
+the older envelope, directory discovery follows the dbt `OSI/` convention.
+An explicitly selected JSON file is inspected directly.
 Generated `target/` and `dbt_packages/` artifacts are excluded. Malformed
 explicitly named files report an error.
 
@@ -451,16 +488,18 @@ Use `--force` only when intentionally replacing an existing output file.
 
 The experimental Rust runtime has a strict forward Ossie logical importer in
 its dedicated `ossie` adapter. It supports explicit consumer profiles,
-including `ossie-core` (`0.1.1` and `0.2.0.dev0`) and `dbt-1.12` compatibility
-profiles. It preserves separate semantic-model scopes and uses
-exact-target, portable, then `ANSI_SQL` expression selection for its supported runtime
-targets: `ANSI_SQL`, `DUCKDB`, `POSTGRES`, `SNOWFLAKE`, `DATABRICKS`, and
-`BIGQUERY`, `SPARK`, and `CLICKHOUSE`. Its import gate also checks scalar SQL structure, identifiers,
-declared primary and unique keys, relationship identity and endpoints, key
-arity, and target-key uniqueness. Invalid or unsupported input fails closed;
-the legacy `osi` adapter remains a separate compatibility surface.
-Spark retains its existing exact-dialect or ANSI fallback behavior; portable
-`OSSIE_SQL_2026` lowering is not enabled for Spark.
+including `ossie-core` (`0.1.1`, `0.2.0.dev0` and `0.3.0.dev0`) and `dbt-1.12` compatibility
+profiles. It preserves separate semantic-model scopes. Supported runtime
+targets include `ANSI_SQL`, `DUCKDB`, `POSTGRES`, `SNOWFLAKE`, `DATABRICKS`,
+`BIGQUERY`, `SPARK`, and `CLICKHOUSE`. Except for Spark, the `aaa49bc`
+profile prefers portable SQL, then an exact target variant, then `ANSI_SQL`.
+Older profiles prefer the exact target variant over portable SQL.
+The importer also checks scalar SQL structure, identifiers, declared primary
+and unique keys, relationship identity and endpoints, and key arity.
+Earlier profiles require a unique target key. Invalid or unsupported input fails closed.
+The legacy `osi` adapter remains a separate compatibility surface.
+Spark uses exact-dialect or ANSI fallback because it lacks portable
+`OSSIE_SQL_2026` lowering.
 
 The Python CLI/API uses the shared Python source importer before selecting the
 Python or Rust query engine. Preserved source documents, complete pinned JSON
@@ -468,9 +507,9 @@ Schema validation, ontology validation, permissive import, and export remain
 owned by that shared interchange API for both engine choices.
 
 The separate native Rust forward importer validates logical documents against
-five immutable logical schemas. Four are shared with Python (`0.1.1` and the
-three `0.2.0.dev0` revisions). The fifth is the flat Apache `0.3.0.dev0`
-draft at `d27a6be`. DuckDB can load that draft directly from a model file.
+six immutable logical schemas. Five are shared with Python (`0.1.1`, three
+`0.2.0.dev0` revisions and `0.3.0.dev0` at `aaa49bc`). The native importer
+also accepts the earlier `0.3.0.dev0` draft at `d27a6be`.
 These schemas are bundled for offline native and WASM
 builds. The evaluator covers every assertion used by those schemas and fails
 closed if an unsupported assertion is introduced. Logical validation reports
@@ -488,5 +527,5 @@ compiler.
 Native callers may select a pinned revision explicitly through the
 `*_with_revision` adapter methods or the Python extension's optional
 `schema_revision` argument. Newer logical syntax also selects the latest pin
-automatically. Latest portable model expressions reject the reserved `AGG()`
-operator; it belongs to the separate relational query interface.
+automatically. Native support for the query interfaces and portable metric
+composition varies by revision.

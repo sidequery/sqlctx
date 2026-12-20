@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 import sqlglot
@@ -33,8 +33,15 @@ from sqlctx.interchange.ossie.documents import (
 )
 from sqlctx.interchange.ossie.expression_validation import scalar_sql_expression_error
 from sqlctx.interchange.ossie.identifier import identifier_within_limit, is_quoted_identifier, normalize_identifier
+from sqlctx.interchange.ossie.latest_semantics import (
+    field_expression_error,
+    identifier_key,
+    is_dataset_measure,
+    is_measure_call,
+    measure_argument,
+)
 from sqlctx.interchange.ossie.parser import OssieParseResult
-from sqlctx.interchange.ossie.profiles import LATEST_OSSIE_SCHEMA_COMMIT, OssieImportPolicy
+from sqlctx.interchange.ossie.profiles import DATASET_METRIC_REVISIONS, OSSIE_CORE_0_3_0_DEV0, OssieImportPolicy
 from sqlctx.interchange.ossie.runtime_extension import decode_runtime_extension, resolve_runtime_graph
 from sqlctx.interchange.ossie.semantic_validation import (
     SemanticValidationResult,
@@ -58,7 +65,6 @@ _SQLGLOT_DIALECTS = {
     "databricks": "databricks",
     "duckdb": "duckdb",
     "postgres": "postgres",
-    "postgresql": "postgres",
     "snowflake": "snowflake",
     "spark": "spark",
 }
@@ -149,13 +155,19 @@ def _document_id(result: OssieParseResult) -> str:
 
 
 def _normalize_dialect(value: str) -> str:
-    return value.strip().lower().replace("-", "_")
+    name = value.strip().lower().replace("-", "_")
+    return "postgres" if name == "postgresql" else name
 
 
-def _expression_for_target(expression: object, target_dialect: str) -> tuple[str, str] | None:
+def _expression_for_target(
+    expression: object, target_dialect: str, source_dialect: str | None = None
+) -> tuple[str, str] | None:
     expression_object = _mapping(expression)
-    variants = _array(expression_object.get("dialects")) if expression_object else None
-    portable_sql = expression_object.get("sql") if expression_object else None
+    if not expression_object:
+        return None
+    draft_variants = "nonportable_dialects" in expression_object
+    variants = _array(expression_object.get("nonportable_dialects" if draft_variants else "dialects"))
+    portable_sql = expression_object.get("sql")
     if not variants and not isinstance(portable_sql, str):
         return None
 
@@ -169,9 +181,20 @@ def _expression_for_target(expression: object, target_dialect: str) -> tuple[str
         if isinstance(dialect, str) and dialect and isinstance(text, str) and text.strip():
             by_dialect.setdefault(dialect.upper(), text)
 
+    normalized = _normalize_dialect(target_dialect)
+    if draft_variants:
+        # Only sql is portable in the current draft. A vendor variant is
+        # executable only when we understand that specific SQL dialect.
+        if isinstance(portable_sql, str) and portable_sql.strip():
+            return portable_sql, "OSSIE_SQL_2026"
+        for candidate in (normalized, _normalize_dialect(source_dialect) if source_dialect else None):
+            if candidate in _SQLGLOT_DIALECTS:
+                label = _SQLGLOT_DIALECTS[candidate].upper()
+                if label in by_dialect:
+                    return by_dialect[label], label
+        return (by_dialect["ANSI_SQL"], "ANSI_SQL") if "ANSI_SQL" in by_dialect else None
     if isinstance(portable_sql, str) and portable_sql.strip():
         by_dialect["OSSIE_SQL_2026"] = portable_sql
-    normalized = _normalize_dialect(target_dialect)
     target_label = _DIALECT_LABELS.get(normalized)
     if target_label and target_label in by_dialect:
         return by_dialect[target_label], target_label
@@ -195,27 +218,44 @@ def _sql_expression_error(expression: str, target_dialect: str, *, row_level: bo
 
 
 def _lower_selected_sql(
-    selected: tuple[str, str], target_dialect: str, *, row_level: bool = False
+    selected: tuple[str, str], target_dialect: str, *, row_level: bool = False, draft: bool = False
 ) -> tuple[str, str | None]:
     expression, dialect = selected
     if dialect == "OSSIE_SQL_2026":
         from sqlctx.interchange.ossie.portable import lower_ossie_sql
 
         try:
-            expression = lower_ossie_sql(expression, target_dialect)
+            expression = lower_ossie_sql(expression, target_dialect, draft=draft)
         except ValueError as exc:
+            return expression, str(exc)
+    elif dialect.lower() in _SQLGLOT_DIALECTS and dialect.lower() != _SQLGLOT_DIALECTS.get(
+        _normalize_dialect(target_dialect)
+    ):
+        source = _SQLGLOT_DIALECTS[dialect.lower()]
+        error = scalar_sql_expression_error(expression, sqlglot_dialect=source, row_level=row_level)
+        if error:
+            return expression, error
+        try:
+            expression = sqlglot.parse_one(expression, read=source).sql(
+                dialect=_SQLGLOT_DIALECTS.get(_normalize_dialect(target_dialect)),
+                unsupported_level=sqlglot.ErrorLevel.RAISE,
+            )
+        except sqlglot.errors.SqlglotError as exc:
             return expression, str(exc)
     return expression, _sql_expression_error(expression, target_dialect, row_level=row_level)
 
 
-def _reference_key(identifier: exp.Identifier, expression_dialect: str) -> str:
-    """Compare a parsed identifier using the source contract, not the warehouse's case rules."""
+def _bare_field_name(name: str, dialect: str) -> bool:
+    """A synthesized dataset metric must resolve its unqualified field as a column."""
+    try:
+        return exp.column(name).sql(dialect=dialect) == name and isinstance(
+            sqlglot.parse_one(name, read=dialect), exp.Column
+        )
+    except sqlglot.errors.SqlglotError:
+        return False
 
-    quoted = identifier.args.get("quoted") and expression_dialect not in {"BIGQUERY", "DATABRICKS"}
-    return identifier.name if quoted else normalize_identifier(identifier.name)
 
-
-def _runtime_names(names: Sequence[str]) -> dict[str, str]:
+def _runtime_names(names: Sequence[str], *, field_dialect: str | None = None) -> dict[str, str]:
     """Decode quoted declarations without merging distinct source identities.
 
     Runtime planners also target engines with case-insensitive aliases. Keep
@@ -230,6 +270,12 @@ def _runtime_names(names: Sequence[str]) -> dict[str, str]:
     for name in sorted(names):
         candidate = candidates[name]
         safe = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate) is not None
+        if safe and field_dialect:
+            # Dataset metric export drops qualifiers. A decoded "true" would
+            # then become a literal, and "source" would shadow source.column.
+            safe = not (is_quoted_identifier(name) and candidate.upper() == "SOURCE") and all(
+                _bare_field_name(candidate, dialect) for dialect in {"snowflake", field_dialect}
+            )
         if safe and (not is_quoted_identifier(name) or counts[candidate.lower()] == 1):
             result[name] = candidate
             continue
@@ -251,6 +297,7 @@ def _dimension_declarations(model: Model) -> dict[str, str]:
     return {
         normalize_identifier((dimension.metadata or {}).get("ossie_source_name", dimension.name)): dimension.name
         for dimension in model.dimensions
+        if "ossie_internal_expression" not in (dimension.metadata or {})
     }
 
 
@@ -262,6 +309,7 @@ def _bind_metric_expression(
     target_dialect: str,
     expression_dialect: str,
     active_metrics: tuple[str, ...],
+    dataset_metrics: Mapping[tuple[str, str], str] | None = None,
 ) -> str:
     """Resolve logical fields and expand metric references before entering the native graph.
 
@@ -274,12 +322,16 @@ def _bind_metric_expression(
     parsed = sqlglot.parse_one(expression, read=dialect)
     changed = False
     for column in list(parsed.find_all(exp.Column)):
+        if dataset_metrics is not None and is_measure_call(column.parent):
+            continue
         if len(column.parts) > 2 or not isinstance(column.this, exp.Identifier):
             raise ValueError(f"Unsupported logical field reference {column.sql(dialect=dialect)!r}")
-        field_key = _reference_key(column.this, expression_dialect)
+        if dataset_metrics is not None and not column.table:
+            raise ValueError("Model metric references must name a declared dataset.field")
+        field_key = identifier_key(column.this, expression_dialect)
         if column.table:
             table = column.args.get("table")
-            model = models.get(_reference_key(table, expression_dialect)) if isinstance(table, exp.Identifier) else None
+            model = models.get(identifier_key(table, expression_dialect)) if isinstance(table, exp.Identifier) else None
             if model is None:
                 raise ValueError(f"Unknown logical dataset in {column.sql(dialect=dialect)!r}")
             candidates = [
@@ -288,6 +340,8 @@ def _bind_metric_expression(
                 if _dimension_declarations(model).get(field_key) == dimension.name
             ]
             if not candidates:
+                if dataset_metrics is not None:
+                    raise ValueError(f"Unknown logical field {column.sql(dialect=dialect)!r}")
                 if column.table != model.name:
                     column.set("table", exp.to_identifier(model.name, quoted=model.name.startswith('"')))
                     changed = True
@@ -333,13 +387,47 @@ def _bind_metric_expression(
             column.set("table", exp.to_identifier(model.name, quoted=model.name.startswith('"')))
             column.set("this", exp.to_identifier(dimension.name, quoted=dimension.name.startswith('"')))
             changed = True
+    if dataset_metrics is not None:
+        # Inline only after field binding: local metric SQL already uses runtime
+        # aliases, which can differ from the source's quoted identifiers.
+        for call in list(parsed.find_all(exp.Func)):
+            if not is_measure_call(call):
+                continue
+            argument = measure_argument(call)
+            if argument is None:
+                raise ValueError("AGG requires a single qualified measure reference without modifiers")
+            binding = (
+                identifier_key(argument.parts[0], expression_dialect),
+                identifier_key(argument.this, expression_dialect),
+            )
+            if binding not in dataset_metrics:
+                raise ValueError(f"AGG cannot resolve dataset metric {argument.sql()!r}")
+            measure = sqlglot.parse_one(dataset_metrics[binding], read=dialect)
+            if not is_dataset_measure(measure):
+                raise ValueError(f"AGG requires a valid aggregate measure, got {argument.sql()!r}")
+            replacement = exp.Paren(this=measure)
+            if call is parsed:
+                parsed = replacement
+            else:
+                call.replace(replacement)
+            changed = True
     return parsed.sql(dialect=dialect) if changed else expression
 
 
-def _bind_dataset_metric(expression: str, model: Model, target_dialect: str, expression_dialect: str) -> str:
+def _bind_dataset_metric(
+    expression: str,
+    model: Model,
+    target_dialect: str,
+    expression_dialect: str,
+    *,
+    draft: bool = False,
+    reserved_names: Collection[str] = (),
+) -> str:
     """Resolve dataset fields separately from physical source columns and row anchors."""
     dialect = _SQLGLOT_DIALECTS[_normalize_dialect(target_dialect)]
     tree = sqlglot.parse_one(expression, read=dialect)
+    if draft and any(is_measure_call(call) for call in tree.find_all(exp.Func)):
+        raise ValueError("AGG(source.measure) requires a source measure relation with known row identity")
     declarations = _dimension_declarations(model)
 
     def private_field(sql: str, prefix: str) -> str:
@@ -347,6 +435,7 @@ def _bind_dataset_metric(expression: str, model: Model, target_dialect: str, exp
             if (dimension.metadata or {}).get("ossie_internal_expression") == sql:
                 return dimension.name
         used = {dimension.name.lower() for dimension in model.dimensions}
+        used.update(normalize_identifier(name).lower() for name in reserved_names)
         index = 0
         name = prefix
         while name.lower() in used:
@@ -362,13 +451,13 @@ def _bind_dataset_metric(expression: str, model: Model, target_dialect: str, exp
             raise ValueError("Dataset metric references must be local fields or source.column")
         if column.table:
             table = column.args.get("table")
-            if not isinstance(table, exp.Identifier) or _reference_key(table, expression_dialect) != "SOURCE":
+            if not isinstance(table, exp.Identifier) or identifier_key(table, expression_dialect) != "SOURCE":
                 raise ValueError("Dataset metric cannot reference another dataset")
             if "SOURCE" in declarations:
                 raise ValueError("source.column is ambiguous when the dataset declares a field named source")
             name = private_field(column.this.sql(dialect=dialect), "__ossie_source")
         else:
-            name = declarations.get(_reference_key(column.this, expression_dialect))
+            name = declarations.get(identifier_key(column.this, expression_dialect))
             if name is None:
                 raise ValueError(f"Unknown dataset field {column.name!r}; qualify physical columns with source")
         column.set("this", exp.to_identifier(name))
@@ -405,25 +494,41 @@ def _bind_dataset_metric(expression: str, model: Model, target_dialect: str, exp
     return tree.sql(dialect=dialect)
 
 
-def _classify_source(source: str, source_dialect: str | None) -> tuple[str, str] | None:
-    dialect = _SQLGLOT_DIALECTS.get(_normalize_dialect(source_dialect)) if source_dialect else None
-    try:
-        statements = sqlglot.parse(source, read=dialect)
-        if len(statements) != 1:
-            return None
-        parsed = statements[0]
-    except sqlglot.errors.ParseError:
-        parsed = None
-    if isinstance(parsed, (exp.Query, exp.Subquery)):
-        if any(not select.expressions for select in parsed.find_all(exp.Select)):
-            return None
-        return "query", source
-
-    try:
-        sqlglot.parse_one(source, read=dialect, into=exp.Table)
-    except sqlglot.errors.ParseError:
-        return None
-    return "table", source
+def _classify_source(
+    source: str, source_dialect: str | None, target_dialect: str | None = None
+) -> tuple[str, str, str | None] | None:
+    source_name = _normalize_dialect(source_dialect) if source_dialect else None
+    target = _normalize_dialect(target_dialect) if target_dialect else None
+    dialects = [None if source_name == "ansi_sql" else source_name]
+    if target and not source_name and "`" in source:
+        # Try the original grammar first (backticks in literals need no
+        # conversion). Honor BigQuery's dotted paths on backtick fallback.
+        dialects.append(target if target in {"bigquery", "databricks", "spark", "clickhouse"} else "databricks")
+    for dialect in dialects:
+        try:
+            try:
+                statements = sqlglot.parse(source, read=dialect)
+                if len(statements) != 1:
+                    return None
+                parsed = statements[0]
+            except sqlglot.errors.ParseError:
+                parsed = None
+            if isinstance(parsed, (exp.Query, exp.Subquery)):
+                if any(not select.expressions for select in parsed.find_all(exp.Select)):
+                    return None
+                kind = "query"
+            else:
+                parsed = sqlglot.parse_one(source, read=dialect, into=exp.Table)
+                kind = "table"
+            if not source_name and dialect and dialect != target:
+                source = parsed.sql(dialect=_SQLGLOT_DIALECTS.get(target), unsupported_level=sqlglot.ErrorLevel.RAISE)
+            qualifier = None
+            if kind == "table" and isinstance(parsed.this, exp.Identifier):
+                qualifier = identifier_key(parsed.this, (dialect or "").upper())
+            return kind, source, qualifier
+        except (sqlglot.errors.SqlglotError, ValueError):
+            continue
+    return None
 
 
 def _runtime_dimension_type(logical_type: str | None, is_time: bool) -> str:
@@ -505,9 +610,24 @@ def _lower_scope(
     dataset_values = _array(semantic_model.get("datasets")) if runtime_override is None else ()
     dataset_names = _runtime_names([name for _, _, name in _unique_named_items(dataset_values)])
     lowered_models: dict[str, Model] = {}
+    draft = result.profile == OSSIE_CORE_0_3_0_DEV0
+    bound_dataset_metrics: dict[tuple[str, str], str] = {}
+
+    def select_expression(definition: JSONObject):
+        return _expression_for_target(definition.get("expression"), target_dialect, source_dialect if draft else None)
+
+    def member_metadata(definition: JSONObject, selected: tuple[str, str], lowered_sql: str) -> dict:
+        metadata = {
+            f"ossie_{key}": definition[key] for key in ("display_name", "extended_metadata") if key in definition
+        }
+        if draft and selected[1] == "OSSIE_SQL_2026":
+            # SQL lowering can erase distinctions (date parts, measure references)
+            # that synthesis cannot recover from the target SQL alone.
+            metadata.update(ossie_portable_sql=selected[0], ossie_lowered_sql=lowered_sql)
+        return metadata
 
     def unsafe_latest_construct(pointer: str) -> bool:
-        return bool(result.profile and result.profile.schema_revision == LATEST_OSSIE_SCHEMA_COMMIT) and any(
+        return bool(result.profile and result.profile.schema_revision in DATASET_METRIC_REVISIONS) and any(
             diagnostic.severity is OssieDiagnosticSeverity.ERROR
             and (diagnostic.json_pointer == pointer or diagnostic.json_pointer.startswith(pointer + "/"))
             for diagnostic in document_diagnostics
@@ -531,7 +651,7 @@ def _lower_scope(
                     )
                 )
                 continue
-            classified_source = _classify_source(source, source_dialect)
+            classified_source = _classify_source(source, source_dialect, target_dialect if draft else None)
             if classified_source is None:
                 diagnostics.append(
                     _diagnostic(
@@ -544,14 +664,21 @@ def _lower_scope(
                 )
                 continue
 
+            source_kind, source_text, source_qualifier = classified_source
             dimensions: list[Dimension] = []
             fields = _array(dataset.get("fields"))
-            field_names = _runtime_names([name for _, _, name in _unique_named_items(fields)])
+            member_names = [name for _, _, name in _unique_named_items(fields)]
+            if draft:
+                # Fields and measures share the dataset's identifier namespace.
+                member_names.extend(name for _, _, name in _unique_named_items(_array(dataset.get("metrics"))))
+            field_names = _runtime_names(
+                member_names, field_dialect=_SQLGLOT_DIALECTS.get(_normalize_dialect(target_dialect)) if draft else None
+            )
             for field_index, field, field_name in _unique_named_items(fields):
                 field_pointer = f"{pointer}/fields/{field_index}"
                 if unsafe_latest_construct(field_pointer):
                     continue
-                selected = _expression_for_target(field.get("expression"), target_dialect)
+                selected = select_expression(field)
                 if selected is None:
                     diagnostics.append(
                         _diagnostic(
@@ -566,7 +693,14 @@ def _lower_scope(
                         )
                     )
                     continue
-                expression, expression_error = _lower_selected_sql(selected, target_dialect, row_level=True)
+                expression, expression_error = _lower_selected_sql(
+                    selected, target_dialect, row_level=True, draft=draft
+                )
+                if draft and not expression_error and selected[1] != "OSSIE_SQL_2026":
+                    tree = sqlglot.parse_one(expression, read=_SQLGLOT_DIALECTS[_normalize_dialect(target_dialect)])
+                    qualifiers = (normalize_identifier(dataset_name), source_qualifier)
+                    if error := field_expression_error(tree, selected[1], qualifiers):
+                        expression_error = error[1]
                 if expression_error is not None:
                     diagnostics.append(
                         _diagnostic(
@@ -597,7 +731,11 @@ def _lower_scope(
                         sql=expression,
                         description=field.get("description") if isinstance(field.get("description"), str) else None,
                         label=field.get("label") if isinstance(field.get("label"), str) else None,
-                        metadata={"ossie_source_name": field_name},
+                        metadata={
+                            "ossie_source_name": field_name,
+                            **member_metadata(field, selected, expression),
+                            **({"ossie_measure_only": True} if draft and dimension is None else {}),
+                        },
                     )
                 except (TypeError, ValueError) as exc:
                     diagnostics.append(
@@ -623,7 +761,6 @@ def _lower_scope(
                 resolved_key = _canonical_columns(_array(value), field_declarations)
                 if resolved_key is not None:
                     unique_keys.append(resolved_key)
-            source_kind, source_text = classified_source
             try:
                 model = Model(
                     name=dataset_names[dataset_name],
@@ -673,14 +810,21 @@ def _lower_scope(
                     pointer = f"{scope_pointer}/datasets/{dataset_index}/metrics/{metric_index}"
                     if unsafe_latest_construct(pointer):
                         continue
-                    selected = _expression_for_target(metric.get("expression"), target_dialect)
+                    selected = select_expression(metric)
                     try:
                         if selected is None:
                             raise ValueError("No expression is available for the requested target")
-                        expression, error = _lower_selected_sql(selected, target_dialect)
+                        expression, error = _lower_selected_sql(selected, target_dialect, draft=draft)
                         if error:
                             raise ValueError(error)
-                        expression = _bind_dataset_metric(expression, model, target_dialect, selected[1])
+                        expression = _bind_dataset_metric(
+                            expression,
+                            model,
+                            target_dialect,
+                            selected[1],
+                            draft=draft,
+                            reserved_names=local_names if draft else (),
+                        )
                         runtime_name = f"{model.name}.{local_names[metric_name]}"
                         metric_object = Metric(
                             name=runtime_name,
@@ -694,6 +838,7 @@ def _lower_scope(
                                 "ossie_dataset_owner": model.name,
                                 "ossie_dataset_name": dataset_name,
                                 "ossie_source_name": metric_name,
+                                **member_metadata(metric, selected, expression),
                             },
                             logical_data_type=metric.get("datatype")
                             if isinstance(metric.get("datatype"), str)
@@ -703,6 +848,9 @@ def _lower_scope(
                             else None,
                         )
                         graph.add_metric(metric_object, model_name=model.name)
+                        bound_dataset_metrics[normalize_identifier(dataset_name), normalize_identifier(metric_name)] = (
+                            expression
+                        )
                     except (TypeError, ValueError) as exc:
                         diagnostics.append(
                             _diagnostic(
@@ -742,13 +890,15 @@ def _lower_scope(
             )
             if to_model:
                 target_keys.update(frozenset(key) for key in to_model.unique_keys or ())
+            cardinality = relationship.get("cardinality", "ManyToOne") if draft else "ManyToOne"
             safe = (
-                from_model is not None
+                cardinality in ("ManyToOne", "OneToMany", "OneToOne")
+                and from_model is not None
                 and to_model is not None
                 and from_key is not None
                 and to_key is not None
                 and len(canonical_from_columns or ()) == len(canonical_to_columns or ())
-                and frozenset(canonical_to_columns or ()) in target_keys
+                and (draft or frozenset(canonical_to_columns or ()) in target_keys)
                 and all(from_model.get_dimension(column) is not None for column in canonical_from_columns or ())
                 and all(to_model.get_dimension(column) is not None for column in canonical_to_columns or ())
             )
@@ -767,9 +917,11 @@ def _lower_scope(
                 Relationship(
                     name=to_model.name,
                     edge_id=edge_id,
-                    type="many_to_one",
-                    foreign_key=from_key,
-                    primary_key=to_key,
+                    type={"ManyToOne": "many_to_one", "OneToMany": "one_to_many", "OneToOne": "one_to_one"}[
+                        cardinality
+                    ],
+                    foreign_key=from_key if cardinality == "ManyToOne" else to_key,
+                    primary_key=to_key if cardinality == "ManyToOne" else from_key,
                 )
             )
 
@@ -778,14 +930,14 @@ def _lower_scope(
         metric_expressions = {
             normalize_identifier(name): (name, lowered[0], selected[1])
             for _, metric, name in _unique_named_items(metrics)
-            if (selected := _expression_for_target(metric.get("expression"), target_dialect)) is not None
-            if (lowered := _lower_selected_sql(selected, target_dialect))[1] is None
+            if (selected := select_expression(metric)) is not None
+            if (lowered := _lower_selected_sql(selected, target_dialect, draft=draft))[1] is None
         }
         for metric_index, metric, metric_name in _unique_named_items(metrics):
             pointer = f"{scope_pointer}/metrics/{metric_index}"
             if unsafe_latest_construct(pointer):
                 continue
-            selected = _expression_for_target(metric.get("expression"), target_dialect)
+            selected = select_expression(metric)
             if selected is None:
                 diagnostics.append(
                     _diagnostic(
@@ -801,7 +953,7 @@ def _lower_scope(
                 )
                 continue
             _, expression_dialect = selected
-            expression, expression_error = _lower_selected_sql(selected, target_dialect)
+            expression, expression_error = _lower_selected_sql(selected, target_dialect, draft=draft)
             if expression_error is not None:
                 diagnostics.append(
                     _diagnostic(
@@ -824,6 +976,7 @@ def _lower_scope(
                     target_dialect=target_dialect,
                     expression_dialect=expression_dialect,
                     active_metrics=(normalize_identifier(metric_name),),
+                    dataset_metrics=bound_dataset_metrics if draft else None,
                 )
                 metric_object = Metric(
                     name=metric_names[metric_name],
@@ -833,6 +986,7 @@ def _lower_scope(
                     metadata={
                         "ossie_expression_dialect": expression_dialect,
                         "ossie_target_dialect": _normalize_dialect(target_dialect),
+                        **member_metadata(metric, selected, expression),
                         **({"ossie_source_name": metric_name} if metric_names[metric_name] != metric_name else {}),
                     },
                     logical_data_type=(metric.get("datatype") if isinstance(metric.get("datatype"), str) else None),
@@ -956,7 +1110,8 @@ def lower_ossie_document(
         if (model := _mapping(value)) is not None
         if (model_name := _name(model.get("name"))) is not None
     ]
-    latest = bool(parse_result.profile and parse_result.profile.schema_revision == LATEST_OSSIE_SCHEMA_COMMIT)
+    latest = bool(parse_result.profile and parse_result.profile.schema_revision in DATASET_METRIC_REVISIONS)
+    extensions = "nonportable_extensions" if parse_result.profile == OSSIE_CORE_0_3_0_DEV0 else "custom_extensions"
     name_counts = Counter(
         normalize_identifier(name) for _, _, _, name in named_models if latest or identifier_within_limit(name)
     )
@@ -976,7 +1131,7 @@ def lower_ossie_document(
                     parse_result,
                     code="ossie.lowering.runtime_extension_invalid",
                     message=f"sqlctx runtime extension cannot be restored safely: {exc}",
-                    pointer=f"{scope_pointer}/custom_extensions",
+                    pointer=f"{scope_pointer}/{extensions}",
                     scope=scope_id,
                 )
             )
@@ -989,7 +1144,7 @@ def lower_ossie_document(
                     severity=OssieDiagnosticSeverity.WARNING,
                     code="ossie.lowering.runtime_extension_restored",
                     message="Restored native sqlctx runtime semantics; other consumers require sqlctx extension support.",
-                    json_pointer=f"{scope_pointer}/custom_extensions",
+                    json_pointer=f"{scope_pointer}/{extensions}",
                     scope=scope_id,
                     source=_source_location(parse_result),
                     profile=parse_result.profile,

@@ -34,12 +34,14 @@ from sqlctx.interchange.ossie.profiles import (
     CURRENT_OSSIE_SCHEMA_COMMIT,
     DBT_1_12_0_1_0_ALIAS,
     DBT_1_12_0_1_1,
+    DRAFT_OSSIE_SCHEMA_COMMIT,
     LATEST_OSSIE_SCHEMA_COMMIT,
     LEGACY_OSSIE_SCHEMA_COMMIT,
     OSSIE_CORE_0_1_1,
     OSSIE_CORE_0_2_0_CURRENT,
     OSSIE_CORE_0_2_0_DEV0,
     OSSIE_CORE_0_2_0_LATEST,
+    OSSIE_CORE_0_3_0_DEV0,
     OSSIE_PROFILES,
     OssieConsumerProfile,
     OssieImportPolicy,
@@ -69,6 +71,8 @@ from sqlctx.interchange.ossie.synthesis import (
 
 __all__ = [
     "CURRENT_OSSIE_SCHEMA_COMMIT",
+    "DRAFT_OSSIE_SCHEMA_COMMIT",
+    "OSSIE_CORE_0_3_0_DEV0",
     "LATEST_OSSIE_SCHEMA_COMMIT",
     "OSSIE_CORE_0_2_0_LATEST",
     "OssieMappingDocument",

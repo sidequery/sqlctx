@@ -16,6 +16,8 @@ from sqlglot import exp
 
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.interchange.ossie.identifier import normalize_identifier
+from sqlctx.interchange.ossie.latest_semantics import is_dataset_measure
+from sqlctx.interchange.ossie.profiles import DATASET_METRIC_REVISIONS, DRAFT_OSSIE_SCHEMA_COMMIT
 from sqlctx.sql.rendering import render_ossie_sql as render_sql
 
 
@@ -224,6 +226,7 @@ class RelationalCompiler:
     def __init__(self, graph: SemanticGraph, dialect: str):
         self.graph = graph
         self.dialect = dialect
+        self.draft = graph.metadata.get("ossie_schema_revision") == DRAFT_OSSIE_SCHEMA_COMMIT
         self.serial = 0
         self.view_stack: set[str] = set()
         self.models = {
@@ -231,7 +234,7 @@ class RelationalCompiler:
             for name, model in graph.models.items()
             if (model.metadata or {}).get("ossie_scope_name")
             and (
-                (model.metadata or {}).get("ossie_schema_revision") == "172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1"
+                (model.metadata or {}).get("ossie_schema_revision") in DATASET_METRIC_REVISIONS
                 or any(
                     (metric.metadata or {}).get("ossie_dataset_metric") and graph.metric_owners.get(metric_name) == name
                     for metric_name, metric in graph.metrics.items()
@@ -249,6 +252,20 @@ class RelationalCompiler:
         ]
         if len(nodes) != 1:
             raise _error("Multiple statements are not supported")
+        # DuckDB and PostgreSQL number Sunday as zero. A query over a current
+        # Ossie relation uses the same ISO convention as its declared fields.
+        if self.draft and self.dialect in {"duckdb", "postgres"}:
+            for node in nodes[0].find_all(exp.Extract, exp.Anonymous):
+                if isinstance(node, exp.Extract) and node.this.name.upper() == "DAYOFWEEK":
+                    node.set("this", exp.Var(this="ISODOW"))
+                elif (
+                    isinstance(node, exp.Anonymous)
+                    and node.name.upper() == "DATE_PART"
+                    and len(node.expressions) == 2
+                    and isinstance(node.expressions[0], exp.Literal)
+                    and node.expressions[0].name.upper() == "DAYOFWEEK"
+                ):
+                    node.expressions[0].replace(exp.Literal.string("isodow"))
         return nodes[0]
 
     def relevant(self, node: exp.Expression) -> bool:
@@ -283,6 +300,8 @@ class RelationalCompiler:
     def model_relation(self, model) -> Relation:
         expression_dialect = (model.metadata or {}).get("ossie_target_dialect") or self.dialect
         source_dialect = (model.metadata or {}).get("ossie_source_dialect") or expression_dialect
+        if source_dialect == "ansi_sql":
+            source_dialect = None
         source = (
             sqlglot.parse_one(model.sql, read=source_dialect)
             if model.sql
@@ -958,6 +977,8 @@ class RelationalCompiler:
         source, column = self.resolve(arguments[0], sources, outer)
         if column.recipe is None:
             raise _error("AGG requires a measure, not an ordinary field")
+        if self.draft and column.recipe.identity is not None and not is_dataset_measure(column.recipe.expression):
+            raise _error("AGG requires a valid aggregate measure")
         return source.recipe(column)
 
     def define(self, expression, sources, ctes, outer, identity):

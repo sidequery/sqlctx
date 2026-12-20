@@ -4,12 +4,15 @@
 `ossie-sigma` executable. sqlctx never installs it, downloads dependencies,
 or calls Sigma automatically. Install it in a separate environment and expose
 its executable on `PATH`; the converter requires Python 3.11+. See the
-[upstream converter documentation](https://github.com/apache/ossie-converters/blob/011ea9f9a1e2c941f351e18e071622339ccae881/sigma/README.md).
+[upstream converter documentation](https://github.com/apache/ossie-converters/blob/20af762ca6d1dc73a4691d020b24df2729cd12b7/sigma/README.md).
 
 The bridge was tested against `apache/ossie-converters` commit
-`011ea9f9a1e2c941f351e18e071622339ccae881`, with its `apache/ossie` submodule at
-`01a5488d840deda309aac68cc0b312c195369b8d`. Its checks remain conservative when a
-different installed converter version is used.
+`20af762ca6d1dc73a4691d020b24df2729cd12b7`, with its `apache/ossie` submodule at
+`aaa49bc0b9aeef121d537ec2d83dcc623db1a49b`. Export uses Ossie `0.3.0.dev0` by
+default. For an older converter that expects `0.2.0.dev0`, pass
+`--ossie-schema-version 0.2.0.dev0` on export. Import detects the emitted profile.
+An optional `--ossie-schema-revision` must match the selected version.
+Incompatible pins fail before invoking the exporter.
 
 ## CLI
 
@@ -40,10 +43,10 @@ is reserved for `--to ossie`. Use `--force` only to replace an existing output.
 |---|---|
 | Root | `kind: data-model`, `name`, optional `description`, `pages`, and ordinary model identity/version/audit fields (`schemaVersion`, `dataModelId`, `folderId`, `documentVersion`, `latestDocumentVersion`, `createdAt`, `createdBy`, `updatedAt`, `updatedBy`, `ownerId`, `url`). |
 | Page | Only `id`, `name`, and `elements`; the document must contain table elements. |
-| Element | `kind: table`, unique nonempty `id`, optional `name`/`description`, `source`, nonempty `columns`, optional `metrics`, `relationships`, and `uniqueKeys`. |
+| Element | `kind: table`, unique nonempty `id`, optional `name`/`description`, `source`, nonempty `columns`, optional `metrics`, `relationships`, and `uniqueKeys`. Each key must identify a distinct modeled column. |
 | Source | Only `kind: warehouse-table`, `path`, and optional `connectionId`; `path` must be nonempty and contain only simple unquoted identifiers (`[A-Za-z_][A-Za-z0-9_]*`). SQL, join, union, and other derived source kinds are rejected. |
-| Column/metric | Only `id`, `name`, `formula`, `description`, and `format`. Columns require direct unqualified physical references such as `[raw_amount]`; calculated formulas and sibling-column references are rejected. Metrics may use supported formulas with a faithful official SQL translation. |
-| Relationship import | Only `id`, `name`, `description`, `targetElementId`, `keys`, and optional `relationshipType: N:1`. Every key needs both column IDs, each resolving to exactly one modeled column on its respective element. Raw `inode-...` physical references are outside this subset. |
+| Column/metric | Unique nonempty `id` and `formula`, optional `name`, `description`, and `format`. Columns support direct physical references and translatable row-level formulas. Metrics may use supported formulas with a faithful official SQL translation. |
+| Relationship | `id`, `name`, `description`, `targetElementId`, `keys`, and optional `relationshipType` (`N:1` by default, `1:N`, or `1:1`). Every key needs both column IDs, each resolving to exactly one modeled column on its respective element. Raw `inode-...` physical references are outside this subset. |
 
 All tables must share the same `connectionId`, or all must leave it unspecified.
 Mixed connections are rejected because the executable graph cannot preserve
@@ -56,35 +59,54 @@ SQL source names at dots on export. Names containing dots, spaces, or SQL quotes
 are therefore rejected in both directions, before output is published. For
 example, `path: ["a.b"]` cannot be treated as `path: ["a", "b"]`.
 
-Calculated columns are outside this bridge subset because the pinned converter
-can translate references to sibling columns as physical SQL identifiers without
-expanding the sibling's formula. A renamed column `amount = [raw_amount]` is
-supported, but a second column referring to `[amount]` is rejected; otherwise it
-could read a different physical column named `amount`.
+Columns can reference their physical source directly, as in `[orders/raw_amount]`
+for a path ending in `orders`. Unqualified names can reference other modeled
+columns in the same table. If `amount = [raw_amount]`, a second column
+`doubled = [amount] * 2` must read `raw_amount`. The bridge checks the physical
+inputs of the translated SQL against the dependencies in the Sigma formulas.
+It rejects mismatched inputs, cycles, ambiguous names, cross-table column
+references, and aggregate or window expressions used as row-level columns.
+Sibling references require an Ossie 0.3 converter. Earlier converters may omit
+the sibling's calculation even when the physical column names stay the same.
 
-Unknown native properties are rejected, including filters, column security,
-hidden/presentation layout configuration, grouping, sorting, and metric timeline
-settings. Unsupported user-dependent or parameterized formulas fail translation
+Metric formulas must reference modeled columns by their unqualified names.
+For example, `Sum([amount])` aggregates the modeled value. A reference such as
+`Sum([orders/amount])` could bind a raw value to a calculated column.
+The bridge rejects such references.
+
+On import the bridge guards division by zero with SQL `NULLIF` in both
+columns and metrics. It preserves the grouping of compound predicates inside
+`IsNull` and `IsNotNull`, including references to calculated siblings.
+
+The pinned converter implements [substring searches](https://help.sigmacomputing.com/docs/contains)
+using SQL `LIKE`. The bridge rejects dynamic search strings and literals
+containing `%`, `_`, or backslashes, which can change the match. It rejects
+`Right` because the converter's computed substring offset can change the
+result for short strings and calculated lengths. It also
+rejects [DateAdd](https://help.sigmacomputing.com/docs/dateadd) and
+[DateDiff](https://help.sigmacomputing.com/docs/datediff) because the
+converter expects a different argument order from Sigma.
+
+The graph omits display hints (`folders`, `order`, `sort`, `summary`,
+`visibleAsSource`, column `hidden`, and metric `isHighlighted`). Import reports
+this projection. Filters, column security, grouping, metric timeline settings,
+and unknown properties are rejected. Unsupported user-dependent or parameterized formulas fail translation
 or strict Ossie lowering. The native IDs and presentation metadata accepted by
 the file reader are not retained by the executable graph; generated IDs must not
 be treated as a faithful update to existing Sigma objects.
 
-## Relationship export limitation
+## Relationship export
 
-The pinned official exporter can synthesize a relationship's `targetColumnId`
-from the **source** element's column-ID map. The result can reference a column
-that does not exist on the target element. sqlctx validates native IDs and
-ordered key pairs before publishing and **rejects those exports**, including the
-composite-key case exercised during validation. Prefer models without
-relationships for this pinned Sigma export path; do not assume relationship
-export works merely because import succeeded. No repair or key omission is
-performed silently.
+The current converter resolves source and target IDs separately. Older builds
+could reuse a source ID on the target element. sqlctx checks both endpoints,
+the ordered column pairs, and the cardinality before publishing. Offline tests
+cover composite-key import, export, and reimport for all three cardinalities.
 
 ## Fidelity and checks
 
 The bridge stages conversion through validated Ossie, rejects empty output,
 checks model/field/metric/relationship counts, and compares relationship
-endpoints and ordered key pairs. It binds the official converter's quoted
+endpoints, cardinalities, primary keys, and ordered key pairs. It binds the official converter's quoted
 metric references to their exact logical declarations without changing physical
 field SQL. Export rejects features requiring sqlctx runtime extensions.
 

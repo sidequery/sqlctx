@@ -23,11 +23,15 @@ from sqlctx.interchange.ossie.diagnostics import (
     OssieSchemaProvenance,
     sort_diagnostics,
 )
+from sqlctx.interchange.ossie.documents import is_logical_document_data
 from sqlctx.interchange.ossie.profiles import (
     CURRENT_OSSIE_SCHEMA_COMMIT,
+    DRAFT_OSSIE_SCHEMA_COMMIT,
     LATEST_OSSIE_SCHEMA_COMMIT,
+    OSSIE_PROFILES,
     OssieConsumerProfile,
     OssieProfile,
+    OssieProfileError,
     resolve_ossie_profile,
 )
 
@@ -239,6 +243,13 @@ def _verify_bundle_integrity(profile: SchemaProfile) -> Mapping[str, Any]:
         or not isinstance(runtime.get("$id"), str)
         or profile.resource_uri != expected_resource_uri
         or (profile.schema_revision and profile.schema_revision != profile.source_commit[:7])
+        or (
+            profile.schema_revision
+            and not any(
+                pin.schema_version == profile.version and pin.schema_revision == profile.source_commit
+                for pin in OSSIE_PROFILES
+            )
+        )
         or version_schema.get("const") != profile.version
         or len(profile.dependencies) != len(set(profile.dependencies))
         or any(dependency == profile.name for dependency in profile.dependencies)
@@ -289,15 +300,18 @@ def detect_schema_profile(document: Any) -> SchemaProfile | None:
     version = document.get("version")
     if version == "0.1.1":
         return get_schema_profile("logical-0.1.1")
+    has_ontology_root = "ontology" in document or "ontology_mappings" in document
+    has_mapping_root = any(key in document for key in ("ontology_ref", "semantic_model_ref", "concept_mappings"))
+    if version == "0.3.0.dev0":
+        if is_logical_document_data(document) and not has_ontology_root and not has_mapping_root:
+            return get_schema_profile(f"logical-0.3.0.dev0-{DRAFT_OSSIE_SCHEMA_COMMIT[:7]}")
+        return None
     if version != "0.2.0.dev0":
         return None
 
-    from sqlctx.interchange.ossie.documents import is_logical_document_data
-
-    if any(key in document for key in ("ontology_ref", "semantic_model_ref", "concept_mappings")):
+    if has_mapping_root:
         return get_schema_profile(f"mapping-0.2.0.dev0-{LATEST_OSSIE_SCHEMA_COMMIT[:7]}")
     has_logical_root = is_logical_document_data(document)
-    has_ontology_root = "ontology" in document or "ontology_mappings" in document
     if has_logical_root == has_ontology_root:
         return None
     if has_logical_root:
@@ -421,11 +435,15 @@ def _diagnostic(
     schema: OssieSchemaProvenance | None = None
     if profile is not None:
         if ossie_profile is None:
-            ossie_profile = resolve_ossie_profile(
-                profile.version,
-                OssieConsumerProfile.OSSIE_CORE,
-                profile.source_commit if profile.schema_revision else None,
-            )
+            try:
+                ossie_profile = resolve_ossie_profile(
+                    profile.version,
+                    OssieConsumerProfile.OSSIE_CORE,
+                    profile.source_commit if profile.schema_revision else None,
+                )
+            except OssieProfileError:
+                # A corrupt manifest may itself be the source of the diagnostic.
+                ossie_profile = None
         schema = OssieSchemaProvenance(
             schema_id=profile.resource_uri,
             version=profile.version,
@@ -538,6 +556,26 @@ def validate_ossie_schema(
                 instance_path=("version",),
             )
             return _result_with_diagnostic(diagnostic, None, "profile")
+        # Validate the complete revision before using its short prefix as a
+        # manifest key. Callers can construct an OssieProfile directly.
+        try:
+            pinned = resolve_ossie_profile(
+                contract_profile.schema_version, contract_profile.consumer_profile, contract_profile.schema_revision
+            )
+            if (
+                pinned.compatibility_alias_for != contract_profile.compatibility_alias_for
+                or pinned.upstream_schema_version != contract_profile.upstream_schema_version
+            ):
+                raise OssieProfileError(f"Profile does not match the pinned contract {pinned.identifier}")
+            contract_profile = pinned
+        except OssieProfileError as exc:
+            diagnostic = _diagnostic(
+                code="ossie.schema.profile_context_mismatch",
+                message=str(exc),
+                profile=None,
+                ossie_profile=contract_profile,
+            )
+            return _result_with_diagnostic(diagnostic, None, "profile")
         try:
             if contract_profile.is_compatibility_alias:
                 resolved_profile = get_schema_profile(f"logical-{contract_profile.validation_schema_version}")
@@ -555,18 +593,24 @@ def validate_ossie_schema(
                 resolved_profile = get_schema_profile(f"{family}-{contract_profile.validation_schema_version}{suffix}")
         except KeyError:
             resolved_profile = None
-    elif isinstance(profile, SchemaProfile):
-        resolved_profile = profile
-    elif isinstance(profile, str):
+    elif isinstance(profile, (SchemaProfile, str)):
+        name = profile.name if isinstance(profile, SchemaProfile) else profile
         try:
-            resolved_profile = get_schema_profile(profile)
+            resolved_profile = get_schema_profile(name)
         except KeyError:
             diagnostic = _diagnostic(
                 code="ossie.schema.profile_unknown",
-                message=f"Unknown Apache Ossie schema profile: {profile}",
+                message=f"Unknown Apache Ossie schema profile: {name}",
                 profile=None,
             )
             return _result_with_diagnostic(diagnostic, None, "profile")
+        if isinstance(profile, SchemaProfile) and profile != resolved_profile:
+            diagnostic = _diagnostic(
+                code="ossie.schema.profile_context_mismatch",
+                message=f"Schema profile does not match the pinned manifest entry {name}",
+                profile=resolved_profile,
+            )
+            return _result_with_diagnostic(diagnostic, resolved_profile, "profile")
     else:
         resolved_profile = detect_schema_profile(document)
 
@@ -589,6 +633,14 @@ def validate_ossie_schema(
                 )
                 return _result_with_diagnostic(diagnostic, None, "profile")
             contract_profile = resolve_ossie_profile(document_version, explicit_consumer)
+            if resolved_profile is not None and resolved_profile.name != "logical-0.1.1":
+                diagnostic = _diagnostic(
+                    code="ossie.schema.profile_context_mismatch",
+                    message="The dbt 0.1.0 alias requires the pinned logical-0.1.1 schema",
+                    profile=resolved_profile,
+                    instance_path=("version",),
+                )
+                return _result_with_diagnostic(diagnostic, resolved_profile, "profile")
             resolved_profile = get_schema_profile("logical-0.1.1")
         elif explicit_consumer is not None:
             try:
