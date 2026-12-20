@@ -483,6 +483,8 @@ public:
         }
     }
 
+    bool HasUnshadowedModel() const { return unshadowed_model; }
+
 private:
     ClientContext &context;
     const SqlctxCatalogSnapshot &snapshot;
@@ -490,6 +492,7 @@ private:
     const unordered_set<const TableRef *> &compiled;
     ModelScope models;
     const SqlctxModelInfo *lone_model = nullptr;
+    bool unshadowed_model = false;
     case_insensitive_set_t output_aliases;
     struct UnknownField {
         const SqlctxModelInfo *model = nullptr;
@@ -593,6 +596,8 @@ private:
                     use->model = name;
                     use->physical = std::move(physical);
                     uses.push_back(use);
+                } else if (!model->is_measure_view) {
+                    unshadowed_model = true;
                 }
 #if SQLCTX_QUALIFIED_TABLE_API
                 table.SetTable(Identifier(name));
@@ -2934,7 +2939,7 @@ bool HasSqlctxModelSource(ClientContext &context, SQLStatement &statement, Sqlct
     auto copy = query->node->Copy();
     unordered_set<const TableRef *> compiled;
     SemanticReferences references(context, models.list, snapshot, explicit_semantic, compiled);
-    return references.Query(*copy, {}, std::move(shadows));
+    return references.Query(*copy, {}, std::move(shadows)) || references.HasUnshadowedModel();
 }
 
 unique_ptr<SQLStatement> CompileSqlctxModelStatement(ClientContext &context, SQLStatement &statement,
