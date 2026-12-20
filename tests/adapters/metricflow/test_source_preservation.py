@@ -26,6 +26,35 @@ def _model():
     }
 
 
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_offset_does_not_fall_back_to_a_same_named_model_measure(tmp_path, engine):
+    if engine == "rust":
+        pytest.importorskip("sqlctx_rs")
+    from sqlctx import SemanticLayer
+    from sqlctx.validation import QueryValidationError
+
+    offset = {"name": "revenue", "alias": "prior", "offset_window": "7 days"}
+    document = {
+        "semantic_models": [_model()],
+        "metrics": [
+            {"name": "amount", "type": "derived", "expr": "prior * 2", "input_metrics": [offset]},
+            {"name": "revenue", "type": "simple", "type_params": {"measure": "amount"}},
+        ],
+    }
+    original, _, reloaded = _roundtrip(tmp_path, document)
+    with SemanticLayer(engine=engine, fallback=False, auto_register=False) as layer:
+        for candidate in (original, reloaded):
+            layer.graph = candidate
+            with pytest.raises(QueryValidationError, match="amount"):
+                layer.compile(metrics=["amount"])
+            assert "SUM(" in layer.compile(metrics=["orders.amount"])
+            if engine == "rust":
+                from sqlctx.rust_bridge import compile_semantic_input
+
+                with pytest.raises(ValueError, match="retained for export"):
+                    compile_semantic_input(candidate, {"metrics": ["amount"]})
+
+
 def test_saved_queries_and_conversion_definitions_roundtrip_without_execution(tmp_path):
     saved = {
         "name": "weekly",
@@ -95,10 +124,27 @@ def test_derived_aliases_offsets_and_filters_preserve_source_expression(tmp_path
     }
     with capture_import_report() as report:
         graph, exported, reloaded = _roundtrip(tmp_path, source)
-    assert graph.metrics["growth"].sql == "total - prior"
+    assert "growth" not in graph.metrics
     assert exported["metrics"][1]["type_params"] == source["metrics"][1]["type_params"]
-    assert reloaded.metrics["growth"].metadata["input_metrics"] == inputs
+    assert reloaded.metadata["metricflow_unbound_metrics"]["growth"]["type_params"]["metrics"] == inputs
     assert any(note.construct == "derived_input_modifiers" for note in report.notes)
+
+
+def test_edited_derived_alias_expression_requires_reconciliation(tmp_path):
+    source = {
+        "semantic_models": [_model()],
+        "metrics": [
+            {"name": "total", "type": "simple", "type_params": {"measure": "amount"}},
+            {
+                "name": "growth",
+                "type": "derived",
+                "expr": "sales * 2",
+                "input_metrics": [{"name": "total", "alias": "sales"}],
+            },
+        ],
+    }
+    graph, _, _ = _roundtrip(tmp_path, source)
+    assert graph.metrics["growth"].sql == "total * 2"
     graph.metrics["growth"].sql = "total * 10"
     with pytest.raises(ValueError, match="reconcile its stored input aliases/modifiers"):
         MetricFlowAdapter().export(graph, tmp_path / "changed.yml")

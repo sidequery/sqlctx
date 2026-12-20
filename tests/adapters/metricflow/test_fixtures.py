@@ -48,17 +48,12 @@ class TestBookingsSource:
         assert model.table == "fct_bookings"
 
     def test_measure_count(self, graph):
-        """Representable measures are imported; percentile measures are skipped.
-
-        The fixture declares 14 measures, but the 4 ``agg: percentile`` measures
-        have no sqlctx equivalent and are skipped rather than coerced to sum,
-        leaving 10.
-        """
+        """Only the two approximate percentiles are omitted."""
         model = graph.models["bookings_source"]
-        assert len(model.metrics) == 10
+        assert len(model.metrics) == 12
 
     def test_measure_names(self, graph):
-        """Representable measure names are present; percentile measures are absent."""
+        """Representable measures include exact percentiles."""
         model = graph.models["bookings_source"]
         names = {m.name for m in model.metrics}
         expected = {
@@ -72,11 +67,10 @@ class TestBookingsSource:
             "booking_payments",
             "referred_bookings",
             "median_booking_value",
+            "booking_value_p99",
+            "discrete_booking_value_p99",
         }
         assert names == expected
-        # ``agg: percentile`` measures cannot be represented and are skipped.
-        assert "booking_value_p99" not in names
-        assert "discrete_booking_value_p99" not in names
         assert "approximate_continuous_booking_value_p99" not in names
         assert "approximate_discrete_booking_value_p99" not in names
 
@@ -92,15 +86,11 @@ class TestBookingsSource:
         median = model.get_metric("median_booking_value")
         assert median.agg == "median"
 
-    def test_percentile_aggregation_skipped(self, graph):
-        """percentile aggregation is skipped, not silently coerced to sum.
-
-        sqlctx has no percentile aggregation. Coercing it to ``sum`` would
-        register ``SUM(booking_value)`` under the percentile measure's name and
-        return a wrong value, so the measure is dropped instead.
-        """
+    def test_percentile_aggregation(self, graph):
+        """Exact percentiles preserve the requested interpolation."""
         model = graph.models["bookings_source"]
-        assert model.get_metric("booking_value_p99") is None
+        assert "PERCENTILE_CONT(0.99)" in model.get_metric("booking_value_p99").sql
+        assert "PERCENTILE_DISC(0.99)" in model.get_metric("discrete_booking_value_p99").sql
 
     def test_count_distinct(self, graph):
         """count_distinct aggregation is mapped correctly."""
@@ -164,10 +154,11 @@ class TestBookingsSource:
         for r in model.relationships:
             assert r.type == "many_to_one"
 
-    def test_primary_entity_shorthand_not_handled(self, graph):
-        """primary_entity shorthand (outside entities list) defaults pk to 'id'."""
+    def test_primary_entity_shorthand(self, graph):
+        """The logical primary entity doesn't imply a physical key column."""
         model = graph.models["bookings_source"]
-        assert model.primary_key == "id"
+        assert model.primary_key is None
+        assert model.metadata["metricflow_primary_entity"] == "booking"
 
     def test_default_time_dimension(self, graph):
         """defaults.agg_time_dimension is captured."""
@@ -176,13 +167,13 @@ class TestBookingsSource:
 
     def test_graph_metric_count(self, graph):
         """All 5 graph-level metrics are parsed."""
-        assert len(graph.metrics) == 5
+        assert sum(m.public for m in graph.metrics.values()) == 5
 
     def test_simple_metric(self, graph):
         """Simple metric is parsed as untyped with measure reference."""
         bookings = graph.get_metric("bookings")
         assert bookings.type is None
-        assert bookings.sql == "bookings"
+        assert bookings.sql == "bookings_source.bookings"
 
     def test_derived_metric(self, graph):
         """Derived metric preserves expression."""
@@ -201,8 +192,8 @@ class TestBookingsSource:
         """Ratio metric with filter and alias on numerator parses correctly."""
         ratio = graph.get_metric("instant_booking_value_ratio")
         assert ratio.type == "ratio"
-        assert ratio.numerator == "booking_value"
-        assert ratio.denominator == "booking_value"
+        assert graph.metrics[ratio.numerator].filters == ["(is_instant)"]
+        assert ratio.denominator == "bookings_source.booking_value"
 
 
 # =============================================================================
@@ -370,10 +361,10 @@ class TestSCDTypeII:
         model = graph.models["companies"]
         assert model.primary_key == "company_id"
 
-    def test_primary_entity_shorthand_not_handled(self, graph):
-        """primary_entity shorthand on listings/primary_accounts defaults pk to 'id'."""
-        assert graph.models["listings"].primary_key == "id"
-        assert graph.models["primary_accounts"].primary_key == "id"
+    def test_primary_entity_shorthand(self, graph):
+        for name, entity in (("listings", "listing"), ("primary_accounts", "scd_user")):
+            assert graph.models[name].primary_key is None
+            assert graph.models[name].metadata["metricflow_primary_entity"] == entity
 
     def test_categorical_dimensions(self, graph):
         """Categorical dimensions on SCD models parse correctly."""
@@ -484,7 +475,7 @@ class TestMultiHopJoins:
         assert "txn_count" in graph.metrics
         txn = graph.get_metric("txn_count")
         assert txn.type is None  # Simple -> untyped
-        assert txn.sql == "txn_count"
+        assert txn.sql == "account_month_txns.txn_count"
 
     def test_table_from_ref(self, graph):
         """Table names extracted from ref() syntax."""
@@ -598,21 +589,24 @@ class TestSubDailyGranularities:
 
     def test_derived_offset_window_metric(self, graph):
         """Derived metric with offset_window parses correctly."""
-        assert "subdaily_offset_window_metric" in graph.metrics
-        metric = graph.get_metric("subdaily_offset_window_metric")
-        assert metric.type == "derived"
-        assert metric.sql == "archived_users"
+        assert "subdaily_offset_window_metric" not in graph.metrics
+        metric = graph.metadata["metricflow_unbound_metrics"]["subdaily_offset_window_metric"]
+        assert metric["type"] == "derived"
+        assert metric["type_params"]["expr"] == "archived_users"
+        assert metric["type_params"]["metrics"][0]["offset_window"] == "1 hour"
 
     def test_derived_offset_grain_to_date_metric(self, graph):
         """Derived metric with offset_to_grain parses correctly."""
-        assert "subdaily_offset_grain_to_date_metric" in graph.metrics
-        metric = graph.get_metric("subdaily_offset_grain_to_date_metric")
-        assert metric.type == "derived"
-        assert metric.sql == "archived_users"
+        assert "subdaily_offset_grain_to_date_metric" not in graph.metrics
+        metric = graph.metadata["metricflow_unbound_metrics"]["subdaily_offset_grain_to_date_metric"]
+        assert metric["type"] == "derived"
+        assert metric["type_params"]["expr"] == "archived_users"
+        assert metric["type_params"]["metrics"][0]["offset_to_grain"] == "hour"
 
     def test_metric_count(self, graph):
         """All 3 graph-level metrics are imported."""
-        assert len(graph.metrics) == 3
+        assert len(graph.metrics) == 1
+        assert len(graph.metadata["metricflow_unbound_metrics"]) == 2
 
 
 # =============================================================================
@@ -668,20 +662,16 @@ class TestSimpleManifestMetrics:
         assert "bookings_source" in graph.models
 
     def test_measure_count(self, graph):
-        """Representable measures are imported; percentile measures are skipped.
-
-        Of the 14 declared measures, the 4 ``agg: percentile`` flavors have no
-        sqlctx equivalent and are skipped rather than coerced to sum.
-        """
+        """Only approximate percentile measures are skipped."""
         model = graph.models["bookings_source"]
-        assert len(model.metrics) == 10
+        assert len(model.metrics) == 12
 
     def test_simple_metrics_parsed(self, graph):
         """Simple metrics are parsed as untyped with measure references."""
         bookings = graph.get_metric("bookings")
         assert bookings is not None
         assert bookings.type is None
-        assert bookings.sql == "bookings"
+        assert bookings.sql == "bookings_source.bookings"
 
         bookers = graph.get_metric("bookers")
         assert bookers is not None
@@ -718,11 +708,10 @@ class TestSimpleManifestMetrics:
         assert metric is not None
 
     def test_metric_filter_referencing_other_metric(self, graph):
-        """Metric with filter referencing another metric via Metric() parses."""
-        metric = graph.get_metric("active_listings")
-        assert metric is not None
-        assert metric.filters is not None
-        assert "Metric(" in metric.filters[0]
+        """An unbound Metric() filter is retained without publishing an unfiltered metric."""
+        assert "active_listings" not in graph.metrics
+        metric = graph.metadata["metricflow_unbound_metrics"]["active_listings"]
+        assert "Metric(" in metric["filter"]
 
     def test_cumulative_with_period_agg(self, graph):
         """Cumulative metric with period_agg parses correctly."""
@@ -768,15 +757,14 @@ class TestSimpleManifestMetrics:
 
     def test_derived_with_offset_window(self, graph):
         """Derived metric with offset_window on input parses."""
-        growth = graph.get_metric("bookings_growth_2_weeks")
-        assert growth is not None
-        assert growth.type == "derived"
+        growth = graph.metadata["metricflow_unbound_metrics"]["bookings_growth_2_weeks"]
+        assert growth["type_params"]["metrics"][1]["offset_window"] == "14 days"
 
     def test_derived_offset_to_grain(self, graph):
         """Derived metric with offset_to_grain parses."""
-        metric = graph.get_metric("bookings_all_time_at_start_of_month")
-        assert metric is not None
-        assert metric.type == "derived"
+        metric = graph.metadata["metricflow_unbound_metrics"]["bookings_all_time_at_start_of_month"]
+        assert metric["type"] == "derived"
+        assert metric["type_params"]["metrics"][0]["offset_to_grain"] == "month"
 
     def test_derived_nested(self, graph):
         """Nested derived metric (derived referencing derived) parses."""
@@ -803,23 +791,20 @@ class TestSimpleManifestMetrics:
 
     def test_derived_mom_yoy(self, graph):
         """Month-over-month and year-over-year derived metrics parse."""
-        mom = graph.get_metric("bookings_mom")
-        assert mom is not None
-        assert mom.type == "derived"
-
-        yoy = graph.get_metric("bookings_yoy")
-        assert yoy is not None
-        assert yoy.type == "derived"
+        retained = graph.metadata["metricflow_unbound_metrics"]
+        for name, window in [("bookings_mom", "1 month"), ("bookings_yoy", "1 year")]:
+            assert name not in graph.metrics
+            assert retained[name]["type_params"]["metrics"][0]["offset_window"] == window
 
     def test_derived_offset_once_twice(self, graph):
         """Nested offset (offset_once -> offset_twice) parses."""
-        once = graph.get_metric("bookings_offset_once")
-        assert once is not None
-        assert once.type == "derived"
-
-        twice = graph.get_metric("bookings_offset_twice")
-        assert twice is not None
-        assert twice.type == "derived"
+        retained = graph.metadata["metricflow_unbound_metrics"]
+        assert retained["bookings_offset_once"]["type_params"]["metrics"] == [
+            {"name": "bookings", "offset_window": "5 days"}
+        ]
+        assert retained["bookings_offset_twice"]["type_params"]["metrics"] == [
+            {"name": "bookings_offset_once", "offset_window": "2 days"}
+        ]
 
     def test_derived_shared_aliases(self, graph):
         """Derived metrics with shared alias names rewrite to their own input metrics."""
@@ -836,9 +821,8 @@ class TestSimpleManifestMetrics:
 
     def test_derived_fill_nulls(self, graph):
         """Derived metrics with fill_nulls inputs parse."""
-        metric = graph.get_metric("bookings_growth_2_weeks_fill_nulls_with_0")
-        assert metric is not None
-        assert metric.type == "derived"
+        metric = graph.metadata["metricflow_unbound_metrics"]["bookings_growth_2_weeks_fill_nulls_with_0"]
+        assert metric["type_params"]["metrics"][1]["name"] == "bookings_fill_nulls_with_0"
 
     def test_ratio_basic(self, graph):
         """Basic ratio metric parses with numerator and denominator."""
@@ -859,15 +843,15 @@ class TestSimpleManifestMetrics:
         ratio = graph.get_metric("instant_booking_value_ratio")
         assert ratio is not None
         assert ratio.type == "ratio"
-        assert ratio.numerator == "booking_value"
-        assert ratio.denominator == "booking_value"
+        assert graph.metrics[ratio.numerator].filters == ["(is_instant)"]
+        assert ratio.denominator == "bookings_source.booking_value"
 
     def test_ratio_with_metric_filter(self, graph):
-        """Ratio metric with Metric() filter parses."""
-        ratio = graph.get_metric("popular_listing_bookings_per_booker")
-        assert ratio is not None
-        assert ratio.type == "ratio"
-        assert ratio.filters is not None
+        """A ratio requiring an unavailable filtered input is retained for export."""
+        assert "popular_listing_bookings_per_booker" not in graph.metrics
+        ratio = graph.metadata["metricflow_unbound_metrics"]["popular_listing_bookings_per_booker"]
+        assert ratio["type"] == "ratio"
+        assert "Metric(" in ratio["filter"]
 
     def test_conversion_metrics_parsed(self, graph):
         """Conversion metrics are retained as non-queryable metadata.
@@ -1203,7 +1187,7 @@ class TestAmbiguousResolutionManifest:
     def test_total_metric_count(self, graph):
         """All metrics from the ambiguous resolution manifest are parsed."""
         # 5 simple + 9 derived + 1 cumulative + 1 derived w/o time_gran = 16
-        assert len(graph.metrics) == 16
+        assert sum(m.public for m in graph.metrics.values()) == 16
 
 
 # =============================================================================
@@ -1257,8 +1241,9 @@ class TestExtendedDateManifest:
 
     def test_derived_offset_on_monthly(self, graph):
         """Derived metric with offset_window on monthly measure."""
-        metric = graph.get_metric("bookings_last_month")
-        assert metric.type == "derived"
+        assert "bookings_last_month" not in graph.metrics
+        metric = graph.metadata["metricflow_unbound_metrics"]["bookings_last_month"]
+        assert metric["type_params"]["metrics"][0]["offset_window"] == "1 month"
 
     def test_cumulative_monthly_window(self, graph):
         """Cumulative metric with 3-month window on monthly measure."""

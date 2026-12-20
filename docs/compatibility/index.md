@@ -18,7 +18,7 @@ Detailed compatibility documents describe field-level limitations where they exi
 | `lightdash` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 0 | [Detailed guide](lightdash.md) |
 | `lookml` | `looker` | `file_or_directory` | `.lkml` | Registered | Yes | 12 | [Detailed guide](lookml.md) |
 | `malloy` | — | `file_or_directory` | `.malloy` | Registered | Yes | 18 | [Detailed guide](malloy.md) |
-| `metricflow` | `dbt`, `dbt-semantic-layer` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 7 | [Detailed guide](metricflow.md) |
+| `metricflow` | `dbt`, `dbt-semantic-layer` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 8 | [Detailed guide](metricflow.md) |
 | `omni` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 5 | [Detailed guide](omni.md) |
 | `ossie` | `apache-ossie`, `osi`, `open-semantic-interchange` | `file_or_directory` | `.yml`, `.yaml`, `.json` | Registered | Yes | 5 | [Detailed guide](ossie.md) |
 | `rill` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 8 | Registry summary only |

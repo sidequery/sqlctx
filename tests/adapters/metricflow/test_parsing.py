@@ -185,12 +185,13 @@ def test_metricflow_advanced_metrics():
     assert gross_profit.type == "derived"
     assert gross_profit.sql == "total_order_revenue - total_order_cost"
 
-    # Check derived metric with filters - filtered-input aliases are preserved
-    # because the filtered value differs from the underlying metric.
+    # Filtered inputs bind separately from the underlying metrics.
     assert "food_order_profit" in graph.metrics
     food_profit = graph.get_metric("food_order_profit")
     assert food_profit.type == "derived"
-    assert food_profit.sql == "revenue - cost"
+    assert food_profit.sql == "food_order_profit_revenue - food_order_profit_cost"
+    assert graph.get_metric("food_order_profit_revenue").filters
+    assert graph.get_metric("food_order_profit_cost").filters
 
     # Check cumulative metrics
     assert "cumulative_revenue" in graph.metrics
@@ -544,10 +545,9 @@ def test_metricflow_coalesce_2023_orders():
     assert customers_with_orders.agg == "count_distinct"
     assert customers_with_orders.sql == "customer_id"
 
-    # Check percentile measure - NOT YET SUPPORTED, skip for now
-    # order_value_p99 = orders.get_metric("order_value_p99")
-    # assert order_value_p99 is not None
-    # assert order_value_p99.agg == "percentile"
+    order_value_p99 = orders.get_metric("order_value_p99")
+    assert order_value_p99.sql_is_complete
+    assert "PERCENTILE_DISC(0.99)" in order_value_p99.sql
 
 
 def test_metricflow_coalesce_2023_customers():
@@ -590,7 +590,7 @@ def test_metricflow_coalesce_2023_customers():
     assert "customers" in graph.metrics
     customers_metric = graph.get_metric("customers")
     assert customers_metric.type is None  # Simple metric
-    assert customers_metric.sql == "customers"
+    assert customers_metric.sql == "customers.customers"
 
     assert "customers_with_orders" in graph.metrics
 
@@ -776,7 +776,7 @@ def test_metricflow_jaffle_sl_testing():
     assert "revenue" in graph.metrics
     revenue_metric = graph.get_metric("revenue")
     assert revenue_metric.type is None  # Simple metric
-    assert revenue_metric.sql == "revenue"
+    assert revenue_metric.sql == "order_items.revenue"
 
 
 def test_metricflow_saved_queries():
@@ -925,8 +925,8 @@ def test_metricflow_latest_spec_models():
     order_count = graph.get_metric("order_count")
     assert order_count is not None
     assert order_count.agg == "count"
-    # A bare ``count`` (no expr) is anchored to the model via its primary key.
-    assert order_count.sql == "orders.order_id"
+    assert order_count.sql == "1"
+    assert graph.metric_owners["order_count"] == "orders"
 
     # Ratio with promoted numerator/denominator (no type_params)
     rpo = graph.get_metric("revenue_per_order")
@@ -934,13 +934,10 @@ def test_metricflow_latest_spec_models():
     assert rpo.numerator == "order_total"
     assert rpo.denominator == "order_count"
 
-    # Derived with promoted expr + input_metrics offset modifiers. The plain
-    # alias (current_total) is rewritten to its input metric (order_total); the
-    # offset alias (total_7_days_ago) is preserved because it is time-shifted.
-    growth = graph.get_metric("order_total_growth")
-    assert growth.type == "derived"
-    assert growth.sql == "order_total - total_7_days_ago"
-    inputs = growth.metadata["input_metrics"]
+    # Preserve the complete calculation, including both aliases, for export.
+    growth = graph.metadata["metricflow_unbound_metrics"]["order_total_growth"]
+    assert growth["type"] == "derived"
+    inputs = growth["type_params"]["metrics"]
     offset_input = next(i for i in inputs if i.get("alias") == "total_7_days_ago")
     assert offset_input["offset_window"] == "7 days"
 
@@ -982,7 +979,7 @@ def test_metricflow_latest_spec_inline_metric_queryable_alone():
     assert "orders" in sql.lower()
     assert "sum" in sql.lower()
 
-    # A bare count measure (no expr) is anchored via the primary key
+    # A bare count measure has an explicit owner.
     sql = compile_graph(graph, metrics=["order_count"])
     assert "orders" in sql.lower()
     assert "count" in sql.lower()
@@ -996,8 +993,7 @@ def test_metricflow_inline_constant_count_anchored_to_model():
     """A constant inline count (``agg: count`` with ``expr: 1``/``'*'``) is queryable.
 
     Such a measure has no column to qualify, so without anchoring it carries no
-    model reference and selecting it raises ``No models found for query``. It
-    should take the same primary-key anchoring path as a bare ``count``.
+    model reference and selecting it raises ``No models found for query``.
     """
     import tempfile
     import textwrap
@@ -1030,11 +1026,9 @@ def test_metricflow_inline_constant_count_anchored_to_model():
     try:
         adapter = MetricFlowAdapter()
         graph = adapter.parse(path)
-        # Constant counts are anchored to the model primary key.
-        assert graph.get_metric("row_count").sql == "events.event_id"
-        assert graph.get_metric("star_count").sql == "events.event_id"
-
         for metric_name in ("row_count", "star_count"):
+            assert graph.get_metric(metric_name).sql == "1"
+            assert graph.metric_owners[metric_name] == "events"
             sql = compile_graph(graph, metrics=[metric_name])
             assert "events" in sql.lower()
             assert "count" in sql.lower()
@@ -1112,8 +1106,8 @@ def test_metricflow_inline_exprless_non_count_uses_metric_column():
         # Expr-less non-count aggregates use the metric's own column.
         assert graph.get_metric("lifetime_spend_pretax").sql == "customers.lifetime_spend_pretax"
         assert graph.get_metric("max_spend").sql == "customers.max_spend"
-        # Expr-less count is still anchored to the primary key.
-        assert graph.get_metric("customer_count").sql == "customers.customer_id"
+        assert graph.get_metric("customer_count").sql == "1"
+        assert graph.metric_owners["customer_count"] == "customers"
 
         sql = compile_graph(graph, metrics=["lifetime_spend_pretax"])
         assert "customer_id" not in sql.lower()
@@ -1158,9 +1152,9 @@ def test_metricflow_derived_offset_alias_preserved():
     adapter = MetricFlowAdapter()
     graph = adapter.parse(Path("tests/fixtures/metricflow/latest_spec_models.yml"))
 
-    growth = graph.get_metric("order_total_growth")
-    # Non-offset alias (current_total) rewritten; offset alias (total_7_days_ago) kept.
-    assert growth.sql == "order_total - total_7_days_ago"
+    assert "order_total_growth" not in graph.metrics
+    growth = graph.metadata["metricflow_unbound_metrics"]["order_total_growth"]
+    assert growth["type_params"]["expr"] == "current_total - total_7_days_ago"
 
 
 def test_metricflow_conversion_metrics_not_queryable_metadata_only():
@@ -1223,9 +1217,9 @@ def test_metricflow_period_agg_and_offset_metadata():
     assert all_time.metadata["period_agg"] == "last"
 
     # Derived per-input offset_window (legacy type_params.metrics shape)
-    offset_metric = graph.get_metric("booking_fees_last_week_per_booker_this_week")
-    assert offset_metric.type == "derived"
-    inputs = offset_metric.metadata["input_metrics"]
+    offset_metric = graph.metadata["metricflow_unbound_metrics"]["booking_fees_last_week_per_booker_this_week"]
+    assert offset_metric["type"] == "derived"
+    inputs = offset_metric["type_params"]["metrics"]
     assert any(i.get("offset_window") == "1 week" for i in inputs)
 
 
@@ -1293,8 +1287,8 @@ def test_metricflow_disabled_model_skips_inline_metrics():
 def test_metricflow_unrepresentable_agg_is_skipped():
     """An ``agg`` sqlctx cannot represent is skipped, not coerced to sum.
 
-    MetricFlow allows ``agg: percentile`` (with ``agg_params``). sqlctx has no
-    percentile aggregation, and the agg mapper previously defaulted unknown aggs
+    MetricFlow requires ``agg_params`` for a percentile. Without them, the adapter
+    must not guess a fraction. The agg mapper previously defaulted unknown aggs
     to ``sum``, so ``revenue_p95`` parsed as ``SUM(amount)`` and silently returned
     the wrong value. Such metrics/measures must be dropped while representable
     siblings remain.
