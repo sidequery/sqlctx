@@ -14,7 +14,9 @@ from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_note, record_import_note
 from sqlctx.sql.lookml_expression import (
     lookml_expression_has_subquery,
+    parse_lookml_expression,
     replace_lookml_placeholders,
+    rewrite_lookml_columns,
     strip_aggregate_all,
     strip_lookml_model_qualifiers,
 )
@@ -101,6 +103,51 @@ class LookMLAdapter(BaseAdapter):
         if graph.metadata.get("lookml", {}).get("explores"):
             graph.metadata["lookml"]["relationship_snapshot"] = self._relationship_snapshot(graph.models)
         return graph
+
+    @classmethod
+    def _retain_cross_view_measures(cls, graph: SemanticGraph, views: dict[str, dict]) -> None:
+        """Keep Looker-only arithmetic over measures without changing the native row population."""
+        from sqlglot import exp
+
+        for owner, view in views.items():
+            model = graph.models.get(owner)
+            if not model:
+                continue
+            joined = {rel.related_model for rel in model.relationships}
+            for measure in view.get("measures") or []:
+                sql = measure.get("sql") or ""
+                if measure.get("type") != "number" or not cls._leaks_cross_view_ref(sql):
+                    continue
+                if model.get_metric(measure["name"]) or measure.get("filters__all") or measure.get("filters"):
+                    continue
+                parsed = parse_lookml_expression(sql)
+                if not parsed or parsed.tree.find(exp.AggFunc, exp.Window, exp.Select):
+                    continue
+                # An unqualified metric belongs to the current view. Only preserve
+                # direct joined measures, never aliases, columns or dangling refs.
+                refs = []
+                for column in parsed.tree.find_all(exp.Column):
+                    ref = cls._REF_RE.fullmatch(parsed.protected.restore_identifier(column.name))
+                    if not ref or column.table:
+                        break
+                    target, field = ref.group(1) or owner, ref.group(2)
+                    if target != owner and target not in joined:
+                        break
+                    if target not in graph.models or not graph.models[target].get_metric(field):
+                        break
+                    refs.append((target, field))
+                else:
+                    if any(target != owner for target, _ in refs):
+                        graph.metadata["lookml"].setdefault("cross_view_measures", []).append(
+                            {"owner": owner, "measure": measure, "references": refs}
+                        )
+                        record_import_note(
+                            "cross_view_measure",
+                            f"{owner}.{measure['name']} retained for LookML export only. "
+                            "Native aggregation cannot ensure the same joined population.",
+                            severity="unsupported",
+                            source="lookml",
+                        )
 
     def _build_graph(self, source: str | Path) -> SemanticGraph:
         """Build the semantic graph from LookML files (see :meth:`parse`)."""
@@ -851,6 +898,7 @@ class LookMLAdapter(BaseAdapter):
 
         if graph.metadata.get("lookml", {}).get("explores"):
             graph.metadata["lookml"]["relationship_snapshot"] = self._relationship_snapshot(graph.models)
+            self._retain_cross_view_measures(graph, raw_view_defs)
         return graph
 
     @classmethod
@@ -2041,7 +2089,9 @@ class LookMLAdapter(BaseAdapter):
                 # Skip UNSUPPORTED timeframes (minute buckets / sub-second): _build_timeframe_dimension
                 # drops their generated dimensions, so seeding the lookup would let a ${created_minute15}
                 # reference expand to the raw base column and run a measure on unbucketed timestamps.
-                if timeframe != "raw" and not self._is_unsupported_timeframe(timeframe):
+                # Looker's raw timeframe is available to other fields and joins,
+                # even though it is not a user-selectable timeframe.
+                if not self._is_unsupported_timeframe(timeframe):
                     dimension_sql_lookup[f"{group_name}_{timeframe}"] = group_sql
 
         # All declared dimension names (including compact dimensions with no explicit
@@ -2052,7 +2102,7 @@ class LookMLAdapter(BaseAdapter):
             group_name = dim_group_def.get("name")
             if group_name:
                 for timeframe in dim_group_def.get("timeframes", ["date"]):
-                    if timeframe != "raw" and not self._is_unsupported_timeframe(timeframe):
+                    if not self._is_unsupported_timeframe(timeframe):
                         declared_dim_names.add(f"{group_name}_{timeframe}")
 
         # Resolve any dimension-to-dimension references in the lookup
@@ -2067,6 +2117,7 @@ class LookMLAdapter(BaseAdapter):
         # Parse dimensions with resolved SQL
         dimensions = []
         primary_key = None
+        composite_key_type = None
 
         for dim_def in dimension_defs:
             dim = self._parse_dimension(dim_def, resolved_dimension_sql)
@@ -2078,18 +2129,28 @@ class LookMLAdapter(BaseAdapter):
                     primary_key = dim.name
                     raw_sql = dim_def.get("sql", "").strip()
                     keys = re.findall(r"CASE WHEN \$\{(\w+)\} IS NULL", raw_sql)
-                    if (
-                        dim.name.startswith("_sqlctx_primary_key")
-                        and len(keys) > 1
-                        and raw_sql == self._composite_key_sql(keys)
-                    ):
-                        primary_key = keys
-                        dimensions.remove(dim)
+                    if dim.name.startswith("_sqlctx_primary_key") and len(keys) > 1:
+                        for text_type in ("VARCHAR", "STRING"):
+                            if raw_sql == self._composite_key_sql(keys, text_type):
+                                primary_key = keys
+                                composite_key_type = text_type
+                                dimensions.remove(dim)
+                                break
 
         # Parse dimension_group (time dimensions)
+        raw_only_groups = []
         for dim_group_def in view_def.get("dimension_groups") or []:
             dims = self._parse_dimension_group(dim_group_def, resolved_dimension_sql, declared_dim_names)
             dimensions.extend(dims)
+            if (
+                "raw" in (dim_group_def.get("timeframes") or [])
+                and dim_group_def.get("name")
+                and dim_group_def.get("type", "time") == "time"
+                and not any((d.meta or {}).get("lookml_raw") for d in dims)
+            ):
+                # Extracted parts (day_of_week, etc.) export as scalar fields.
+                # Keep the raw group too, or retained explore joins dangle.
+                raw_only_groups.append({**dim_group_def, "timeframes": ["raw"]})
 
         # Build a set of dimension names for measure reference resolution
         dimension_names = {d.name for d in dimensions}
@@ -2381,6 +2442,17 @@ class LookMLAdapter(BaseAdapter):
 
         # Build model-level meta from LookML properties
         model_meta = {}
+        if composite_key_type == "STRING":
+            model_meta["lookml_composite_key_type"] = composite_key_type
+        if raw_only_groups:
+            model_meta["lookml_raw_groups"] = raw_only_groups
+        raw_fields = {
+            g["name"] + "_raw": resolved_dimension_sql[g["name"] + "_raw"]
+            for g in view_def.get("dimension_groups") or []
+            if g.get("name") and "raw" in (g.get("timeframes") or [])
+        }
+        if raw_fields:
+            model_meta["lookml_raw_fields"] = raw_fields
         if view_def.get("extension") == "required":
             model_meta["extension_required"] = True
         if view_def.get("label"):
@@ -2643,7 +2715,7 @@ class LookMLAdapter(BaseAdapter):
         # dim_group `sql` below -- leaving a ${ref} to another dimension (sql: ${ts_src}) literally
         # unresolved, so a surviving timeframe compiled DATE_TRUNC('day', ${ts_src}).
         lookup_timeframe = next(
-            (tf for tf in timeframes if tf != "raw" and not self._is_unsupported_timeframe(tf)),
+            (tf for tf in timeframes if not self._is_unsupported_timeframe(tf)),
             timeframes[0] if timeframes else None,
         )
         first_timeframe_name = f"{group_name}_{lookup_timeframe}" if lookup_timeframe else None
@@ -2676,6 +2748,14 @@ class LookMLAdapter(BaseAdapter):
 
             dim = self._build_timeframe_dimension(group_name, timeframe, base_sql, dim_group_def)
             if dim is not None:
+                if dim_group_def.get("hidden") in ("yes", True):
+                    dim.meta = {**(dim.meta or {}), "hidden": True}
+                if dim.granularity and (dim.meta or {}).get("lookml_timeframe"):
+                    if "raw" in timeframes:
+                        dim.meta["lookml_raw"] = True
+                    for option in ("datatype", "convert_tz"):
+                        if option in dim_group_def:
+                            dim.meta[f"lookml_{option}"] = dim_group_def[option]
                 if implicit_sql:
                     dim.meta = {**(dim.meta or {}), "_lookml_implicit_group": True}
                 dimensions.append(dim)
@@ -4003,11 +4083,17 @@ class LookMLAdapter(BaseAdapter):
                 candidate = next(iter(other))
                 if candidate in aliases and aliases[candidate] in graph.models:
                     owner, owner_alias = aliases[candidate], candidate
-            relationship = self._parse_join(join_def, owner, owner_alias)
+            relationship = self._parse_join(join_def, owner, owner_alias, graph.models)
             if relationship:
                 graph.models[owner].relationships.append(relationship)
 
-    def _parse_join(self, join_def: dict, base_model_name: str, explore_name: str | None = None) -> Relationship | None:
+    def _parse_join(
+        self,
+        join_def: dict,
+        base_model_name: str,
+        explore_name: str | None = None,
+        models: dict[str, Model] | None = None,
+    ) -> Relationship | None:
         """Retain complete equi-join keys; diagnose predicates the key IR cannot express."""
         join_name = join_def.get("name")
         if not join_name:
@@ -4039,6 +4125,30 @@ class LookMLAdapter(BaseAdapter):
             tree = None
         pairs = []
 
+        def key(model_name, field):
+            model = (models or {}).get(model_name)
+            raw_fields = (model.meta or {}).get("lookml_raw_fields", {}) if model else {}
+            if field not in raw_fields:
+                return field
+            # A computed group expression is not a physical join key.
+            parsed = parse_lookml_expression(raw_fields[field])
+            if not parsed:
+                return None
+            column = parsed.tree.unnest()
+            if not isinstance(column, exp.Column) or len(column.parts) > 2 or column.is_star:
+                return None
+            if parsed.protected.restore_identifier(column.table) not in ("", "{model}"):
+                return None
+            name = column.name
+            if parsed.protected.restore_identifier(name) != name or not re.fullmatch(r"\w+", name):
+                return None
+            # A relationship key resolves through a same-named dimension.
+            # Prefer a matching source alias if the physical name is shadowed.
+            for dim in model.dimensions:
+                if not dim.granularity and dim.sql_expr.strip() in (name, "{model}." + name):
+                    return dim.name
+            return None if model.get_dimension(name) else name
+
         def collect(node):
             if isinstance(node, exp.Paren):
                 return collect(node.this)
@@ -4055,7 +4165,10 @@ class LookMLAdapter(BaseAdapter):
                 left, right = right, left
             if left.table not in base_aliases or right.table != join_name:
                 return False
-            pairs.append((left.name, right.name))
+            local, remote = key(base_model_name, left.name), key(actual_model_name, right.name)
+            if not local or not remote:
+                return False
+            pairs.append((local, remote))
             return True
 
         if not collect(tree):
@@ -4085,13 +4198,6 @@ class LookMLAdapter(BaseAdapter):
             output_path: Path to output .lkml file
         """
         output_path = Path(output_path)
-        owned_metrics = {id(metric) for model in graph.models.values() for metric in model.metrics}
-        graph_only = [name for name, metric in graph.metrics.items() if id(metric) not in owned_metrics]
-        if graph_only:
-            detail = "LookML export cannot safely assign graph-level metrics to views: " + ", ".join(graph_only)
-            record_export_note("graph_metric", detail, severity="unsupported", source="lookml")
-            raise ValueError(detail)
-
         # Resolve inheritance first
         from sqlctx.core.inheritance import resolve_model_inheritance
 
@@ -4102,6 +4208,16 @@ class LookMLAdapter(BaseAdapter):
         for model in resolved_models.values():
             view = self._export_view(model, graph)
             views.append(view)
+
+        by_name = {v["name"]: v for v in views}
+        owned_metrics = {id(metric) for model in graph.models.values() for metric in model.metrics}
+        for name, metric in graph.metrics.items():
+            if id(metric) in owned_metrics:
+                continue
+            if not self._export_graph_measure(metric, graph.metric_owners.get(name), by_name):
+                detail = f"LookML export cannot safely assign graph-level metrics to views: {name}"
+                record_export_note("graph_metric", detail, severity="unsupported", source="lookml")
+                raise ValueError(detail)
 
         retained = (graph.metadata.get("lookml") or {}).get("explores")
         if retained:
@@ -4116,14 +4232,39 @@ class LookMLAdapter(BaseAdapter):
                 )
             explores = copy.deepcopy(retained)
             for explore in explores:
-                for name in [
-                    explore.get("from", explore["name"]),
-                    *(join.get("from", join["name"]) for join in explore.get("joins", [])),
-                ]:
+                base = explore.get("from", explore["name"])
+                joins = explore.get("joins", [])
+                for name in [base, *(join.get("from", join["name"]) for join in joins)]:
                     if name not in resolved_models:
                         raise ValueError(f"LookML explore references missing view {name!r}")
+                # Raw fields have no selectable Dimension of their own. Dropping
+                # the last timeframe can remove a group while the relationship
+                # snapshot still refers to the same physical column.
+                aliases = {base: base, explore["name"]: base}
+                aliases.update({j["name"]: j.get("from", j["name"]) for j in joins})
+                for join in joins:
+                    for alias, field in self._REF_RE.findall(join.get("sql_on", "")):
+                        target = aliases.get(alias)
+                        if not target:
+                            continue
+                        raw_fields = (resolved_models[target].meta or {}).get("lookml_raw_fields", {})
+                        if field in raw_fields and field not in self._view_field_names(by_name[target]):
+                            raise ValueError(f"LookML join references missing raw timeframe {target}.{field}")
         else:
             explores = self._export_explores(resolved_models, views)
+        for retained_measure in (graph.metadata.get("lookml") or {}).get("cross_view_measures", []):
+            owner = retained_measure["owner"]
+            original = retained_measure["measure"]
+            if owner not in by_name or resolved_models[owner].get_metric(original["name"]):
+                continue
+            if original["name"] in LookMLAdapter._view_field_names(by_name[owner]):
+                raise ValueError(f"Retained LookML measure {owner}.{original['name']} collides with an exported field")
+            for target, field in retained_measure["references"]:
+                if not any(m["name"] == field for m in by_name.get(target, {}).get("measures", [])):
+                    raise ValueError(
+                        f"LookML measure {owner}.{original['name']} references missing measure {target}.{field}"
+                    )
+            by_name[owner].setdefault("measures", []).append(copy.deepcopy(original))
         data = {"views": views, "explores": explores}
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4135,13 +4276,166 @@ class LookMLAdapter(BaseAdapter):
             f.write(lookml_str)
 
     @staticmethod
-    def _composite_key_sql(keys: list[str]) -> str:
+    def _view_field_names(view: dict) -> set[str]:
+        names = {d["name"] for d in view.get("dimensions", [])}
+        names.update(m["name"] for m in view.get("measures", []))
+        for group in view.get("dimension_groups", []):
+            names.add(group["name"])
+            names.update(f"{group['name']}_{tf}" for tf in group["timeframes"])
+        return names
+
+    @staticmethod
+    def _export_graph_measure(metric: Metric, owner: str | None, views: dict[str, dict]) -> bool:
+        """Bind single-view aggregate expressions, including Ossie dataset metrics."""
+        from sqlglot import exp
+
+        # Placing a graph metric on a view changes how it executes. Do not
+        # silently lose fill values, windowing, non-additivity or visibility.
+        supported = {"name", "agg", "sql", "sql_is_complete", "metadata", "description", "label", "expression_language"}
+        if (
+            (not metric.sql and metric.agg != "count")
+            or metric.expression_language == "dax"
+            or set(metric.model_dump(exclude_defaults=True)) - supported
+        ):
+            return False
+        # Metric construction may already have split SUM(orders.amount) into
+        # agg=sum and sql=orders.amount. Resolve the entire expression at once.
+        expression = metric.to_sql() if metric.agg else metric.sql
+        if owner is not None:
+            expression = strip_lookml_model_qualifiers(expression)
+        parsed = parse_lookml_expression(expression)
+        if not parsed or parsed.protected.replacements or parsed.tree.find(exp.Select, exp.Window):
+            return False
+        columns = list(parsed.tree.find_all(exp.Column))
+        # Like model measures, explicitly owned basic and opaque SQL measures
+        # read physical columns. Unowned formulas and Ossie use logical fields.
+        physical = owner is not None and (
+            metric.agg is not None
+            or (metric.sql_is_complete and not (metric.metadata or {}).get("ossie_target_dialect"))
+        )
+        if owner is None:
+            candidates = {column.table for column in columns}
+            if len(candidates) != 1:
+                return False
+            owner = candidates.pop()
+        if owner not in views or not owner:
+            return False
+        view = views[owner]
+        fields = {d["name"] for d in view.get("dimensions", [])}
+        time_fields = {d["name"] for d in view.get("dimension_groups", []) if "raw" in d["timeframes"]}
+        name = metric.name.removeprefix(owner + ".")
+        used = LookMLAdapter._view_field_names(view)
+        if name in used or not re.fullmatch(r"[A-Za-z_]\w*", name):
+            return False
+        for column in columns:
+            if len(column.parts) > 2 or column.table not in ("", owner) or column.is_star:
+                return False
+            if not physical and column.name in fields:
+                column.replace(exp.Var(this="${" + column.name + "}"))
+            elif not physical and column.name in time_fields:
+                column.replace(exp.Var(this="${" + column.name + "_raw}"))
+            elif isinstance(column.this, exp.Identifier) and re.fullmatch(r"[A-Za-z_]\w*", column.name):
+                column.replace(exp.Var(this="${TABLE}." + column.this.sql(dialect=parsed.dialect)))
+            else:
+                return False
+        measure = {"name": name, "type": "number", "sql": parsed.tree.sql(dialect=parsed.dialect)}
+        if metric.description:
+            measure["description"] = metric.description
+        if metric.label:
+            measure["label"] = metric.label
+        planned = LookMLAdapter._typed_aggregates(measure, used)
+        if not planned:
+            return False
+        view.setdefault("measures", []).extend(planned)
+        return True
+
+    @staticmethod
+    def _qualify_source_column(name: str, qualifiers: tuple[str, ...], quoted: bool) -> str | None:
+        if qualifiers:
+            return None
+        return f"${{TABLE}}.`{name}`" if quoted else f"${{TABLE}}.{name}"
+
+    @staticmethod
+    def _typed_aggregates(measure: dict, used: set[str]) -> list[dict] | None:
+        """Keep native aggregate semantics for arithmetic and aggregate FILTERs.
+
+        A Looker number measure with inline SUMs loses symmetric aggregation
+        across joins. Each component needs its own native measure. Only handle
+        local, non-nested aggregates where every column belongs to an aggregate.
+        """
+        from sqlglot import exp
+
+        parsed = parse_lookml_expression(measure["sql"])
+        if not parsed or parsed.tree.find(exp.Select, exp.Window, exp.Block, exp.Alias, exp.WithinGroup):
+            return None
+        tree = parsed.tree
+        if any(
+            len(column.parts) > 2 or parsed.protected.restore_identifier(column.table) not in ("", "${TABLE}")
+            for column in tree.find_all(exp.Column)
+        ):
+            return None
+        aggregates = list(tree.find_all(exp.AggFunc))
+        if not aggregates:
+            return None
+        types = {exp.Sum: "sum", exp.Min: "min", exp.Max: "max", exp.Avg: "average"}
+        helpers = []
+        for aggregate in aggregates:
+            if aggregate.find_ancestor(exp.AggFunc) or aggregate.expressions or isinstance(aggregate.this, exp.Order):
+                return None
+            node = aggregate.parent if isinstance(aggregate.parent, exp.Filter) else aggregate
+            value = aggregate.this
+            kind = types.get(type(aggregate))
+            if isinstance(aggregate, exp.Count):
+                if isinstance(value, exp.Distinct) and len(value.expressions) == 1:
+                    kind = "count_distinct"
+                    value = value.expressions[0]
+                elif not isinstance(value, exp.Distinct):
+                    kind = "count"
+            if not kind or not value or isinstance(value, (exp.Distinct, exp.Order, exp.HavingMax)):
+                return None
+            if isinstance(value, exp.Star) and kind != "count":
+                return None
+            row_count = kind == "count" and isinstance(value, (exp.Star, exp.Literal))
+            operand = None if row_count else value.sql(dialect=parsed.dialect)
+            if isinstance(node, exp.Filter):
+                if not isinstance(node.expression, exp.Where) or node.expression.find(exp.AggFunc):
+                    return None
+                condition = node.expression.this.sql(dialect=parsed.dialect)
+                operand = f"CASE WHEN {condition} THEN {operand or '1'} END"
+            # A LookML count counts rows. A hidden 0/1 sum counts non-null
+            # operands and COALESCE restores SQL COUNT's zero on empty input.
+            nullable_count = kind == "count" and operand is not None
+            if nullable_count:
+                kind = "sum"
+                operand = f"CASE WHEN ({operand}) IS NOT NULL THEN 1 ELSE 0 END"
+            native = {"type": kind}
+            if operand is not None:
+                native["sql"] = parsed.protected.restore(operand)
+            if node is tree and not nullable_count:
+                return [{**{k: v for k, v in measure.items() if k != "sql"}, **native}]
+            helper = f"_{measure['name']}_{kind}_{len(helpers) + 1}"
+            while helper in used:
+                helper += "_"
+            helpers.append({"name": helper, "hidden": "yes", **native})
+            ref = "${" + helper + "}"
+            replacement = exp.Var(this=f"COALESCE({ref}, 0)" if nullable_count else ref)
+            if tree is node:
+                tree = replacement
+            else:
+                node.replace(replacement)
+        if tree.find(exp.Column, exp.Filter):
+            return None
+        sql = parsed.protected.restore(tree.sql(dialect=parsed.dialect))
+        return [*helpers, {**measure, "type": "number", "sql": sql}]
+
+    @staticmethod
+    def _composite_key_sql(keys: list[str], text_type: str = "VARCHAR") -> str:
         parts = []
         for key in keys:
             ref = "${" + key + "}"
-            text = f"CAST({ref} AS VARCHAR)"
+            text = f"CAST({ref} AS {text_type})"
             parts.append(
-                f"CASE WHEN {ref} IS NULL THEN 'N;' ELSE CONCAT('V', CAST(LENGTH({text}) AS VARCHAR), ':', {text}) END"
+                f"CASE WHEN {ref} IS NULL THEN 'N;' ELSE CONCAT('V', CAST(LENGTH({text}) AS {text_type}), ':', {text}) END"
             )
         return "CONCAT(" + ", ".join(parts) + ")"
 
@@ -4157,9 +4451,11 @@ class LookMLAdapter(BaseAdapter):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", column):
                 raise ValueError(f"LookML join key {model.name}.{column} is not a field identifier")
             view = view_defs[model.name]
+            if any(d["name"] == column and "raw" in d["timeframes"] for d in view.get("dimension_groups", [])):
+                return "${" + alias + "." + column + "_raw}"
             fields = view.setdefault("dimensions", [])
             if not any(field["name"] == column for field in fields):
-                if any(metric.name == column for metric in model.metrics):
+                if any(metric["name"] == column for metric in view.get("measures", [])):
                     raise ValueError(f"LookML join key {model.name}.{column} collides with a measure")
                 if any(dim.name == column for dim in model.dimensions):
                     raise ValueError(f"LookML join key {model.name}.{column} requires an explicit exported dimension")
@@ -4267,7 +4563,7 @@ class LookMLAdapter(BaseAdapter):
         return explores
 
     @classmethod
-    def _fold_filter_conds(cls, filters: list[str], model: Model) -> str:
+    def _fold_filter_conds(cls, filters: list[str], model: Model, *, physical: bool = False) -> str:
         """Resolve ``metric.filters`` into an AND-joined, ``${TABLE}``-qualified SQL
         predicate for folding into an exported aggregate measure.
 
@@ -4278,9 +4574,9 @@ class LookMLAdapter(BaseAdapter):
         aren't rewritten). Each filter is parenthesized so a filter containing ``OR`` is
         not broken by ``AND``'s higher precedence.
         """
-        from sqlctx.sql.lookml_expression import rewrite_lookml_columns
-
-        dim_sql = {d.name: d.sql for d in model.dimensions if d.sql}
+        # Simple native counts read physical columns in both their operand
+        # and predicate, even when a projected field shares the column name.
+        dim_sql = {} if physical else {d.name: d.sql for d in model.dimensions if d.sql}
         dim_names = {d.name for d in model.dimensions}
         time_dim_names = {d.name for d in model.dimensions if getattr(d, "type", None) == "time"}
 
@@ -4552,6 +4848,7 @@ class LookMLAdapter(BaseAdapter):
             View definition dictionary
         """
         view = {"name": model.name}
+        bigquery = (model.metadata or {}).get("ossie_target_dialect") == "bigquery"
 
         # Re-emit `extension: required` for an abstract base so a round-trip keeps it non-queryable.
         # Key off the PARSER-OWNED `lookml_template` marker, not `not model.table`: an
@@ -4567,6 +4864,8 @@ class LookMLAdapter(BaseAdapter):
             view["derived_table"] = {"sql": model.sql}
         elif model.table:
             view["sql_table_name"] = model.table
+            if bigquery and re.fullmatch(r"[A-Za-z0-9_-]+\.\w+\.\w+", model.table):
+                view["sql_table_name"] = f"`{model.table}`"
         elif (model.meta or {}).get("unsupported_derived_table"):
             # Re-emit the unsupported derived_table (no `sql`) so re-import keeps it marked
             # unsupported instead of defaulting it to a physical table. Prefer the retained
@@ -4579,6 +4878,8 @@ class LookMLAdapter(BaseAdapter):
 
         # Export dimensions
         dimensions = []
+        temporal_types = {"Date": "date", "DateTime": "datetime", "DateTimeTz": "timestamp"}
+        occupied = {field.name for field in [*model.dimensions, *model.metrics]}
         for dim in model.dimensions:
             # Skip time dimensions with granularity - they'll be in dimension_groups
             if dim.type == "time" and dim.granularity:
@@ -4597,6 +4898,8 @@ class LookMLAdapter(BaseAdapter):
             if dim.sql:
                 # Replace {model} with ${TABLE}
                 sql = self._model_to_table_outside_quotes(dim.sql)
+                if bigquery:
+                    sql = rewrite_lookml_columns(sql, self._qualify_source_column) or sql
                 dim_def["sql"] = sql
 
             if dim.description:
@@ -4612,6 +4915,8 @@ class LookMLAdapter(BaseAdapter):
                 dim_def["value_format"] = dim.format
 
             # Write meta properties back as LookML fields
+            if (dim.metadata or {}).get("ossie_internal_expression") or (dim.metadata or {}).get("ossie_measure_only"):
+                dim_def["hidden"] = "yes"
             if dim.meta:
                 if dim.meta.get("hidden"):
                     dim_def["hidden"] = "yes"
@@ -4626,6 +4931,23 @@ class LookMLAdapter(BaseAdapter):
             if dim.name == model.primary_key:
                 dim_def["primary_key"] = "yes"
 
+            # Ossie time dimensions have no predefined grain. Keep explicit
+            # keys scalar and expose an untruncated value for measures and joins.
+            datatype = temporal_types.get(dim.logical_data_type)
+            if bigquery and dim.type == "time" and datatype and dim.name not in model.primary_key_columns:
+                frames = ["raw", "date", "week", "month", "quarter", "year"]
+                if datatype != "date":
+                    frames.insert(1, "time")
+                frames = [tf for tf in frames if f"{dim.name}_{tf}" not in occupied]
+                if "raw" not in frames:
+                    raise ValueError(
+                        f"LookML time reference {model.name}.{dim.name}_raw collides with an existing field"
+                    )
+                dim_def.update(type="time", datatype=datatype, timeframes=frames)
+                if datatype == "datetime":
+                    dim_def["convert_tz"] = "no"
+                view.setdefault("dimension_groups", []).append(dim_def)
+                continue
             dimensions.append(dim_def)
 
         if len(model.primary_key_columns) == 1:
@@ -4637,6 +4959,7 @@ class LookMLAdapter(BaseAdapter):
                     raise ValueError(f"LookML primary key {model.name}.{key} is not an exported scalar dimension")
                 dimensions.append({"name": key, "hidden": "yes", "primary_key": "yes", "sql": "${TABLE}." + key})
         if len(model.primary_key_columns) > 1:
+            use_string = bigquery or (model.meta or {}).get("lookml_composite_key_type") == "STRING"
             used_names = {dim.name for dim in model.dimensions} | {metric.name for metric in model.metrics}
             key_name = "_sqlctx_primary_key"
             while key_name in used_names:
@@ -4654,12 +4977,12 @@ class LookMLAdapter(BaseAdapter):
                     "hidden": "yes",
                     "primary_key": "yes",
                     "type": "string",
-                    "sql": self._composite_key_sql(model.primary_key_columns),
+                    "sql": self._composite_key_sql(model.primary_key_columns, "STRING" if use_string else "VARCHAR"),
                 }
             )
             record_export_note(
                 "composite_primary_key",
-                f"{model.name}: composite key encoded with length-prefixed VARCHAR casts; verify casts in the Looker connection dialect",
+                f"{model.name}: composite key encoded with length-prefixed text casts; verify casts in the Looker connection dialect",
                 severity="approximated",
                 source="lookml",
             )
@@ -4773,8 +5096,8 @@ class LookMLAdapter(BaseAdapter):
                 # De-duplicated LookML timeframes for a dimension_group's dims. LookML's
                 # "time" and "second" both import to second granularity, so dedup avoids
                 # emitting [time, time] and dropping a field on re-import.
-                timeframes = []
-                seen_timeframes = set()
+                timeframes = ["raw"] if any((d.meta or {}).get("lookml_raw") for d in dims) else []
+                seen_timeframes = set(timeframes)
                 for dim in dims:
                     # Prefer the original LookML timeframe captured at import (so
                     # "time"/"second"/etc. round-trip distinctly).
@@ -4859,6 +5182,16 @@ class LookMLAdapter(BaseAdapter):
                     "type": "time",
                     "timeframes": _group_timeframes(group_dims),
                 }
+                if all((d.meta or {}).get("hidden") for d in group_dims):
+                    dim_group_def["hidden"] = "yes"
+                for option in ("datatype", "convert_tz"):
+                    values = {
+                        (d.meta or {})[f"lookml_{option}"] for d in group_dims if f"lookml_{option}" in (d.meta or {})
+                    }
+                    if len(values) > 1:
+                        raise ValueError(f"Conflicting LookML {option} settings for {model.name}.{group_name}")
+                    if values:
+                        dim_group_def[option] = values.pop()
 
                 if group_sql:
                     dim_group_def["sql"] = self._model_to_table_outside_quotes(group_sql)
@@ -4866,14 +5199,36 @@ class LookMLAdapter(BaseAdapter):
                 dimension_groups.append(dim_group_def)
 
             if dimension_groups:
-                view["dimension_groups"] = dimension_groups
+                view.setdefault("dimension_groups", []).extend(dimension_groups)
             if collision_dims:
                 view.setdefault("dimensions", []).extend(collision_dims)
+
+        if _meta.get("lookml_raw_groups"):
+            view.setdefault("dimension_groups", []).extend(copy.deepcopy(_meta["lookml_raw_groups"]))
 
         # Export measures
         from sqlctx.sql.aggregation_detection import sql_has_aggregate as _sql_has_aggregate
 
+        # Complete expressions read projected fields, whereas a simple
+        # aggregation's operand is already physical SQL. Bind both the inputs
+        # and the FILTER predicate before splitting a formula into helpers.
+        projected_fields = {d["name"]: d["name"] for d in view.get("dimensions", [])}
+        for group in view.get("dimension_groups", []):
+            if "raw" in group["timeframes"]:
+                projected_fields[group["name"]] = group["name"] + "_raw"
+
+        def bind_source(name, qualifiers, quoted):
+            if not quoted and qualifiers in ((), (model.name,)):
+                return "${TABLE}." + name
+            return None
+
+        def bind_field(name, qualifiers, quoted):
+            if qualifiers in ((), ("${TABLE}",), (model.name,)) and name in projected_fields:
+                return "${" + projected_fields[name] + "}"
+            return bind_source(name, qualifiers, quoted)
+
         measures = []
+        reserved_names = self._view_field_names(view) | occupied
         for metric in model.metrics:
             measure_def = {"name": metric.name}
             filters_folded = False  # set when filters are folded into the measure SQL
@@ -4920,6 +5275,17 @@ class LookMLAdapter(BaseAdapter):
                 measure_def["type"] = "number"
                 if metric.sql:
                     sql = self._model_to_table_outside_quotes(metric.sql)
+                    if not metric.sql_is_complete and not _sql_has_aggregate(sql):
+                        # Native dependencies are bare identifiers. Only replace actual
+                        # references, never text inside literals or qualified columns.
+                        names = {m.name for m in model.metrics if m.name != metric.name}
+
+                        def reference(name, qualifiers, quoted):
+                            if name in names and not quoted and qualifiers in ((), (model.name,)):
+                                return "${" + name + "}"
+                            return None
+
+                        sql = rewrite_lookml_columns(sql, reference, known_columns=names) or sql
                     measure_def["sql"] = sql
             elif metric.type == "ratio":
                 measure_def["type"] = "number"
@@ -5220,11 +5586,15 @@ class LookMLAdapter(BaseAdapter):
                             field, value = legacy_filter.groups()
                             filters_all.append([{field: value.strip().strip('"')}])
 
-                if len(filters_all) == len(metric.filters):
+                if len(filters_all) == len(metric.filters) and not (
+                    metric.agg == "count" and metric.sql and metric.sql.strip() != "*"
+                ):
                     measure_def["filters__all"] = filters_all
                 elif metric.agg:
-                    predicate = self._fold_filter_conds(metric.filters, model)
+                    predicate = self._fold_filter_conds(metric.filters, model, physical=metric.agg == "count")
                     operand = measure_def.get("sql") or ("1" if metric.agg == "count" else metric.name)
+                    if metric.agg == "count" and operand.strip() == "*":
+                        operand = "1"
                     measure_def["sql"] = f"CASE WHEN {predicate} THEN {operand} END"
                 else:
                     # This path is for complete aggregate SQL; use the same
@@ -5258,6 +5628,22 @@ class LookMLAdapter(BaseAdapter):
                 if metric.meta.get("tags"):
                     measure_def["tags"] = metric.meta["tags"]
 
+            # Keep opaque SQL intact, including the adapter's already-folded
+            # filters. Native arithmetic over aggregates can use typed helpers.
+            if metric.type is None and not metric.sql_is_complete and measure_def.get("sql"):
+                expression = None
+                if metric.agg == "count" and measure_def["sql"].strip() != "*":
+                    expression = rewrite_lookml_columns(f"COUNT({measure_def['sql']})", bind_source)
+                elif not metric.filters and metric.agg is None and measure_def["type"] == "number":
+                    expression = rewrite_lookml_columns(
+                        measure_def["sql"], bind_field, known_columns=set(projected_fields)
+                    )
+                if expression:
+                    planned = self._typed_aggregates({**measure_def, "sql": expression}, reserved_names)
+                    if planned:
+                        reserved_names.update(m["name"] for m in planned)
+                        measures.extend(planned)
+                        continue
             measures.append(measure_def)
 
         if measures:

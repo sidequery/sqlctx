@@ -117,7 +117,7 @@ EXPECTED_LOSSES: dict[str, tuple[Loss, ...]] = {
         ),
     ),
     "bsl": no_graph_metrics("graph_metrics", "a BSL measure belongs to one model file"),
-    "cube": no_graph_metrics("graph_metric", "a Cube measure belongs to one cube"),
+    "cube": (),
     "gooddata": (
         *no_graph_metrics("graph_metrics", "an LDM has no metrics; calculations are MAQL"),
         Loss(
