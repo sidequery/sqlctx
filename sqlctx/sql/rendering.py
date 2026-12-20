@@ -5,10 +5,10 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING
 
-import sqlglot
-from sqlglot import exp
-
 if TYPE_CHECKING:
+    import sqlglot
+    from sqlglot import exp
+
     from sqlctx.core.semantic_graph import SemanticGraph
 
 
@@ -27,6 +27,11 @@ def render_imported_identifiers(graph: SemanticGraph, dialect: str) -> SemanticG
         for field in (*model.dimensions, *model.metrics):
             if not field.sql or (field.metadata or {}).get("tmdl_quoted_sql") != field.sql:
                 continue
+            # Native handoff also calls this helper. Keep ordinary structured
+            # queries independent of the Python SQL compiler.
+            import sqlglot
+            from sqlglot import exp
+
             if target is None:
                 target = sqlglot.Dialect.get_or_raise(dialect)
                 if target.IDENTIFIER_START == '"':
@@ -74,6 +79,8 @@ def render_sql(expression: exp.Expression, *, dialect: str | sqlglot.Dialect, **
     The opaque leaves exist only during final emission; the caller's AST stays
     available for subsequent structural transformations.
     """
+    from sqlglot import exp
+
     if not any(True for _ in expression.find_all(exp.Window)):
         return expression.sql(dialect=dialect, **options)
     rendered_tree = expression.copy()
@@ -96,6 +103,9 @@ def render_ossie_sql(expression: exp.Expression, *, dialect: str | sqlglot.Diale
     FILTER. Normalize only COUNT, whose conditional NULL inputs are ignored;
     aggregates that retain NULL values must keep their own lowering semantics.
     """
+    import sqlglot
+    from sqlglot import exp
+
     filters = [node for node in expression.find_all(exp.Filter) if isinstance(node.this, exp.Count)]
     if not filters:
         return render_sql(expression, dialect=dialect, **options)
