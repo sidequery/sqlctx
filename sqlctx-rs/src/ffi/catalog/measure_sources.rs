@@ -50,7 +50,7 @@ fn bind_expression(model: &Model, owner: &str, sql: &str) -> crate::error::Resul
     crate::semantic_input::dialects::emit(bound, DialectType::DuckDB, DialectType::DuckDB)
 }
 
-fn measure_source(model: &Model) -> CatalogResult<Option<String>> {
+fn measure_source(model: &Model, requested: &[String]) -> CatalogResult<Option<String>> {
     if measure_views::is_measure_view(model)
         || views::definition(model)?.is_some()
         || model.metrics.is_empty()
@@ -68,10 +68,53 @@ fn measure_source(model: &Model) -> CatalogResult<Option<String>> {
     }
     let owner = identifier(&model.name);
     let bind = |sql: &str| bind_expression(model, &owner, sql).map_err(|error| error.to_string());
+    // A private or windowed metric cannot be evaluated over the input rows.
+    // It should not change the population of an unrelated row-local metric.
+    let mut needed = requested
+        .iter()
+        .map(|name| identifier(name).to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    let mut pending = needed.iter().cloned().collect::<Vec<_>>();
+    while let Some(name) = pending.pop() {
+        let Some(metric) = model
+            .metrics
+            .iter()
+            .find(|m| identifier(&m.name).eq_ignore_ascii_case(&name))
+        else {
+            continue;
+        };
+        if metric.r#type != MetricType::Derived
+            && metric.r#type != MetricType::Ratio
+            && !metric.sql_is_complete
+        {
+            continue;
+        }
+        let expression = if metric.r#type == MetricType::Ratio {
+            metric.to_sql(None)
+        } else {
+            metric.sql_expr().to_owned()
+        };
+        for column in outer_semantic_column_references(&bind(&expression)?)
+            .map_err(|error| error.to_string())?
+        {
+            if !column.aggregate_input {
+                let dependency = identifier(&column.field).to_ascii_lowercase();
+                if needed.insert(dependency.clone()) {
+                    pending.push(dependency);
+                }
+            }
+        }
+    }
+    let required = |name: &str| {
+        requested.is_empty() || needed.contains(&identifier(name).to_ascii_lowercase())
+    };
     let mut fields = Vec::with_capacity(model.dimensions.len() + model.metrics.len());
     for dimension in &model.dimensions {
         if !dimension.public || dimension.window.is_some() {
-            return Ok(None);
+            if required(&dimension.name) {
+                return Ok(None);
+            }
+            continue;
         }
         let name = identifier(&dimension.name);
         let expression = if dimension.sql.is_none() {
@@ -82,6 +125,9 @@ fn measure_source(model: &Model) -> CatalogResult<Option<String>> {
         fields.push(format!("{expression} AS {name}"));
     }
     for metric in &model.metrics {
+        if !required(&metric.name) {
+            continue;
+        }
         if !metric.public
             || metric.non_additive_dimension.is_some()
             || metric.window.is_some()
@@ -143,6 +189,9 @@ fn measure_source(model: &Model) -> CatalogResult<Option<String>> {
             identifier(&metric.name)
         ));
     }
+    if fields.is_empty() {
+        return Ok(None);
+    }
     let source = if model.sql.is_some() {
         model.table_source()
     } else {
@@ -158,6 +207,8 @@ fn measure_source(model: &Model) -> CatalogResult<Option<String>> {
 pub extern "C" fn sqlctx_snapshot_measure_source(
     snapshot: *const c_char,
     model: *const c_char,
+    fields: *const *const c_char,
+    count: usize,
 ) -> SqlctxRewriteResult {
     let result = guard(|| {
         let name = required_arg(model, "model")?;
@@ -165,7 +216,19 @@ pub extern "C" fn sqlctx_snapshot_measure_source(
         let Some(model) = graph.models().find(|m| m.name.eq_ignore_ascii_case(&name)) else {
             return Ok(None);
         };
-        crate::semantic_input::with_semantic_stack(|| Ok(measure_source(model)))
+        if fields.is_null() && count != 0 {
+            return Err("null fields pointer".into());
+        }
+        let fields = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(fields, count) }
+        };
+        let requested = fields
+            .iter()
+            .map(|field| required_arg(*field, "field"))
+            .collect::<CatalogResult<Vec<_>>>()?;
+        crate::semantic_input::with_semantic_stack(|| Ok(measure_source(model, &requested)))
             .map_err(|error| error.to_string())?
     });
     match result {
@@ -187,7 +250,8 @@ mod tests {
     fn source(snapshot: &str, model: &str) -> CatalogResult<Option<String>> {
         let snapshot = CString::new(snapshot).unwrap();
         let model = CString::new(model).unwrap();
-        let result = sqlctx_snapshot_measure_source(snapshot.as_ptr(), model.as_ptr());
+        let result =
+            sqlctx_snapshot_measure_source(snapshot.as_ptr(), model.as_ptr(), ptr::null(), 0);
         assert_eq!(result.was_rewritten, !result.sql.is_null());
         let value = if !result.error.is_null() {
             assert!(result.sql.is_null());
@@ -313,6 +377,25 @@ mod tests {
         ] {
             assert!(sql.contains(expected), "{expected} missing from {sql}");
         }
+    }
+
+    #[test]
+    fn requested_metrics_keep_transitive_dependencies_but_not_unrelated_windows() {
+        let model = Model::new("orders", "id")
+            .with_table("facts")
+            .with_metric(Metric::sum("revenue", "gross"))
+            .with_metric(Metric::count("rows"))
+            .with_metric(Metric::ratio("aov", "revenue", "rows"))
+            .with_metric(Metric::derived("double_aov", "aov * 2"))
+            .with_metric(Metric::cumulative("running", "revenue"));
+        let sql = measure_source(&model, &["DOUBLE_AOV".into()])
+            .unwrap()
+            .unwrap();
+        for name in ["revenue", "rows", "aov", "double_aov"] {
+            assert!(sql.contains(&format!("AS MEASURE \"{name}\"")), "{sql}");
+        }
+        assert!(!sql.contains("running"));
+        assert_eq!(measure_source(&model, &["running".into()]).unwrap(), None);
     }
 
     #[test]

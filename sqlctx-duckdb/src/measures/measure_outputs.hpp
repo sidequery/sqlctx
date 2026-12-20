@@ -44,22 +44,18 @@ inline string MeasureName(const ParsedExpression &expression) {
     return argument->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
 }
 
-} // namespace measure_outputs
-
 // Keep explicit names, including names appearing later in the SELECT list.
 // Rewriting a measure replaces its expression with a scalar subquery or a
 // window helper, neither of which is a useful public column name.
-inline void ApplyMeasureOutputs(ClientContext &, SQLStatement &original, SQLStatement &lowered) {
-    auto input = measure_outputs::Projection(original);
-    auto output = measure_outputs::Projection(lowered);
-    if (!input || !output || input->select_list.size() != output->select_list.size()) return;
+inline vector<pair<idx_t, string>> OutputNames(SelectNode &input, SelectNode *output,
+                                              const unordered_set<const ParsedExpression *> &implicit = {}) {
     case_insensitive_set_t reserved;
     vector<pair<idx_t, string>> unnamed;
-    for (idx_t i = 0; i < input->select_list.size(); ++i) {
-        auto &expr = *input->select_list[i];
-        auto &result = *output->select_list[i];
-        auto name = expr.HasAlias() ? string() : measure_outputs::MeasureName(expr);
-        if (!name.empty() && !expr.Equals(result)) {
+    for (idx_t i = 0; i < input.select_list.size(); ++i) {
+        auto &expr = *input.select_list[i];
+        auto name = expr.HasAlias() ? string() : MeasureName(expr);
+        if (!expr.HasAlias() && implicit.count(&expr)) name = expr.GetName().GetIdentifierName();
+        if (!name.empty() && (!output || !expr.Equals(*output->select_list[i]))) {
             unnamed.emplace_back(i, std::move(name));
         } else if (expr.HasAlias() || expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             reserved.insert(expr.GetName().GetIdentifierName());
@@ -69,7 +65,19 @@ inline void ApplyMeasureOutputs(ClientContext &, SQLStatement &original, SQLStat
         auto name = field.second;
         idx_t suffix = 2;
         while (!reserved.insert(name).second) name = field.second + "_" + to_string(suffix++);
-        output->select_list[field.first]->SetAlias(Identifier(name));
+        field.second = std::move(name);
+    }
+    return unnamed;
+}
+
+} // namespace measure_outputs
+
+inline void ApplyMeasureOutputs(ClientContext &, SQLStatement &original, SQLStatement &lowered) {
+    auto input = measure_outputs::Projection(original);
+    auto output = measure_outputs::Projection(lowered);
+    if (!input || !output || input->select_list.size() != output->select_list.size()) return;
+    for (auto &field : measure_outputs::OutputNames(*input, output)) {
+        output->select_list[field.first]->SetAlias(Identifier(field.second));
     }
 }
 

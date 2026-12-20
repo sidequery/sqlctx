@@ -51,11 +51,11 @@ void RememberExplainSource(PlannerExtensionInput &input, SQLStatement &statement
     // retain the original per-statement SQL, including PEG context modifiers.
     if (statement.type != StatementType::EXPLAIN_STATEMENT &&
         statement.type != StatementType::EXTENSION_STATEMENT) return;
-    auto body = SqlctxExplainSelectBody(statement.query);
+    auto body = SqlctxExplainBody(statement.query);
     if (body.empty()) return;
     if (statement.type == StatementType::EXTENSION_STATEMENT) {
         // A deferred statement hides ANALYZE from DuckDB's initial profiler
-        // setup. Decode only the options here, keeping the SELECT and its
+        // setup. Decode only the options here, keeping the statement and its
         // transaction-visible TEMP bindings on their normal execution path.
         Parser parser(SqlctxBuiltinParserOptions());
         parser.ParseQuery(statement.query.substr(0, statement.query.size() - body.size()) + "SELECT true");

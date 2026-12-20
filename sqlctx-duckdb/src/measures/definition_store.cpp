@@ -1,5 +1,6 @@
 #include "definition_store.hpp"
 #include "sqlctx_measure_catalog.hpp"
+#include "sqlctx_metric_explain.hpp"
 #include "sqlctx_definition_store.hpp"
 #include "sqlctx_parser.hpp"
 #include "frontend_peg.hpp"
@@ -486,6 +487,10 @@ string FirstKeyword(const string &sql) {
 }
 
 idx_t ExplainBodyOffset(const string &sql) {
+#if SQLCTX_GRAMMAR_EXTENSION
+    auto query = SqlctxExplainBody(sql);
+    if (!query.empty()) return sql.size() - query.size();
+#else
     idx_t depth = 0;
     for (auto &token : Parser::Tokenize(sql)) {
         if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT ||
@@ -501,6 +506,7 @@ idx_t ExplainBodyOffset(const string &sql) {
             if (keyword == body) return token.start;
         }
     }
+#endif
     throw ParserException("Expected a statement after EXPLAIN");
 }
 
@@ -516,6 +522,7 @@ public:
     std::function<void(FunctionExpression &, TableFunctionRef *, const CteNames &)> visit_function;
     std::function<void(ColumnRefExpression &)> visit_column;
     std::function<void(ParsedExpression &)> visit_projection;
+    std::function<void(SelectNode &, const CteNames &)> visit_select;
 #endif
 
     void Query(QueryNode &node, CteNames visible = {}) {
@@ -532,6 +539,9 @@ public:
         switch (node.type) {
         case QueryNodeType::SELECT_NODE: {
             auto &select = node.Cast<SelectNode>();
+#if SQLCTX_GRAMMAR_EXTENSION
+            if (visit_select) visit_select(select, visible);
+#endif
             for (auto &expression : select.select_list) {
                 Expression(expression, visible);
 #if SQLCTX_GRAMMAR_EXTENSION
@@ -906,7 +916,7 @@ optional_ptr<CatalogEntry> ViewSource(ClientContext &context, const ViewName &na
 // cannot redirect a stored measure to an unrelated table. Keep declaration SQL
 // intact, including AS MEASURE, comments, and header column aliases.
 string QualifyDefinitionSources(ClientContext &context, optional_ptr<DefinitionScope> definitions, const string &sql,
-                                SelectStatement &query, string *temporary_dependency = nullptr) {
+                                SelectStatement &query, string *temporary_dependency = nullptr, bool tables_only = false) {
     vector<std::pair<idx_t, std::pair<idx_t, string>>> replacements;
     auto tokens = Parser::Tokenize(sql);
     DefinitionSourceVisitor visitor([&](BaseTableRef &ref, const DefinitionSourceVisitor::CteNames &cte_names) {
@@ -934,6 +944,7 @@ string QualifyDefinitionSources(ClientContext &context, optional_ptr<DefinitionS
     std::set<const FunctionExpression *> qualified_calls;
     vector<pair<QueryLocation, string>> standard_calls;
     visitor.visit_function = [&](FunctionExpression &function, TableFunctionRef *table_function, const auto &) {
+        if (tables_only) return;
         auto &name = function.GetQualifiedName();
         auto location = table_function ? table_function->query_location : function.GetQueryLocation();
         if (function.IsOperator() || !location.IsValid() || IsYardstickMeasureCall(function)) return;
@@ -1117,12 +1128,15 @@ bool YardstickDefinitionParsingBypassed() { return parsing_bypass != 0; }
 bool YardstickDefinitionStoreConfigured(const ClientContext &context) { return !DefinitionTable(context).empty(); }
 
 #if SQLCTX_GRAMMAR_EXTENSION
+static QueryNode *StatementQuery(SQLStatement &statement);
+
 // MODEL is an alternative way to declare the input of a measure query. Give
 // the native compiler inline declarations so it sees the complete join before
 // any side has been grouped. In particular it owns membership, AT and fanout.
 unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const string &sql,
                                                   bool explicit_semantic, bool report_warnings) {
-    if (!yardstick_has_aggregate(sql.c_str()) || yardstick_has_as_measure(sql.c_str())) return nullptr;
+    if (MaskMeasureDeclarations(sql) != sql) return nullptr;
+    bool aggregate = yardstick_has_aggregate(sql.c_str());
     auto options = CurrentNativeYardstickParserOptions();
     if (!options) return nullptr;
     unique_ptr<DefinitionScope> definitions;
@@ -1132,12 +1146,35 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
     Parser parser(*options);
     if (!ParseNativeYardstickQuery(sql, parser) || parser.statements.size() != 1) return nullptr;
     auto &original = *parser.statements[0];
-    auto select = measure_outputs::Projection(original);
-    if (!select || !select->from_table) return nullptr;
+    auto query = StatementQuery(original);
+    if (!query) return nullptr;
 
     auto snapshot = ReadSqlctxCatalog(context, NameString(DatabaseManager::GetDefaultDatabase(context)));
     if (snapshot.payload.empty()) return nullptr;
-    QualifySqlctxPhysicalSources(context, *select, snapshot, explicit_semantic);
+    unordered_set<const ParsedExpression *> semantic_columns;
+    bool measure_view = false;
+    DefinitionSourceVisitor qualifiers([&](BaseTableRef &ref, const auto &ctes) {
+        if (aggregate || measure_view) return;
+        auto input = GetName(ref);
+        if (input.catalog.empty() && input.schema.empty() && ctes.count(StringUtil::Lower(input.name))) return;
+        SqlctxMeasureTarget target;
+        string key;
+        measure_view = (active_definitions && active_definitions->Find(input)) ||
+                       ResolveSqlctxMeasureView(context, input.catalog, input.schema, input.name, target, key);
+    });
+    qualifiers.visit_column = [&](ColumnRefExpression &column) {
+        auto &parts = column.ColumnNames();
+        if (parts.size() >= 3 && parts[parts.size() - 3] == "semantic") semantic_columns.insert(&column);
+    };
+    qualifiers.Query(*query);
+    if (!aggregate && !measure_view) return nullptr;
+    if (query->type == QueryNodeType::INSERT_QUERY_NODE) {
+        auto &insert = query->Cast<InsertQueryNode>();
+        if (!insert.select_statement) return nullptr;
+        QualifySqlctxPhysicalSources(context, *insert.select_statement->node, snapshot, explicit_semantic);
+    } else {
+        QualifySqlctxPhysicalSources(context, *query, snapshot, explicit_semantic);
+    }
     struct Edit {
         idx_t start, end;
         string replacement;
@@ -1145,77 +1182,181 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
     vector<Edit> edits;
     auto tokens = Parser::Tokenize(sql);
     case_insensitive_map_t<case_insensitive_set_t> metrics;
-    case_insensitive_set_t model_metrics;
-    std::function<bool(TableRef &)> translate = [&](TableRef &ref) {
-        if (ref.type == TableReferenceType::JOIN) {
-            auto &join = ref.Cast<JoinRef>();
-            return translate(*join.left) && translate(*join.right);
-        }
-        if (ref.type != TableReferenceType::BASE_TABLE) return true;
-        auto &base = ref.Cast<BaseTableRef>();
-        auto input = GetName(base);
-        bool semantic = StringUtil::CIEquals(input.schema, "semantic");
-        if (!input.catalog.empty() || (!input.schema.empty() && !semantic) ||
-            (!semantic && select->cte_map.map.contains(base.Table()))) return true;
-        if (!explicit_semantic && !semantic && active_definitions && active_definitions->Find(input)) return true;
-        auto result = sqlctx_snapshot_measure_source(snapshot.payload.c_str(), input.name.c_str());
-        string source = result.sql ? result.sql : "";
-        string error = result.error ? result.error : "";
-        sqlctx_free_result(result);
-        if (!error.empty()) throw BinderException("sqlctx: %s", SqlctxErrorText(error));
-        if (source.empty()) return !semantic;
-        if (!ref.query_location.IsValid() || base.at_clause || !base.column_name_alias.empty()) return false;
-        auto span = BaseTableSpan(sql, tokens, base);
-        auto alias = ref.alias.empty() ? input.name : NameString(ref.alias);
-        string replacement = "(" + source + ")";
-        if (ref.alias.empty()) replacement += " AS " + QuoteIdentifier(alias);
-        edits.push_back({span.first, span.second, std::move(replacement)});
-        auto fields = sqlctx_snapshot_catalog(snapshot.payload.c_str(), "metric", input.name.c_str(), nullptr);
-        if (fields.error) {
-            string message(fields.error);
-            sqlctx_free_catalog_entries(fields);
-            throw BinderException("sqlctx: %s", SqlctxErrorText(message));
-        }
-        auto &names = metrics[alias];
-        for (idx_t i = 0; i < fields.count; ++i) {
-            names.insert(fields.entries[i].name);
-            model_metrics.insert(fields.entries[i].name);
-        }
+    auto fields = sqlctx_snapshot_catalog(snapshot.payload.c_str(), "metric", nullptr, nullptr);
+    if (fields.error) {
+        string message(fields.error);
         sqlctx_free_catalog_entries(fields);
-        return true;
-    };
-    if (!translate(*select->from_table) || edits.empty()) return nullptr;
+        throw BinderException("sqlctx: %s", SqlctxErrorText(message));
+    }
+    for (idx_t i = 0; i < fields.count; ++i) {
+        auto &field = fields.entries[i];
+        if (field.model_name) metrics[field.model_name].insert(field.name);
+    }
+    sqlctx_free_catalog_entries(fields);
 
-    // A bare MODEL metric uses the caller's population. Spell that choice
-    // explicitly, leaving bare measure-view references in declared context.
-    std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
-        if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY ||
-            expr.GetExpressionClass() == ExpressionClass::WINDOW) return;
-        if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
-            expr.Cast<FunctionExpression>().FunctionName() == "aggregate") return;
-        if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-            auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
-            auto name = NameString(parts.back());
-            // Keep unqualified names unqualified. The binder still rejects
-            // ambiguous references when multiple inputs expose the name.
-            auto it = parts.size() == 2 ? metrics.find(NameString(parts[0])) : metrics.end();
-            bool model_metric = parts.size() == 1 ? model_metrics.count(name) :
-                                it != metrics.end() && it->second.count(name);
-            auto span = expr.GetQueryLocation();
-            if (model_metric && span.IsValid() && span.length) {
-                edits.push_back({span.Start(), span.End(), "AGGREGATE(" + sql.substr(span.Start(), span.length) + ")"});
-            }
-            return;
+    // Each SELECT owns a distinct set of aliases, even when it appears in a
+    // CTE, set operation, subquery, CREATE or INSERT. Keep the complete caller
+    // SQL (including PEG-only AT clauses) for one native lowering pass.
+    bool translated_model = false;
+    string unsupported;
+    DefinitionSourceVisitor scopes([](BaseTableRef &, const auto &) {});
+    scopes.visit_select = [&](SelectNode &select, const auto &ctes) {
+        if (!select.from_table) return;
+        if (!aggregate && select.from_table->type != TableReferenceType::JOIN) return;
+        case_insensitive_map_t<string> models;
+        case_insensitive_set_t aliases, semantic_views;
+        for (auto &item : select.select_list) {
+            if (item->HasAlias()) aliases.insert(NameString(item->GetAlias()));
         }
-        ParsedExpressionIterator::EnumerateChildren(expr, [&](unique_ptr<ParsedExpression> &child) { visit(*child); });
+        struct Reference {
+            ColumnRefExpression &column;
+            bool bare;
+        };
+        vector<Reference> columns;
+        bool star = false;
+        std::function<void(ParsedExpression &, bool)> collect = [&](ParsedExpression &expr, bool bare) {
+            auto kind = expr.GetExpressionClass();
+            if (kind == ExpressionClass::SUBQUERY || kind == ExpressionClass::LAMBDA) return;
+            if (kind == ExpressionClass::COLUMN_REF) {
+                columns.push_back({expr.Cast<ColumnRefExpression>(), bare});
+                return;
+            }
+            if (kind == ExpressionClass::WINDOW ||
+                (kind == ExpressionClass::FUNCTION && IsYardstickMeasureCall(expr.Cast<FunctionExpression>()))) {
+                bare = false;
+            }
+            ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { collect(child, bare); });
+        };
+        for (auto &item : select.select_list) {
+            star |= item->GetExpressionClass() == ExpressionClass::STAR;
+            collect(*item, true);
+        }
+        auto projections = columns.size();
+        if (select.having) collect(*select.having, true);
+        if (select.qualify) collect(*select.qualify, true);
+        ParsedExpressionIterator::EnumerateQueryNodeModifiers(select,
+            [&](unique_ptr<ParsedExpression> &expr) { collect(*expr, true); });
+        if (select.where_clause) collect(*select.where_clause, false);
+        for (auto &item : select.groups.group_expressions) collect(*item, false);
+        std::function<void(TableRef &)> translate = [&](TableRef &ref) {
+            if (ref.type == TableReferenceType::JOIN) {
+                auto &join = ref.Cast<JoinRef>();
+                if (join.condition) collect(*join.condition, false);
+                translate(*join.left);
+                translate(*join.right);
+                return;
+            }
+            if (ref.type != TableReferenceType::BASE_TABLE) return;
+            auto &base = ref.Cast<BaseTableRef>();
+            auto input = GetName(base);
+            bool semantic = StringUtil::CIEquals(input.schema, "semantic");
+            if ((!input.catalog.empty() && !(semantic && StringUtil::CIEquals(input.catalog, snapshot.catalog))) ||
+                (!input.schema.empty() && !semantic) ||
+                (!semantic && ctes.count(StringUtil::Lower(input.name)))) return;
+            if (!explicit_semantic && !semantic && active_definitions && active_definitions->Find(input)) return;
+            if (semantic) {
+                if (FindNativeEntry(context, input)) return;
+                SqlctxMeasureTarget target;
+                string key;
+                ViewName ordinary {"", "", input.name};
+                if (ResolveSqlctxMeasureView(context, input.catalog, input.schema, input.name, target, key)) {
+                    ordinary = {target.catalog, target.schema, target.name};
+                } else if (active_definitions && !metrics.count(input.name)) {
+                    if (auto stored = active_definitions->Find(ordinary)) ordinary = stored->name;
+                }
+                if (!ordinary.catalog.empty()) {
+                    auto span = BaseTableSpan(sql, tokens, base);
+                    edits.push_back({span.first, span.second, ordinary.SQL()});
+                    semantic_views.insert(input.name);
+                    return;
+                }
+            }
+            if (!metrics.count(input.name)) return;
+            auto alias = ref.alias.empty() ? input.name : NameString(ref.alias);
+            vector<const char *> requested;
+            if (!star) {
+                for (auto &column : columns) {
+                    auto &parts = column.column.ColumnNames();
+                    if (parts.size() == 1 || parts[parts.size() - 2] == Identifier(alias)) {
+                        requested.push_back(parts.back().GetIdentifierName().c_str());
+                    }
+                }
+            }
+            auto result = sqlctx_snapshot_measure_source(snapshot.payload.c_str(), input.name.c_str(),
+                                                         requested.data(), requested.size());
+            string source = result.sql ? result.sql : "";
+            string error = result.error ? result.error : "";
+            sqlctx_free_result(result);
+            if (!error.empty()) throw BinderException("sqlctx: %s", SqlctxErrorText(error));
+            if (source.empty() || !ref.query_location.IsValid() || base.at_clause || !base.column_name_alias.empty()) {
+                unsupported = input.name;
+                if (select.from_table->type == TableReferenceType::JOIN) {
+                    throw BinderException("sqlctx: MODEL %s cannot be evaluated over input rows in a measure join", unsupported);
+                }
+                return;
+            }
+            // Resolve backing tables outside the caller's CTE scope. A CTE
+            // named like a model's physical table must never replace its data.
+            auto parsed = ParseDefinition(source, *options);
+            if (parsed.size() != 1 || parsed[0]->type != StatementType::SELECT_STATEMENT) {
+                throw BinderException("Expected one MODEL source projection");
+            }
+            source = QualifyDefinitionSources(context, nullptr, source, parsed[0]->Cast<SelectStatement>(), nullptr, true);
+            auto span = BaseTableSpan(sql, tokens, base);
+            string replacement = "(" + source + ")";
+            if (ref.alias.empty()) replacement += " AS " + QuoteIdentifier(alias);
+            edits.push_back({span.first, span.second, std::move(replacement)});
+            models[alias] = input.name;
+            translated_model = true;
+        };
+        translate(*select.from_table);
+        unordered_set<const ParsedExpression *> implicit;
+        // Bare MODEL metrics use caller context, including in HAVING. Leave
+        // unqualified references unqualified for DuckDB's ambiguity checks.
+        for (idx_t i = 0; i < columns.size(); ++i) {
+            auto &ref = columns[i].column;
+            auto &parts = ref.ColumnNames();
+            auto span = ref.GetQueryLocation();
+            if (!span.IsValid() || !span.length) continue;
+            auto field = NameString(parts.back());
+            if (i >= projections && parts.size() == 1 && aliases.count(field)) continue;
+            bool wrap = false;
+            for (auto &model : models) {
+                if (parts.size() > 1 && parts[parts.size() - 2] != Identifier(model.first)) continue;
+                // Compact MODEL declarations retain quotes on field aliases.
+                auto &names = metrics.at(model.second);
+                wrap |= columns[i].bare && (names.count(field) || names.count(QuoteIdentifier(field)));
+            }
+            // SemanticReferences normalized semantic.model.field to model.field
+            // in the AST. Carry that resolution into the caller's source text.
+            bool qualified = semantic_columns.count(&ref) &&
+                             (parts.size() == 2 || semantic_views.count(NameString(parts[parts.size() - 2])));
+            if (!wrap && !qualified) continue;
+            auto text = qualified ? ColumnRefExpression(parts.back(), parts[parts.size() - 2]).ToString()
+                                  : sql.substr(span.Start(), span.length);
+            if (wrap) {
+                implicit.insert(&ref);
+                text = "AGGREGATE(" + text + ")";
+            }
+            edits.push_back({span.Start(), span.End(), std::move(text)});
+        }
+        // Name the fields before lowering so enclosing scopes can bind them.
+        if (&select != measure_outputs::Projection(original)) {
+            for (auto &field : measure_outputs::OutputNames(select, nullptr, implicit)) {
+                auto span = NativeProjectionSpan(*select.select_list[field.first], sql);
+                if (span.IsValid()) edits.push_back({span.End(), span.End(), " AS " + QuoteIdentifier(field.second)});
+            }
+        }
     };
-    for (auto &item : select->select_list) visit(*item);
+    scopes.Query(*query);
+    if (!translated_model) return nullptr;
+    if (!unsupported.empty()) throw BinderException("sqlctx: cannot combine MODEL %s with inline measures", unsupported);
     std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) { return a.start > b.start; });
     auto translated = sql;
     for (auto &edit : edits) translated.replace(edit.start, edit.end - edit.start, edit.replacement);
     auto statements = Parse(LowerStatement(context, translated, report_warnings), *options);
-    if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
-        throw BinderException("Expected one compiled measure SELECT");
+    if (statements.size() != 1 || statements[0]->type != original.type) {
+        throw BinderException("Expected one compiled measure statement");
     }
     QualifyPermanentViewReferences(context, *statements[0]);
     Parser projected(*options);
@@ -2512,7 +2653,7 @@ BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &
     auto &definitions = *active_definitions;
     // The configured store defers even plain MODEL queries. Resolve them
     // against the caller's current catalog after checking stored names.
-    if (original && !yardstick_has_as_measure(sql.c_str()) &&
+    if (original && MaskMeasureDeclarations(sql) == sql &&
         HasSqlctxModelSource(context, *original, &definitions.store, explicit_semantic)) {
         if (auto model = CompileSqlctxModelStatement(context, *original, sql, true, explicit_semantic)) {
             return Binder::CreateBinder(context, &parent)->Bind(*model);

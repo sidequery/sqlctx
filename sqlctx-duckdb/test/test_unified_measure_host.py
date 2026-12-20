@@ -150,3 +150,93 @@ def test_explain_uses_the_same_physical_shadowing_as_execution():
     for plan in (physical, cte):
         assert "SQLCtx filter context" not in plan[0]["explain_value"]
     assert "orders.revenue (bare) = caller" in semantic[0]["explain_value"]
+
+
+FILTERED = "select aggregate(o.revenue), aggregate(l.sales)" + JOIN + " where l.sku = 'A'"
+
+
+@pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
+def test_mixed_join_preserves_membership_and_names_in_statement_containers(store):
+    results = execute(
+        f"""
+        select revenue, sales from ({FILTERED}) s;
+        with s as ({FILTERED.replace("aggregate(o.revenue)", "o.revenue")}) select revenue, sales from s;
+        create view totals as {FILTERED};
+        select revenue, sales from totals;
+        create table persisted as {FILTERED};
+        insert into persisted {FILTERED};
+        select revenue, sales from persisted;
+        {FILTERED} union all {FILTERED};
+        """,
+        setup=FACTS + store + ORDERS + LINE_VIEW,
+    )
+    assert [[tuple(map(int, row.values())) for row in rows] for rows in results] == [
+        [(100, 10)] * n for n in (1, 1, 1, 2, 2)
+    ]
+
+
+@pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
+def test_mixed_join_bare_having_uses_caller_context(store):
+    rejected, accepted, named = execute(
+        f"""
+        {FILTERED} having o.revenue > 150;
+        {FILTERED} having revenue between 90 and 150;
+        {FILTERED.replace("aggregate(o.revenue)", "o.revenue as total")} having total > 150;
+        """,
+        setup=FACTS + store + ORDERS + LINE_VIEW,
+    )
+    assert rejected == named == []
+    assert tuple(map(int, accepted[0].values())) == (100, 10)
+
+
+@pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
+def test_caller_ctes_qualifiers_and_trivia_cannot_change_model_inputs(store):
+    results = execute(
+        f"""
+        with raw_orders as (select 1 as id, 'W' as region, 555 as gross) {FILTERED};
+        {FILTERED} /* AS MEASURE here */;
+        {FILTERED} and ' AS MEASURE ' is not null;
+        {FILTERED.replace("orders o", "memory.semantic.orders o")};
+        select aggregate(semantic.orders.revenue), aggregate(semantic.lines.sales)
+        from semantic.orders join semantic.lines on semantic.orders.id = semantic.lines.order_id
+        where semantic.lines.sku = 'A';
+        """,
+        setup=FACTS + store + ORDERS + LINE_VIEW,
+    )
+    assert [tuple(map(int, rows[0].values())) for rows in results] == [(100, 10)] * 5
+
+
+@pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
+def test_mixed_join_only_needs_referenced_metrics_and_dependencies(store):
+    setup = (
+        FACTS
+        + store
+        + ORDERS.replace("count(*) as n_orders", "count(*) as n_orders\n    revenue / n_orders as aov")
+        + LINE_VIEW
+        + """
+        metric (name other, model orders, agg sum, sql gross, public false);
+        metric (name rolling, model orders, type cumulative, sql gross, window '7 days');
+        """
+    )
+    simple, derived = execute(f"{FILTERED}; {FILTERED.replace('o.revenue', 'o.aov')};", setup=setup)
+    assert tuple(map(int, simple[0].values())) == tuple(map(int, derived[0].values())) == (100, 10)
+    execute(FILTERED.replace("o.revenue", "o.rolling"), setup=setup, error="cannot be evaluated over input rows")
+
+
+@pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
+def test_measure_view_as_membership_filter_without_projecting_its_measures(store):
+    (rows,) = execute(
+        "select o.revenue, o.n_orders" + JOIN + " where l.sku = 'A';",
+        setup=FACTS + store + ORDERS + LINE_VIEW,
+    )
+    assert tuple(map(int, rows[0].values())) == (100, 1)
+
+
+@pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
+def test_quoted_model_metric_uses_caller_context(store):
+    (rows,) = execute(
+        'select o."Gross Sales", aggregate(l.sales)' + JOIN + " where l.sku = 'A';",
+        setup=FACTS + store + ORDERS.replace("as revenue", 'as "Gross Sales"') + LINE_VIEW,
+    )
+    assert list(rows[0]) == ["Gross Sales", "sales"]
+    assert tuple(map(int, rows[0].values())) == (100, 10)

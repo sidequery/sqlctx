@@ -11,6 +11,6 @@ inline const char *SqlctxFilterContext(bool measure_view, bool aggregate) {
 }
 
 string SqlctxMetricFilterSummary(ClientContext &context, const string &sql);
-string SqlctxExplainSelectBody(const string &sql);
+string SqlctxExplainBody(const string &sql);
 void RegisterSqlctxMetricExplain(DBConfig &config);
 } // namespace duckdb
