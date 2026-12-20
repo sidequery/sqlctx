@@ -101,7 +101,10 @@ def test_derived_ratio_and_nullable_average_reconstruct_from_states(layer, rust_
     ) == (["revenue", "avg_amount", "paid_average", "net", "per_order"], [(210, 42.0, 42.5, 184, 35.0)])
 
 
-def test_average_and_derived_having_reconstruct_unselected_dependencies(layer):
+@pytest.mark.parametrize("complete", [True, False], ids=["all-states", "missing-discount"])
+def test_average_and_derived_having_reconstruct_unselected_dependencies(layer, complete):
+    if not complete:
+        layer.graph.models["orders"].pre_aggregations[0].measures.remove("discount")
     build(layer)
     query = {
         "metrics": ["orders.avg_amount"],
@@ -109,7 +112,8 @@ def test_average_and_derived_having_reconstruct_unselected_dependencies(layer):
         "filters": ["orders.net > 100", "orders.status != 'missing'"],
         "order_by": ["orders.status"],
     }
-    assert execute(layer, query) == (["status", "avg_amount"], [("paid", 42.5)])
+    assert execute(layer, query, routed=complete) == (["status", "avg_amount"], [("paid", 42.5)])
+    assert layer._has_rollup_suffix(layer.compile(**query, use_preaggregations=True)) is complete
 
 
 @pytest.mark.parametrize("threshold,expected", [(100, [(210,)]), (250, [])])

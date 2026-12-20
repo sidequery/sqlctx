@@ -8184,30 +8184,33 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
 
         return outer_query + metadata
 
-    def _split_preaggregation_filters(self, model, filters: list[str]) -> tuple[list[str], list[str]]:
+    def _split_preaggregation_filters(self, model, filters: list[str]) -> tuple[list[str], list[str], list[str]]:
         row_filters: list[str] = []
         aggregate_filters: list[str] = []
+        metrics: list[str] = []
         for filter_expr in filters:
-            if self._filter_references_model_metric(model, filter_expr):
+            if names := self._preaggregation_filter_metrics(model, filter_expr):
                 aggregate_filters.append(filter_expr)
+                metrics.extend(names)
             else:
                 row_filters.append(filter_expr)
-        return row_filters, aggregate_filters
+        return row_filters, aggregate_filters, metrics
 
-    def _filter_references_model_metric(self, model, filter_expr: str) -> bool:
+    def _preaggregation_filter_metrics(self, model, filter_expr: str) -> list[str]:
         try:
             parsed = _parse_fragment(filter_expr, self.dialect)
         except SqlglotError:
-            return False
+            return []
 
+        metrics = []
         for column in parsed.find_all(exp.Column):
             table_name = column.table.replace("_cte", "") if column.table else None
             field_name = column.name.rsplit("__", 1)[0] if "__" in column.name else column.name
             if table_name and table_name != model.name:
                 continue
             if model.get_metric(field_name):
-                return True
-        return False
+                metrics.append(field_name)
+        return metrics
 
     def _preaggregation_metric_expression(self, model, preagg, metric_name: str) -> str:
         metric = model.get_metric(metric_name)
@@ -8669,7 +8672,9 @@ LEFT JOIN (
                 metric_name = m
             metric_names.append(metric_name)
 
-        row_filters, aggregate_filters = self._split_preaggregation_filters(model, filters or [])
+        row_filters, aggregate_filters, filter_metrics = self._split_preaggregation_filters(model, filters or [])
+        # HAVING needs stored state even for measures absent from SELECT.
+        metric_names.extend(name for name in filter_metrics if name not in metric_names)
 
         # Try to find matching pre-aggregation. Only row-stage filters constrain
         # matching dimensions; aggregate-stage metric filters are rendered as

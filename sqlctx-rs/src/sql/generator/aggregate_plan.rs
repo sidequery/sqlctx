@@ -1006,6 +1006,7 @@ fn generate_populations(
         }
     }
     let mut fanout_models = HashSet::new();
+    let mut single_source = plan.models.len() == 1;
     for model in &plan.models {
         let mut required = HashSet::from([model.clone()]);
         required.extend(dimensions.iter().map(|dimension| dimension.model.clone()));
@@ -1013,6 +1014,7 @@ fn generate_populations(
         required.extend(generator.find_filter_models(&all_filters));
         required.extend(query.consumption_base_model.iter().cloned());
         required.extend(population_models.iter().cloned());
+        single_source &= required.len() == 1;
         let anchor =
             generator
                 .graph
@@ -1224,16 +1226,30 @@ fn generate_populations(
             row_filters.push(format!("({sql})"));
         }
     }
+    // With a single source the child requests every measure needed by HAVING.
+    // The ordinary rollup matcher can check all of them together. Independent
+    // populations still need separate grain and domain checks before routing.
+    let route_child = query.use_preaggregations
+        && hidden_filter_metric
+        && single_source
+        && !plan.cross_source_calculation
+        && !plan.leaves.iter().any(|leaf| leaf.metric.sql_is_complete);
     super::super::explain::record(|| {
         serde_json::json!({
             "kind": "aggregate_plan", "grain": query.dimensions,
             "populations": plan.populations.iter().map(|population| serde_json::json!({
                 "name": population.name, "sources": population.sources,
             })).collect::<Vec<_>>(),
-            "rollup_routing_enabled": false,
-            "rollup_reason": "aggregate child populations compile from source rows",
+            "rollup_routing_enabled": route_child,
+            "rollup_reason": if route_child {
+                "single-source child checks selected and filter measures together"
+            } else {
+                "aggregate child populations compile from source rows"
+            },
         })
     });
+    const ROLLUP_MARKER: &str = "\n-- used_preagg=true";
+    let mut used_rollup = false;
     let mut ctes = Vec::new();
     for population in &plan.populations {
         let model = &population.sources[0];
@@ -1257,9 +1273,7 @@ fn generate_populations(
         child.limit = None;
         child.offset = None;
         child.skip_default_time_dimensions = true;
-        // Materialized routing is qualified for whole single-source queries.
-        // Cross-source child populations need separate grain/domain acceptance.
-        child.use_preaggregations = false;
+        child.use_preaggregations = route_child;
         let projection = if population.sources.len() > 1
             || fanout_models.contains(model)
             || leaves.iter().any(|leaf| leaf.metric.sql_is_complete)
@@ -1280,7 +1294,13 @@ fn generate_populations(
                 generator
                     .query_base_model(&dimensions, &generator.parse_metric_refs(&child.metrics)?)
             };
-            let sql = generator.generate_from_model(&child, anchor.as_deref())?;
+            let mut sql = generator.generate_from_model(&child, anchor.as_deref())?;
+            // Execution checks the outer suffix to decide whether a missing
+            // materialization can be retried against the raw source.
+            if sql.ends_with(ROLLUP_MARKER) {
+                used_rollup = true;
+                sql.truncate(sql.len() - ROLLUP_MARKER.len());
+            }
             format!(
                 "SELECT {}\nFROM (\n{sql}\n) AS __sqlctx_source",
                 projection.join(", ")
@@ -1499,6 +1519,9 @@ fn generate_populations(
     }
     if let Some(offset) = query.offset {
         sql.push_str(&format!("\nOFFSET {offset}"));
+    }
+    if used_rollup {
+        sql.push_str(ROLLUP_MARKER);
     }
     Ok(Some(sql))
 }
