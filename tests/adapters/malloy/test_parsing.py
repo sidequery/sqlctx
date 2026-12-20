@@ -2,7 +2,55 @@
 
 from pathlib import Path
 
+import pytest
+
 from sqlctx.adapters.malloy import MalloyAdapter
+from sqlctx.adapters.ossie import OssieAdapter
+
+
+def test_date_cast_keeps_its_grain_through_ossie(tmp_path):
+    malloy = MalloyAdapter()
+    graph = malloy.parse(Path("tests/fixtures/malloy/flights.malloy"))
+    path = tmp_path / "flights.yaml"
+    ossie = OssieAdapter()
+    with pytest.warns(UserWarning, match="runtime extension"):
+        ossie.export(graph, path, scope_name="flights", expression_dialect="ANSI_SQL", schema_version="0.3.0.dev0")
+    restored = ossie.parse(path)
+    day = restored.models["flights"].get_dimension("flight_date")
+    assert (day.type, day.granularity, day.sql) == ("time", "day", "CAST(dep_time AS DATE)")
+
+
+def test_date_cast_without_time_name_roundtrips(tmp_path):
+    path = tmp_path / "events.malloy"
+    path.write_text("source: events is duckdb.table('events') extend { dimension: d is (ts::date) }")
+    adapter = MalloyAdapter()
+    adapter.export(adapter.parse(path), path)
+    day = adapter.parse(path).models["events"].get_dimension("d")
+    assert (day.type, day.granularity, day.sql) == ("time", "day", "CAST(ts AS DATE)")
+
+
+def test_date_cast_with_duration_reexports_native_operand_and_respects_edits(tmp_path):
+    path = tmp_path / "events.malloy"
+    path.write_text("source: events is duckdb.table('events') extend { dimension: d is (ts + 1 day)::date }")
+    adapter = MalloyAdapter()
+    graph = adapter.parse(path)
+    adapter.export(graph, path)
+    day = adapter.parse(path).models["events"].get_dimension("d")
+    assert (day.type, day.granularity, day.sql) == ("time", "day", "CAST(ts + INTERVAL '1' DAY AS DATE)")
+    graph.models["events"].get_dimension("d").sql = "CAST(edited_ts AS DATE)"
+    adapter.export(graph, path)
+    assert adapter.parse(path).models["events"].get_dimension("d").sql == "CAST(edited_ts AS DATE)"
+
+    day = graph.models["events"].get_dimension("d")
+    day.sql = """CAST("entry time" - INTERVAL '2' DAY AS DATE)"""
+    adapter.export(graph, path)
+    assert adapter.parse(path).models["events"].get_dimension("d").sql == day.sql
+    assert not adapter.errors
+
+    day.sql = "CAST(edited_ts + INTERVAL '1' MONTH AS DATE)"
+    with pytest.raises(ValueError, match="Cannot export date cast"):
+        adapter.export(graph, tmp_path / "unsupported.malloy")
+    assert not (tmp_path / "unsupported.malloy").exists()
 
 
 def test_malloy_adapter_flights():

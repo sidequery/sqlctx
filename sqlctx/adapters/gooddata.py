@@ -91,7 +91,7 @@ class GoodDataAdapter(BaseAdapter):
             if gd_meta.get("kind") in ("date_instance", "date_dimension"):
                 date_instances.append(self._export_date_instance(model, gd_meta))
             else:
-                datasets.append(self._export_dataset(model))
+                datasets.append(self._export_dataset(model, resolved_models))
 
         payload = {"ldm": {"datasets": datasets}}
         if date_instances:
@@ -208,7 +208,7 @@ class GoodDataAdapter(BaseAdapter):
             if metric:
                 metrics.append(metric)
 
-        for key in grain_ids or ["id"]:
+        for key in grain_ids:
             if not any(dim.name == key for dim in dimensions):
                 dimensions.append(
                     Dimension(
@@ -222,11 +222,11 @@ class GoodDataAdapter(BaseAdapter):
         # Planner keys name physical source columns. Display labels can use a
         # different source column, so use the attribute's own sourceColumn.
         key_columns = []
-        for key in grain_ids or ["id"]:
+        for key in grain_ids:
             dimension = next(dim for dim in dimensions if dim.name == key)
             native = (dimension.metadata or {}).get(GOODDATA_METADATA_KEY, {})
             key_columns.append(native.get("key_source_column") or dimension.sql or key)
-        primary_key = key_columns if len(key_columns) > 1 else key_columns[0]
+        primary_key = key_columns[0] if len(key_columns) == 1 else key_columns or None
 
         relationships = []
         for ref_def in self._as_list(dataset_def.get("references")):
@@ -286,13 +286,14 @@ class GoodDataAdapter(BaseAdapter):
         default_view_id = self._extract_identifier(default_view, keys=("id", "identifier", "name"))
         label_def = self._select_label(labels, default_view_id)
 
-        source_column = self._get_first(label_def or {}, "sourceColumn", "source_column") or self._get_first(
-            attr_def, "sourceColumn", "source_column"
-        )
+        key_column = self._get_first(attr_def, "sourceColumn", "source_column")
+        source_column = self._get_first(label_def or {}, "sourceColumn", "source_column") or key_column
         # sourceColumnDataType is the newer name for dataType; read both.
-        data_type = self._get_first(
-            label_def or {}, "sourceColumnDataType", "source_column_data_type", "dataType", "data_type"
-        ) or self._get_first(attr_def, "sourceColumnDataType", "source_column_data_type", "dataType", "data_type")
+        key_type = self._get_first(attr_def, "sourceColumnDataType", "source_column_data_type", "dataType", "data_type")
+        data_type = (
+            self._get_first(label_def or {}, "sourceColumnDataType", "source_column_data_type", "dataType", "data_type")
+            or key_type
+        )
 
         dim_type, granularity = self._map_dimension_type(data_type)
 
@@ -303,7 +304,10 @@ class GoodDataAdapter(BaseAdapter):
                 "description": attr_def.get("description"),
                 "tags": attr_def.get("tags"),
                 "source_column": source_column,
-                "key_source_column": self._get_first(attr_def, "sourceColumn", "source_column"),
+                "key_source_column": key_column,
+                "original_key_source_column": key_column,
+                "key_data_type": key_type,
+                "legacy_data_type": "dataType" in attr_def or "data_type" in attr_def,
                 "data_type": data_type,
                 "labels": labels,
                 "default_view": default_view_id,
@@ -344,7 +348,7 @@ class GoodDataAdapter(BaseAdapter):
                 "tags": fact_def.get("tags"),
                 "source_column": source_column,
                 "data_type": data_type,
-                "aggregation": fact_def.get("aggregation"),
+                "aggregation": self._get_first(fact_def, "aggregation", "agg", "aggregate"),
                 "extra": self._extract_extra(fact_def, self._cloud_fact_keys()),
             }
         }
@@ -353,6 +357,8 @@ class GoodDataAdapter(BaseAdapter):
             name=fact_id,
             agg=agg,
             sql=source_column or fact_id,
+            # Preserve a raw fact as a column expression without inventing SUM.
+            sql_is_complete=agg is None,
             label=fact_def.get("title"),
             description=fact_def.get("description"),
             metadata=metadata,
@@ -446,10 +452,13 @@ class GoodDataAdapter(BaseAdapter):
         elif isinstance(source_columns, str):
             foreign_key = source_columns
 
+        source_types = self._as_list(self._get_first(ref_def, "sourceColumnDataTypes", "source_column_data_types"))
+        column_types = dict(zip(self._as_list(source_columns), source_types, strict=False))
         metadata = {
             GOODDATA_METADATA_KEY: {
                 "identifier": target_id,
                 "source_columns": source_columns,
+                "column_types": column_types,
                 "sources": source_objects,
                 "multivalue": multivalue,
                 "extra": self._extract_extra(ref_def, self._cloud_reference_keys()),
@@ -556,7 +565,7 @@ class GoodDataAdapter(BaseAdapter):
         label_map = self._build_legacy_label_map(dataset_def.get("labels"))
 
         dimensions = []
-        primary_key = "id"
+        primary_key = None
 
         anchor_def = dataset_def.get("anchor")
         if isinstance(anchor_def, dict):
@@ -738,7 +747,7 @@ class GoodDataAdapter(BaseAdapter):
                     continue
                 imported_agg = self._map_fact_aggregation(
                     {"aggregation": fact_meta["aggregation"]} if fact_meta.get("aggregation") else {},
-                    fact_meta.get("data_type") or "NUMERIC",
+                    fact_meta.get("data_type", "NUMERIC"),
                 )
                 if metric.filters:
                     problems.append(
@@ -767,6 +776,14 @@ class GoodDataAdapter(BaseAdapter):
                         )
                     )
             for rel in model.relationships:
+                if rel.sql:
+                    problems.append(
+                        (
+                            "relationship",
+                            f"{model.name}.{rel.name}",
+                            "GoodData references bind columns and cannot carry a custom join predicate",
+                        )
+                    )
                 if rel.type != "one_to_many":
                     continue
                 target = models.get(rel.related_model)
@@ -781,7 +798,83 @@ class GoodDataAdapter(BaseAdapter):
                     )
         return problems
 
-    def _export_dataset(self, model: Model) -> dict[str, Any]:
+    @staticmethod
+    def _attribute_id_for_column(model: Model, column: str, preferred: str | None = None) -> str | None:
+        """Resolve a physical key, independent of the attribute's display label."""
+        matches = []
+        for dim in model.dimensions:
+            meta = (dim.metadata or {}).get(GOODDATA_METADATA_KEY, {})
+            bindings = {meta.get("key_source_column") or dim.sql_expr, meta.get("original_key_source_column")}
+            if not meta.get("labels"):
+                bindings.update((dim.sql_expr, meta.get("source_column")))
+            if column in bindings:
+                matches.append(meta.get("id") or dim.name)
+        if preferred in matches:
+            return preferred
+        if len(matches) > 1:
+            grain = (model.metadata or {}).get(GOODDATA_METADATA_KEY, {}).get("grain") or []
+            grain_matches = [attr_id for attr_id in matches if attr_id in grain]
+            if len(grain_matches) == 1:
+                return grain_matches[0]
+            raise ValueError(f"GoodData key '{model.name}.{column}' maps to multiple attributes: {matches}")
+        return matches[0] if matches else None
+
+    def _export_grain_ids(self, model: Model) -> list[str]:
+        # Resolve exact bindings first. A reordered composite key may also
+        # contain a renamed column, which can only reuse an unclaimed ID.
+        columns = model.primary_key_columns
+        resolved = [self._attribute_id_for_column(model, key) for key in columns]
+        grain = (model.metadata or {}).get(GOODDATA_METADATA_KEY, {}).get("grain") or []
+        remaining = [key for key in grain if key not in resolved]
+        reuse = len(grain) == len(columns) and len(remaining) == resolved.count(None)
+        ids = []
+        for column, attr_id in zip(columns, resolved, strict=True):
+            if attr_id is None:
+                if reuse:
+                    attr_id = remaining.pop(0)
+                elif model.get_dimension(column) is not None:
+                    raise ValueError(
+                        f"GoodData key '{model.name}.{column}' conflicts with a different attribute binding"
+                    )
+                else:
+                    attr_id = column
+            ids.append(attr_id)
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"GoodData grain for '{model.name}' maps multiple keys to the same attribute")
+        return ids
+
+    def _export_reference_sources(self, rel: Relationship, target: Model) -> list[dict[str, Any]]:
+        # GoodData binds each source separately. A positional sourceColumns
+        # list would silently change a join ordered differently from the grain.
+        target_keys = rel.primary_key_columns or target.primary_key_columns
+        if len(rel.foreign_key_columns) != len(target_keys):
+            raise ValueError(f"GoodData reference to '{target.name}' needs one target key per source column")
+        target_meta = (target.metadata or {}).get(GOODDATA_METADATA_KEY, {})
+        is_date = target_meta.get("kind") in ("date_instance", "date_dimension")
+        rel_meta = (rel.metadata or {}).get(GOODDATA_METADATA_KEY, {})
+        original = rel_meta.get("sources") or []
+        column_types = rel_meta.get("column_types") or {}
+        sources = []
+        for column, key in zip(rel.foreign_key_columns, target_keys, strict=True):
+            source = next((item for item in original if item["column"] == column), {})
+            if is_date:
+                if key != target.primary_key:
+                    raise ValueError(f"Unknown GoodData date key '{target.name}.{key}'")
+                binding = {"id": target.name, "type": "date"}
+            else:
+                attr_id = self._attribute_id_for_column(target, key, source.get("target", {}).get("id"))
+                if attr_id is None and key in target.primary_key_columns:
+                    attr_id = self._export_grain_ids(target)[target.primary_key_columns.index(key)]
+                if attr_id is None:
+                    raise ValueError(f"No GoodData attribute for target key '{target.name}.{key}'")
+                binding = {"id": attr_id, "type": "attribute"}
+            exported = {**source, "column": column, "target": binding}
+            if column in column_types:
+                exported.setdefault("dataType", column_types[column])
+            sources.append(exported)
+        return sources
+
+    def _export_dataset(self, model: Model, models: dict[str, Model]) -> dict[str, Any]:
         gd_meta = (model.metadata or {}).get(GOODDATA_METADATA_KEY, {})
         dataset_id = gd_meta.get("id") or gd_meta.get("identifier") or model.name
 
@@ -797,15 +890,19 @@ class GoodDataAdapter(BaseAdapter):
             dataset["tags"] = gd_meta["tags"]
 
         original_table_id = gd_meta.get("data_source_table_id")
-        if isinstance(original_table_id, dict):
-            # Preserve the newer object form (dataSourceId/id/type/path) verbatim.
+        if isinstance(original_table_id, dict) and model.table == self._coerce_table_path(original_table_id):
             dataset["dataSourceTableId"] = original_table_id
+        elif model.table and gd_meta.get("data_source_id"):
+            path = model.table.split(".")
+            dataset["dataSourceTableId"] = {
+                "id": path[-1],
+                "dataSourceId": gd_meta["data_source_id"],
+                "type": "dataSource",
+                "path": path,
+            }
         elif model.table:
+            # Without a supplied data source, retain the legacy table path.
             dataset["dataSourceTableId"] = model.table
-        elif original_table_id:
-            dataset["dataSourceTableId"] = original_table_id
-        elif gd_meta.get("table_path"):
-            dataset["tablePath"] = gd_meta["table_path"]
 
         # SQL-backed datasets parsed from the SDK object form keep the data
         # source nested inside the ``sql`` object, so skip the top-level field.
@@ -826,7 +923,7 @@ class GoodDataAdapter(BaseAdapter):
         if wdf_columns:
             dataset["workspaceDataFilterColumns"] = wdf_columns
 
-        grain_ids = gd_meta.get("grain") or model.primary_key_columns
+        grain_ids = self._export_grain_ids(model)
         dataset["grain"] = [{"id": grain_id, "type": "attribute"} for grain_id in grain_ids if grain_id]
 
         attributes = []
@@ -838,7 +935,9 @@ class GoodDataAdapter(BaseAdapter):
                 # Without native labels there was only one physical binding.
                 # Honor edits to it rather than inventing a separate display
                 # column backed by the old attribute key.
-                original_column = attr_meta.get("source_column")
+                original_column = attr_meta.get("source_column") or attr_meta.get("id")
+                if attr_meta.get("generated"):
+                    original_column = dim.name
                 source_column = dim.sql or dim.name
                 if original_column:
                     bindings = [source_column, attr_meta.get("key_source_column")]
@@ -854,27 +953,43 @@ class GoodDataAdapter(BaseAdapter):
                     if edited_columns:
                         source_column = edited_columns.pop()
                 label_id = f"{dim.name}_label"
-                labels = [
-                    {
-                        "id": label_id,
-                        "title": dim.label or dim.name,
-                        "sourceColumn": source_column,
-                        "dataType": self._map_dimension_to_data_type(dim),
-                    }
-                ]
+                label = {"id": label_id, "title": dim.label or dim.name, "sourceColumn": source_column}
+                label_type = attr_meta.get("data_type", self._map_dimension_to_data_type(dim))
+                if label_type:
+                    label["dataType"] = label_type
+                labels = [label]
                 default_view_id = label_id
             else:
                 default_view_id = attr_meta.get("default_view") or self._extract_identifier(
                     labels[0], keys=("id", "identifier", "name")
                 )
+                if attr_meta.get("id") in grain_ids:
+                    model_key = model.primary_key_columns[grain_ids.index(attr_meta["id"])]
+                    original_key = attr_meta.get("original_key_source_column")
+                    if original_key and source_column != original_key:
+                        if model_key not in (original_key, source_column):
+                            raise ValueError(f"GoodData attribute '{model.name}.{dim.name}' has conflicting key edits")
+                    else:
+                        source_column = model_key
+                if dim.sql and dim.sql != attr_meta.get("source_column") and attr_meta.get("id"):
+                    labels = [
+                        {**label, "sourceColumn": dim.sql}
+                        if self._extract_identifier(label, ("id", "identifier", "name")) == default_view_id
+                        else label
+                        for label in labels
+                    ]
 
             attr_def: dict[str, Any] = {
+                **attr_meta.get("extra", {}),
                 "id": attr_meta.get("id") or dim.name,
                 "title": dim.label or dim.name,
                 "sourceColumn": source_column,
                 "labels": labels,
                 "defaultView": {"id": default_view_id, "type": "label"},
             }
+            key_type = attr_meta.get("key_data_type", attr_meta.get("data_type"))
+            if key_type:
+                attr_def["dataType" if attr_meta.get("legacy_data_type") else "sourceColumnDataType"] = key_type
 
             if dim.description:
                 attr_def["description"] = dim.description
@@ -883,6 +998,12 @@ class GoodDataAdapter(BaseAdapter):
                 attr_def["tags"] = attr_meta["tags"]
 
             attributes.append(attr_def)
+
+        # A physical primary key need not be exposed as a sqlctx dimension,
+        # but GoodData grain and reference IDs must resolve to attributes.
+        for attr_id, column in zip(grain_ids, model.primary_key_columns, strict=True):
+            if not any(attr["id"] == attr_id for attr in attributes):
+                attributes.append({"id": attr_id, "title": attr_id, "sourceColumn": column})
 
         if attributes:
             dataset["attributes"] = attributes
@@ -894,11 +1015,13 @@ class GoodDataAdapter(BaseAdapter):
 
             if fact_meta.get("aggregated_fact"):
                 agg_def: dict[str, Any] = {
+                    **fact_meta.get("extra", {}),
                     "id": fact_meta.get("id") or metric.name,
                     "title": metric.label or metric.name,
                     "sourceColumn": metric.sql or metric.name,
-                    "sourceColumnDataType": fact_meta.get("data_type") or "NUMERIC",
                 }
+                if fact_meta.get("data_type"):
+                    agg_def["sourceColumnDataType"] = fact_meta["data_type"]
                 if metric.description:
                     agg_def["description"] = metric.description
                 if fact_meta.get("tags"):
@@ -914,11 +1037,14 @@ class GoodDataAdapter(BaseAdapter):
                 continue
 
             fact_def: dict[str, Any] = {
+                **fact_meta.get("extra", {}),
                 "id": fact_meta.get("id") or metric.name,
                 "title": metric.label or metric.name,
                 "sourceColumn": metric.sql or metric.name,
-                "dataType": fact_meta.get("data_type") or "NUMERIC",
             }
+            data_type = fact_meta.get("data_type", "NUMERIC")
+            if data_type:
+                fact_def["sourceColumnDataType"] = data_type
 
             if metric.description:
                 fact_def["description"] = metric.description
@@ -950,20 +1076,42 @@ class GoodDataAdapter(BaseAdapter):
             rel_meta = (rel.metadata or {}).get(GOODDATA_METADATA_KEY, {})
             ref: dict[str, Any] = {
                 "identifier": {"id": rel.name, "type": "dataset"},
-                "multivalue": rel.type == "many_to_many" or rel_meta.get("multivalue") is True,
+                "multivalue": rel.type == "many_to_many",
             }
 
-            sources = rel_meta.get("sources")
-            if isinstance(sources, list) and sources:
-                # Preserve the newer sources array form verbatim.
-                ref["sources"] = sources
-            else:
-                source_columns = rel_meta.get("source_columns")
-                if not source_columns and rel.foreign_key:
-                    # foreign_key may be a single string or a composite list.
-                    source_columns = list(rel.foreign_key) if isinstance(rel.foreign_key, list) else [rel.foreign_key]
-                if source_columns:
-                    ref["sourceColumns"] = source_columns
+            target = models.get(rel.related_model)
+            if (
+                target is not None
+                and rel.foreign_key_columns
+                and not rel.primary_key_columns
+                and not target.primary_key_columns
+                and rel_meta.get("source_columns")
+                and not rel_meta.get("sources")
+            ):
+                # A legacy flat reference to a dataset without grain has no
+                # target IDs to resolve. Keep the original positional form.
+                ref["sourceColumns"] = rel.foreign_key_columns
+                column_types = rel_meta.get("column_types") or {}
+                if all(column in column_types for column in rel.foreign_key_columns):
+                    ref["sourceColumnDataTypes"] = [column_types[column] for column in rel.foreign_key_columns]
+            elif target is not None and rel.foreign_key_columns:
+                ref["sources"] = self._export_reference_sources(rel, target)
+            elif rel.foreign_key_columns:
+                # Legacy partial models can refer to an external dataset.
+                if len(rel.primary_key_columns) > 1 or len(rel.foreign_key_columns) > 1:
+                    raise ValueError(f"GoodData composite reference needs target dataset '{rel.related_model}'")
+                record_export_feature(
+                    "relationship",
+                    "partial",
+                    location=f"{model.name}.{rel.name}",
+                    detail="Target dataset is external. Only the legacy source columns can be exported.",
+                )
+                ref["sourceColumns"] = rel.foreign_key_columns
+                column_type = (rel_meta.get("column_types") or {}).get(rel.foreign_key_columns[0])
+                if column_type:
+                    ref["sourceColumnDataTypes"] = [column_type]
+            elif rel_meta.get("sources") or rel_meta.get("source_columns"):
+                raise ValueError(f"GoodData reference to '{rel.related_model}' has lost its source columns")
 
             references.append(ref)
 
@@ -999,7 +1147,7 @@ class GoodDataAdapter(BaseAdapter):
             date_instance["dataSourceId"] = gd_meta["data_source_id"]
 
         granularities = gd_meta.get("granularities")
-        if not granularities and model.dimensions:
+        if "granularities" not in gd_meta and model.dimensions:
             dim = model.dimensions[0]
             if dim.supported_granularities:
                 granularities = dim.supported_granularities
@@ -1300,6 +1448,8 @@ class GoodDataAdapter(BaseAdapter):
             "sourceColumnDataType",
             "source_column_data_type",
             "aggregation",
+            "agg",
+            "aggregate",
             "type",
         }
 

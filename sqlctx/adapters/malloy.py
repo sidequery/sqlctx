@@ -10,6 +10,8 @@ import warnings
 from decimal import Decimal
 from pathlib import Path
 
+from sqlglot import exp
+
 from sqlctx.adapters.base import BaseAdapter, graph_only_metric_names, reject_unsupported_export
 from sqlctx.adapters.malloy_expressions import MalloyExpressionBuilder, MalloyExpressionLoweringError
 from sqlctx.adapters.malloy_modules import (
@@ -2103,9 +2105,23 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         ):
             dim_type = "time"
 
-        # Extract granularity for time dimensions
+        # Typed lowering renders ::date as CAST(... AS DATE). Keep the source
+        # grain even when neither the lowered SQL nor the field name suggests it.
+        outer = field_expr
+        while isinstance(outer, MalloyParser.ExprExprContext):
+            outer = outer.fieldExpr()
         granularity = None
-        if dim_type == "time":
+        if (
+            isinstance(outer, MalloyParser.ExprCastContext)
+            and self._get_text(outer.malloyOrSQLType()).lower() == "date"
+        ):
+            dim_type = "time"
+            granularity = "day"
+            # Complex operands can contain Malloy-only syntax such as
+            # durations. Their lowered SQL cannot be pasted back into Malloy.
+            dim_metadata = dict(dim_metadata or {})
+            dim_metadata["malloy_date_cast"] = {"expression": self._get_text(outer), "sql": sql}
+        elif dim_type == "time":
             granularity = self._extract_granularity(sql)
 
         self.current_dimensions.append(
@@ -3945,6 +3961,20 @@ class MalloyAdapter(BaseAdapter):
                 if dim.description:
                     lines.append(f"    # desc: {self._one_line(dim.description)}")
                 if dim.type == "time" and dim.granularity:
+                    original = (dim.metadata or {}).get("malloy_date_cast")
+                    if (
+                        dim.granularity == "day"
+                        and isinstance(original, dict)
+                        and original.get("sql") == dim.sql
+                        and original.get("expression")
+                    ):
+                        lines.append(f"    {dim.name} is {original['expression']}")
+                        continue
+                    if dim.granularity == "day" and re.match(r"CAST\s*\(", sql, re.IGNORECASE):
+                        cast = parse_sql_fragment(sql)
+                        if isinstance(cast, exp.Cast) and cast.to.is_type("date"):
+                            lines.append(f"    {dim.name} is {self._export_date_cast(cast, dim.name)}")
+                            continue
                     sql_lower = sql.lower()
                     already_has_truncation = (
                         "date_trunc" in sql_lower or "::date" in sql_lower or sql_lower.endswith(f".{dim.granularity}")
@@ -4007,6 +4037,26 @@ class MalloyAdapter(BaseAdapter):
         lines.append("}")
 
         return lines
+
+    @staticmethod
+    def _export_date_cast(cast: exp.Cast, name: str) -> str:
+        """Render edits to the field or fixed duration of a day expression."""
+        operand = cast.this.unnest()
+        duration = ""
+        if isinstance(operand, (exp.Add, exp.Sub)) and isinstance(operand.expression, exp.Interval):
+            interval = operand.expression
+            unit = interval.text("unit").lower()
+            amount = interval.text("this")
+            if unit in {"day", "hour", "minute", "second"} and amount.isdecimal():
+                operator = "+" if isinstance(operand, exp.Add) else "-"
+                duration = f" {operator} {amount} {unit}"
+                operand = operand.this.unnest()
+        if not isinstance(operand, exp.Column) or any(
+            not isinstance(part, exp.Identifier) or re.search(r"[`\\\r\n]", part.name) for part in operand.parts
+        ):
+            raise ValueError(f"Cannot export date cast for '{name}' as a Malloy field or fixed duration")
+        field = ".".join(f"`{part.name}`" if part.quoted else part.name for part in operand.parts)
+        return f"({field}{duration})::date" if duration else f"{field}::date"
 
     @staticmethod
     def _native_join_sql_to_malloy(relationship: Relationship, source_model_name: str) -> str:
