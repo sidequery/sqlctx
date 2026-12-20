@@ -2,7 +2,7 @@
 
 On DuckDB 2.0.1, [the SQLCtx extension](../../sqlctx-duckdb/README.md#define-measures-directly-on-rows) includes Yardstick. Load `sqlctx` once, declare a view with `AS MEASURE`, then query it directly with SQL such as `SELECT region, AGGREGATE(revenue) FROM sales GROUP BY region`.
 
-This page covers the file adapter and standalone rewriters. The adapter parses `CREATE VIEW` statements using the `AS MEASURE` syntax from Julian Hyde's ["Measures in SQL" proposal](https://arxiv.org/abs/2307.14009). It maps Yardstick concepts to sqlctx's semantic model (Model, Dimension, Metric).
+This page covers the file adapter and standalone rewriters. The adapter parses `CREATE VIEW` statements using the `AS MEASURE` syntax from [*Measures in SQL*](https://arxiv.org/abs/2406.00251) by Julian Hyde and John Fremlin. It maps Yardstick concepts to sqlctx's semantic model (Model, Dimension, Metric).
 
 Features are marked **supported**, **partial support**, or **unsupported**. Partial support entries include notes explaining the limitation.
 
@@ -218,7 +218,7 @@ AT modifiers control the evaluation context of a measure, enabling semi-additive
 | `measure_name AT (VISIBLE)` | Supported (measure reference with AT modifier, no AGGREGATE wrapper needed) |
 | `{measure_name}` (curly-brace syntax) | Supported (explicit measure reference without AGGREGATE) |
 
-Bare measure names in non-SEMANTIC queries default to evaluating at the full table level (no grouping restriction), whereas `AT (VISIBLE)` constrains evaluation to the outer WHERE context.
+In a non-SEMANTIC query, a bare measure retains the query's grouping keys and uses the filters from its declaration. For example, when grouping by region and filtering on year, `revenue` returns each region's total across the years in the view. Both `AGGREGATE(revenue)` and `revenue AT (VISIBLE)` also apply the caller's year filter.
 
 ### Multi-Fact Joins
 
