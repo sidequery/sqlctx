@@ -10,6 +10,250 @@ from sqlctx import Dimension, Model, Relationship, SemanticLayer
 from sqlctx.loaders import _infer_relationships, load_from_directory, load_from_file
 
 
+def test_cube_project_discovers_views_in_separate_files(tmp_path):
+    (tmp_path / "first.yaml").write_text("views: [{name: sales, cubes: [{join_path: orders, includes: [count]}]}]")
+    (tmp_path / "orders.yml").write_text(
+        "cubes: [{name: orders, sql_table: orders, measures: [{name: count, type: count}]}]"
+    )
+    layer = SemanticLayer(auto_register=False)
+    load_from_directory(layer, tmp_path)
+    assert layer.graph.models["sales"]._source_file == "first.yaml"
+    layer.adapter.execute("create table orders as select * from range(2)")
+    assert layer.query(metrics=["sales.count"]).fetchall() == [(2,)]
+    layer.adapter.close()
+
+
+def test_cube_views_keep_projections_and_metadata_without_inferred_joins(tmp_path):
+    import yaml
+
+    from sqlctx.adapters.cube import CubeAdapter
+    from sqlctx.fidelity import capture_import_report
+    from sqlctx.formats import load_semantic_source
+
+    (tmp_path / "cubes.yml").write_text("""
+cubes:
+  - name: orders
+    sql_table: orders
+    dimensions: [{name: customer_id, type: number, sql: customer_id}]
+  - name: customers
+    sql_table: customers
+    dimensions:
+      - {name: id, type: number, sql: id, primary_key: true}
+      - {name: region, type: string, sql: region}
+""")
+    (tmp_path / "views.yml").write_text("""
+views:
+  - name: sales
+    cubes: [{join_path: orders, includes: [customer_id]}]
+  - name: unsupported
+    cubes:
+      - {join_path: orders, includes: [customer_id]}
+      - {join_path: orders.customers, includes: [region]}
+""")
+    (tmp_path / "groups.yml").write_text("view_groups: [{name: retail, views: [sales]}]")
+    with capture_import_report() as report:
+        graph = load_semantic_source(tmp_path)
+    assert set(graph.models) == {"orders", "customers", "sales"}
+    assert graph.models["sales"].relationships == []
+    assert [r.name for r in graph.models["customers"].relationships] == ["orders"]
+    assert graph._cube_metadata_views["unsupported"]._source_file == "views.yml"
+    assert any(note.construct == "view_projection" for note in report.notes)
+    assert graph.metadata["cube_view_groups"] == [{"name": "retail", "views": ["sales"]}]
+    output = tmp_path / "exported.yml"
+    CubeAdapter().export(graph, output)
+    assert yaml.safe_load(output.read_text())["views"] == yaml.safe_load((tmp_path / "views.yml").read_text())["views"]
+
+
+@pytest.mark.parametrize("native_last", [True, False])
+def test_project_discovery_preserves_file_order_for_mixed_overrides(tmp_path, native_last):
+    native = "z.yml" if native_last else "a.yml"
+    (tmp_path / native).write_text("""
+models: [{name: orders, table: native_orders}]
+metrics: [{name: revenue, agg: sum, sql: orders.native_amount}]
+""")
+    (tmp_path / "b.yml").write_text("cubes: [{name: orders, sql_table: cube_orders}]")
+    (tmp_path / "c.yml").write_text("metrics: [{name: revenue, type: simple, agg: sum, expr: orders.dbt_amount}]")
+    layer = SemanticLayer(auto_register=False)
+    with pytest.warns(UserWarning, match="orders.*shadowed"):
+        load_from_directory(layer, tmp_path)
+    assert layer.graph.models["orders"].table == ("native_orders" if native_last else "cube_orders")
+    assert layer.graph.metrics["revenue"]._source_file == (native if native_last else "c.yml")
+    layer.adapter.execute("create table native_orders as select 10 as native_amount")
+    layer.adapter.execute("create table cube_orders as select 20 as dbt_amount")
+    assert layer.query(metrics=["revenue"]).fetchone() == ((10,) if native_last else (20,))
+    layer.adapter.close()
+
+
+def test_omni_discovery_respects_nested_projects():
+    from sqlctx.formats import load_semantic_source
+
+    root = Path(__file__).parent / "fixtures" / "omni"
+    auto = load_semantic_source(root)
+    explicit = load_semantic_source(root, source_format="omni")
+    assert set(auto.models) == set(explicit.models) == {"customers", "orders"}
+    assert auto.metadata["omni"] == explicit.metadata["omni"]
+
+
+def test_omni_discovery_does_not_consume_other_formats_sidecars(tmp_path):
+    from sqlctx.formats import load_semantic_source
+
+    (tmp_path / "omni.view").write_text("table_name: omni")
+    (tmp_path / "model.yaml").write_text("models: [{name: orders, table: orders}]")
+    (tmp_path / "products.yaml").write_text("tables: [{name: products, base_table: {table: products}}]")
+    (tmp_path / "relationships.yaml").write_text("""
+relationships:
+  - left_table: orders
+    right_table: products
+    relationship_columns: [{left_column: item, right_column: id}]
+""")
+    graph = load_semantic_source(tmp_path)
+    assert set(graph.models) == {"omni", "orders", "products"}
+    assert "model" not in graph.metadata["omni"]
+    assert graph.models["orders"].relationships[0].foreign_key == "item"
+
+
+def test_project_parse_error_names_file_and_lenient_retry_keeps_joins(tmp_path):
+    (tmp_path / "orders.view").write_text("table_name: orders")
+    (tmp_path / "customers.view").write_text("table_name: customers")
+    (tmp_path / "invalid.view").write_text("query: unsupported")
+    (tmp_path / "relationships.yaml").write_text("""
+- join_from_view: orders
+  join_to_view: customers
+  join_to_view_as: buyer
+  on_sql: ${orders.owner} = ${buyer.id}
+""")
+    layer = SemanticLayer(auto_register=False)
+    with pytest.raises(ValueError, match="invalid.view"):
+        load_from_directory(layer, tmp_path)
+    assert not layer.graph.models
+    load_from_directory(layer, tmp_path, strict=False)
+    assert [r.name for r in layer.graph.models["orders"].relationships] == ["buyer"]
+    assert [warning["source_file"] for warning in layer.graph.import_warnings] == ["invalid.view"]
+
+
+@pytest.mark.parametrize("defined", [True, False])
+def test_duplicate_cortex_sidecars_allow_lenient_load_and_keep_provenance(tmp_path, defined):
+    if defined:
+        (tmp_path / "orders.yml").write_text("models: [{name: orders, table: orders}]")
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.yml").write_text("metrics: [{name: gross, table: orders, expr: SUM(amount)}]")
+    layer = SemanticLayer(auto_register=False)
+    with pytest.raises(ValueError, match="b.yml.*gross"):
+        load_from_directory(layer, tmp_path)
+    load_from_directory(layer, tmp_path, strict=False)
+    graph = layer.graph
+    metric = graph.models["orders"].get_metric("gross") if defined else graph.metrics["gross"]
+    assert metric._source_file == "a.yml"
+    assert metric._source_format == "Snowflake"
+    assert [warning["source_file"] for warning in graph.import_warnings] == ["b.yml"]
+
+
+def test_thoughtspot_sources_are_not_edited_by_inference(tmp_path):
+    from sqlctx.formats import load_semantic_source
+
+    (tmp_path / "orders.table.tml").write_text("table: {name: orders, columns: [{name: customer_id}]}")
+    (tmp_path / "customers.table.tml").write_text("table: {name: customers, columns: [{name: id}]}")
+    (tmp_path / "items.yml").write_text("models: [{name: items, table: items, dimensions: [{name: order_id}]}]")
+    graph = load_semantic_source(tmp_path)
+    assert set(graph.models) == {"orders", "customers", "items"}
+    assert not any(model.relationships for model in graph.models.values())
+
+
+def test_auto_load_aml_dataset_keeps_relationships_without_a_phantom_table(tmp_path):
+    from sqlctx.adapters.holistics import HolisticsAdapter
+    from sqlctx.formats import load_semantic_source
+
+    root = Path(__file__).parent / "fixtures" / "holistics"
+    graph = load_semantic_source(root)
+    assert set(graph.models) == {"accounts", "orders", "users"}
+    assert graph.models["orders"].relationships[0].name == "users"
+    output = tmp_path / "roundtrip"
+    HolisticsAdapter().export(graph, output)
+    assert "relationships:" in (output / "ecommerce.dataset.aml").read_text()
+    assert set(load_semantic_source(output).models) == set(graph.models)
+
+
+def test_auto_load_omni_views_roles_and_topics(tmp_path):
+    from sqlctx.fidelity import capture_import_report
+    from sqlctx.formats import load_semantic_source
+
+    (tmp_path / "users.view").write_text("schema: sales\ndimensions: {id: {primary_key: true}}")
+    (tmp_path / "orders.view.yaml").write_text("table_name: order_rows\ndimensions: {customer_id: {}}")
+    (tmp_path / "relationships.yaml").write_text("""
+- join_from_view: orders
+  join_to_view: users
+  join_to_view_as: buyer
+  on_sql: ${orders.customer_id} = ${buyer.id}
+  relationship_type: many_to_one
+""")
+    (tmp_path / "sales.topic").write_text("base_view: orders\njoins: {buyer: {}}")
+    with capture_import_report() as report:
+        graph = load_semantic_source(tmp_path)
+    explicit = load_semantic_source(tmp_path, source_format="omni")
+    assert set(graph.models) == set(explicit.models) == {"users", "orders"}
+    assert graph.topics == explicit.topics
+    assert graph.metadata["omni"] == explicit.metadata["omni"]
+    assert [r.name for r in graph.models["orders"].relationships] == ["buyer"]
+    assert any(note.construct == "topic_configuration" for note in report.notes)
+
+
+def test_auto_load_thoughtspot_model_with_yaml_table_and_sql_view(tmp_path):
+    (tmp_path / "report.model.tml").write_text("""
+model:
+  name: report
+  model_tables: [{name: orders}]
+  columns:
+    - {name: revenue, formula_id: gross, properties: {column_type: MEASURE}}
+  formulas:
+    - {id: gross, name: revenue, expr: 'sum([orders::price])'}
+""")
+    (tmp_path / "orders.table.yaml").write_text(
+        "table: {name: orders, columns: [{name: price, db_column_name: amount}]}"
+    )
+    (tmp_path / "customers.yaml").write_text("""
+sql_view:
+  name: customers
+  sql_query: select 1 as id
+  sql_view_columns: [{name: id}]
+""")
+    layer = SemanticLayer(auto_register=False)
+    load_from_directory(layer, tmp_path)
+    assert set(layer.graph.models) == {"customers", "report", "orders"}
+    assert layer.graph.models["customers"]._source_file == "customers.yaml"
+    layer.adapter.execute("create table orders as select 100 as amount, 50 as price")
+    assert layer.query(metrics=["report.revenue"]).fetchall() == [(100,)]
+    layer.adapter.close()
+
+
+def test_auto_load_hex_dimension_only_target_and_inline_metricflow(tmp_path):
+    (tmp_path / "users.yaml").write_text(
+        "id: users\nbase_sql_table: users\ndimensions: [{id: id, type: number, unique: true}]"
+    )
+    (tmp_path / "orders.yml").write_text("""
+models:
+  - name: orders
+    semantic_model: {enabled: true, primary_entity: order}
+    columns: [{name: sales_region, dimension: {name: region}}]
+    metrics: [{name: revenue, type: simple, agg: sum, expr: amount}]
+""")
+    (tmp_path / "calculations.yml").write_text("""
+metrics:
+  - name: share
+    type: ratio
+    numerator:
+      name: revenue
+      filter: "{{ Dimension('order__region') }} = 'EU'"
+    denominator: revenue
+""")
+    layer = SemanticLayer(auto_register=False)
+    load_from_directory(layer, tmp_path)
+    assert layer.graph.models["users"]._source_format == "Hex"
+    assert layer.graph.metrics["share"]._source_file == "calculations.yml"
+    layer.adapter.execute("create table orders as select * from (values ('EU',20),('US',80)) t(sales_region,amount)")
+    assert layer.query(metrics=["share"]).fetchall() == [(0.2,)]
+    layer.adapter.close()
+
+
 def test_load_from_directory_does_not_require_antlr4_without_antlr_formats(tmp_path, monkeypatch):
     """Cube loading should work even when ANTLR runtime is unavailable."""
     fixture_file = Path(__file__).parent / "fixtures" / "cube" / "orders.yml"
