@@ -54,6 +54,13 @@ SqlctxSnapshotResult sqlctx_snapshot_load_sources(const char *snapshot, const Sq
  */
 SqlctxRewriteResult sqlctx_snapshot_rewrite(const char *snapshot, const char *sql);
 
+/* Return a MODEL as one SELECT with inline AS MEASURE fields, without an
+ * enclosing subquery or caller alias. NULL sql and error mean no applicable
+ * translation. An empty field list requests all fields. Otherwise include
+ * the requested metrics and their dependencies. Release with sqlctx_free_result. */
+SqlctxRewriteResult sqlctx_snapshot_measure_source(const char *snapshot, const char *model,
+                                                  const char *const *fields, size_t count);
+
 /* Immutable decoded snapshot for repeated compilation. The host owns its
  * lifetime and must replace the handle when its transactional payload changes.
  * On failure create returns NULL and sets *error (free with sqlctx_free).

@@ -28,6 +28,7 @@ use super::{
 mod api;
 mod compiler;
 mod explain;
+mod measure_sources;
 mod measure_views;
 mod views;
 mod warnings;

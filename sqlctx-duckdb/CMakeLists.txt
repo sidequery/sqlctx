@@ -190,6 +190,7 @@ set(EXTENSION_SOURCES src/sqlctx_extension.cpp src/sqlctx_parser.cpp src/sqlctx_
 list(APPEND EXTENSION_SOURCES src/sqlctx_context_predicates.cpp)
 if(SQLCTX_GRAMMAR_EXTENSION)
     list(APPEND EXTENSION_SOURCES
+        src/sqlctx_metric_explain.cpp
         src/measures/measure_sql.cpp src/measures/yardstick_parser_ffi.cpp
         src/measures/frontend_peg.cpp src/measures/definition_store.cpp
         src/measures/measure_windows.cpp src/measures/aggregate_decorations.cpp)

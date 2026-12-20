@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/sidequery/yardstick",
-  "revision": "afa1d9d2257e9d1132fcf3a68e9442b4897bc933",
+  "revision": "d81ac62cbf101b2dffb025279ffdeec5edea3764",
   "duckdb_revision": "8d78114e90a53823803660bf821f6073ac87da8c",
   "files": {
     "test/extension/yardstick_test_grammar.cpp": {

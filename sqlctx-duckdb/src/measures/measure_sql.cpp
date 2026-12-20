@@ -1,5 +1,6 @@
 #include "sqlctx_parser.hpp"
 #include "sqlctx_measure_catalog.hpp"
+#include "sqlctx_metric_explain.hpp"
 #include "yardstick_parser_compat.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -2353,6 +2354,30 @@ static vector<unique_ptr<SQLStatement>> ExtractModelStatements(SqlctxParserInfo 
     return models;
 }
 
+string SqlctxExplainBody(const string &sql) {
+    auto pos = SkipWhitespaceAndComments(sql, 0);
+    if (!ConsumeKeyword(sql, pos, "EXPLAIN")) return "";
+    pos = SkipWhitespaceAndComments(sql, pos);
+    if (ConsumeKeyword(sql, pos, "ANALYZE") || ConsumeKeyword(sql, pos, "ANALYSE")) {
+        pos = SkipWhitespaceAndComments(sql, pos);
+    }
+    auto starts_query = [&](size_t start) {
+        while (start < sql.size() && sql[start] == '(') start = SkipWhitespaceAndComments(sql, start + 1);
+        if (ConsumeKeyword(sql, start, "SEMANTIC")) start = SkipWhitespaceAndComments(sql, start);
+        return ConsumeKeyword(sql, start, "SELECT") || ConsumeKeyword(sql, start, "WITH") ||
+               ConsumeKeyword(sql, start, "FROM") || ConsumeKeyword(sql, start, "TABLE") ||
+               ConsumeKeyword(sql, start, "VALUES") || ConsumeKeyword(sql, start, "PIVOT") ||
+               ConsumeKeyword(sql, start, "UNPIVOT");
+    };
+    // Parentheses may enclose the query itself, with or without an option list.
+    if (pos < sql.size() && sql[pos] == '(' && !starts_query(pos)) {
+        auto end = FindMatchingParen(sql, pos);
+        if (end == string::npos) return "";
+        pos = SkipWhitespaceAndComments(sql, end + 1);
+    }
+    return sql.substr(pos);
+}
+
 static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &query, SqlctxParserInfo *info,
                                                                     const ParserOptions &caller_options) {
     if (CurrentNativeYardstickClientContext()) {
@@ -3551,6 +3576,7 @@ shared_ptr<ParserExtensionInfo> RegisterMeasureSQL(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     auto &config = DBConfig::GetConfig(db);
     RegisterYardstickDefinitionStore(config);
+    RegisterSqlctxMetricExplain(config);
 
     OptimizerExtension optimizer;
     optimizer.pre_optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) {

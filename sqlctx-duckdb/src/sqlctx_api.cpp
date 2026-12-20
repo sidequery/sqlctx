@@ -1,4 +1,5 @@
 #include "sqlctx_api.hpp"
+#include "sqlctx_metric_explain.hpp"
 #include "sqlctx_catalog.hpp"
 #include "sqlctx_compiler.hpp"
 #include "sqlctx_measure_catalog.hpp"
@@ -87,6 +88,12 @@ static unique_ptr<FunctionData> CatalogBind(ClientContext &context, TableFunctio
     types.emplace_back(LogicalType::BOOLEAN);
     names.emplace_back("definition");
     types.emplace_back(LogicalType::VARCHAR);
+    if (data->kind == "metric") {
+        names.emplace_back("bare_filter_context");
+        names.emplace_back("aggregate_filter_context");
+        types.emplace_back(LogicalType::VARCHAR);
+        types.emplace_back(LogicalType::VARCHAR);
+    }
     return std::move(data);
 }
 
@@ -145,6 +152,13 @@ static unique_ptr<GlobalTableFunctionState> CatalogInit(ClientContext &context, 
         }
         row.push_back(Value::BOOLEAN(entry.is_public));
         row.push_back(Value(entry.definition));
+        if (data.kind == "metric") {
+            // Use the catalog identity before display-name remapping. A
+            // measure view and a MODEL can share the same public name.
+            bool measure_view = entry.model_name && snapshot.measure_names.count(entry.model_name);
+            row.emplace_back(SqlctxFilterContext(measure_view, false));
+            row.emplace_back(SqlctxFilterContext(measure_view, true));
+        }
         state->rows.push_back(std::move(row));
     }
     return std::move(state);

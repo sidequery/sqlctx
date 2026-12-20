@@ -9,6 +9,7 @@
 namespace duckdb {
 class ExtensionLoader;
 struct SqlctxDefinitionStore;
+struct SqlctxCatalogSnapshot;
 
 struct SqlctxParserInfo : ParserExtensionInfo {
     explicit SqlctxParserInfo(DatabaseInstance &database_p) : database(database_p) {}
@@ -61,6 +62,8 @@ unique_ptr<SQLStatement> CompileSqlctxModelStatement(ClientContext &context, SQL
                                                    bool explicit_semantic = false);
 bool HasSqlctxModelSource(ClientContext &context, SQLStatement &statement,
                           SqlctxDefinitionStore *definitions = nullptr, bool explicit_semantic = false);
+void QualifySqlctxPhysicalSources(ClientContext &context, QueryNode &query, const SqlctxCatalogSnapshot &snapshot,
+                                  bool explicit_semantic);
 unique_ptr<SQLStatement> ParseSqlctxModelStatement(ParserExtensionInfo *info, const string &sql,
                                                   const ParserOptions &options);
 void RegisterSqlctxRouting(DatabaseInstance &db);

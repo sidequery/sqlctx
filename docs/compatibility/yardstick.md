@@ -226,7 +226,7 @@ In a non-SEMANTIC query, a bare measure retains the query's grouping keys and us
 |---------|--------|
 | `FROM view_a JOIN view_b ON ...` in SEMANTIC queries | Supported (measures from different views evaluated against their own base tables) |
 | AT modifiers on joined measures | Supported |
-| One leading Yardstick source joined to a projection-known non-semantic relation | The Python DuckDB rewriter evaluates visible row membership without multiplying measure inputs. The join itself does not remove rows from the measure's input. |
+| One leading Yardstick source joined to a projection-known non-semantic relation | An inner join excludes unmatched facts from `AGGREGATE`. Multiple matches do not multiply a contributing fact. Bare measures retain their declared population. |
 
 ### GROUP BY Variants
 
