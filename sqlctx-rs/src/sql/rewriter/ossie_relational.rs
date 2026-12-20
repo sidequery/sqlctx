@@ -1003,7 +1003,7 @@ impl<'a> Compiler<'a> {
                 return Err(error("recursive measure view definition"));
             }
             let result = self.query(
-                ossie_input(&preprocess_measure_syntax(definition)?, self.input_dialect)?.remove(0),
+                relational_input(definition, self.input_dialect, self.graph)?.remove(0),
                 &HashMap::new(),
                 None,
             );
@@ -1179,8 +1179,7 @@ impl<'a> Compiler<'a> {
                         return Err(error("recursive measure view definition"));
                     }
                     let relation = self.query(
-                        ossie_input(&preprocess_measure_syntax(&definition)?, self.input_dialect)?
-                            .remove(0),
+                        relational_input(&definition, self.input_dialect, self.graph)?.remove(0),
                         &HashMap::new(),
                         None,
                     )?;
@@ -1415,10 +1414,19 @@ impl<'a> Compiler<'a> {
         if distinct {
             return Err(error("AGG DISTINCT is not defined"));
         }
-        context
+        let recipe = context
             .resolve(column)?
             .measure
-            .ok_or_else(|| error("AGG argument is a field, not a measure"))
+            .ok_or_else(|| error("AGG argument is a field, not a measure"))?;
+        if crate::adapters::ossie::is_converter_scope(self.graph) {
+            if let Recipe::Base { formula, .. } = &recipe {
+                let value = serde_json::to_value(formula).map_err(|e| error(e.to_string()))?;
+                if !crate::sql::SqlGenerator::valid_ossie_measure(&value) {
+                    return Err(error("AGG requires a valid aggregate measure"));
+                }
+            }
+        }
+        Ok(recipe)
     }
     fn definition(
         &mut self,
@@ -3218,9 +3226,26 @@ fn restore_qualified_stars(
     })
 }
 
+fn relational_input(
+    source: &str,
+    input: DialectType,
+    graph: &SemanticGraph,
+) -> Result<Vec<Expression>> {
+    let iso_weekdays = matches!(
+        input,
+        DialectType::Generic | DialectType::DuckDB | DialectType::PostgreSQL
+    ) && crate::adapters::ossie::is_converter_scope(graph);
+    ossie_input(&preprocess_query(source, iso_weekdays)?, input)
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn preprocess_measure_syntax(source: &str) -> Result<String> {
+    preprocess_query(source, false)
+}
+
 /// Translate the draft's illustrative marker using lexer spans, never textual
 /// replacements in string literals or quoted identifiers.
-pub(crate) fn preprocess_measure_syntax(source: &str) -> Result<String> {
+fn preprocess_query(source: &str, iso_weekdays: bool) -> Result<String> {
     let tokens = polyglot_sql::Dialect::get(DialectType::DuckDB)
         .tokenize(source)
         .map_err(|err| error(err.to_string()))?;
@@ -3234,6 +3259,42 @@ pub(crate) fn preprocess_measure_syntax(source: &str) -> Result<String> {
     let mut edits = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         use polyglot_sql::tokens::TokenType;
+        // Polyglot folds DOW and DAYOFWEEK to the same field. Preserve native
+        // DOW while applying the converter's Monday=1 rule to DAYOFWEEK.
+        if iso_weekdays
+            && index >= 2
+            && token.text.eq_ignore_ascii_case("DAYOFWEEK")
+            && tokens[index - 1].token_type == TokenType::LParen
+            && !matches!(
+                tokens[index - 2].token_type,
+                TokenType::String | TokenType::QuotedIdentifier
+            )
+        {
+            let call = &tokens[index - 2].text;
+            let next = tokens.get(index + 1).map(|next| &next.token_type);
+            if call.eq_ignore_ascii_case("EXTRACT")
+                && next == Some(&TokenType::From)
+                && !matches!(
+                    token.token_type,
+                    TokenType::String | TokenType::QuotedIdentifier
+                )
+            {
+                edits.push((
+                    offsets[token.span.start],
+                    offsets[token.span.end],
+                    "ISODOW".to_string(),
+                ));
+            } else if call.eq_ignore_ascii_case("DATE_PART")
+                && next == Some(&TokenType::Comma)
+                && token.token_type == TokenType::String
+            {
+                edits.push((
+                    offsets[token.span.start],
+                    offsets[token.span.end],
+                    "'isodow'".to_string(),
+                ));
+            }
+        }
         if token.token_type == TokenType::LParen {
             depth += 1;
         } else if token.token_type == TokenType::RParen {
@@ -3336,8 +3397,7 @@ impl QueryRewriter<'_> {
                 "security-controlled relational queries require explicit policy preparation",
             ));
         }
-        let source = preprocess_measure_syntax(source)?;
-        let mut statements = ossie_input(&source, input)?;
+        let mut statements = relational_input(source, input, self.graph)?;
         if statements.len() != 1 {
             return Err(error("one query is required"));
         }
@@ -3400,12 +3460,20 @@ impl QueryRewriter<'_> {
         } else {
             relation.visible_sql()
         };
+        self.emit_ossie_relation(&visible, output).map(Some)
+    }
+    fn emit_ossie_relation(&self, query: &str, output: DialectType) -> Result<String> {
         let statement = crate::semantic_input::dialects::ossie_index_offsets(
-            parse(&visible)?,
+            parse(query)?,
             DialectType::DuckDB,
             output,
         )?;
-        Ok(Some(emit_relational(statement, output)?))
+        let statement = if crate::adapters::ossie::is_converter_scope(self.graph) {
+            crate::adapters::ossie_sql::converter_output_dates(statement, output)?
+        } else {
+            statement
+        };
+        emit_relational(statement, output)
     }
     pub fn compile_ossie_view_definition(
         &self,
@@ -3416,8 +3484,7 @@ impl QueryRewriter<'_> {
         if self.security_controls {
             return Err(error("measure views require explicit policy preparation"));
         }
-        let source = preprocess_measure_syntax(source)?;
-        let mut statements = ossie_input(&source, input)?;
+        let mut statements = relational_input(source, input, self.graph)?;
         if statements.len() != 1 {
             return Err(error("one view query is required"));
         }
@@ -3454,14 +3521,7 @@ impl QueryRewriter<'_> {
             relation.visible_sql()
         };
         Ok((
-            emit_relational(
-                crate::semantic_input::dialects::ossie_index_offsets(
-                    parse(&physical)?,
-                    DialectType::DuckDB,
-                    output,
-                )?,
-                output,
-            )?,
+            self.emit_ossie_relation(&physical, output)?,
             Value::Array(columns),
         ))
     }

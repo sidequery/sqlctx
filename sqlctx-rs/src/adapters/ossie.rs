@@ -22,11 +22,25 @@ const VALIDATION_MODE: &str = "closed_structural_subset";
 pub(super) const CURRENT_SCHEMA_REVISION: &str = "b6c702ed1c07e91382a69e870c875cbd19570828";
 pub const LATEST_SCHEMA_REVISION: &str = "172a3e566f2fc9c0a733ebbb470e97c33d2bd8b1";
 pub const DRAFT_SCHEMA_REVISION: &str = "d27a6beab519c8d3bf08ad5fc901c293205134eb";
-pub(crate) fn supports_dataset_metrics(revision: Option<&str>) -> bool {
+pub const CONVERTER_SCHEMA_REVISION: &str = "aaa49bc0b9aeef121d537ec2d83dcc623db1a49b";
+fn is_draft(revision: Option<&str>) -> bool {
     matches!(
         revision,
-        Some(LATEST_SCHEMA_REVISION | DRAFT_SCHEMA_REVISION)
+        Some(DRAFT_SCHEMA_REVISION | CONVERTER_SCHEMA_REVISION)
     )
+}
+pub(crate) fn supports_dataset_metrics(revision: Option<&str>) -> bool {
+    revision == Some(LATEST_SCHEMA_REVISION) || is_draft(revision)
+}
+pub(crate) fn is_converter_scope(graph: &SemanticGraph) -> bool {
+    graph.models().next().is_some()
+        && graph.models().all(|model| {
+            model
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata["ossie_schema_revision"].as_str())
+                == Some(CONVERTER_SCHEMA_REVISION)
+        })
 }
 /// Dataset measures are stored as qualified graph declarations in host catalogs.
 pub(crate) fn dataset_metric_field(metric: &Metric) -> Option<(&str, &str)> {
@@ -732,6 +746,7 @@ impl OssieForwardAdapter {
         schema_revision: Option<&str>,
     ) -> InspectedDocument {
         let schema_revision = schema_revision.map(|revision| match revision {
+            "aaa49bc" => CONVERTER_SCHEMA_REVISION,
             "d27a6be" => DRAFT_SCHEMA_REVISION,
             "172a3e5" => LATEST_SCHEMA_REVISION,
             "b6c702e" => CURRENT_SCHEMA_REVISION,
@@ -829,7 +844,11 @@ impl OssieForwardAdapter {
                 }
                 profile.schema_revision = Some(
                     if profile.schema_version == "0.3.0.dev0" {
-                        DRAFT_SCHEMA_REVISION
+                        if converter_logical_shape(object) {
+                            CONVERTER_SCHEMA_REVISION
+                        } else {
+                            DRAFT_SCHEMA_REVISION
+                        }
                     } else {
                         CURRENT_SCHEMA_REVISION
                     }
@@ -846,10 +865,7 @@ impl OssieForwardAdapter {
                 profile.schema_revision = Some(LATEST_SCHEMA_REVISION.to_string());
             }
             if let Some(revision) = schema_revision {
-                if profile.schema_version == "0.3.0.dev0"
-                    && flat_root
-                    && revision == DRAFT_SCHEMA_REVISION
-                {
+                if profile.schema_version == "0.3.0.dev0" && flat_root && is_draft(Some(revision)) {
                     profile.schema_revision = Some(revision.to_string());
                 } else if profile.schema_version != "0.2.0.dev0"
                     || !matches!(
@@ -898,14 +914,15 @@ impl OssieForwardAdapter {
                 let modern = profile.as_ref().is_some_and(|profile| {
                     supports_dataset_metrics(profile.schema_revision.as_deref())
                 });
-                let draft = profile.as_ref().is_some_and(|profile| profile.schema_revision.as_deref() == Some(DRAFT_SCHEMA_REVISION));
+                let revision = profile.as_ref().and_then(|profile| profile.schema_revision.as_deref());
+                let draft = is_draft(revision);
                 if modern {
                     if !draft {
                         validate_latest_reserved_names(&root, "", &mut diagnostics);
                     }
                     validate_latest_variants(&root, draft, &mut diagnostics);
                 }
-                validate_semantics(object, &scope_ids, modern, &mut diagnostics);
+                validate_semantics(object, &scope_ids, revision, &mut diagnostics);
             }
             Some(DocumentKind::Ontology) => validate_ontology_root(object, &mut diagnostics),
             None => diagnostics.push(diagnostic(
@@ -1055,7 +1072,7 @@ fn agg_function(value: &Value) -> Option<&Value> {
         })
 }
 
-fn contains_agg(value: &Value) -> bool {
+pub(crate) fn contains_agg(value: &Value) -> bool {
     agg_function(value).is_some()
         || match value {
             Value::Object(fields) => fields.values().any(contains_agg),
@@ -1069,6 +1086,10 @@ fn agg_argument(function: &Value) -> std::result::Result<&Value, String> {
         .as_array()
         .ok_or("AGG requires one qualified measure reference.")?;
     if args.len() != 1
+        || function
+            .get("qualified_name")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| !parts.is_empty())
         || function.get("filter").is_some_and(|value| !value.is_null())
         || function.get("distinct").and_then(Value::as_bool) == Some(true)
     {
@@ -1112,8 +1133,29 @@ fn compose_draft_metric(
         value: &mut Value,
         models: &[Model],
         metrics: &[Metric],
+        target: OssieTarget,
         compositions: &mut HashMap<String, String>,
     ) -> std::result::Result<(), String> {
+        // Reject undeclared single-part references before inserting the
+        // private columns used to carry AGG replacements through lowering.
+        if value
+            .get("column")
+            .is_some_and(|column| column["table"].is_null())
+        {
+            return Err("Model metric references must name a declared dataset.field.".into());
+        }
+        if ["filter", "window_function", "within_group"]
+            .iter()
+            .any(|key| {
+                value
+                    .get(*key)
+                    .and_then(|wrapper| wrapper.get("this"))
+                    .and_then(agg_function)
+                    .is_some()
+            })
+        {
+            return Err("AGG does not accept FILTER, OVER or WITHIN GROUP.".into());
+        }
         if let Some(function) = agg_function(value) {
             let argument = agg_argument(function)?;
             let column = &argument["column"];
@@ -1138,14 +1180,19 @@ fn compose_draft_metric(
                 .ok_or_else(|| {
                     format!("AGG requires a declared dataset metric, got {dataset}.{name}.")
                 })?;
+            let sql = metric
+                .sql
+                .as_deref()
+                .ok_or("Dataset metric has no executable expression.")?;
+            let measure = serde_json::to_value(parse_scalar_sql(sql, target)?)
+                .map_err(|error| error.to_string())?;
+            if !crate::sql::SqlGenerator::valid_ossie_measure(&measure) {
+                return Err(format!(
+                    "AGG requires a valid aggregate measure, got {dataset}.{name}."
+                ));
+            }
             let placeholder = format!("__ossie_composed_{}", compositions.len());
-            compositions.insert(
-                placeholder.clone(),
-                metric
-                    .sql
-                    .clone()
-                    .ok_or("Dataset metric has no executable expression.")?,
-            );
+            compositions.insert(placeholder.clone(), sql.to_string());
             *value = serde_json::to_value(Expression::column(placeholder))
                 .map_err(|error| error.to_string())?;
             return Ok(());
@@ -1153,12 +1200,12 @@ fn compose_draft_metric(
         match value {
             Value::Object(fields) => {
                 for child in fields.values_mut() {
-                    walk(child, models, metrics, compositions)?;
+                    walk(child, models, metrics, target, compositions)?;
                 }
             }
             Value::Array(values) => {
                 for child in values {
-                    walk(child, models, metrics, compositions)?;
+                    walk(child, models, metrics, target, compositions)?;
                 }
             }
             _ => {}
@@ -1169,19 +1216,30 @@ fn compose_draft_metric(
     let Some((sql, dialect)) = select_variant(expression, target) else {
         return Ok((expression.cloned(), compositions));
     };
-    if dialect != "OSSIE_SQL_2026" {
+    let portable = dialect == "OSSIE_SQL_2026";
+    let parsed = if portable {
+        super::ossie_sql::parse_portable_expression(&sql)?
+    } else {
+        parse_scalar_sql(&sql, target)?
+    };
+    let mut value = serde_json::to_value(parsed).map_err(|error| error.to_string())?;
+    if !contains_agg(&value) {
         return Ok((expression.cloned(), compositions));
     }
-    let mut value = serde_json::to_value(super::ossie_sql::parse_portable_expression(&sql)?)
-        .map_err(|error| error.to_string())?;
-    walk(&mut value, models, metrics, &mut compositions)?;
-    if compositions.is_empty() {
-        return Ok((expression.cloned(), compositions));
-    }
+    walk(&mut value, models, metrics, target, &mut compositions)?;
     let ast: Expression = serde_json::from_value(value).map_err(|error| error.to_string())?;
-    let sql =
-        polyglot_sql::generate(&ast, DialectType::Snowflake).map_err(|error| error.to_string())?;
-    Ok((Some(serde_json::json!({"sql": sql})), compositions))
+    let source = if portable {
+        DialectType::Snowflake
+    } else {
+        target.parser_dialect()
+    };
+    let sql = polyglot_sql::generate(&ast, source).map_err(|error| error.to_string())?;
+    let selected = if portable {
+        serde_json::json!({"sql": sql})
+    } else {
+        serde_json::json!({"nonportable_dialects":[{"dialect":dialect, "expression":sql}]})
+    };
+    Ok((Some(selected), compositions))
 }
 
 /// Validate every known expression language, including variants not selected for
@@ -1471,6 +1529,30 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
             }
         }
     }
+}
+
+// Inspect declarations only. Opaque vendor payloads cannot select the profile.
+fn converter_logical_shape(root: &Map<String, Value>) -> bool {
+    let mut members = root
+        .get("metrics")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(
+            root.get("datasets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|dataset| {
+                    ["fields", "metrics"]
+                        .into_iter()
+                        .flat_map(|key| dataset[key].as_array().into_iter().flatten())
+                }),
+        );
+    // Only the earlier draft accepts dialects. A portable-only model must
+    // keep the same calendar and query semantics when presentation metadata
+    // is added or removed. Explicit revision pins still take precedence.
+    !members.any(|member| member["expression"].get("dialects").is_some())
 }
 
 fn latest_logical_shape(root: &Map<String, Value>) -> bool {
@@ -1847,6 +1929,8 @@ fn validate_field_schema(
             "expression",
             "dimension",
             "label",
+            "display_name",
+            "extended_metadata",
             "description",
             "datatype",
             "ai_context",
@@ -1922,6 +2006,8 @@ fn validate_metric_schema(
         &[
             "name",
             "expression",
+            "display_name",
+            "extended_metadata",
             "description",
             "datatype",
             "ai_context",
@@ -1969,6 +2055,7 @@ fn validate_relationship_schema(
             "to",
             "from_columns",
             "to_columns",
+            "cardinality",
             "ai_context",
             "custom_extensions",
             "nonportable_extensions",
@@ -2024,7 +2111,7 @@ fn validate_expression_schema(
     reject_unknown(
         expression,
         if latest {
-            &["sql", "dialects"]
+            &["sql", "dialects", "nonportable_dialects"]
         } else {
             &["dialects"][..]
         },
@@ -2035,10 +2122,15 @@ fn validate_expression_schema(
     if latest && expression.contains_key("sql") {
         required_string(expression, "sql", pointer, diagnostics, None);
     }
-    let variants = if latest && expression.contains_key("sql") {
-        optional_array(expression, "dialects", pointer, diagnostics, None)
+    let variants_key = if latest && expression.contains_key("nonportable_dialects") {
+        "nonportable_dialects"
     } else {
-        required_array(expression, "dialects", pointer, diagnostics, None)
+        "dialects"
+    };
+    let variants = if latest && expression.contains_key("sql") {
+        optional_array(expression, variants_key, pointer, diagnostics, None)
+    } else {
+        required_array(expression, variants_key, pointer, diagnostics, None)
     };
     let Some(variants) = variants else {
         return;
@@ -2047,7 +2139,7 @@ fn validate_expression_schema(
         diagnostics.push(diagnostic(
             "ossie.schema.min_items",
             "Expression dialects must contain at least one item.",
-            format!("{pointer}/dialects"),
+            format!("{pointer}/{variants_key}"),
             None,
         ));
     }
@@ -2060,7 +2152,7 @@ fn validate_expression_schema(
     };
     let mut seen = BTreeSet::new();
     for (index, variant) in variants.iter().enumerate() {
-        let variant_pointer = format!("{pointer}/dialects/{index}");
+        let variant_pointer = format!("{pointer}/{variants_key}/{index}");
         let Some(variant) = require_object(variant, &variant_pointer, diagnostics, None) else {
             continue;
         };
@@ -2072,7 +2164,28 @@ fn validate_expression_schema(
             None,
         );
         let dialect = required_string(variant, "dialect", &variant_pointer, diagnostics, None);
-        required_string(variant, "expression", &variant_pointer, diagnostics, None);
+        let text = required_string(variant, "expression", &variant_pointer, diagnostics, None);
+        // Nonportable variants are opaque, but their labels and payloads must
+        // still have content even when portable SQL takes precedence.
+        if variants_key == "nonportable_dialects" {
+            for (key, value, code) in [
+                (
+                    "dialect",
+                    dialect,
+                    "ossie.semantic.expression.dialect_empty",
+                ),
+                ("expression", text, "ossie.semantic.expression.text_empty"),
+            ] {
+                if value.is_some_and(|s| s.trim().is_empty()) {
+                    diagnostics.push(diagnostic(
+                        code,
+                        "Expression text and dialect must not be blank.",
+                        format!("{variant_pointer}/{key}"),
+                        None,
+                    ));
+                }
+            }
+        }
         if let Some(dialect) = dialect {
             let normalized = dialect.trim().to_ascii_uppercase();
             if !latest && !allowed_dialects.contains(&dialect) {
@@ -2237,13 +2350,13 @@ fn logical_scope_ids(root: &Map<String, Value>) -> Vec<String> {
 fn validate_semantics(
     root: &Map<String, Value>,
     scope_ids: &[String],
-    latest: bool,
+    revision: Option<&str>,
     diagnostics: &mut Vec<OssieDiagnostic>,
 ) {
     let Some(scopes) = root.get("semantic_model").and_then(Value::as_array) else {
         return;
     };
-    if !latest {
+    if !supports_dataset_metrics(revision) {
         duplicate_names(
             scopes,
             "/semantic_model",
@@ -2348,6 +2461,7 @@ fn validate_semantics(
                 relationships,
                 scope_index,
                 scope_id.as_deref(),
+                revision != Some(CONVERTER_SCHEMA_REVISION),
                 diagnostics,
             );
         }
@@ -2433,11 +2547,36 @@ fn validate_declared_keys(
     }
 }
 
+fn relationship_type(relationship: &Map<String, Value>) -> RelationshipType {
+    // The pinned schema checks the enum before compilation.
+    match relationship.get("cardinality").and_then(Value::as_str) {
+        Some("OneToMany") => RelationshipType::OneToMany,
+        Some("OneToOne") => RelationshipType::OneToOne,
+        _ => RelationshipType::ManyToOne,
+    }
+}
+
+fn is_declared_key(dataset: &Map<String, Value>, columns: &[Value]) -> bool {
+    let columns = normalized_column_set(columns);
+    let primary = dataset.get("primary_key").and_then(Value::as_array);
+    let unique = dataset
+        .get("unique_keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array);
+    primary
+        .into_iter()
+        .chain(unique)
+        .any(|key| normalized_column_set(key) == columns)
+}
+
 fn validate_relationship_references(
     datasets: &[Value],
     relationships: &[Value],
     scope_index: usize,
     scope_id: Option<&str>,
+    require_declared_key: bool,
     diagnostics: &mut Vec<OssieDiagnostic>,
 ) {
     let mut dataset_by_name = BTreeMap::new();
@@ -2504,19 +2643,11 @@ fn validate_relationship_references(
                 scope_id,
                 diagnostics,
             );
-            if valid_target {
+            // The converter profile defines reachability by declared cardinality.
+            // Keys are optional and home rows are identified before joining.
+            if require_declared_key && valid_target {
                 if let Some(target) = to_dataset {
-                    let target_columns = normalized_column_set(to_columns);
-                    let mut declared = Vec::new();
-                    if let Some(key) = target.get("primary_key").and_then(Value::as_array) {
-                        declared.push(normalized_column_set(key));
-                    }
-                    if let Some(keys) = target.get("unique_keys").and_then(Value::as_array) {
-                        for key in keys.iter().filter_map(Value::as_array) {
-                            declared.push(normalized_column_set(key));
-                        }
-                    }
-                    if !declared.contains(&target_columns) {
+                    if !is_declared_key(target, to_columns) {
                         diagnostics.push(diagnostic(
                             "ossie.semantic.relationship.target_key_not_unique",
                             "Relationship target columns are not a declared primary or unique key.",
@@ -2581,7 +2712,8 @@ fn compile_scope(
     diagnostics: &mut Vec<OssieDiagnostic>,
 ) -> Option<OssieCompiledScope> {
     let latest = supports_dataset_metrics(schema_revision);
-    let draft = schema_revision == Some(DRAFT_SCHEMA_REVISION);
+    let draft = is_draft(schema_revision);
+    let converter = schema_revision == Some(CONVERTER_SCHEMA_REVISION);
     let scope = value.as_object()?;
     let datasets = scope.get("datasets")?.as_array()?;
     let dataset_names = runtime_names(
@@ -2599,7 +2731,7 @@ fn compile_scope(
         let name = dataset.get("name")?.as_str()?.to_string();
         let source = dataset.get("source")?.as_str()?.to_string();
         let runtime_name = dataset_names.get(&name)?.clone();
-        let Some(is_query) = classify_source(&source, target) else {
+        let Some((is_query, table)) = classify_source(&source, target) else {
             diagnostics.push(diagnostic(
                 "ossie.lowering.source_ambiguous",
                 format!(
@@ -2668,18 +2800,19 @@ fn compile_scope(
             };
             let pointer =
                 format!("{scope_pointer}/datasets/{dataset_index}/fields/{field_index}/expression");
-            let selected = match lower_selected_expression(field.get("expression"), target) {
-                Ok(selected) => selected,
-                Err(message) => {
-                    diagnostics.push(diagnostic(
-                        "ossie.lowering.expression_invalid",
-                        message,
-                        pointer,
-                        Some(scope_id),
-                    ));
-                    continue;
-                }
-            };
+            let selected =
+                match lower_selected_expression(field.get("expression"), target, converter) {
+                    Ok(selected) => selected,
+                    Err(message) => {
+                        diagnostics.push(diagnostic(
+                            "ossie.lowering.expression_invalid",
+                            message,
+                            pointer,
+                            Some(scope_id),
+                        ));
+                        continue;
+                    }
+                };
             let Some(sql) = selected else {
                 diagnostics.push(diagnostic(
                     "ossie.lowering.expression_unavailable",
@@ -2692,15 +2825,18 @@ fn compile_scope(
                 ));
                 continue;
             };
-            if let Err(message) = validate_row_sql(&sql, target) {
-                diagnostics.push(diagnostic(
-                    "ossie.lowering.expression_invalid",
-                    message,
-                    pointer,
-                    Some(scope_id),
-                ));
-                continue;
-            }
+            let sql = match bind_row_sql(sql, target, draft.then_some((&name, table.as_deref()))) {
+                Ok(sql) => sql,
+                Err(message) => {
+                    diagnostics.push(diagnostic(
+                        "ossie.lowering.expression_invalid",
+                        message,
+                        pointer,
+                        Some(scope_id),
+                    ));
+                    continue;
+                }
+            };
             let logical_data_type = field
                 .get("datatype")
                 .and_then(Value::as_str)
@@ -2727,6 +2863,10 @@ fn compile_scope(
             } else {
                 DimensionType::Categorical
             };
+            let mut metadata = serde_json::json!({"ossie_source_name": field_name});
+            if converter && !field.contains_key("dimension") {
+                metadata["ossie_measure_only"] = true.into();
+            }
             dimensions.push(Dimension {
                 name: field_runtime_names[field_name].clone(),
                 r#type: dimension_type,
@@ -2735,12 +2875,10 @@ fn compile_scope(
                 sql: Some(sql),
                 granularity: None,
                 supported_granularities: None,
-                label: optional_string(field, "label"),
+                label: optional_string(field, "label")
+                    .or_else(|| optional_string(field, "display_name")),
                 description: optional_string(field, "description"),
-                metadata: preserve_extensions(
-                    Some(serde_json::json!({"ossie_source_name": field_name})),
-                    field,
-                ),
+                metadata: preserve_extensions(Some(metadata), field),
                 meta: None,
                 format: None,
                 value_format_name: None,
@@ -2851,16 +2989,24 @@ fn compile_scope(
             })
             .unwrap_or_default();
         let target_name = models[to_index].name.clone();
+        // The graph stores keys from the perspective of the one side for
+        // OneToMany and OneToOne. Preserve the order of each column pair.
+        let kind = relationship_type(relationship);
+        let (foreign_keys, primary_keys) = if kind == RelationshipType::ManyToOne {
+            (from_columns, to_columns)
+        } else {
+            (to_columns, from_columns)
+        };
         models[from_index].relationships.push(Relationship {
             name: target_name,
             target_model: None,
             active: true,
             edge_id: Some(edge_id.to_string()),
-            r#type: RelationshipType::ManyToOne,
-            foreign_key: from_columns.first().cloned(),
-            foreign_key_columns: Some(from_columns),
-            primary_key: to_columns.first().cloned(),
-            primary_key_columns: Some(to_columns),
+            r#type: kind,
+            foreign_key: foreign_keys.first().cloned(),
+            foreign_key_columns: Some(foreign_keys),
+            primary_key: primary_keys.first().cloned(),
+            primary_key_columns: Some(primary_keys),
             through: None,
             through_foreign_key: None,
             through_foreign_key_columns: None,
@@ -2904,7 +3050,7 @@ fn compile_scope(
                 );
                 let dialect = selected_expression_dialect(metric.get("expression"), target)
                     .unwrap_or_default();
-                let sql = lower_selected_expression(metric.get("expression"), target)
+                let sql = lower_selected_expression(metric.get("expression"), target, converter)
                     .and_then(|sql| {
                         sql.ok_or_else(|| {
                             "No executable expression for the selected target.".to_string()
@@ -2926,9 +3072,11 @@ fn compile_scope(
                         let mut parsed =
                             Metric::new(format!("{}.{}", models[owner].name, aliases[name]));
                         parsed.r#type = MetricType::Derived;
+                        parsed.agg = None;
                         parsed.sql = Some(sql);
                         parsed.sql_is_complete = true;
                         parsed.description = optional_string(metric, "description");
+                        parsed.label = optional_string(metric, "display_name");
                         parsed.logical_data_type = optional_string(metric, "datatype");
                         parsed.metadata = preserve_extensions(
                             Some(serde_json::json!({"ossie_expression_dialect": dialect,
@@ -2996,7 +3144,7 @@ fn compile_scope(
         } else {
             (metric.get("expression").cloned(), HashMap::new())
         };
-        let selected = match lower_selected_expression(expression.as_ref(), target) {
+        let selected = match lower_selected_expression(expression.as_ref(), target, converter) {
             Ok(selected) => selected,
             Err(message) => {
                 diagnostics.push(diagnostic(
@@ -3062,6 +3210,7 @@ fn compile_scope(
         parsed.sql = Some(sql);
         parsed.sql_is_complete = true;
         parsed.description = optional_string(metric, "description");
+        parsed.label = optional_string(metric, "display_name");
         parsed.metadata = preserve_extensions(
             Some(serde_json::json!({
                 "ossie_expression_dialect": expression_dialect,
@@ -3086,16 +3235,24 @@ fn compile_scope(
     })
 }
 
-fn preserve_extensions(metadata: Option<Value>, declaration: &Map<String, Value>) -> Option<Value> {
-    let Some(extensions) = declaration.get("nonportable_extensions") else {
-        return metadata;
-    };
-    let mut metadata = metadata.unwrap_or_else(|| serde_json::json!({}));
-    metadata["ossie_nonportable_extensions"] = extensions.clone();
-    Some(metadata)
+fn preserve_extensions(
+    mut metadata: Option<Value>,
+    declaration: &Map<String, Value>,
+) -> Option<Value> {
+    for key in [
+        "nonportable_extensions",
+        "extended_metadata",
+        "display_name",
+    ] {
+        if let Some(value) = declaration.get(key) {
+            metadata.get_or_insert_with(|| serde_json::json!({}))[format!("ossie_{key}")] =
+                value.clone();
+        }
+    }
+    metadata
 }
 
-fn classify_source(source: &str, target: OssieTarget) -> Option<bool> {
+fn classify_source(source: &str, target: OssieTarget) -> Option<(bool, Option<String>)> {
     if let Ok(expressions) =
         crate::semantic_input::dialects::parse_many(source, target.parser_dialect())
     {
@@ -3130,7 +3287,7 @@ fn classify_source(source: &str, target: OssieTarget) -> Option<bool> {
             if empty_select(&ast) {
                 return None;
             }
-            return Some(true);
+            return Some((true, None));
         }
     }
     if source.split_whitespace().next().is_some_and(|word| {
@@ -3179,12 +3336,17 @@ fn classify_source(source: &str, target: OssieTarget) -> Option<bool> {
     if table.alias.is_some() || !table.column_aliases.is_empty() || table.name.name.is_empty() {
         return None;
     }
-    Some(false)
+    let name = if table.name.quoted {
+        table.name.name.clone()
+    } else {
+        normalize_identifier(&table.name.name)
+    };
+    Some((false, Some(name)))
 }
 
 #[cfg(test)]
 fn source_is_query(source: &str, target: OssieTarget) -> bool {
-    classify_source(source, target) == Some(true)
+    matches!(classify_source(source, target), Some((true, _)))
 }
 
 fn select_variant(value: Option<&Value>, target: OssieTarget) -> Option<(String, String)> {
@@ -3195,8 +3357,9 @@ fn select_variant(value: Option<&Value>, target: OssieTarget) -> Option<(String,
         .get("sql")
         .and_then(Value::as_str)
         .map(|sql| (sql.to_string(), "OSSIE_SQL_2026".to_string()));
-    let variants = value
-        .get("dialects")
+    let nonportable = value.get("nonportable_dialects");
+    let variants = nonportable
+        .or_else(|| value.get("dialects"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten();
@@ -3210,12 +3373,16 @@ fn select_variant(value: Option<&Value>, target: OssieTarget) -> Option<(String,
         if dialect == "ANSI_SQL" && ansi.is_none() {
             ansi = Some((expression.clone(), dialect.clone()));
         }
-        if dialect == "OSSIE_SQL_2026" && portable.is_none() {
+        if nonportable.is_none() && dialect == "OSSIE_SQL_2026" && portable.is_none() {
             portable = Some((expression, dialect));
         }
     }
     if target == OssieTarget::Spark {
         exact.or(ansi).or(portable)
+    } else if nonportable.is_some() {
+        // Only top-level sql is portable in the converter profile, even
+        // when a nonportable variant happens to be named OSSIE_SQL_2026.
+        portable.or(exact).or(ansi)
     } else {
         exact.or(portable).or(ansi)
     }
@@ -3233,6 +3400,7 @@ fn selected_expression_dialect(value: Option<&Value>, target: OssieTarget) -> Op
 fn lower_selected_expression(
     value: Option<&Value>,
     target: OssieTarget,
+    converter: bool,
 ) -> std::result::Result<Option<String>, String> {
     let Some((sql, dialect)) = select_variant(value, target) else {
         return Ok(None);
@@ -3243,7 +3411,7 @@ fn lower_selected_expression(
                 "Unsupported OSSIE_SQL_2026 target SPARK; supply SPARK or ANSI_SQL.".into(),
             );
         }
-        super::ossie_sql::lower_ossie_sql(&sql, target.parser_dialect()).map(Some)
+        super::ossie_sql::lower_profile_sql(&sql, target.parser_dialect(), converter).map(Some)
     } else {
         Ok(Some(sql))
     }
@@ -3342,31 +3510,81 @@ fn ast_contains_query(value: &Value) -> bool {
     }
 }
 
-fn validate_row_sql(sql: &str, target: OssieTarget) -> std::result::Result<(), String> {
-    let expression = parse_scalar_sql(sql, target)?;
-    let value = serde_json::to_value(expression).map_err(|error| error.to_string())?;
-    fn has_aggregate(value: &Value) -> bool {
-        if value
-            .as_object()
-            .is_some_and(|object| object.contains_key("window_function"))
-        {
-            return false;
+fn bind_row_sql(
+    sql: String,
+    target: OssieTarget,
+    local: Option<(&str, Option<&str>)>,
+) -> std::result::Result<String, String> {
+    let expression = parse_scalar_sql(&sql, target)?;
+    let value = serde_json::to_value(&expression).map_err(|error| error.to_string())?;
+    fn has_aggregate(value: &Value, windowed: bool) -> bool {
+        // OVER protects the outer aggregate only. Its arguments, partition
+        // and ordering expressions must still preserve source rows.
+        if let Some(window) = value.get("window_function") {
+            return has_aggregate(&window["this"], true) || has_aggregate(&window["over"], false);
         }
-        if crate::core::is_aggregate_ast_node(value) {
+        if windowed {
+            for key in ["filter", "within_group", "ignore_nulls", "respect_nulls"] {
+                if let Some(wrapper) = value.get(key).and_then(Value::as_object) {
+                    return wrapper
+                        .iter()
+                        .any(|(name, child)| has_aggregate(child, name == "this"));
+                }
+            }
+        } else if crate::core::is_aggregate_ast_node(value) {
             return true;
         }
         match value {
-            Value::Object(object) => object.values().any(has_aggregate),
-            Value::Array(values) => values.iter().any(has_aggregate),
+            Value::Object(object) => object.values().any(|child| has_aggregate(child, false)),
+            Value::Array(values) => values.iter().any(|child| has_aggregate(child, false)),
             _ => false,
         }
     }
-    if has_aggregate(&value) {
+    if has_aggregate(&value, false) || (local.is_some() && contains_agg(&value)) {
         return Err(
             "Ossie dataset fields are row-level expressions and cannot contain aggregates.".into(),
         );
     }
-    Ok(())
+    let Some((dataset, table)) = local else {
+        return Ok(sql);
+    };
+    let dataset = normalize_identifier(dataset);
+    let changed = Cell::new(false);
+    let bound = polyglot_sql::traversal::transform_all(expression, &|node| {
+        let invalid = || {
+            polyglot_sql::Error::Generate(
+                "Field expressions must refer to columns of their source.".into(),
+            )
+        };
+        match node {
+            Expression::Star(_) | Expression::Dot(_) => Err(invalid()),
+            Expression::Column(mut column) if column.table.is_some() => {
+                let qualifier = column.table.take().unwrap();
+                let key = if qualifier.quoted {
+                    qualifier.name
+                } else {
+                    normalize_identifier(&qualifier.name)
+                };
+                if key != "SOURCE" && key != dataset && table != Some(key.as_str()) {
+                    return Err(invalid());
+                }
+                changed.set(true);
+                Ok(Expression::Column(column))
+            }
+            _ => Ok(node),
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    if changed.get() {
+        crate::semantic_input::dialects::emit(
+            bound,
+            target.parser_dialect(),
+            target.parser_dialect(),
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(sql)
+    }
 }
 
 fn bind_latest_metric_sql(
@@ -3416,6 +3634,57 @@ fn bind_latest_metric_sql(
         model.dimensions.push(field);
         name
     }
+    // After inlining an AGG call the wide planner must still know the home
+    // population of SUM(1), COUNT(DISTINCT 1), etc. Keep DISTINCT and FILTER
+    // on the aggregate, and anchor its value argument to a non-null row slot.
+    fn anchor_constant(value: &mut Value, model: &mut Model) -> std::result::Result<(), String> {
+        fn has_column(value: &Value) -> bool {
+            match value {
+                Value::Object(fields) => {
+                    fields.contains_key("column") || fields.values().any(has_column)
+                }
+                Value::Array(values) => values.iter().any(has_column),
+                _ => false,
+            }
+        }
+        let Some(payload) = value
+            .as_object_mut()
+            .and_then(|o| o.values_mut().next())
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(());
+        };
+        let argument = if payload.contains_key("this") {
+            payload.get_mut("this")
+        } else {
+            payload
+                .get_mut("args")
+                .and_then(Value::as_array_mut)
+                .and_then(|args| args.first_mut())
+        };
+        let Some(argument) = argument.filter(|arg| !arg.is_null() && !has_column(arg)) else {
+            return Ok(());
+        };
+        let input: Expression =
+            serde_json::from_value(argument.clone()).map_err(|e| e.to_string())?;
+        let name = hidden_field(model, "1".to_string(), "__ossie_row");
+        let condition = Expression::IsNull(Box::new(polyglot_sql::expressions::IsNull {
+            this: Expression::qualified_column(&model.name, name),
+            not: true,
+            postfix_form: false,
+        }));
+        *argument = serde_json::to_value(Expression::Case(Box::new(
+            polyglot_sql::expressions::Case {
+                operand: None,
+                whens: vec![(condition, input)],
+                else_: Some(Expression::null()),
+                comments: vec![],
+                inferred_type: None,
+            },
+        )))
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     fn walk(
         value: &mut Value,
         models: &mut [Model],
@@ -3425,7 +3694,7 @@ fn bind_latest_metric_sql(
         draft: bool,
         compositions: &HashMap<String, String>,
     ) -> std::result::Result<(), String> {
-        if draft && dialect == "OSSIE_SQL_2026" {
+        if draft {
             if let Some(function) = agg_function(value) {
                 agg_argument(function)?;
                 if owner.is_some() {
@@ -3537,6 +3806,9 @@ fn bind_latest_metric_sql(
                 }
             }
             _ => {}
+        }
+        if let Some(owner) = owner.filter(|_| draft && crate::core::is_aggregate_ast_node(value)) {
+            anchor_constant(value, &mut models[owner])?;
         }
         Ok(())
     }
