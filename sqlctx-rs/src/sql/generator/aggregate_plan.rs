@@ -37,6 +37,7 @@ struct Plan<'a, 'g> {
     active: HashSet<String>,
     cross_source_calculation: bool,
     inline_aggregates: bool,
+    filtered_inline: bool,
     fill_complete_inputs: bool,
 }
 
@@ -49,11 +50,10 @@ pub(super) fn is_osi_model_calculation(metric: &Metric) -> bool {
 }
 
 pub(super) fn has_logical_inputs(metric: &Metric) -> bool {
-    metric
-        .metadata
-        .as_ref()
-        .is_some_and(|metadata| metadata.get("ossie_expression_dialect").is_some())
-        || is_osi_model_calculation(metric)
+    metric.metadata.as_ref().is_some_and(|metadata| {
+        metadata.get("ossie_expression_dialect").is_some()
+            || metadata["sqlctx_inline_model"].as_bool() == Some(true)
+    }) || is_osi_model_calculation(metric)
 }
 
 fn unsupported(capability: &str) -> SqlctxError {
@@ -68,6 +68,7 @@ fn count_aggregate(expression: &Expression) -> bool {
         | Expression::CountIf(_)
         | Expression::ApproxDistinct(_)
         | Expression::ApproxCountDistinct(_) => true,
+        Expression::Function(f) => !f.quoted && f.name.eq_ignore_ascii_case("COUNT_BIG"),
         Expression::Filter(filter) => count_aggregate(&filter.this),
         Expression::WithinGroup(group) => count_aggregate(&group.this),
         _ => false,
@@ -85,6 +86,7 @@ impl<'a, 'g> Plan<'a, 'g> {
             active: HashSet::new(),
             cross_source_calculation: false,
             inline_aggregates: false,
+            filtered_inline: false,
             fill_complete_inputs: false,
         }
     }
@@ -119,20 +121,24 @@ impl<'a, 'g> Plan<'a, 'g> {
         false
     }
 
+    fn preserves_grain(&self, owner: &str, sources: &[String]) -> bool {
+        sources.iter().all(|source| {
+            source == owner
+                || self
+                    .generator
+                    .graph
+                    .find_join_path(owner, source)
+                    .is_ok_and(|path| !path.has_fan_out())
+        })
+    }
+
     fn population(&mut self, mut sources: Vec<String>) -> String {
         // Start joined rows at the finest declared grain. A many-to-one
         // lookup must not discard unmatched fact rows by starting at its target.
-        if let Some(index) = sources.iter().position(|source| {
-            sources
-                .iter()
-                .filter(|target| *target != source)
-                .all(|target| {
-                    self.generator
-                        .graph
-                        .find_join_path(source, target)
-                        .is_ok_and(|path| !path.has_fan_out())
-                })
-        }) {
+        if let Some(index) = sources
+            .iter()
+            .position(|source| self.preserves_grain(source, &sources))
+        {
             sources.swap(0, index);
         }
         if let Some(population) = self.populations.iter().find(|item| item.sources == sources) {
@@ -232,11 +238,36 @@ impl<'a, 'g> Plan<'a, 'g> {
                     if owners.is_empty() {
                         owners.extend(context.or(constant_owner).map(str::to_string));
                     }
-                    if owners.is_empty() || (owners.len() > 1 && !logical_inputs) {
+                    if owners.is_empty() {
                         return Err(unsupported("cross_source_raw_input"));
                     }
                     let mut owners: Vec<_> = owners.into_iter().collect();
                     owners.sort();
+                    // An inline aggregate in a model measure reads lookup
+                    // columns on that model's rows. A separate lookup total
+                    // would include unrelated rows and count repeated matches
+                    // only once. Graph calculations and references to named
+                    // measures keep their independent source populations.
+                    if let Some(owner) = context.filter(|_| !logical_inputs) {
+                        if self.preserves_grain(owner, &owners) {
+                            owners.retain(|name| name != owner);
+                            owners.insert(0, owner.to_string());
+                        } else if owners.len() > 1 {
+                            return Err(unsupported("cross_source_raw_input"));
+                        }
+                    } else if owners.len() > 1 && !logical_inputs {
+                        // One authored row expression can have a uniquely
+                        // determined fact grain even without a declared owner.
+                        let anchors = owners
+                            .iter()
+                            .filter(|source| self.preserves_grain(source, &owners));
+                        if anchors.count() != 1 {
+                            return Err(SqlctxError::Validation(format!(
+                                "Ambiguous aggregate grain for {sql}; declare the owning model"
+                            )));
+                        }
+                    }
+                    let joined = owners.len() > 1;
                     let model = owners[0].clone();
                     let population = self.population(owners);
                     let alias = format!("__sqlctx_metric_{}", self.leaves.len());
@@ -245,6 +276,10 @@ impl<'a, 'g> Plan<'a, 'g> {
                     if logical_inputs {
                         metric.metadata =
                             Some(serde_json::json!({"ossie_expression_dialect": "ANSI_SQL"}));
+                    } else if context.is_some() || joined {
+                        // Inline model SQL reads the same calculated fields as
+                        // the ordinary compiler, including relationship roles.
+                        metric.metadata = Some(serde_json::json!({"sqlctx_inline_model": true}));
                     }
                     self.leaves.push(Leaf {
                         reference: format!("{model}.{alias}"),
@@ -402,7 +437,7 @@ impl<'a, 'g> Plan<'a, 'g> {
         if metric.non_additive_dimension.is_some() || metric.offset_window.is_some() {
             return Err(unsupported("calculation_shape"));
         }
-        if metric.r#type != MetricType::Simple
+        if !matches!(metric.r#type, MetricType::Simple | MetricType::Derived)
             && !metric.sql_is_complete
             && !metric.filters.is_empty()
         {
@@ -445,7 +480,16 @@ impl<'a, 'g> Plan<'a, 'g> {
                         } else {
                             return Err(unsupported("cross_source_raw_input"));
                         };
-                        if model.is_some_and(|source| owner != source) && !metric.sql_is_complete {
+                        if !metric.sql_is_complete
+                            && model.is_some_and(|source| {
+                                owner != source
+                                    && !self
+                                        .generator
+                                        .graph
+                                        .find_join_path(source, owner)
+                                        .is_ok_and(|path| !path.has_fan_out())
+                            })
+                        {
                             return Err(unsupported("cross_source_raw_input"));
                         }
                         sources.insert(owner.to_string());
@@ -454,11 +498,27 @@ impl<'a, 'g> Plan<'a, 'g> {
                 if sources.is_empty() {
                     return Err(unsupported("unscoped_leaf"));
                 }
-                if sources.len() > 1 && !metric.filters.is_empty() {
-                    return Err(unsupported("cross_source_raw_input"));
-                }
                 let mut sources: Vec<_> = sources.into_iter().collect();
                 sources.sort();
+                if let Some(owner) = model.filter(|_| sources.len() > 1) {
+                    // Inferred simple aggregates over lookup fields still
+                    // belong to the declaring model, even for one-to-one ties.
+                    sources.retain(|source| source != owner);
+                    sources.insert(0, owner.to_string());
+                }
+                let mut leaf = metric.clone();
+                if sources.len() > 1 && !metric.filters.is_empty() {
+                    let Some(owner) = model.filter(|_| !metric.sql_is_complete) else {
+                        return Err(unsupported("cross_source_raw_input"));
+                    };
+                    let predicate =
+                        self.generator
+                            .normalize_metric_filters(&metric.filters, owner, owner)?;
+                    let input =
+                        crate::core::replace_model_placeholder(metric.sql_expr(), Some(owner))?;
+                    leaf.sql = Some(format!("CASE WHEN {predicate} THEN {input} END"));
+                    leaf.filters.clear();
+                }
                 if model.is_none() && sources.len() > 1 {
                     // A graph aggregate over a joined row has no declared owner.
                     // Break one-to-one ties by the first qualified input, never
@@ -480,7 +540,7 @@ impl<'a, 'g> Plan<'a, 'g> {
                 let alias = format!("__sqlctx_metric_{}", self.leaves.len());
                 self.leaves.push(Leaf {
                     reference: resolved.reference.clone(),
-                    metric: metric.clone(),
+                    metric: leaf,
                     alias: alias.clone(),
                     population: population.clone(),
                 });
@@ -518,9 +578,6 @@ impl<'a, 'g> Plan<'a, 'g> {
                 format!("({numerator}) / NULLIF(({denominator}), 0)")
             }
             MetricType::Derived => {
-                if !metric.filters.is_empty() {
-                    return Err(unsupported("calculation_filters"));
-                }
                 let sql = metric.sql.as_deref().ok_or_else(|| {
                     SqlctxError::Validation(format!("Derived metric {} requires sql", metric.name))
                 })?;
@@ -542,6 +599,29 @@ impl<'a, 'g> Plan<'a, 'g> {
                     .filter(|owner| self.generator.graph.get_model(owner).is_some());
                 let mut ast = serde_json::to_value(parse_semantic_expression(&sql)?)
                     .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+                if !metric.filters.is_empty() {
+                    let owner = resolved
+                        .context
+                        .as_deref()
+                        .filter(|_| SqlGenerator::is_inline_aggregate_expression(&sql))
+                        .ok_or_else(|| unsupported("calculation_filters"))?;
+                    let mut predicates = Vec::new();
+                    for predicate in &metric.filters {
+                        let predicate =
+                            crate::core::replace_model_placeholder(predicate, Some(owner))?;
+                        crate::core::validate_row_expression(
+                            &parse_semantic_expression(&predicate)?,
+                            "metric.complete_filters",
+                        )?;
+                        predicates.push(format!("({predicate})"));
+                    }
+                    crate::semantic_input::mask_formula_aggregates(
+                        &mut ast,
+                        &predicates.join(" AND "),
+                        &resolved.reference,
+                    )?;
+                    self.filtered_inline = true;
+                }
                 self.expand_calculation(
                     &mut ast,
                     resolved.context.as_deref(),
@@ -793,7 +873,12 @@ fn generate_populations(
         let expression = match plan.expand(reference, None) {
             Ok(expression) => expression,
             // Existing routes own special shapes; their scope gate stays intact.
-            Err(SqlctxError::UnsupportedSemanticFeatures { .. }) => return Ok(None),
+            // The ordinary route cannot apply a rejected inline filter.
+            Err(SqlctxError::UnsupportedSemanticFeatures { capabilities })
+                if capabilities != ["metric.complete_filters"] && !plan.filtered_inline =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let metric = plan.resolve(reference, None)?.unwrap();
@@ -846,11 +931,26 @@ fn generate_populations(
         plan.resolve(reference, Some(owner))
     };
     let mut filters = Vec::new();
+    let mut hidden_filter_metric = false;
     for filter in &all_filters {
         conjuncts(parse_semantic_expression(filter)?, &mut filters);
         for column in crate::core::outer_semantic_column_references(filter)? {
             if let Some(metric) = filter_metric(&plan, &column.name())? {
-                plan.expand(&metric.reference, None)?;
+                hidden_filter_metric |= !outputs
+                    .iter()
+                    .any(|(_, output, _)| output.reference == metric.reference);
+                if let Err(error) = plan.expand(&metric.reference, None) {
+                    // A snapshot may appear only in a predicate. Its own
+                    // planner must select rows before evaluating that metric.
+                    if matches!(&error, SqlctxError::UnsupportedSemanticFeatures { capabilities }
+                        if capabilities == &["aggregation.calculation_shape"])
+                    {
+                        if let Some(sql) = super::snapshots::try_generate(generator, query)? {
+                            return Ok(Some(sql));
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
     }
@@ -874,15 +974,15 @@ fn generate_populations(
     // Inline splitting exists to combine independent sources. The ordinary
     // single-source compiler binds semantic dimension inputs and owns authored
     // aggregate/window expressions without manufacturing physical columns.
-    if plan.inline_aggregates
+    let ordinary_inline = plan.inline_aggregates
+        && !plan.filtered_inline
         && plan.models.len() < 2
-        && !plan
-            .leaves
-            .iter()
-            .any(|leaf| has_logical_inputs(&leaf.metric))
-    {
-        return Ok(None);
-    }
+        && !plan.leaves.iter().any(|leaf| {
+            leaf.metric
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.get("ossie_expression_dialect").is_some())
+        });
     // Cartesian products require every participating source even in a child
     // selecting only one source's measure: an empty sibling annihilates rows.
     // Keyed independent aggregates keep their existing separate populations.
@@ -906,6 +1006,7 @@ fn generate_populations(
         }
     }
     let mut fanout_models = HashSet::new();
+    let mut single_source = plan.models.len() == 1;
     for model in &plan.models {
         let mut required = HashSet::from([model.clone()]);
         required.extend(dimensions.iter().map(|dimension| dimension.model.clone()));
@@ -913,6 +1014,7 @@ fn generate_populations(
         required.extend(generator.find_filter_models(&all_filters));
         required.extend(query.consumption_base_model.iter().cloned());
         required.extend(population_models.iter().cloned());
+        single_source &= required.len() == 1;
         let anchor =
             generator
                 .graph
@@ -926,7 +1028,13 @@ fn generate_populations(
             fanout_models.insert(model.clone());
         }
     }
+    // The ordinary compiler binds HAVING through projected aliases only.
+    // Keep the aggregate child when a predicate needs an unselected measure.
+    if ordinary_inline && fanout_models.is_empty() && !hidden_filter_metric {
+        return Ok(None);
+    }
     if plan.models.len() < 2
+        && !hidden_filter_metric
         && !plan.cross_source_calculation
         && fanout_models.is_empty()
         && !plan.leaves.iter().any(|leaf| leaf.metric.sql_is_complete)
@@ -1118,16 +1226,30 @@ fn generate_populations(
             row_filters.push(format!("({sql})"));
         }
     }
+    // With a single source the child requests every measure needed by HAVING.
+    // The ordinary rollup matcher can check all of them together. Independent
+    // populations still need separate grain and domain checks before routing.
+    let route_child = query.use_preaggregations
+        && hidden_filter_metric
+        && single_source
+        && !plan.cross_source_calculation
+        && !plan.leaves.iter().any(|leaf| leaf.metric.sql_is_complete);
     super::super::explain::record(|| {
         serde_json::json!({
             "kind": "aggregate_plan", "grain": query.dimensions,
             "populations": plan.populations.iter().map(|population| serde_json::json!({
                 "name": population.name, "sources": population.sources,
             })).collect::<Vec<_>>(),
-            "rollup_routing_enabled": false,
-            "rollup_reason": "aggregate child populations compile from source rows",
+            "rollup_routing_enabled": route_child,
+            "rollup_reason": if route_child {
+                "single-source child checks selected and filter measures together"
+            } else {
+                "aggregate child populations compile from source rows"
+            },
         })
     });
+    const ROLLUP_MARKER: &str = "\n-- used_preagg=true";
+    let mut used_rollup = false;
     let mut ctes = Vec::new();
     for population in &plan.populations {
         let model = &population.sources[0];
@@ -1151,9 +1273,7 @@ fn generate_populations(
         child.limit = None;
         child.offset = None;
         child.skip_default_time_dimensions = true;
-        // Materialized routing is qualified for whole single-source queries.
-        // Cross-source child populations need separate grain/domain acceptance.
-        child.use_preaggregations = false;
+        child.use_preaggregations = route_child;
         let projection = if population.sources.len() > 1
             || fanout_models.contains(model)
             || leaves.iter().any(|leaf| leaf.metric.sql_is_complete)
@@ -1174,7 +1294,13 @@ fn generate_populations(
                 generator
                     .query_base_model(&dimensions, &generator.parse_metric_refs(&child.metrics)?)
             };
-            let sql = generator.generate_from_model(&child, anchor.as_deref())?;
+            let mut sql = generator.generate_from_model(&child, anchor.as_deref())?;
+            // Execution checks the outer suffix to decide whether a missing
+            // materialization can be retried against the raw source.
+            if sql.ends_with(ROLLUP_MARKER) {
+                used_rollup = true;
+                sql.truncate(sql.len() - ROLLUP_MARKER.len());
+            }
             format!(
                 "SELECT {}\nFROM (\n{sql}\n) AS __sqlctx_source",
                 projection.join(", ")
@@ -1394,6 +1520,9 @@ fn generate_populations(
     if let Some(offset) = query.offset {
         sql.push_str(&format!("\nOFFSET {offset}"));
     }
+    if used_rollup {
+        sql.push_str(ROLLUP_MARKER);
+    }
     Ok(Some(sql))
 }
 
@@ -1572,6 +1701,21 @@ mod tests {
             }
             assert_valid_sql(&sql);
         }
+    }
+
+    #[test]
+    fn model_inline_lookup_aggregate_uses_the_declaring_population() {
+        let mut graph = graph();
+        let mut orders = graph.get_model("orders").unwrap().clone();
+        orders.metrics.push(Metric::derived(
+            "per_buyer",
+            "SUM(amount) / COUNT(DISTINCT customers.id)",
+        ));
+        graph.replace_model(orders).unwrap();
+        let sql = compile(&graph, &["orders.per_buyer"], &[]).unwrap();
+        assert!(sql.contains("LEFT JOIN customers_cte"), "{sql}");
+        assert!(!sql.contains("customers_preagg AS"), "{sql}");
+        assert_valid_sql(&sql);
     }
 
     #[test]

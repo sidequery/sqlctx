@@ -212,6 +212,7 @@ pub(crate) fn is_aggregate_ast_node(node: &serde_json::Value) -> bool {
 
 fn generic_aggregate(name: &str) -> bool {
     [
+        "COUNT_BIG",
         "LIST",
         "PRODUCT",
         "APPROX_QUANTILE",

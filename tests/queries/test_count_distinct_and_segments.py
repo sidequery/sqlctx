@@ -10,6 +10,7 @@ import duckdb
 import pytest
 
 from sqlctx import Dimension, Metric, Model, Segment, SemanticLayer
+from sqlctx.sql.generator import SQLGenerator
 from tests.utils import fetch_dicts
 
 
@@ -56,7 +57,7 @@ class TestCountDistinctWithoutSql:
 
     def test_composite_pk(self, con):
         # Add a row where sk_location_id=1 appears with a second zipcode.
-        # Without both keys in the CONCAT, COUNT(DISTINCT sk_location_id)
+        # Without both keys, COUNT(DISTINCT sk_location_id)
         # would return 5 instead of the correct 6.
         con.execute("""
             INSERT INTO dim_location VALUES (1, '7090', 'Braine', 'BE')
@@ -74,9 +75,38 @@ class TestCountDistinctWithoutSql:
             )
         )
         sql = layer.compile(metrics=["location.count"])
-        assert "CONCAT(" in sql
         result = fetch_dicts(con.execute(sql))
         assert result == [{"count": 6}]
+
+    @pytest.mark.parametrize("engine", ["python", "rust"])
+    def test_composite_distinct_preserves_delimiters_and_nulls(self, con, engine):
+        if engine == "rust":
+            pytest.importorskip("sqlctx_rs")
+        con.execute("""
+            CREATE TABLE pairs AS SELECT * FROM (VALUES
+                ('a|b','c'), ('a','b|c'), ('a|b','c'),
+                ('a',NULL), ('a',''), (NULL,'b'), ('','b'), (NULL,NULL), ('','')
+            ) AS p(first_key, second_key)
+        """)
+        with SemanticLayer(engine=engine, fallback=False, auto_register=False) as layer:
+            layer.add_model(
+                Model(
+                    name="pairs",
+                    table="pairs",
+                    primary_key=["first_key", "second_key"],
+                    metrics=[
+                        Metric(name="distinct_pairs", agg="count_distinct"),
+                        Metric(name="selected_pairs", agg="count_distinct", filters=["first_key = 'a'"]),
+                    ],
+                )
+            )
+            sql = layer.compile(metrics=["pairs.distinct_pairs", "pairs.selected_pairs"])
+            assert con.execute(sql).fetchone() == (8, 3)
+            if engine == "python":
+                postgres = SQLGenerator(layer.graph, dialect="postgres").generate(metrics=["pairs.distinct_pairs"])
+                assert "ROW(first_key, second_key)" in postgres
+                with pytest.raises(ValueError, match="aggregation.composite_distinct_key"):
+                    SQLGenerator(layer.graph, dialect="tsql").generate(metrics=["pairs.distinct_pairs"])
 
     def test_explicit_sql_overrides_pk(self, con):
         layer = _make_layer(

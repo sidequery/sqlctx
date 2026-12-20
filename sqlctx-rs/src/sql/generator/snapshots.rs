@@ -233,15 +233,15 @@ pub(super) fn try_generate(
             if let Some((model, name, graph_metric)) =
                 generator.resolve_metric_reference_location(&column.name(), owner)?
             {
-                let index = metrics
-                    .iter()
-                    .position(|reference| {
-                        reference.model == model
-                            && reference.name == name
-                            && reference.graph_metric == graph_metric
-                    })
-                    .ok_or_else(|| unsupported("aggregate_filter"))?;
-                bindings.insert((column.model.clone(), column.field.clone()), index);
+                bindings.insert(
+                    (column.model.clone(), column.field.clone()),
+                    MetricRef {
+                        model,
+                        alias: name.clone(),
+                        name,
+                        graph_metric,
+                    },
+                );
             }
         }
         if bindings.is_empty() {
@@ -415,7 +415,6 @@ pub(super) fn try_generate(
         .iter()
         .map(|dimension| dimension.alias.clone())
         .collect();
-    let mut results = Vec::new();
     for reference in &metrics {
         if !public_aliases.insert(reference.alias.clone()) {
             return Err(unsupported("alias_collision"));
@@ -423,7 +422,6 @@ pub(super) fn try_generate(
         let expression =
             output_expression(generator, reference, &leaf_expressions, &mut HashSet::new())?;
         selections.push(format!("{expression} AS {}", quote(&reference.alias)));
-        results.push(expression);
     }
     if query.with_totals && !output_dimensions.is_empty() {
         selections.push(format!(
@@ -460,10 +458,16 @@ pub(super) fn try_generate(
     }
     let mut having = Vec::new();
     for (filter, bindings) in aggregate_filters {
-        let replacements = bindings
-            .into_iter()
-            .map(|(column, index)| (column, format!("({})", results[index])))
-            .collect();
+        let mut replacements = HashMap::new();
+        for (column, reference) in bindings {
+            let value = output_expression(
+                generator,
+                &reference,
+                &leaf_expressions,
+                &mut HashSet::new(),
+            )?;
+            replacements.insert(column, format!("({value})"));
+        }
         let expression =
             replace_semantic_columns(parse_semantic_expression(&filter)?, &replacements)?;
         having.push(format!("({})", generator.emit_expression(&expression)?));
@@ -664,13 +668,17 @@ mod tests {
 
     #[test]
     fn snapshot_predicate_is_not_applied_to_raw_rows() {
-        let graph = graph();
-        let query = SemanticQuery::new()
-            .with_metrics(vec!["snapshots.activity".into()])
-            .with_filters(vec!["snapshots.balance > 10".into()]);
-        assert!(matches!(
-            SqlGenerator::new(&graph).generate(&query),
-            Err(SqlctxError::UnsupportedSemanticFeatures { .. })
-        ));
+        crate::semantic_input::with_semantic_stack(|| {
+            let graph = graph();
+            let query = SemanticQuery::new()
+                .with_metrics(vec!["snapshots.activity".into()])
+                .with_filters(vec!["snapshots.balance > 10".into()]);
+            let sql = SqlGenerator::new(&graph).generate(&query)?;
+            assert!(sql.contains("MAX(day) OVER () THEN balance END"), "{sql}");
+            let (_, predicate) = sql.split_once("HAVING").expect("snapshot result filter");
+            assert!(predicate.contains("SUM(balance)"), "{sql}");
+            Ok(())
+        })
+        .unwrap();
     }
 }

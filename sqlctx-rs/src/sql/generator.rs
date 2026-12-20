@@ -47,6 +47,15 @@ fn bind_population_owner(sql: &str, model: &Model) -> Result<String> {
     crate::core::replace_model_placeholder(sql, Some(&owner))
 }
 
+fn physical_segments(model: &Model) -> bool {
+    model
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/cube/physical_segments"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 /// A semantic query definition
 #[derive(Debug, Clone, Default)]
 pub struct SemanticQuery {
@@ -762,11 +771,23 @@ impl<'a> SqlGenerator<'a> {
                     } else {
                         identity
                     }
-                } else if dimension.window.is_some() {
+                } else if dimension.window.is_some()
+                    || raw_model_aliases
+                        .get(&dim_ref.model)
+                        .is_some_and(|aliases| aliases.contains(&dimension.name))
+                {
+                    // Inline expressions can already have projected a calculated
+                    // dimension. Group by the same CTE column that a window
+                    // reads, not a second copy of its physical definition.
+                    let projected = if dimension.window.is_some() {
+                        Self::window_dimension_alias(dimension)
+                    } else {
+                        dimension.name.clone()
+                    };
                     let column = format!(
                         "{}.{}",
                         self.quote_identifier(&alias),
-                        self.quote_identifier(&Self::window_dimension_alias(dimension))
+                        self.quote_identifier(&projected)
                     );
                     if let Some(granularity) = dim_ref
                         .granularity
@@ -844,8 +865,22 @@ impl<'a> SqlGenerator<'a> {
             let sql_expr = match metric.r#type {
                 MetricType::Simple if query.ungrouped => raw_col.clone(),
                 MetricType::Simple if use_symmetric => {
+                    // Repeated join rows skew distributions just as they skew
+                    // sums and averages. Rank before applying these aggregates.
+                    let rank_entities = matches!(
+                        metric.agg,
+                        Some(
+                            Aggregation::Sum
+                                | Aggregation::Avg
+                                | Aggregation::Median
+                                | Aggregation::Stddev
+                                | Aggregation::StddevPop
+                                | Aggregation::Variance
+                                | Aggregation::VariancePop
+                        )
+                    );
                     let guard = match metric.agg {
-                        Some(Aggregation::Sum | Aggregation::Avg) => Some("row_number_per_entity"),
+                        _ if rank_entities => Some("row_number_per_entity"),
                         Some(Aggregation::Count) => Some("count_distinct_entity"),
                         Some(Aggregation::CountDistinct) => Some("count_distinct_value"),
                         _ => None,
@@ -873,9 +908,13 @@ impl<'a> SqlGenerator<'a> {
                             ],
                         });
                     }
-                    let primary_key_expr = self.model_primary_key_expr(model, Some(&alias))?;
                     match metric.agg {
-                        Some(Aggregation::Sum | Aggregation::Avg) => {
+                        Some(ref aggregation) if rank_entities => {
+                            // Keep each component typed. Delimited text can collapse
+                            // distinct keys such as ('a|b', 'c') and ('a', 'b|c').
+                            let primary_key_expr = self
+                                .model_primary_key_columns(model, Some(&alias))?
+                                .join(", ");
                             let mut index = aggregate_ranks.len();
                             let rank = loop {
                                 let candidate = format!("__fanout_rank_{index}");
@@ -893,7 +932,7 @@ impl<'a> SqlGenerator<'a> {
                                     partition.join(", ")
                                 ),
                             ));
-                            let aggregation = metric.agg.as_ref().unwrap().as_sql();
+                            let aggregation = aggregation.as_sql();
                             let detail =
                                 format!("{aggregation}(CASE WHEN {rank} = 1 THEN {raw_col} END)");
                             if query.with_totals && !group_expressions.is_empty() {
@@ -916,11 +955,13 @@ impl<'a> SqlGenerator<'a> {
                         Some(Aggregation::Count)
                             if metric.count_big && self.dialect == DialectType::TSQL =>
                         {
+                            let primary_key_expr =
+                                self.model_primary_key_expr(model, Some(&alias))?;
                             format!("COUNT_BIG(DISTINCT CASE WHEN {raw_col} IS NOT NULL THEN {primary_key_expr} END)")
                         }
                         Some(Aggregation::Count) => build_symmetric_aggregate_sql_with_key_expr(
                             &raw_col,
-                            &primary_key_expr,
+                            &self.model_primary_key_expr(model, Some(&alias))?,
                             SymmetricAggType::Count,
                             None,
                             self.symmetric_agg_dialect(),
@@ -1025,9 +1066,11 @@ impl<'a> SqlGenerator<'a> {
                 let join_condition = if let Some(custom) = &step.custom_condition {
                     // Custom predicates bind physical source columns, independently
                     // of semantic key expressions used for entity deduplication.
-                    custom
-                        .replace("{from}", &self.quote_identifier(&from_alias))
-                        .replace("{to}", &self.quote_identifier(&to_alias))
+                    crate::core::JoinStep::bind_aliases(
+                        custom,
+                        &self.quote_identifier(&from_alias),
+                        &self.quote_identifier(&to_alias),
+                    )?
                 } else {
                     self.build_default_join_condition_sql(
                         &step.from_model,
@@ -1260,6 +1303,19 @@ impl<'a> SqlGenerator<'a> {
 
         for dim in dimensions {
             let (model, name, granularity) = self.graph.parse_reference(dim)?;
+            if self
+                .graph
+                .get_model(&model)
+                .and_then(|model| model.get_dimension(&name))
+                .and_then(|dimension| dimension.metadata.as_ref())
+                .and_then(|metadata| metadata.pointer("/holistics/requires_join"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return Err(SqlctxError::Validation(format!(
+                    "Cannot group by cross-model Holistics dataset dimension '{model}.{name}'"
+                )));
+            }
             if let Some(granularity) = granularity.as_deref() {
                 self.validate_time_granularity(&model, &name, granularity)?;
             }
@@ -2669,28 +2725,43 @@ impl<'a> SqlGenerator<'a> {
         Ok(false)
     }
 
+    fn model_primary_key_columns(
+        &self,
+        model: &crate::core::Model,
+        alias: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let primary_keys = model.primary_keys();
+        if primary_keys.is_empty() {
+            return Err(SqlctxError::Validation(format!(
+                "Model '{}' has no primary key for entity aggregation",
+                model.name
+            )));
+        }
+        primary_keys
+            .iter()
+            .map(|column| self.key_sql(model, column, alias))
+            .collect()
+    }
+
     fn model_primary_key_expr(
         &self,
         model: &crate::core::Model,
         alias: Option<&str>,
     ) -> Result<String> {
-        let primary_keys = model.primary_keys();
-        if primary_keys.len() <= 1 {
-            return primary_keys
-                .first()
-                .map(|column| self.key_sql(model, column, alias))
-                .unwrap_or_else(|| Ok(model.primary_key.clone()));
+        let parts = self.model_primary_key_columns(model, alias)?;
+        if let [column] = parts.as_slice() {
+            return Ok(column.clone());
         }
-        // Keep the existing composite distinct-count representation, but bind
-        // each component through the same source-local key expression as joins.
-        let parts = primary_keys
-            .iter()
-            .map(|column| {
-                let qualified = self.key_sql(model, column, alias)?;
-                Ok(format!("COALESCE(CAST({qualified} AS VARCHAR), '')"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(format!("CONCAT({})", parts.join(", '|', ")))
+        // A distinct count needs one scalar input. Avoid a lossy string
+        // encoding on dialects without a supported row constructor.
+        match self.emitted_dialect.unwrap_or(self.dialect) {
+            DialectType::DuckDB | DialectType::PostgreSQL => {
+                Ok(format!("ROW({})", parts.join(", ")))
+            }
+            _ => Err(SqlctxError::UnsupportedSemanticFeatures {
+                capabilities: vec!["aggregation.composite_distinct_key".into()],
+            }),
+        }
     }
 
     /// Raw CTE identifier; SQL emission must quote it for the target dialect.
@@ -6342,6 +6413,14 @@ impl<'a> SqlGenerator<'a> {
                         capabilities: vec!["filter.computed_key_source".into()],
                     });
                 }
+                // Cube segment SQL reads the source. Keep its CTE-qualified
+                // columns physical even when a semantic field shadows them.
+                // Ordinary model.field filters still expand the dimension.
+                if column.model.as_deref() == Some(&alias) && physical_segments(model) {
+                    let source = self.quote_identifier(&column.field);
+                    replacements.insert((column.model, column.field), source);
+                    continue;
+                }
                 let (field, grain) = column
                     .field
                     .rsplit_once("__")
@@ -7271,7 +7350,28 @@ impl<'a> SqlGenerator<'a> {
 
             // Get SQL with model alias replaced
             let alias = self.model_alias(&model_name);
-            let filter_sql = segment.get_sql(&self.quote_identifier(&alias));
+            let mut filter_sql = segment.get_sql(&self.quote_identifier(&alias));
+            if physical_segments(model) {
+                // Bare Cube SQL columns also belong to the segment's source.
+                let mut replacements = HashMap::new();
+                for column in crate::core::outer_semantic_column_references(&filter_sql)? {
+                    if column.model.is_none() {
+                        let qualified = format!(
+                            "{}.{}",
+                            self.quote_identifier(&alias),
+                            self.quote_identifier(&column.field)
+                        );
+                        replacements.insert((None, column.field), qualified);
+                    }
+                }
+                if !replacements.is_empty() {
+                    filter_sql =
+                        self.emit_expression(&crate::core::replace_outer_semantic_columns(
+                            parse_semantic_expression(&filter_sql)?,
+                            &replacements,
+                        )?)?;
+                }
+            }
             filters.push(filter_sql);
         }
 
@@ -9413,14 +9513,118 @@ models:
     }
 
     #[test]
-    fn test_fan_out_warning_with_composite_primary_key() {
+    fn group_by_cross_model_holistics_dimension_is_rejected() {
+        let mut graph = SemanticGraph::new();
+        let mut value = Dimension::new("item_value").with_sql("price * quantity");
+        value.metadata = Some(serde_json::json!({"holistics": {"requires_join": true}}));
+        graph
+            .add_model(
+                Model::new("items", "id")
+                    .with_table("items")
+                    .with_dimension(value)
+                    .with_dimension(Dimension::new("category"))
+                    .with_metric(Metric::count("total")),
+            )
+            .unwrap();
+        let generator = SqlGenerator::new(&graph);
+        let query = SemanticQuery::new().with_metrics(vec!["items.total".into()]);
+        generator
+            .generate(&query.clone().with_dimensions(vec!["items.category".into()]))
+            .unwrap();
+        let error = generator
+            .generate(&query.with_dimensions(vec!["items.item_value".into()]))
+            .unwrap_err();
+        assert!(error.to_string().contains(
+            "Cannot group by cross-model Holistics dataset dimension 'items.item_value'"
+        ));
+    }
+
+    #[test]
+    fn keyless_entity_aggregations_are_rejected_only_when_a_key_is_needed() {
+        let graph = crate::load_from_string(
+            r#"
+cubes:
+  - name: orders
+    sql_table: orders
+    measures:
+      - {name: revenue, type: sum, sql: amount}
+      - {name: total, type: count}
+      - {name: customers, type: count_distinct, sql: customer_id}
+      - {name: distinct_orders, type: count_distinct}
+    joins:
+      - {name: items, relationship: one_to_many, sql: "{CUBE}.order_id = {items}.order_id"}
+  - name: items
+    sql_table: items
+    dimensions: [{name: category, type: string}]
+"#,
+        )
+        .unwrap();
+        let generator = SqlGenerator::new(&graph);
+        let metric = |name| SemanticQuery::new().with_metrics(vec![format!("orders.{name}")]);
+        let by_category = |name| metric(name).with_dimensions(vec!["items.category".into()]);
+        generator.generate(&metric("revenue")).unwrap();
+        generator.generate(&by_category("customers")).unwrap();
+        for query in [
+            by_category("revenue"),
+            by_category("total"),
+            metric("distinct_orders"),
+        ] {
+            let err = generator.generate(&query).unwrap_err();
+            assert!(err.to_string().contains("has no primary key"), "{err}");
+        }
+    }
+
+    #[test]
+    fn fanout_distribution_aggregates_rank_each_entity_once() {
+        for aggregation in [
+            Aggregation::Median,
+            Aggregation::Stddev,
+            Aggregation::StddevPop,
+            Aggregation::Variance,
+            Aggregation::VariancePop,
+        ] {
+            let mut metric = Metric::sum("stat", "amount");
+            metric.agg = Some(aggregation);
+            let mut graph = SemanticGraph::new();
+            graph
+                .add_model(
+                    Model::new("orders", "id")
+                        .with_table("orders")
+                        .with_metric(metric)
+                        .with_relationship(
+                            Relationship::one_to_many("items").with_keys("order_id", "id"),
+                        ),
+                )
+                .unwrap();
+            graph
+                .add_model(
+                    Model::new("items", "id")
+                        .with_table("items")
+                        .with_dimension(Dimension::categorical("category")),
+                )
+                .unwrap();
+            let query = SemanticQuery::new()
+                .with_metrics(vec!["orders.stat".into()])
+                .with_dimensions(vec!["items.category".into()]);
+            let sql = SqlGenerator::new(&graph).generate(&query).unwrap();
+            assert!(sql.contains("CASE WHEN __fanout_rank_0 = 1 THEN"), "{sql}");
+            assert!(
+                sql.contains("PARTITION BY items_cte.category, orders_cte.id"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fan_out_with_composite_primary_key() {
         let mut graph = SemanticGraph::new();
 
         let order_items = Model::new("order_items", "order_id")
             .with_primary_key_columns(vec!["order_id".to_string(), "item_id".to_string()])
             .with_table("order_items")
             .with_dimension(Dimension::categorical("sku"))
-            .with_metric(Metric::sum("item_revenue", "amount"));
+            .with_metric(Metric::sum("item_revenue", "amount"))
+            .with_metric(Metric::count("total"));
 
         let shipments = Model::new("shipments", "shipment_id")
             .with_table("shipments")
@@ -9439,9 +9643,17 @@ models:
             .with_dimensions(vec!["shipments.status".into()]);
 
         let sql = generator.generate(&query).unwrap();
-        assert!(sql.contains("CONCAT(COALESCE(CAST(order_items_cte.order_id AS VARCHAR), '')"));
-        assert!(sql.contains("ROW_NUMBER() OVER"));
-        assert!(sql.contains("CAST(order_items_cte.item_id AS VARCHAR)"));
+        let keys = "order_items_cte.order_id, order_items_cte.item_id";
+        assert!(
+            sql.contains(&format!(
+                "ROW_NUMBER() OVER (PARTITION BY shipments_cte.status, {keys} ORDER BY {keys})"
+            )),
+            "{sql}"
+        );
+        let query = query.with_metrics(vec!["order_items.total".into()]);
+        let sql = generator.generate(&query).unwrap();
+        assert!(sql.contains(&format!("THEN ROW({keys}) END")), "{sql}");
+        crate::semantic_input::dialects::parse(&sql, DialectType::DuckDB).unwrap();
     }
 
     #[test]

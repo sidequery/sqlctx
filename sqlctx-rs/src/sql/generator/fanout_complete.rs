@@ -31,7 +31,10 @@ impl Inputs<'_> {
         };
         let mut metric = Metric::sum(&name, sql);
         metric.filters = filters.to_vec();
-        self.models.get_mut(owner).unwrap().metrics.push(metric);
+        // A role is a distinct SQL instance of the same declaration. Collect
+        // all of its temporary inputs on that declaration before replacing it.
+        let canonical = &self.generator.graph.get_model(owner).unwrap().name;
+        self.models.get_mut(canonical).unwrap().metrics.push(metric);
         self.references.push(format!("{owner}.{name}"));
         self.generator.quote_identifier(&name)
     }
@@ -92,12 +95,8 @@ pub(super) fn generate_entity_aggregates(
         generator,
         models: sources
             .iter()
-            .map(|source| {
-                (
-                    source.clone(),
-                    generator.graph.get_model(source).unwrap().clone(),
-                )
-            })
+            .map(|source| generator.graph.get_model(source).unwrap())
+            .map(|model| (model.name.clone(), model.clone()))
             .collect(),
         names,
         references: Vec::new(),

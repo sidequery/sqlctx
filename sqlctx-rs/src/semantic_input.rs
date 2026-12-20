@@ -558,7 +558,7 @@ fn prepare_complete_filter_inputs(
     Ok(())
 }
 
-fn mask_formula_aggregates(node: &mut Value, predicate: &str, path: &str) -> Result<()> {
+pub(crate) fn mask_formula_aggregates(node: &mut Value, predicate: &str, path: &str) -> Result<()> {
     use polyglot_sql::Expression;
     // Leave the authored FILTER predicate intact. Its aggregate argument
     // independently excludes rows outside the measure population.
@@ -3600,9 +3600,19 @@ mod tests {
         )
         .unwrap();
         assert!(sql.contains("COUNT(DISTINCT"), "{sql}");
-        assert!(sql.contains("CONCAT"), "{sql}");
+        assert!(sql.contains("ROW("), "{sql}");
         assert!(sql.contains("tenant_id + 10"), "{sql}");
         assert!(sql.contains("order_id + 100"), "{sql}");
+        let error = compile_with_semantic_input(
+            &source.to_string(),
+            r#"{"metrics":["orders.unique_orders"],"dialect":"tsql"}"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SqlctxError::UnsupportedSemanticFeatures { ref capabilities }
+            if capabilities.iter().any(|capability| capability == "aggregation.composite_distinct_key")),
+            "{error}"
+        );
     }
 
     #[test]

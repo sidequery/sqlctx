@@ -7,7 +7,37 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.semantic_graph import SemanticGraph
 
 
-def filtered_measure_sql(metric: Metric, model_name: str) -> str | None:
+def strip_model_qualifier(sql: str, *, dialect: str | None = None) -> str:
+    """Remove executable `{model}.` prefixes without changing literals, comments or quoted names."""
+    from sqlctx.sql.fragment import protected_sql_spans
+
+    if "{model}" not in sql:
+        return sql
+    if dialect and "[" in sql:
+        # Brackets can delimit a quoted identifier or an executable array
+        # subscript. A known target dialect can distinguish the two.
+        import sqlglot
+
+        starts = [
+            token.start
+            for token in sqlglot.tokenize(sql, dialect=dialect)
+            if token.token_type == sqlglot.tokens.TokenType.L_BRACE
+            and sql.startswith("{model}.", token.start)
+            and (token.start == 0 or sql[token.start - 1] != "$")
+        ]
+        for start in reversed(starts):
+            sql = sql[:start] + sql[start + len("{model}.") :]
+        return sql
+    parts = []
+    cursor = 0
+    for start, end, kind in protected_sql_spans(sql):
+        if kind == "placeholder" and sql[start:end] == "{model}" and sql.startswith(".", end):
+            parts.append(sql[cursor:start])
+            cursor = end + 1
+    return "".join([*parts, sql[cursor:]])
+
+
+def filtered_measure_sql(metric: Metric, model_name: str, *, dialect: str | None = None) -> str | None:
     """Fold a simple aggregate's row filters into the expression it aggregates.
 
     Formats without a measure-level filter can still carry a filtered measure
@@ -21,48 +51,61 @@ def filtered_measure_sql(metric: Metric, model_name: str) -> str | None:
     from sqlglot import exp
     from sqlglot.errors import SqlglotError
 
+    from sqlctx.sql.fragment import protected_sql_spans
+
     def own_row_sql(sql: str) -> str | None:
-        local = sql.replace("{model}.", "")
         try:
-            parsed = sqlglot.parse_one(local)
+            local = strip_model_qualifier(sql, dialect=dialect)
+            parsed = sqlglot.parse_one(local, read=dialect)
         except SqlglotError:
             return None
         if parsed.find(exp.Select) is not None:
             return None
-        qualified = [column for column in parsed.find_all(exp.Column) if column.table]
-        if not qualified:
-            return local
-        if any(column.table != model_name for column in qualified):
-            return None
-        for column in qualified:
-            column.set("table", None)
-        return parsed.sql()
+        # Edit only qualifier spans. Rendering the AST can reinterpret
+        # dialect-specific literals and change the text of comments.
+        qualifiers = []
+        for column in parsed.find_all(exp.Column):
+            if not column.table:
+                continue
+            if len(column.parts) != 2 or column.table != model_name:
+                return None
+            start, end = (part.meta.get("start") for part in column.parts)
+            if start is None or end is None:
+                return None
+            qualifiers.append((start, end))
+        for start, end in sorted(qualifiers, reverse=True):
+            local = local[:start] + local[end:]
+        for start, end, kind in protected_sql_spans(local):
+            if kind == "placeholder":
+                return None
+            if kind == "comment" and end == len(local) and local.startswith("--", start):
+                local += "\n"
+        return local
 
     conditions = [own_row_sql(predicate) for predicate in metric.filters or []]
     if not conditions or any(condition is None for condition in conditions):
         return None
-    if metric.agg == "count" and (metric.sql or "*").strip() == "*":
+    value = own_row_sql(metric.sql_expr)
+    if value is None:
+        return None
+    if metric.agg == "count" and value.strip() == "*":
         # A row count has no column; count one marker per matching row.
         value = "1"
-    else:
-        value = own_row_sql(metric.sql or metric.name)
-        if value is None:
-            return None
     condition = conditions[0] if len(conditions) == 1 else " AND ".join(f"({condition})" for condition in conditions)
     return f"CASE WHEN {condition} THEN {value} END"
 
 
-def filtered_aggregate_sql(metric: Metric, model_name: str) -> str | None:
+def filtered_aggregate_sql(metric: Metric, model_name: str, *, dialect: str | None = None) -> str | None:
     """Complete aggregate SQL for a simple aggregate, with any row filters folded in.
 
     Returns ``None`` when the metric has filters that cannot be folded.
     """
     if metric.filters:
-        sql = filtered_measure_sql(metric, model_name)
+        sql = filtered_measure_sql(metric, model_name, dialect=dialect)
         if sql is None:
             return None
     else:
-        sql = metric.sql.replace("{model}.", "") if metric.sql else None
+        sql = strip_model_qualifier(metric.sql, dialect=dialect) if metric.sql else None
     return metric.model_copy(update={"sql": sql}).to_sql()
 
 
@@ -153,3 +196,27 @@ class BaseAdapter(ABC):
                 errors.append(f"Model {model_name} has neither table nor sql definition")
 
         return errors
+
+
+def embeddable_query(text: str) -> str | None:
+    """Keep the original SQL dialect while making the query embeddable as a subquery."""
+    from sqlglot import exp, parse
+    from sqlglot.errors import SqlglotError
+    from sqlglot.tokens import Tokenizer, TokenType
+
+    try:
+        tokens = Tokenizer().tokenize(text)
+        if tokens and tokens[-1].token_type == TokenType.SEMICOLON:
+            tokens.pop()
+        if not tokens:
+            return None
+        # A trailing line comment would swallow the closing parenthesis.
+        query = text[: tokens[-1].end + 1]
+        statements = parse(query)
+    except SqlglotError:
+        return None
+    if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+        return None
+    if statements[0].find(exp.Into, exp.DML, exp.DDL):
+        return None
+    return query
