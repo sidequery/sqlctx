@@ -2,8 +2,63 @@
 
 from __future__ import annotations
 
-import sqlglot
-from sqlglot import exp
+from copy import copy
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import sqlglot
+    from sqlglot import exp
+
+    from sqlctx.core.semantic_graph import SemanticGraph
+
+
+def render_imported_identifiers(graph: SemanticGraph, dialect: str) -> SemanticGraph:
+    """Quote TMDL physical identifiers before a target reader can see them as strings.
+
+    Only unchanged adapter-generated SQL has known identifier syntax. Leave
+    user edits, partition queries and other native SQL in their declared dialect.
+    """
+    if dialect == "duckdb":
+        return graph
+
+    target = None
+    replacements = {}
+    for model in graph.models.values():
+        for field in (*model.dimensions, *model.metrics):
+            if not field.sql or (field.metadata or {}).get("tmdl_quoted_sql") != field.sql:
+                continue
+            # Native handoff also calls this helper. Keep ordinary structured
+            # queries independent of the Python SQL compiler.
+            import sqlglot
+            from sqlglot import exp
+
+            if target is None:
+                target = sqlglot.Dialect.get_or_raise(dialect)
+                if target.IDENTIFIER_START == '"':
+                    return graph
+            sql = field.sql
+            for token in reversed(sqlglot.tokenize(sql, read="duckdb")):
+                if token.token_type == sqlglot.TokenType.IDENTIFIER:
+                    name = exp.to_identifier(token.text, quoted=True).sql(dialect=target)
+                    sql = sql[: token.start] + name + sql[token.end + 1 :]
+            if sql != field.sql:
+                replacements[id(field)] = field.model_copy(update={"sql": sql})
+    if not replacements:
+        return graph
+
+    # Retain aliases of the same metric and never edit the live graph.
+    rendered = copy(graph)
+    rendered.models = graph.models.copy()
+    rendered.metrics = {key: replacements.get(id(value), value) for key, value in graph.metrics.items()}
+    for key, model in graph.models.items():
+        if any(id(field) in replacements for field in (*model.dimensions, *model.metrics)):
+            rendered.models[key] = model.model_copy(
+                update={
+                    "dimensions": [replacements.get(id(dim), dim) for dim in model.dimensions],
+                    "metrics": [replacements.get(id(metric), metric) for metric in model.metrics],
+                }
+            )
+    return rendered
 
 
 def split_instrumentation(sql: str) -> tuple[str, str]:
@@ -24,6 +79,8 @@ def render_sql(expression: exp.Expression, *, dialect: str | sqlglot.Dialect, **
     The opaque leaves exist only during final emission; the caller's AST stays
     available for subsequent structural transformations.
     """
+    from sqlglot import exp
+
     if not any(True for _ in expression.find_all(exp.Window)):
         return expression.sql(dialect=dialect, **options)
     rendered_tree = expression.copy()
@@ -46,6 +103,9 @@ def render_ossie_sql(expression: exp.Expression, *, dialect: str | sqlglot.Diale
     FILTER. Normalize only COUNT, whose conditional NULL inputs are ignored;
     aggregates that retain NULL values must keep their own lowering semantics.
     """
+    import sqlglot
+    from sqlglot import exp
+
     filters = [node for node in expression.find_all(exp.Filter) if isinstance(node.this, exp.Count)]
     if not filters:
         return render_sql(expression, dialect=dialect, **options)

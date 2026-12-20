@@ -6,7 +6,7 @@ import yaml
 from sqlctx.adapters.thoughtspot import ThoughtSpotAdapter
 
 
-@pytest.mark.parametrize("kind", ["table", "worksheet", "model"])
+@pytest.mark.parametrize("kind", ["table", "worksheet", "model", "sql_view"])
 def test_security_rules_reject_import(tmp_path, kind):
     source = tmp_path / "restricted.tml"
     source.write_text(
@@ -16,10 +16,10 @@ def test_security_rules_reject_import(tmp_path, kind):
         ThoughtSpotAdapter().parse(source)
 
 
-def test_sql_view_is_explicitly_rejected(tmp_path):
+def test_sql_view_requires_output_columns(tmp_path):
     source = tmp_path / "view.sql_view.tml"
     source.write_text("sql_view:\n  name: orders\n  sql_query: SELECT id FROM orders\n")
-    with pytest.raises(ValueError, match="sql_view documents are not supported"):
+    with pytest.raises(ValueError, match="requires.*sql_view_columns"):
         ThoughtSpotAdapter().parse(source)
 
 

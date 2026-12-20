@@ -27,7 +27,7 @@ from sqlctx.sql.fragment import (
 from sqlctx.sql.order_by import split_order_field
 from sqlctx.sql.parsing import parse_fragment as _parse_fragment
 from sqlctx.sql.parsing import parse_policy_fragment
-from sqlctx.sql.rendering import render_sql, split_instrumentation
+from sqlctx.sql.rendering import render_imported_identifiers, render_sql, split_instrumentation
 from sqlctx.validation import QueryValidationError
 
 
@@ -1675,7 +1675,13 @@ class SQLGenerator:
                 use_preaggregations=use_preaggregations,
                 with_totals=with_totals,
             )
-        lowered = self._lower_ossie_aggregates() or self._lower_filtered_complete_aggregates()
+        rendered = render_imported_identifiers(self.graph, self.dialect)
+        if rendered is not self.graph:
+            lowered = copy(self)
+            lowered.graph = rendered
+            lowered._generate_cache = {}
+        else:
+            lowered = self._lower_ossie_aggregates() or self._lower_filtered_complete_aggregates()
         if lowered is not None:
             return lowered.generate(
                 metrics=metrics,

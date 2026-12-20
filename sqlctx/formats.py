@@ -226,7 +226,7 @@ _FORMATS = (
         "sqlctx.adapters.tmdl",
         "TMDLAdapter",
         aliases=("powerbi", "power-bi"),
-        extensions=(".tmdl",),
+        extensions=(".tmdl", ".pbip"),
         output_kind=OutputKind.FILE_OR_DIRECTORY,
     ),
     SemanticFormat(

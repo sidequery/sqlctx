@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from sqlctx.adapters.base import BaseAdapter, reject_unsupported_export
+from sqlctx.adapters.base import BaseAdapter, embeddable_query, reject_unsupported_export
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_feature, record_export_note, record_import_feature
+from sqlctx.fidelity import record_export_feature, record_export_note, record_import_feature, record_import_note
 from sqlctx.paths import output_child
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
@@ -37,6 +40,14 @@ _CARDINALITY_MAP = {
     "ONE_TO_ONE": "one_to_one",
     "ONE_TO_MANY": "one_to_many",
     "MANY_TO_MANY": "many_to_many",
+}
+
+_JOIN_KEYWORDS = {
+    "LEFT_OUTER": "LEFT",
+    "RIGHT_OUTER": "RIGHT",
+    "OUTER": "FULL OUTER",
+    "FULL_OUTER": "FULL OUTER",
+    "INNER": "INNER",
 }
 
 _AGGREGATION_MAP = {
@@ -94,6 +105,16 @@ def _normalize_join_keys(value: Any) -> None:
             _normalize_join_keys(child)
 
 
+def _physical_identifier(name: str) -> str:
+    """Physical column names are literal identifiers, not TML expressions."""
+    from sqlglot import exp
+    from sqlglot.tokens import Tokenizer
+
+    if name.isascii() and name.isidentifier() and name.upper() not in Tokenizer.KEYWORDS:
+        return name
+    return exp.to_identifier(name, quoted=True).sql()
+
+
 def _column_type_metadata(column: dict[str, Any]) -> dict[str, Any]:
     source_column = column.get("db_column_name") or column.get("name")
     return {
@@ -101,7 +122,7 @@ def _column_type_metadata(column: dict[str, Any]) -> dict[str, Any]:
             "data_type": column.get("data_type"),
             "db_column_properties": deepcopy(column.get("db_column_properties")),
             "source_column": source_column,
-            "source_sql": _convert_tml_expr(source_column),
+            "source_sql": _physical_identifier(source_column),
         }
     }
 
@@ -207,7 +228,7 @@ def _convert_tml_expr(expr: str | None, table_path_lookup: dict[str, str] | None
             return f"{table}.{column}"
         return token.replace("::", ".")
 
-    return _TML_REF.sub(_replace, expr)
+    return _sub_outside_strings(_TML_REF, _replace, expr)
 
 
 def _inline_formula_refs(
@@ -221,7 +242,7 @@ def _inline_formula_refs(
     ``[net_revenue] / [gross_revenue]`` where ``net_revenue`` is itself a formula)
     must have the nested formula expanded inline; otherwise the bare reference is
     left unresolved and points at a column the derived subquery never projects.
-    Self/cyclic references are left untouched to avoid infinite recursion.
+    Reject cycles instead of emitting an unbound or unrelated physical column.
     """
     if not expr or not formula_expr_by_name:
         return expr
@@ -229,12 +250,14 @@ def _inline_formula_refs(
     def _replace(match: re.Match[str]) -> str:
         token = match.group(1)
         # Only inline unqualified references to a known formula name.
-        if "::" not in token and token in formula_expr_by_name and token not in _seen:
+        if "::" not in token and token in formula_expr_by_name:
+            if token in _seen:
+                raise ValueError(f"ThoughtSpot: cyclic formula reference {token!r}")
             inner = _inline_formula_refs(formula_expr_by_name[token], formula_expr_by_name, _seen | {token})
             return f"({inner})"
         return match.group(0)
 
-    return _TML_REF.sub(_replace, expr)
+    return _sub_outside_strings(_TML_REF, _replace, expr)
 
 
 def _parse_ref_token(token: str) -> tuple[str | None, str]:
@@ -522,7 +545,7 @@ def _sql_to_tml_expr(expr: str | None, base_table: str, tables: set[str]) -> str
             return f"[{table}::{column}]"
         return match.group(0)
 
-    return _TML_DOT_REF.sub(_replace, expr)
+    return _sub_outside_strings(_TML_DOT_REF, _replace, expr)
 
 
 def _split_table_name(table: str | None) -> tuple[str | None, str | None, str | None]:
@@ -603,7 +626,7 @@ def _expose_joined_columns(
     def _collect(expr: str | None) -> None:
         if not expr:
             return
-        for table, column in _TML_DOT_REF.findall(expr):
+        for table, column in _TML_DOT_REF.findall(_STRING_LITERAL.sub("", expr)):
             if table in tables:
                 projection.setdefault((table, column), f"{table}__{column}")
 
@@ -612,7 +635,7 @@ def _expose_joined_columns(
     for metric in metrics:
         _collect(metric.sql)
 
-    if not projection:
+    if not projection and not foreign_keys:
         return sql
 
     # ThoughtSpot formulas also use unqualified references (e.g.
@@ -697,6 +720,10 @@ def _expose_joined_columns(
             select_parts.append(f"{fk_table}.{fk_column} AS {fk}")
             exposed.add(fk)
 
+    if not projection:
+        # Formula-only Models (e.g. COUNT(*)) still need to expose the
+        # correct side of a join when both inputs contain an "id" column.
+        select_parts.append("*")
     select_list = ", ".join(select_parts)
     return sql.replace("SELECT * FROM ", f"SELECT {select_list} FROM ", 1)
 
@@ -732,8 +759,300 @@ def _resolve_bare_refs_to_db_columns(dimensions: list[Dimension], metrics: list[
             field.sql = _sub_outside_strings(_BARE_IDENTIFIER, _replace_bare, field.sql)
 
 
+def _native_state(model: Model) -> dict:
+    """Compare the executable model with the one derived from a native document."""
+    return model.model_dump(mode="json", exclude={"metadata"}, exclude_defaults=True)
+
+
+def _document_id(document: dict) -> str:
+    """Identify a specific source revision, even if a replacement has the same name."""
+    payload = json.dumps(document, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _remember_document(model: Model, data: dict) -> None:
+    native = model.metadata["thoughtspot"]
+    native.update(document=data, document_id=_document_id(data), state=_native_state(model))
+
+
+def _unchanged_source(model: Model | None, expected_id: str) -> bool:
+    if not model:
+        return False
+    native = (model.metadata or {}).get("thoughtspot", {})
+    if native.get("document_id") != expected_id or native.get("state") != _native_state(model):
+        return False
+    if native["kind"] == "table":
+        table = native["document"]["table"]
+        return all(native.get(key) == table.get(key) for key in ("connection", "connection_name"))
+    return True
+
+
+def _bind_source_keys(model: Model, sources: dict[str, Model]) -> None:
+    """Resolve numeric join keys exported as measures, which have no dimension binding."""
+
+    def bind(source: Model | None, names: list[str]) -> str | list[str]:
+        result = []
+        for name in names:
+            metric = source.get_metric(name) if source else None
+            result.append(metric.metadata["thoughtspot"]["source_column"] if metric else name)
+        return result[0] if len(result) == 1 else result
+
+    for relationship in model.relationships:
+        local, related = model, sources.get(relationship.related_model)
+        if relationship.type in ("one_to_many", "one_to_one"):
+            local, related = related, local
+        if relationship.foreign_key:
+            relationship.foreign_key = bind(local, relationship.foreign_key_columns)
+        if relationship.primary_key:
+            relationship.primary_key = bind(related, relationship.primary_key_columns)
+
+
+def _fanout_roles(joins: list[dict]) -> set[str]:
+    """A row can repeat unless it determines every role in the flattened join."""
+    to_one: dict[str, set[str]] = {}
+    for join in joins:
+        if not join.get("on"):
+            continue
+        source, destination = join["source"], join["destination"]
+        # With no declared cardinality neither direction proves uniqueness.
+        cardinality = _normalize(join.get("cardinality"))
+        to_one.setdefault(source, set())
+        to_one.setdefault(destination, set())
+        if cardinality in {"ONE_TO_ONE", "MANY_TO_ONE"}:
+            to_one[source].add(destination)
+        if cardinality in {"ONE_TO_ONE", "ONE_TO_MANY"}:
+            to_one[destination].add(source)
+
+    repeated = set()
+    for role in to_one:
+        reached = {role}
+        pending = [role]
+        while pending:
+            new = to_one[pending.pop()] - reached
+            pending.extend(new)
+            reached.update(new)
+        if len(reached) != len(to_one):
+            repeated.add(role)
+    return repeated
+
+
+def _outer_join_tree(
+    roles: set[str], joins: list[dict], paths: dict[str, str], relation_sql: Callable[[str], str]
+) -> tuple[str, str]:
+    """Group a nullable branch before attaching it to its preserved parent.
+
+    A LEFT B, B INNER C is A LEFT (B INNER C). A flat sequence drops
+    unmatched A rows when the file happens to declare A first.
+    """
+    children = {role: [] for role in roles}
+    targets = set()
+    for join in joins:
+        source, target = join["source"], join["destination"]
+        kind = _normalize(join.get("type")) or "INNER"
+        if kind == "RIGHT_OUTER":
+            source, target, kind = target, source, "LEFT_OUTER"
+        if kind not in _JOIN_KEYWORDS:
+            raise ValueError(f"ThoughtSpot: unsupported join type {kind!r}")
+        targets.add(target)
+        predicate = _convert_tml_expr(join["on"], paths)
+        children[source].append((target, kind, predicate))
+        if kind == "INNER":
+            children[target].append((source, kind, predicate))
+
+    # Inner edges are reversible. Prefer a declared source as the root,
+    # but only when all outer edges can be traversed in their own direction.
+    if len(joins) != len(roles) - 1:
+        raise ValueError("ThoughtSpot: ambiguous outer join graph")
+    for root in sorted(roles, key=lambda role: (role in targets, role)):
+        reached = {root}
+        pending = [root]
+        while pending:
+            for child, _, _ in children[pending.pop()]:
+                if child not in reached:
+                    pending.append(child)
+                    reached.add(child)
+        if reached == roles:
+            break
+    else:
+        raise ValueError("ThoughtSpot: disconnected or ambiguous outer join graph")
+
+    def render(role: str, parent: str | None = None) -> str:
+        sql = relation_sql(role)
+        for child, kind, condition in children[role]:
+            if child != parent:
+                sql += f"\n{_JOIN_KEYWORDS[kind]} JOIN {render(child, role)} ON {condition}"
+        if parent and any(child != parent for child, _, _ in children[role]):
+            return f"({sql})"
+        return sql
+
+    return "SELECT * FROM " + render(root), root
+
+
+def _measure_can_repeat(expr: str | None, agg: str | None, repeated: set[str], column_roles: dict[str, str]) -> bool:
+    """Check the source roles before aliases are replaced by projected column names."""
+    if not repeated or agg in {"min", "max", "count_distinct"}:
+        return False
+    from sqlglot import exp, parse_one
+    from sqlglot.errors import SqlglotError
+
+    try:
+        expression = parse_one(expr or "", dialect="duckdb")
+    except SqlglotError:
+        return True
+    expression = expression.unnest()
+    if not agg and (
+        isinstance(expression, (exp.Min, exp.Max))
+        or (isinstance(expression, exp.Count) and isinstance(expression.this, exp.Distinct))
+    ):
+        return False
+    roles = {column.table or column_roles.get(column.name) for column in expression.find_all(exp.Column)}
+    return not roles or None in roles or bool(roles & repeated)
+
+
+def _model_paths(tables: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
+    """Map roles to their backing tables and unambiguous path tokens to roles."""
+    roles = {t.get("alias") or t.get("name") or t.get("id"): t.get("name") or t.get("id") for t in tables}
+    if None in roles or len(roles) != len(tables):
+        raise ValueError("ThoughtSpot: model_tables require distinct table names or aliases")
+    paths = {}
+    candidates: dict[str, set[str]] = {}
+    for index, table in enumerate(tables):
+        role = table.get("alias") or table.get("name") or table.get("id")
+        original = role
+        if _physical_identifier(role) != role:
+            # TML display names can contain spaces. Use an internal SQL alias
+            # so the same role can qualify formulas, projections and joins.
+            role = f"__tml_role_{index}"
+            while role in roles:
+                role += "_"
+            table["alias"] = role
+            roles[role] = roles.pop(original)
+        paths[original] = paths[role] = role
+        for token in (table.get("name"), table.get("id")):
+            if token:
+                candidates.setdefault(token, set()).add(role)
+    for token, matches in candidates.items():
+        if len(matches) == 1:
+            paths.setdefault(token, next(iter(matches)))
+    return roles, paths
+
+
+def _bind_model_sources(
+    model: dict, sources: dict[str, Model], roles: dict[str, str], paths: dict[str, str]
+) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    """Resolve a Model's named joins and display columns against sibling documents."""
+    tables = model.get("model_tables") or []
+    bindings = {}
+    columns = {}
+    input_aliases = {}
+    for role, name in roles.items():
+        if name not in sources:
+            continue
+        model_source = sources[name]
+        columns[role] = {field.name: field for field in (*model_source.dimensions, *model_source.metrics)}
+        if name in bindings:
+            continue
+        relation = (
+            f"({model_source.sql})"
+            if model_source.sql
+            else ".".join(_physical_identifier(p) for p in model_source.table.split("."))
+        )
+        # Expose quoted source names under SQL-safe aliases before the joined
+        # projection pass, which matches simple role.column references.
+        raw_names = {field.metadata["thoughtspot"]["source_column"] for field in columns[role].values()}
+        extras = []
+        for raw in sorted(raw_names):
+            quoted = _physical_identifier(raw)
+            if quoted == raw:
+                continue
+            alias = f"__tml_column_{len(extras)}"
+            while alias in raw_names:
+                alias += "_"
+            input_aliases[name, raw] = alias
+            extras.append(f"{quoted} AS {alias}")
+        bindings[name] = f"(SELECT *, {', '.join(extras)} FROM {relation} AS src)" if extras else relation
+
+    def physical(token: str) -> str:
+        path, sep, column = token.partition("::")
+        if not sep:
+            return token
+        if path not in paths and tables:
+            raise ValueError(f"ThoughtSpot: unknown or ambiguous table role {path!r}")
+        field = columns.get(paths.get(path, path), {}).get(column)
+        # A measure's SQL may already wrap its input in an aggregate (e.g.
+        # STDDEV). The Model binds to the raw input, never the aggregate.
+        if not field:
+            return token
+        raw = field.metadata["thoughtspot"]["source_column"]
+        source = roles[paths[path]]
+        return f"{path}::{input_aliases.get((source, raw), raw)}"
+
+    for column in model.get("columns") or []:
+        if token := column.get("column_id"):
+            path, _, name = token.partition("::")
+            column["column_id"] = physical(token)
+            field = columns.get(paths.get(path, path), {}).get(name)
+            if field:
+                column.setdefault("name", name)
+                native = field.metadata["thoughtspot"]
+                if not column.get("db_column_properties"):
+                    column.setdefault(
+                        "data_type",
+                        native.get("data_type") or (native.get("db_column_properties") or {}).get("data_type"),
+                    )
+    for formula in model.get("formulas") or []:
+        if expr := formula.get("expr"):
+            formula["expr"] = _sub_outside_strings(_TML_REF, lambda m: f"[{physical(m[1])}]", expr)
+
+    for table in tables:
+        source = table.get("name") or table.get("id")
+        for join in table.get("joins") or []:
+            if ref := join.get("referencing_join"):
+                native = (sources[source].metadata or {}).get("thoughtspot", {}) if source in sources else {}
+                matches = [j for j in native.get("joins_with") or [] if j.get("name") == ref]
+                if len(matches) != 1:
+                    raise ValueError(f"ThoughtSpot: cannot resolve referencing_join {ref!r} on {source!r}")
+                definition = matches[0]
+                destination = definition.get("destination")
+                target = destination.get("name") if isinstance(destination, dict) else destination
+                role = paths.get(join.get("with"), join.get("with"))
+                if not target or roles.get(role) != target:
+                    raise ValueError(f"ThoughtSpot: referencing_join {ref!r} has a mismatched destination")
+                for key in ("on", "type", "cardinality"):
+                    if key in definition:
+                        join.setdefault(key, definition[key])
+                if definition.get("is_one_to_one"):
+                    join.setdefault("cardinality", "ONE_TO_ONE")
+                if not join.get("on"):
+                    raise ValueError(f"ThoughtSpot: referencing_join {ref!r} has no predicate")
+
+                # Several aliases can share the same underlying table.
+                def qualify(match: re.Match[str]) -> str:
+                    name, sep, column = match[1].partition("::")
+                    if sep and name == source:
+                        name = table.get("alias") or source
+                    elif sep and (name == target or name.startswith(f"{target} (")):
+                        name = role
+                    return f"[{name}{sep}{column}]"
+
+                join["on"] = _sub_outside_strings(_TML_REF, qualify, join["on"])
+                if source == target:
+                    # The target must be distinguishable (e.g. a qualified
+                    # object identifier). Otherwise both sides bind to the
+                    # declaring role and the other role is cross joined.
+                    refs = _TML_REF.findall(_STRING_LITERAL.sub("", join["on"]))
+                    qualifiers = {token.partition("::")[0] for token in refs if "::" in token}
+                    if not {table.get("alias") or source, role} <= qualifiers:
+                        raise ValueError(f"ThoughtSpot: ambiguous self-join {ref!r} on {source!r}")
+            if expr := join.get("on"):
+                join["on"] = _sub_outside_strings(_TML_REF, lambda m: f"[{physical(m[1])}]", expr)
+            else:
+                raise ValueError(f"ThoughtSpot: missing join predicate on {source!r}")
+    return bindings, {(source, alias): raw for (source, raw), alias in input_aliases.items()}
+
+
 class ThoughtSpotAdapter(BaseAdapter):
-    """Adapter for ThoughtSpot TML (YAML) tables and worksheets."""
+    """Adapter for ThoughtSpot TML Tables, SQL Views, Models and legacy Worksheets."""
 
     def parse(self, source: str | Path) -> SemanticGraph:
         """Parse ThoughtSpot TML files into semantic graph."""
@@ -741,7 +1060,6 @@ class ThoughtSpotAdapter(BaseAdapter):
         if not source_path.exists():
             raise FileNotFoundError(f"Path does not exist: {source_path}")
 
-        graph = SemanticGraph()
         tml_files: list[Path] = []
         if source_path.is_dir():
             tml_files = (
@@ -750,43 +1068,97 @@ class ThoughtSpotAdapter(BaseAdapter):
         else:
             tml_files = [source_path]
 
-        for tml_file in tml_files:
-            model = self._parse_file(tml_file)
+        def documents() -> Iterable[tuple[Path, object]]:
+            for tml_file in tml_files:
+                with open(tml_file) as f:
+                    yield tml_file, _yaml_safe_load(f)
+
+        return self.parse_documents(documents())
+
+    def parse_documents(self, documents: Iterable[tuple[Path, object]]) -> SemanticGraph:
+        """Resolve physical sources before Models, regardless of input order."""
+        graph = SemanticGraph()
+        pending_models = []
+        source_documents = {}
+        for tml_file, data in documents:
+            if not isinstance(data, dict):
+                continue
+            _reject_security_rules(data, tml_file)
+            data = deepcopy(data)
+            _normalize_join_keys(data)
+            if "model" in data:
+                pending_models.append((tml_file, data))
+                continue
+            if "table" in data:
+                model = self._parse_table(data["table"], data)
+            elif "sql_view" in data:
+                model = self._parse_sql_view(data["sql_view"])
+            elif "worksheet" in data:
+                model = self._parse_worksheet(data["worksheet"], data)
+            else:
+                continue
             if model:
+                model._source_file = str(tml_file)
+                if "table" in data or "sql_view" in data:
+                    source_documents[model.name] = data
                 graph.add_model(model)
 
+        sources = {name: graph.models[name] for name in source_documents}
+        for name, model in sources.items():
+            _bind_source_keys(model, sources)
+            if model.metadata["thoughtspot"]["kind"] == "table":
+                model.metadata["thoughtspot"]["relationships"] = [rel.model_dump() for rel in model.relationships]
+            _remember_document(model, source_documents[name])
+
+        for tml_file, data in pending_models:
+            definition = data["model"]
+            if isinstance(definition, dict) and ("model_tables" in definition or "columns" in definition):
+                model = self._parse_model(deepcopy(definition), sources)
+                if model:
+                    dependencies = [t.get("name") or t.get("id") for t in definition.get("model_tables") or []]
+                    model.metadata = {
+                        "thoughtspot": {
+                            "kind": "model",
+                            "sources": {
+                                name: sources[name].metadata["thoughtspot"]["document_id"]
+                                for name in dependencies
+                                if name in sources
+                            },
+                        }
+                    }
+                    _remember_document(model, data)
+            else:
+                # Legacy documents wrap Worksheet content in a model key.
+                model = self._parse_worksheet(definition, data)
+            if model:
+                model._source_file = str(tml_file)
+                graph.add_model(model)
         return graph
 
-    def _parse_file(self, file_path: Path) -> Model | None:
-        with open(file_path) as f:
-            data = _yaml_safe_load(f)
-
-        if not isinstance(data, dict):
-            return None
-
-        _reject_security_rules(data, file_path)
-        # YAML 1.1 interprets the unquoted TML join key `on` as True.
-        # Normalize it before stashing, otherwise export writes a `true` key.
-        _normalize_join_keys(data)
-        if "sql_view" in data:
-            record_import_feature("sql_view", "rejected", source=str(file_path))
-            raise ValueError(f"ThoughtSpot {file_path}: sql_view documents are not supported by this adapter")
-
-        if "table" in data:
-            return self._parse_table(data.get("table"), data)
-        if "worksheet" in data:
-            return self._parse_worksheet(data.get("worksheet"), data)
-        if "model" in data:
-            model_def = data.get("model")
-            # TML Model objects (export_schema_version v2) use `model_tables:` and
-            # model-level `columns:`. Legacy Worksheet content nested under `model:`
-            # still uses `tables:`/`worksheet_columns:`, so fall back to the
-            # worksheet parser for back-compat.
-            if isinstance(model_def, dict) and ("model_tables" in model_def or "columns" in model_def):
-                return self._parse_model(model_def, data)
-            return self._parse_worksheet(model_def, data)
-
-        return None
+    def _parse_sql_view(self, view: dict) -> Model:
+        if not isinstance(view, dict):
+            raise ValueError("ThoughtSpot sql_view requires name, sql_query and sql_view_columns")
+        query = view.get("sql_query")
+        columns = view.get("sql_view_columns")
+        if not view.get("name") or not isinstance(query, str) or not isinstance(columns, list) or not columns:
+            raise ValueError("ThoughtSpot sql_view requires name, sql_query and sql_view_columns")
+        if any(not isinstance(c, dict) or not c.get("name") for c in columns):
+            raise ValueError("ThoughtSpot sql_view_columns require a name")
+        sql = embeddable_query(query)
+        if sql is None:
+            raise ValueError("ThoughtSpot sql_query must be a single query")
+        table = {**view, "columns": [{**c, "db_column_name": c.get("sql_output_column") or c["name"]} for c in columns]}
+        model = self._parse_table(table, view)
+        assert model is not None
+        model.table = None
+        model.sql = sql
+        model.metadata = {
+            "thoughtspot": {
+                "kind": "sql_view",
+                "joins_with": deepcopy(view.get("joins_with", [])),
+            }
+        }
+        return model
 
     def _parse_table(self, table_def: dict[str, Any] | None, full_def: dict[str, Any]) -> Model | None:
         if not table_def:
@@ -821,7 +1193,7 @@ class ThoughtSpotAdapter(BaseAdapter):
 
             if column_type == "MEASURE":
                 agg, unsupported_func = _map_aggregation(properties.get("aggregation"))
-                metric_sql = _convert_tml_expr(sql)
+                metric_sql = _physical_identifier(sql)
                 if agg:
                     metric = Metric(
                         name=col_name,
@@ -849,7 +1221,7 @@ class ThoughtSpotAdapter(BaseAdapter):
                 dim = Dimension(
                     name=col_name,
                     type=dim_type,
-                    sql=_convert_tml_expr(sql),
+                    sql=_physical_identifier(sql),
                     granularity=granularity,
                     label=label,
                     description=description,
@@ -872,7 +1244,7 @@ class ThoughtSpotAdapter(BaseAdapter):
         if any(d.name.lower() == "id" for d in dimensions):
             primary_key = next(d.name for d in dimensions if d.name.lower() == "id")
 
-        relationships = self._parse_table_relationships(table_def.get("joins_with") or [])
+        relationships = self._parse_table_relationships(name, table_def.get("joins_with") or [])
 
         model = Model(
             name=name,
@@ -888,7 +1260,6 @@ class ThoughtSpotAdapter(BaseAdapter):
                 "thoughtspot": {
                     "kind": "table",
                     "name": name,
-                    "relationships": [rel.model_dump() for rel in relationships],
                     **{
                         key: deepcopy(table_def[key])
                         for key in ("connection", "connection_name", "joins_with")
@@ -1061,7 +1432,7 @@ class ThoughtSpotAdapter(BaseAdapter):
 
         return model
 
-    def _parse_model(self, model_def: dict[str, Any] | None, full_def: dict[str, Any]) -> Model | None:
+    def _parse_model(self, model_def: dict[str, Any] | None, sources: dict[str, Model]) -> Model | None:
         """Parse a TML Model object (export_schema_version v2).
 
         Model TML differs from the legacy Worksheet TML:
@@ -1081,39 +1452,9 @@ class ThoughtSpotAdapter(BaseAdapter):
         description = model_def.get("description")
         model_tables = model_def.get("model_tables") or []
 
-        table_name_lookup = self._table_name_lookup(model_tables)
-
-        # Each model_tables entry may carry an `alias` used in column_id paths
-        # and join expressions. The alias is the role identifier (e.g.
-        # `ship_country`/`bill_country` both backed by `countries`), so keep the
-        # alias as the join/relationship/qualifier name and only track the
-        # underlying table for emitting `JOIN <table> AS <alias>`. Resolving the
-        # alias away here would collapse distinct role-playing joins into a
-        # single ambiguous `countries` relation.
-        alias_to_table: dict[str, str] = {}
-        for table in model_tables:
-            table_name = table.get("name") or table.get("id")
-            alias = table.get("alias")
-            if alias and table_name:
-                alias_to_table[alias] = table_name
-        # Build the path lookup used to resolve column_id/expression table refs.
-        # Aliases resolve to themselves so qualifiers stay role-scoped.
-        path_lookup: dict[str, str] = dict(table_name_lookup)
-        for alias in alias_to_table:
-            path_lookup[alias] = alias
-        # An aliased entry may still be referenced by its `id`/`name` in a
-        # `column_id` or `on` expression (e.g. `id: countries_tbl, alias:
-        # ship_country` with `column_id: countries_tbl::name`). The SQL relation in
-        # scope is the alias (`JOIN countries AS ship_country`), so map the entry's
-        # id/name tokens to the alias too; otherwise the qualifier resolves to the
-        # backing table name, which is not in scope.
-        for table in model_tables:
-            alias = table.get("alias")
-            if not alias:
-                continue
-            for token in (table.get("id"), table.get("name")):
-                if token and token != alias:
-                    path_lookup[token] = alias
+        alias_to_table, path_lookup = _model_paths(model_tables)
+        roles = set(alias_to_table)
+        bindings, physical_names = _bind_model_sources(model_def, sources, alias_to_table, path_lookup)
 
         # Flatten nested joins (one per model_tables entry) into the same shape
         # the worksheet join helpers consume. When a table carries an `alias`,
@@ -1126,32 +1467,52 @@ class ThoughtSpotAdapter(BaseAdapter):
             for join_def in table.get("joins") or []:
                 destination = join_def.get("with")
                 if not source or not destination:
-                    continue
-                # Resolve the join target to the in-scope relation name. For an
-                # aliased entry that is the role alias (so a `with:` token that is
-                # the alias, or the table id/name of an aliased entry, becomes the
-                # alias); `path_lookup` already encodes both, falling back to the
-                # backing table name for non-aliased entries.
-                if destination in alias_to_table:
-                    resolved_dest = destination
-                else:
-                    resolved_dest = path_lookup.get(destination, table_name_lookup.get(destination, destination))
-                # PyYAML (YAML 1.1) parses the bare `on:` key as the boolean True.
-                on_value = join_def.get("on")
-                if on_value is None and True in join_def:
-                    on_value = join_def.get(True)
+                    raise ValueError("ThoughtSpot: Model join requires a source and destination")
+                resolved_dest = path_lookup.get(destination)
+                if resolved_dest not in roles or resolved_dest == source:
+                    raise ValueError(f"ThoughtSpot: invalid join destination {destination!r} for {source!r}")
                 flat_joins.append(
                     {
                         "source": source,
                         "destination": resolved_dest,
                         "type": join_def.get("type"),
-                        "on": on_value,
+                        "on": join_def["on"],
                         "cardinality": join_def.get("cardinality"),
                     }
                 )
 
-        sql, base_table = self._build_join_sql(model_tables, flat_joins, path_lookup, table_name_lookup, alias_to_table)
-        relationships = self._parse_model_relationships(flat_joins, path_lookup, table_name_lookup)
+        if len(roles) > 1 and roles != {j[end] for j in flat_joins for end in ("source", "destination")}:
+            raise ValueError("ThoughtSpot: disconnected join graph")
+        sql, base_table = self._build_join_sql(
+            model_tables, flat_joins, path_lookup, alias_to_table=alias_to_table, bindings=bindings
+        )
+        edges = self._parse_model_relationships(flat_joins, path_lookup, flattened=True)
+        relationships = [rel for _, rel in edges]
+        for relationship in relationships:
+            target = alias_to_table.get(relationship.name)
+            if target and target != relationship.name and target in sources:
+                relationship.target_model = target
+            # A cross-model join sees the target's real columns, outside the
+            # subquery that introduced aliases for quoted names.
+            if physical_names:
+                remote_fk = relationship.type in ("one_to_many", "one_to_one")
+                keys = relationship.foreign_key_columns if remote_fk else relationship.primary_key_columns
+                raw_keys = [physical_names.get((target, key), key) for key in keys]
+                if raw_keys != keys:
+                    key = raw_keys[0] if len(raw_keys) == 1 else raw_keys
+                    if remote_fk:
+                        relationship.foreign_key = key
+                    else:
+                        relationship.primary_key = key
+        repeated = _fanout_roles(flat_joins)
+        column_roles = {}
+        column_paths = {}
+        for column in model_def.get("columns") or []:
+            path, sep, physical_name = (column.get("column_id") or "").partition("::")
+            if sep and path in path_lookup:
+                field_name = column.get("name") or physical_name
+                column_roles[field_name] = path_lookup[path]
+                column_paths[field_name] = column["column_id"]
 
         formulas = model_def.get("formulas") or []
         formula_by_id = {f.get("id"): f for f in formulas if f.get("id")}
@@ -1159,6 +1520,13 @@ class ThoughtSpotAdapter(BaseAdapter):
         # Map formula name -> expression so nested formula references can be
         # inlined before the expression is converted/aliased.
         formula_expr_by_name = {f.get("name"): f.get("expr") for f in formulas if f.get("name") and f.get("expr")}
+        formula_expr_by_name.update({k: f["expr"] for k, f in formula_by_id.items() if f.get("expr")})
+        for column in model_def.get("columns") or []:
+            formula_id = column.get("formula_id")
+            if formula_id and not (formula_by_id.get(formula_id) or formula_by_name.get(formula_id) or {}).get("expr"):
+                raise ValueError(f"ThoughtSpot: unresolved formula_id {formula_id!r} in {name!r}")
+            if formula_id and column.get("name"):
+                formula_expr_by_name[column["name"]] = formula_expr_by_name[formula_id]
 
         dimensions: list[Dimension] = []
         metrics: list[Metric] = []
@@ -1170,6 +1538,8 @@ class ThoughtSpotAdapter(BaseAdapter):
             if not col_name:
                 if formula_id and formula_id in formula_by_id:
                     col_name = formula_by_id[formula_id].get("name")
+                elif formula_id and formula_id in formula_by_name:
+                    col_name = formula_id
                 elif column_id:
                     col_name = column_id.split("::")[-1]
 
@@ -1191,7 +1561,7 @@ class ThoughtSpotAdapter(BaseAdapter):
             elif formula_id and formula_id in formula_by_name:
                 sql_expr = formula_by_name[formula_id].get("expr")
                 is_formula = True
-            elif col_name in formula_by_name:
+            elif not column_id and col_name in formula_by_name:
                 sql_expr = formula_by_name[col_name].get("expr")
                 is_formula = True
 
@@ -1199,6 +1569,22 @@ class ThoughtSpotAdapter(BaseAdapter):
             # resolve to physical columns instead of unprojected formula names.
             if is_formula:
                 sql_expr = _inline_formula_refs(sql_expr, formula_expr_by_name)
+                # Resolve display names before fanout-sensitive measures are
+                # omitted. Safe operations such as COUNT(DISTINCT [price])
+                # still need the underlying column in the derived projection.
+                if sql_expr and sql:
+                    sql_expr = _sub_outside_strings(_TML_REF, lambda m: f"[{column_paths.get(m[1], m[1])}]", sql_expr)
+                if sql_expr and re.search(r"\bquery_groups\s*\(", _STRING_LITERAL.sub("", sql_expr), re.I):
+                    record_import_note(
+                        "formula",
+                        "ThoughtSpot query_groups requires native evaluation; preserved in Model TML only",
+                        location=f"{name}.{col_name}",
+                    )
+                    continue
+                if sql_expr:
+                    sql_expr = _sub_outside_strings(
+                        re.compile(r"\bunique\s+count\s*\(", re.I), lambda _: "COUNT(DISTINCT ", sql_expr
+                    )
 
             if not sql_expr and column_id:
                 if "::" in column_id:
@@ -1215,6 +1601,16 @@ class ThoughtSpotAdapter(BaseAdapter):
 
             if column_type == "MEASURE":
                 agg, unsupported_func = _map_aggregation(properties.get("aggregation"))
+                if _measure_can_repeat(sql_expr, agg, repeated, column_roles):
+                    record_import_feature(
+                        "join_fanout",
+                        "unsupported",
+                        location=f"{name}.{col_name}",
+                        detail="Flattened joins can duplicate rows for "
+                        + ", ".join(sorted(repeated))
+                        + ". Measure preserved in native TML only.",
+                    )
+                    continue
                 metric_sql = sql_expr
                 if agg:
                     metric = Metric(
@@ -1256,42 +1652,48 @@ class ThoughtSpotAdapter(BaseAdapter):
         # table. Prefer a dimension named `id`; otherwise infer the key from a
         # base-table column so a model whose key is not literally `id` (e.g.
         # `order_key`) does not project a non-existent `id` column.
-        primary_key = self._infer_model_primary_key(dimensions, metrics, base_table)
+        # A repeated base row cannot identify a row of the flattened Model.
+        primary_key = None if base_table in repeated else self._infer_model_primary_key(dimensions, metrics, base_table)
+        base_source = sources.get(alias_to_table.get(base_table, base_table))
+        if base_source and primary_key not in {
+            f.metadata["thoughtspot"]["source_column"] for f in (*base_source.dimensions, *base_source.metrics)
+        }:
+            primary_key = None
 
         # A joined model is exported as derived SQL (FROM (<sql>) AS t); rewrite
         # its `SELECT *` into explicit aliased columns and update the dimension/
         # metric SQL so the inner table qualifiers stay in scope when queried.
         if sql:
-            known_tables = set(table_name_lookup.values())
-            # Aliases (role-playing or a base-table alias) are the in-scope
-            # relation names that qualify columns like `o.id`/`ship_country.name`,
-            # so they must be recognized when projecting the derived columns.
-            known_tables.update(alias_to_table.keys())
-            for join_def in flat_joins:
-                known_tables.add(join_def.get("source"))
-                known_tables.add(join_def.get("destination"))
-            known_tables.discard(None)
-
-            # Resolve each relationship's join keys to the `(table, column)` they
-            # come from in the join `on` clauses, so the derived projection can
-            # expose them for cross-model queries. The SQL generator passes through
-            # the foreign key (many_to_one) or the local primary key (one_to_one/
-            # one_to_many) as bare columns from this derived subquery, so cover
-            # both sides.
+            # Project each local key from its declaring role. The SQL generator
+            # expects the foreign key (many_to_one) or the local primary key
+            # (one_to_one/one_to_many) as bare columns of the derived table.
             fk_refs: dict[str, tuple[str, str]] = {}
-            key_names: set[str] = set()
-            for rel in relationships:
-                if rel.foreign_key:
-                    key_names.update(rel.foreign_key_columns)
-                if rel.primary_key:
-                    key_names.update(rel.primary_key_columns)
-            for join_def in flat_joins:
-                for left, right in _extract_all_join_refs(join_def.get("on"), path_lookup):
-                    for ref in (left, right):
-                        if ref and ref[1] in key_names and ref[0] in known_tables:
-                            fk_refs.setdefault(ref[1], ref)
+            occupied = {d.name: _simple_table_column(d.sql, roles) for d in dimensions}
+            if primary_key:
+                occupied.setdefault(primary_key, (base_table, primary_key))
+            for source, rel in edges:
+                local_pk = rel.type in ("one_to_many", "one_to_one")
+                keys = rel.primary_key_columns if local_pk else rel.foreign_key_columns
+                projected = []
+                for key in keys:
+                    # A chained join's local "id" may be buyers.id, even
+                    # though the flattened Model's id names orders.id.
+                    ref = (source, key)
+                    alias = key
+                    if alias in occupied and occupied[alias] != ref:
+                        alias = f"__tml_key_{len(fk_refs)}"
+                        while alias in occupied:
+                            alias += "_"
+                    occupied[alias] = fk_refs[alias] = ref
+                    projected.append(alias)
+                if projected != keys:
+                    key = projected[0] if len(projected) == 1 else projected
+                    if local_pk:
+                        rel.primary_key = key
+                    else:
+                        rel.foreign_key = key
 
-            sql = _expose_joined_columns(sql, known_tables, dimensions, metrics, base_table, primary_key, fk_refs)
+            sql = _expose_joined_columns(sql, roles, dimensions, metrics, base_table, primary_key, fk_refs)
         else:
             # Single-table (join-less) model: no derived subquery wraps it, so the
             # `_expose_joined_columns` rewrite never runs. A formula that refers to
@@ -1334,7 +1736,7 @@ class ThoughtSpotAdapter(BaseAdapter):
         dimensions: list[Dimension],
         metrics: list[Metric],
         base_table: str | None,
-    ) -> str:
+    ) -> str | None:
         """Infer a queryable primary key column for a TML Model.
 
         Prefer a field named ``id`` but resolve it to its backing physical column
@@ -1346,14 +1748,14 @@ class ThoughtSpotAdapter(BaseAdapter):
         ``id``; failing that, use the first base-table column so the key
         references a real column. ThoughtSpot often exports numeric key columns as
         measures, so dimensions are scanned first but metrics are considered too.
-        Fall back to ``id`` only when no better candidate exists.
+        Leave the key unset when there is no base column to project.
         """
         fields: list[Dimension | Metric] = [*dimensions, *metrics]
         for field in fields:
             if field.name.lower() == "id":
                 table, column = _split_sql_identifier(field.sql)
-                if table is None or base_table is None or table == base_table:
-                    return column or field.name
+                if column and (table is None or base_table is None or table == base_table):
+                    return column
                 break
 
         if base_table:
@@ -1367,21 +1769,22 @@ class ThoughtSpotAdapter(BaseAdapter):
             if base_columns:
                 return base_columns[0]
 
-        return "id"
+        return None
 
     def _parse_model_relationships(
         self,
         joins: list[dict[str, Any]],
         table_path_lookup: dict[str, str] | None = None,
-        table_name_lookup: dict[str, str] | None = None,
-    ) -> list[Relationship]:
-        """Build relationships from flattened model_tables joins.
+        *,
+        flattened: bool = False,
+    ) -> list[tuple[str, Relationship]]:
+        """Build relationships paired with the role owning their local keys.
 
         Model joins carry `cardinality:` directly (MANY_TO_ONE/ONE_TO_ONE/
         ONE_TO_MANY/MANY_TO_MANY), unlike worksheet joins which only flag
         `is_one_to_one`.
         """
-        relationships: list[Relationship] = []
+        relationships = []
 
         for join_def in joins:
             source = join_def.get("source")
@@ -1391,10 +1794,9 @@ class ThoughtSpotAdapter(BaseAdapter):
 
             join_type = _normalize(join_def.get("type")) or "INNER"
             on_value = join_def.get("on")
-            lookup = table_path_lookup or table_name_lookup
             # Composite predicates carry more than one key pair; keep all of them
             # so cross-model joins do not silently drop part of the key.
-            ref_pairs = _extract_all_join_refs(on_value, lookup)
+            ref_pairs = _extract_all_join_refs(on_value, table_path_lookup)
 
             # A join with no equality keys (e.g. a pure range predicate) has no
             # usable cross-model relationship key. Emitting a relationship with
@@ -1402,10 +1804,6 @@ class ThoughtSpotAdapter(BaseAdapter):
             # exist; skip it. The predicate stays in the derived join SQL.
             if not ref_pairs:
                 continue
-
-            if table_name_lookup:
-                source = table_name_lookup.get(source, source)
-                destination = table_name_lookup.get(destination, destination)
 
             foreign_keys: list[str] = []
             primary_keys: list[str] = []
@@ -1419,14 +1817,14 @@ class ThoughtSpotAdapter(BaseAdapter):
                 elif left_table == destination and right_table == source:
                     foreign_keys.append(right_col)
                     primary_keys.append(left_col)
-                else:
-                    if left_table == source:
-                        foreign_keys.append(left_col)
-                    if right_table == destination:
-                        primary_keys.append(right_col)
+                elif left_table is None and right_table is None:
+                    foreign_keys.append(left_col)
+                    primary_keys.append(right_col)
 
-            foreign_key = foreign_keys[0] if len(foreign_keys) == 1 else (foreign_keys or None)
-            primary_key = primary_keys[0] if len(primary_keys) == 1 else (primary_keys or None)
+            if not foreign_keys:
+                continue
+            foreign_key = foreign_keys[0] if len(foreign_keys) == 1 else foreign_keys
+            primary_key = primary_keys[0] if len(primary_keys) == 1 else primary_keys
 
             cardinality = _normalize(join_def.get("cardinality"))
             rel_type = _CARDINALITY_MAP.get(cardinality or "", "many_to_one")
@@ -1441,12 +1839,33 @@ class ThoughtSpotAdapter(BaseAdapter):
             if rel_type in ("one_to_many", "one_to_one"):
                 foreign_key, primary_key = primary_key, foreign_key
 
+            # Keep the native key information for export, but only expose a
+            # query path when the keys capture the entire join. In particular,
+            # joining a flattened Model back to a child on the parent's key
+            # pairs each detail row with *all* its siblings.
+            reason = None
+            if len(foreign_keys) != len(_split_join_conjunctions(on_value)):
+                reason = "the join predicate contains conditions beyond the equality keys"
+            elif cardinality not in _CARDINALITY_MAP:
+                reason = "the join cardinality is unknown"
+            elif flattened and rel_type in ("one_to_many", "many_to_many"):
+                reason = "the flattened Model already includes the child rows"
+            if reason:
+                record_import_note(
+                    "relationship",
+                    f"Disabled cross-model relationship because {reason}. The native join is preserved.",
+                    location=f"{source}.{destination}",
+                )
             relationships.append(
-                Relationship(
-                    name=destination,
-                    type=rel_type,
-                    foreign_key=foreign_key,
-                    primary_key=primary_key,
+                (
+                    source,
+                    Relationship(
+                        name=destination,
+                        type=rel_type,
+                        foreign_key=foreign_key,
+                        primary_key=primary_key,
+                        active=reason is None,
+                    ),
                 )
             )
 
@@ -1459,6 +1878,7 @@ class ThoughtSpotAdapter(BaseAdapter):
         table_path_lookup: dict[str, str] | None = None,
         table_name_lookup: dict[str, str] | None = None,
         alias_to_table: dict[str, str] | None = None,
+        bindings: dict[str, str] | None = None,
     ) -> tuple[str | None, str | None]:
         base_table = None
         base_alias = None
@@ -1477,10 +1897,36 @@ class ThoughtSpotAdapter(BaseAdapter):
             joined.add(base_relation)
 
         clauses: list[str] = []
-        if base_relation:
-            clauses.append(f"{base_table} AS {base_alias}" if base_relation != base_table else base_table)
 
-        for join_def in joins:
+        def relation_sql(role: str) -> str:
+            table = (alias_to_table or {}).get(role, role)
+            if bindings and table in bindings:
+                return f"{bindings[table]} AS {role}"
+            if table != role:
+                return ".".join(_physical_identifier(p) for p in table.split(".")) + f" AS {role}"
+            return role
+
+        if alias_to_table and len(joins) > 1 and any((_normalize(j.get("type")) or "INNER") != "INNER" for j in joins):
+            return _outer_join_tree(set(alias_to_table), joins, table_path_lookup or {}, relation_sql)
+
+        if base_relation:
+            clauses.append(relation_sql(base_relation))
+
+        extra_predicates = []
+        # Legacy Worksheets may declare named relationships without predicates.
+        pending = [j for j in joins if j.get("on") or j.get(True)]
+        while pending:
+            # Joins are grouped by their declaring table, not traversal order.
+            # An edge may depend on a table introduced by a later declaration.
+            for index, join_def in enumerate(pending):
+                if not joined or any(
+                    (table_name_lookup or {}).get(join_def.get(end), join_def.get(end)) in joined
+                    for end in ("source", "destination")
+                ):
+                    break
+            else:
+                raise ValueError("ThoughtSpot: disconnected join graph")
+            pending.pop(index)
             source = join_def.get("source")
             destination = join_def.get("destination")
             join_type = _normalize(join_def.get("type")) or "INNER"
@@ -1502,26 +1948,23 @@ class ThoughtSpotAdapter(BaseAdapter):
                 clauses.append(base_relation)
                 joined.add(base_relation)
 
-            if source in joined and destination not in joined:
+            if source in joined and destination in joined:
+                if join_type != "INNER":
+                    raise ValueError("ThoughtSpot cannot flatten an outer join between already joined tables")
+                extra_predicates.append(f"({on_expr})")
+                continue
+            if source in joined:
                 right = destination
-            elif destination in joined and source not in joined:
-                right = source
             else:
-                right = destination
+                right = source
+                join_type = {"LEFT_OUTER": "RIGHT_OUTER", "RIGHT_OUTER": "LEFT_OUTER"}.get(join_type, join_type)
 
-            join_keyword = {
-                "LEFT_OUTER": "LEFT",
-                "RIGHT_OUTER": "RIGHT",
-                "OUTER": "FULL OUTER",
-                "FULL_OUTER": "FULL OUTER",
-                "INNER": "INNER",
-            }.get(join_type, "INNER")
+            join_keyword = _JOIN_KEYWORDS.get(join_type, "INNER")
 
             # Role-playing joins keep the alias as the relation name; emit
             # `<table> AS <alias>` so two roles backed by the same table do not
             # produce an ambiguous, duplicated join.
-            backing = alias_to_table.get(right) if alias_to_table else None
-            right_clause = f"{backing} AS {right}" if backing and backing != right else right
+            right_clause = relation_sql(right)
             clauses.append(f"{join_keyword} JOIN {right_clause} ON {on_expr}")
             joined.add(right)
 
@@ -1529,7 +1972,7 @@ class ThoughtSpotAdapter(BaseAdapter):
             return None, None
 
         if len(clauses) == 1:
-            if base_relation != base_table:
+            if base_relation != base_table or (bindings and base_table in bindings):
                 # Single but aliased base table (e.g. `name: orders, alias: o`
                 # with `column_id: o::amount`): the fields reference `o.*`, so the
                 # alias must be in scope. Emit `SELECT * FROM orders AS o`, which
@@ -1542,6 +1985,8 @@ class ThoughtSpotAdapter(BaseAdapter):
         sql = "SELECT * FROM " + clauses[0]
         for clause in clauses[1:]:
             sql += f"\n{clause}"
+        if extra_predicates:
+            sql += "\nWHERE " + " AND ".join(extra_predicates)
 
         return sql, base_relation
 
@@ -1604,42 +2049,25 @@ class ThoughtSpotAdapter(BaseAdapter):
 
         return relationships
 
-    def _parse_table_relationships(self, joins_with: list[dict[str, Any]]) -> list[Relationship]:
-        relationships: list[Relationship] = []
+    def _parse_table_relationships(self, source: str, joins_with: list[dict[str, Any]]) -> list[Relationship]:
+        joins = []
+        lookup = {}
         for join_def in joins_with:
             destination_def = join_def.get("destination") or {}
             destination = destination_def.get("name") if isinstance(destination_def, dict) else destination_def
             if not destination:
                 continue
 
-            join_type = _normalize(join_def.get("type")) or "INNER"
-            on_value = join_def.get("on")
-            if on_value is None and True in join_def:
-                on_value = join_def.get(True)
-            left, right = _extract_join_refs(on_value)
-
-            foreign_key = None
-            primary_key = None
-            if left and right:
-                foreign_key = left[1]
-                primary_key = right[1]
-
-            rel_type = "many_to_one"
+            join = {**join_def, "source": source, "destination": destination}
             if join_def.get("is_one_to_one"):
-                rel_type = "one_to_one"
-            if join_type in {"RIGHT_OUTER", "FULL_OUTER", "OUTER"}:
-                rel_type = "many_to_many"
-
-            relationships.append(
-                Relationship(
-                    name=destination,
-                    type=rel_type,
-                    foreign_key=foreign_key,
-                    primary_key=primary_key,
-                )
-            )
-
-        return relationships
+                join.setdefault("cardinality", "ONE_TO_ONE")
+            # Table TML can append a qualified object identifier to the target.
+            for pair in _extract_all_join_refs(join.get("on")):
+                for table, _ in pair:
+                    if table and table.startswith(f"{destination} ("):
+                        lookup[table] = destination
+            joins.append(join)
+        return [rel for _, rel in self._parse_model_relationships(joins, lookup)]
 
     def _table_name_lookup(self, tables: list[dict[str, Any]]) -> dict[str, str]:
         lookup: dict[str, str] = {}
@@ -1713,6 +2141,9 @@ class ThoughtSpotAdapter(BaseAdapter):
         """Constructs TML columns cannot carry, as ``(feature, location, detail)``."""
         problems: list[tuple[str, str, str]] = []
         for model in models.values():
+            if (model.metadata or {}).get("thoughtspot", {}).get("kind") in ("model", "sql_view"):
+                # _export_model checks that the native state is still current.
+                continue
             native_table = (model.metadata or {}).get("thoughtspot", {}).get("kind") == "table"
             for metric in model.metrics:
                 location = f"{model.name}.{metric.name}"
@@ -1768,6 +2199,27 @@ class ThoughtSpotAdapter(BaseAdapter):
         return list(zip(base_columns, related_columns))
 
     def _export_model(self, model: Model, models: dict[str, Model] | None = None) -> dict[str, Any]:
+        native = (model.metadata or {}).get("thoughtspot", {})
+        kind = native.get("kind")
+        if "document_id" in native:
+            document = native.get("document", {})
+            if native["document_id"] != _document_id(document):
+                record_export_feature(kind, "rejected", location=model.name)
+                raise ValueError(f"ThoughtSpot: edited native {kind} document for {model.name!r}")
+            if kind in {"table", "sql_view"} and native.get("joins_with", []) != document[kind].get("joins_with", []):
+                record_export_feature("native_joins", "rejected", location=model.name)
+                raise ValueError(f"ThoughtSpot: edited native joins_with for {model.name!r}")
+            if kind == "table" and _unchanged_source(model, native["document_id"]):
+                return {"__type": "table", "data": document}
+        if kind in ("model", "sql_view"):
+            if native.get("state") != _native_state(model):
+                record_export_feature(kind, "rejected", location=model.name)
+                raise ValueError(f"ThoughtSpot: edited native {kind} {model.name!r} cannot be exported faithfully")
+            for name, expected in native.get("sources", {}).items():
+                if not _unchanged_source((models or {}).get(name), expected):
+                    record_export_feature("model_source", "rejected", location=model.name)
+                    raise ValueError(f"ThoughtSpot: missing or edited native source {name!r} in {model.name!r}")
+            return {"__type": kind, "data": native["document"]}
         if self._should_export_worksheet(model):
             return {"__type": "worksheet", "data": self._export_worksheet(model, models or {})}
         return {"__type": "table", "data": self._export_table(model)}

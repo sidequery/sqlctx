@@ -8,6 +8,7 @@ import pytest
 
 from sqlctx.adapters.tmdl import TMDLAdapter
 from sqlctx.core.introspection import describe_graph
+from sqlctx.fidelity import capture_import_report
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = ROOT / "fixtures" / "external_powerbi"
@@ -16,11 +17,33 @@ FIXTURE_ROOT = ROOT / "fixtures" / "external_powerbi"
 # dax_parser_unavailable count (when the parser is absent), dax_not_translated count (when the
 # parser is present and a measure's DAX cannot reduce to a native aggregation).
 TMDL_FIXTURES = [
-    pytest.param("microsoft-analysis-services-sales", 11, 29, 5, 1, {}, 30, 22, id="analysis-services"),
+    pytest.param(
+        "microsoft-analysis-services-sales",
+        11,
+        29,
+        5,
+        1,
+        {"partition_source": 9, "special_table": 2, "table_permission": 2},
+        30,
+        20,
+        id="analysis-services",
+    ),
     pytest.param("microsoft-fabric-samples-bank-customer-churn", 1, 4, 0, 0, {}, 4, 2, id="fabric-samples"),
-    pytest.param("pbi-tools-adventureworks-dw2020", 7, 0, 8, 2, {}, 0, 0, id="adventureworks"),
-    pytest.param("pbip-lineage-explorer-sample", 6, 7, 3, 0, {}, 8, 3, id="pbip-lineage"),
-    pytest.param("ruiromano-pbip-demo-agentic-model01", 4, 15, 4, 1, {}, 15, 9, id="pbip-demo-agentic"),
+    pytest.param("pbi-tools-adventureworks-dw2020", 7, 0, 8, 2, {"partition_source": 7}, 0, 0, id="adventureworks"),
+    pytest.param(
+        "pbip-lineage-explorer-sample", 6, 7, 3, 0, {"partition_source": 2, "special_table": 1}, 8, 3, id="pbip-lineage"
+    ),
+    pytest.param(
+        "ruiromano-pbip-demo-agentic-model01",
+        4,
+        15,
+        4,
+        1,
+        {"partition_source": 4, "table_permission": 2},
+        15,
+        7,
+        id="pbip-demo-agentic",
+    ),
 ]
 
 
@@ -86,6 +109,80 @@ def test_external_powerbi_tmdl_fixtures_parse(
 def test_external_powerbi_fixtures_include_upstream_license(fixture_name: str):
     license_text = (FIXTURE_ROOT / fixture_name / "LICENSE.upstream").read_text()
     assert "MIT License" in license_text
+
+
+def test_pbip_resolves_only_the_referenced_model(tmp_path):
+    from sqlctx.formats import load_semantic_source
+
+    project = tmp_path / "sales.pbip"
+    project.write_text('{"artifacts":[{"report":{"path":"Sales.Report"}}]}', encoding="utf-8-sig")
+    report = tmp_path / "Sales.Report"
+    report.mkdir()
+    pbir = report / "definition.pbir"
+    pbir.write_text('{"datasetReference":{"byPath":{"path":"../Sales.SemanticModel"}}}')
+    definition = tmp_path / "Sales.SemanticModel" / "definition"
+    definition.mkdir(parents=True)
+    (definition / "Sales.tmdl").write_text("table Sales\n")
+    (tmp_path / "Other.tmdl").write_text("table Other\n")
+    adapter = TMDLAdapter()
+    assert list(adapter.parse(project).models) == ["Sales"]
+    assert list(load_semantic_source(project).models) == ["Sales"]
+    pbir.write_text('{"datasetReference":{"byPath":{"path":"../../Other.SemanticModel"}}}')
+    with pytest.raises(ValueError, match="outside the project"):
+        adapter.parse(project)
+    pbir.write_text('{"datasetReference":{"byConnection":{}}}')
+    with pytest.raises(ValueError, match="byPath"):
+        adapter.parse(project)
+    bim = tmp_path / "model.bim"
+    bim.write_text("{}")
+    with pytest.raises(ValueError, match="BIM/TMSL"):
+        adapter.parse(bim)
+
+
+def test_partition_bindings_and_native_only_semantics(tmp_path):
+    model = tmp_path / "source.tmdl"
+    model.write_text(
+        "table Orders\n"
+        "    partition Orders = m\n"
+        "        source =\n"
+        '            let Source = Sql.Database("server", "warehouse"),\n'
+        '                Data = Source{[Schema="dbo",Item="sales"]}[Data] in Data\n'
+        "table People\n"
+        "    partition People = entity\n"
+        "        source\n            schemaName: crm\n            entityName: customers\n"
+        "table Dates\n"
+        "    partition Dates = query\n"
+        "        source\n            query = SELECT * FROM dim_dates\n"
+        "table Internal\n    isPrivate\n"
+        "    partition Internal = m\n        source = Table.FirstN(Orders, 2)\n"
+        "table LocalDate\n    showAsVariationsOnly\n"
+        "table Calc\n    calculationGroup\n"
+        "role Manager\n    tablePermission Orders = [Owner] = USERNAME()\n"
+    )
+    adapter = TMDLAdapter()
+    with capture_import_report() as report:
+        graph = adapter.parse(model)
+    assert graph.models["Orders"].table == "warehouse.dbo.sales"
+    assert graph.models["People"].table == "crm.customers"
+    assert graph.models["Dates"].sql == "SELECT * FROM dim_dates"
+    assert graph.models["Dates"].table is None
+    assert graph.models["Internal"].visibility == "private"
+    assert graph.models["Internal"].table == "Internal"
+    assert graph.models["LocalDate"].visibility == graph.models["Calc"].visibility == "internal"
+    assert Counter(note.construct for note in report.notes) == {
+        "special_table": 3,
+        "partition_source": 1,
+        "table_permission": 1,
+    }
+    assert any("not enforced" in warning["message"] for warning in graph.import_warnings)
+    assert report.is_blocked
+    target = tmp_path / "export.tmdl"
+    adapter.export(graph, target)
+    assert "tablePermission Orders = [Owner] = USERNAME()" in target.read_text()
+    assert adapter.parse(target).models["Orders"].table == "warehouse.dbo.sales"
+    graph.models["Orders"].table = "warehouse.dbo.other"
+    with pytest.raises(ValueError, match="edited source"):
+        adapter.export(graph, tmp_path / "stale")
 
 
 def test_adventureworks_roundtrip_preserves_cardinality_and_keys(tmp_path):

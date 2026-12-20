@@ -3467,6 +3467,21 @@ mod tests {
     }
 
     #[test]
+    fn complete_aggregate_quotes_physical_inputs_in_the_output_dialect() {
+        let mut source = input();
+        source["models"][0]["metrics"] = json!([{
+            "name": "n",
+            "sql": "NULLIF(COUNT(\"unit price\"), 0)",
+            "sql_is_complete": true
+        }]);
+        for (dialect, identifier) in [("tsql", "[unit price]"), ("bigquery", "`unit price`")] {
+            let query = json!({"metrics": ["orders.n"], "dialect": dialect});
+            let sql = compile_with_semantic_input(&source.to_string(), &query.to_string()).unwrap();
+            assert!(sql.contains(identifier), "{sql}");
+        }
+    }
+
+    #[test]
     fn handoff_preserves_complete_aggregate_expression() {
         let mut source = input();
         source["models"][0]["metrics"] = json!([{"name":"spread", "sql":"SUM(amount) / NULLIF(COUNT(*), 0)", "sql_is_complete":true}]);
