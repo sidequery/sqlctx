@@ -358,10 +358,12 @@ def test_collection_accepts_false_object_graph_tag(adapter, tmp_path):
 
     assert model.table is None
     assert model.sql is not None
-    assert 'LEFT JOIN "public"."customers"' in model.sql
-    assert '"Customer Name"' in model.sql
+    assert 'FROM "public"."orders"' in model.sql
+    customers = graph.models["false_object_graph_Customers"]
+    assert 'FROM "public"."customers"' in customers.sql
+    assert '"Customer Name"' in customers.sql
     assert len(model.relationships) == 1
-    assert model.relationships[0].name == "Customers"
+    assert model.relationships[0].related_model == customers.name
 
 
 # =============================================================================

@@ -1,11 +1,11 @@
 """Tableau adapter for importing Tableau .tds/.twb/.tdsx/.twbx datasource definitions."""
 
 import re
-import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from sqlctx.adapters.base import BaseAdapter
 from sqlctx.core.dimension import Dimension
@@ -14,11 +14,14 @@ from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.segment import Segment
 from sqlctx.core.semantic_graph import SemanticGraph
+from sqlctx.fidelity import record_import_note
 
 # Only metadata XML is consumed from packages; bundled extracts are never read.
 _MAX_PACKAGE_MEMBERS = 10_000
 _MAX_PACKAGE_XML_BYTES = 64 * 1024 * 1024
 _MAX_PACKAGE_XML_RATIO = 1_000
+_MAX_EXPANDED_FORMULA = 65_536
+_MAX_CALCULATION_DEPTH = 64
 
 # --- Type mapping ---
 _DATATYPE_MAP: dict[str, str] = {
@@ -47,6 +50,10 @@ _AGGREGATION_MAP: dict[str, str] = {
     "min": "min",
     "max": "max",
     "median": "median",
+    "stdev": "stddev",
+    "stdevp": "stddev_pop",
+    "var": "variance",
+    "varp": "variance_pop",
 }
 
 _PASSTHROUGH_AGGS: set[str] = {"attr", "none", "user"}
@@ -106,6 +113,10 @@ _SIMPLE_SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # Simple function renames (Tableau name -> SQL name)
 _SIMPLE_RENAMES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bSTDEV\s*\(", re.IGNORECASE), "STDDEV("),
+    (re.compile(r"\bSTDEVP\s*\(", re.IGNORECASE), "STDDEV_POP("),
+    (re.compile(r"\bVAR\s*\(", re.IGNORECASE), "VARIANCE("),
+    (re.compile(r"\bVARP\s*\(", re.IGNORECASE), "VAR_POP("),
     (re.compile(r"\bMID\s*\(", re.IGNORECASE), "SUBSTRING("),
     (re.compile(r"\bFIND\s*\(", re.IGNORECASE), "STRPOS("),
     (re.compile(r"\bSTARTSWITH\s*\(", re.IGNORECASE), "STARTS_WITH("),
@@ -152,7 +163,9 @@ def _has_lod_or_table_calc(formula: str) -> bool:
     return False
 
 
-def _protect_tableau_literals_and_strip_comments(formula: str) -> tuple[str, list[tuple[str, str, bool]]]:
+def _protect_tableau_literals_and_strip_comments(
+    formula: str, *, field_refs: list[tuple[str, int, int]] | None = None, field_names: dict[str, str] | None = None
+) -> tuple[str, list[tuple[str, str, bool]]]:
     """Protect Tableau strings/field tokens and remove ``//`` comments."""
     out: list[str] = []
     replacements: list[tuple[str, str, bool]] = []
@@ -170,9 +183,11 @@ def _protect_tableau_literals_and_strip_comments(formula: str) -> tuple[str, lis
             end = formula.find("]", i + 1)
             if end >= 0:
                 field_name = formula[i + 1 : end]
+                qualifier = ""
                 if end + 2 < len(formula) and formula[end + 1 : end + 3] == ".[":
                     qualified_end = formula.find("]", end + 3)
                     if qualified_end >= 0:
+                        qualifier = field_name + "."
                         field_name = formula[end + 3 : qualified_end]
                         end = qualified_end
                 nonce = len(replacements)
@@ -181,7 +196,12 @@ def _protect_tableau_literals_and_strip_comments(formula: str) -> tuple[str, lis
                     nonce += 1
                     sentinel = f'"__sqlctx_tableau_field_{nonce}__"'
                 used_sentinels.add(sentinel)
-                replacements.append((sentinel, _quote_identifier_if_needed(_normalize_column_name(field_name)), False))
+                normalized_field = _normalize_column_name(field_name)
+                reference = qualifier + normalized_field
+                resolved = (field_names or {}).get(reference, normalized_field)
+                if field_refs is not None:
+                    field_refs.append((reference, i, end + 1))
+                replacements.append((sentinel, _quote_identifier_if_needed(resolved), False))
                 out.append(sentinel)
                 i = end + 1
                 continue
@@ -218,6 +238,48 @@ def _protect_tableau_literals_and_strip_comments(formula: str) -> tuple[str, lis
         out.append(sentinel)
         i = end
     return "".join(out), replacements
+
+
+def _expanded_calculations(columns: list[ET.Element]) -> dict[str, str | None]:
+    """Inline calculated fields before deciding their source table and aggregation grain."""
+    calculations = {
+        _normalize_column_name(column.get("name", "")): calc
+        for column in columns
+        if (calc := column.find("calculation")) is not None
+    }
+    expanded: dict[str, str | None] = {}
+
+    def expand(name: str, depth: int) -> str | None:
+        if name in expanded:
+            return expanded[name]
+        # A reference back to a pending field is a cycle. Bound both deep
+        # dependency chains and repeated references that double at each step.
+        if depth >= _MAX_CALCULATION_DEPTH:
+            return None
+        expanded[name] = None
+        calc = calculations[name]
+        formula = calc.get("formula")
+        if not formula or calc.get("class", "tableau") != "tableau":
+            return None
+        refs: list[tuple[str, int, int]] = []
+        _protect_tableau_literals_and_strip_comments(formula, field_refs=refs)
+        for ref, start, end in reversed(refs):
+            if ref not in calculations:
+                continue
+            child = expand(ref, depth + 1)
+            if not child:
+                return None
+            # A trailing // comment must not swallow the enclosing expression.
+            replacement = f"({child}\n)" if "//" in child else f"({child})"
+            if len(formula) + len(replacement) - (end - start) > _MAX_EXPANDED_FORMULA:
+                return None
+            formula = formula[:start] + replacement + formula[end:]
+        expanded[name] = formula
+        return formula
+
+    for name in calculations:
+        expand(name, 0)
+    return expanded
 
 
 def _find_matching_paren(s: str, open_pos: int) -> int:
@@ -490,6 +552,25 @@ def _translate_iif(text: str) -> str:
     return result
 
 
+def _translate_scalar_extrema(text: str) -> str:
+    """Tableau's two-argument MIN/MAX compare values on one row, including NULLs."""
+    for match in reversed(list(re.finditer(r"\b(MIN|MAX)\s*\(", text, re.I))):
+        end = _find_matching_paren(text, match.end() - 1)
+        if end == -1:
+            continue
+        args = _split_args_balanced(text[match.end() : end])
+        if len(args) != 2:
+            continue
+        left, right = args
+        function = "LEAST" if match.group(1).upper() == "MIN" else "GREATEST"
+        # DuckDB's LEAST/GREATEST ignore NULL operands.
+        comparison = f"CASE WHEN ({left}) IS NULL OR ({right}) IS NULL THEN NULL ELSE {function}({left}, {right}) END"
+        text = text[: match.start()] + comparison + text[end + 1 :]
+        if len(text) > _MAX_EXPANDED_FORMULA:
+            raise ValueError("Tableau scalar comparison exceeds expanded formula limit")
+    return text
+
+
 def _convert_string_concat(text: str) -> str:
     """Convert Tableau's + string concatenation to SQL ||.
 
@@ -509,7 +590,7 @@ def _convert_string_concat(text: str) -> str:
     return result
 
 
-def _translate_formula(formula: str | None) -> tuple[str | None, bool]:
+def _translate_formula(formula: str | None, *, field_names: dict[str, str] | None = None) -> tuple[str | None, bool]:
     """Translate Tableau calc formula to SQL.
 
     Returns:
@@ -519,14 +600,14 @@ def _translate_formula(formula: str | None) -> tuple[str | None, bool]:
     if formula is None:
         return (None, True)
 
-    protected, protected_replacements = _protect_tableau_literals_and_strip_comments(formula)
+    protected, protected_replacements = _protect_tableau_literals_and_strip_comments(formula, field_names=field_names)
 
     # All syntax decisions share the same lexical boundary. Unsupported-looking
     # text inside a literal or comment is never visible to the checks below.
     if _has_lod_or_table_calc(protected):
         return (formula, False)
 
-    result = protected.strip()
+    result = _translate_scalar_extrema(protected.strip())
 
     # Replace [Field] references with quoted column names (string-literal-aware)
     result = _replace_field_refs(result)
@@ -664,7 +745,7 @@ def _normalize_column_name(name: str) -> str:
 
 
 # --- Relation type groupings ---
-# Physical-layer set operations: members are stacked vertically (UNION ALL).
+# Physical-layer set operations: members are stacked vertically.
 # "union" is an explicit multi-table union; "batch-union" is a wildcard/pattern
 # union over many same-shaped tables. Both expose the same nested-relation shape.
 _SET_OPERATION_RELATIONS: set[str] = {"union", "batch-union"}
@@ -682,12 +763,50 @@ _SET_OPERATION_RELATIONS: set[str] = {"union", "batch-union"}
 _WRAPPER_RELATIONS: set[str] = {"pivot", "subquery", "stored-proc", "project", "text-transform"}
 
 
-def _extract_table_name(relation_elem: ET.Element) -> str | None:
-    """Extract qualified table name from a <relation type="table"> element."""
-    table_attr = relation_elem.get("table")
-    if table_attr:
-        return _strip_brackets(table_attr)
-    return None
+def _table_source(
+    relation: ET.Element, connection: ET.Element, *, context: Literal["logical", "union", "join"] | None = None
+) -> str | None:
+    """Resolve warehouse catalogs without splitting bracketed names such as [jan.csv]."""
+    table = relation.get("table")
+    if not table:
+        return None
+    if "*" in table:
+        raise ValueError("Tableau wildcard tables are unsupported")
+    parts = _FIELD_REF_RE.findall(table) if table.startswith("[") else table.split(".")
+    if not parts:
+        raise ValueError("Invalid Tableau table reference")
+    for named in connection.findall("named-connections/named-connection"):
+        if named.get("name") == relation.get("connection"):
+            warehouse = named.find("connection")
+            if warehouse is not None:
+                connection = warehouse
+            break
+    if len(parts) == 2 and connection.get("class") in ("bigquery", "snowflake"):
+        catalog = connection.get("project") or connection.get("CATALOG") or connection.get("dbname")
+        if catalog:
+            parts.insert(0, catalog)
+    from sqlglot.dialects import DuckDB
+
+    reserved = DuckDB.generator_class.RESERVED_KEYWORDS
+    sql = ".".join(
+        part
+        if context in (None, "union") and _SIMPLE_SQL_IDENTIFIER_RE.fullmatch(part) and part.lower() not in reserved
+        else _quote_sql_identifier(part)
+        for part in parts
+    )
+    if context == "join" and (name := relation.get("name")):
+        sql += f" AS {_quote_sql_identifier(name)}"
+    return sql
+
+
+def _uses_parameter_sql(sql: str) -> bool:
+    """Workbook placeholders in SQL comments or literals are ordinary text."""
+    from sqlctx.sql.fragment import protected_sql_spans
+
+    return any(
+        not any(start <= match.start() < end for start, end, _ in protected_sql_spans(sql))
+        for match in re.finditer(r"<\[Parameters\]\.\[[^\]]+\]>", sql, re.I)
+    )
 
 
 def _iter_child_relations(relation_elem: ET.Element) -> list[ET.Element]:
@@ -796,22 +915,24 @@ _TABLEAU_NS_PREFIXES = [
 _NS_ATTR_RE = re.compile(r"(?<=\s)(\w[\w.]*):([\w][\w-]*)(?==)")
 
 
-def _parse_tableau_xml(xml_path: Path) -> ET.Element:
+class _TableauTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError("Tableau XML must not contain DOCTYPE or ENTITY declarations")
+
+
+def _parse_tableau_xml(content: bytes) -> ET.Element:
     """Parse Tableau XML, handling undeclared namespace prefixes.
 
     Tableau files use namespace-prefixed attributes (e.g. user:ui-builder)
     without always declaring them. This causes ET.parse to fail with
-    "unbound prefix". We handle this by injecting namespace declarations
-    into the root element on retry.
+    "unbound prefix". Normalize those attributes on retry.
     """
     try:
-        tree = ET.parse(xml_path)
-        return tree.getroot()
+        return ET.fromstring(content, parser=ET.XMLParser(target=_TableauTreeBuilder()))
     except ET.ParseError:
-        content = xml_path.read_text(encoding="utf-8")
         # Replace namespace-prefixed attributes with underscored versions
-        content = _NS_ATTR_RE.sub(r"\1_\2", content)
-        return ET.fromstring(content)
+        normalized = _NS_ATTR_RE.sub(r"\1_\2", content.decode("utf-8"))
+        return ET.fromstring(normalized, parser=ET.XMLParser(target=_TableauTreeBuilder()))
 
 
 def _is_relation_tag(tag: str) -> bool:
@@ -904,7 +1025,7 @@ def _extract_join_columns(expr: ET.Element) -> list[tuple[str, str]]:
     op = expr.get("op", "")
     sub_exprs = expr.findall("expression")
 
-    if op == "=" and len(sub_exprs) >= 2:
+    if op == "=" and len(sub_exprs) == 2 and not any(len(child) for child in sub_exprs):
         left = _strip_brackets(sub_exprs[0].get("op", ""))
         right = _strip_brackets(sub_exprs[1].get("op", ""))
         if left and right:
@@ -915,7 +1036,10 @@ def _extract_join_columns(expr: ET.Element) -> list[tuple[str, str]]:
         # Compound condition: collect ALL equality clauses
         pairs = []
         for child in sub_exprs:
-            pairs.extend(_extract_join_columns(child))
+            child_pairs = _extract_join_columns(child)
+            if not child_pairs:
+                raise ValueError("Unsupported Tableau compound join predicate")
+            pairs.extend(child_pairs)
         return pairs
 
     return []
@@ -929,6 +1053,7 @@ class _JoinInfo:
     right_table_qualified: str
     join_type: str  # inner, left, right, full, cross
     column_pairs: list[tuple[str, str]]  # [(left_col, right_col), ...]
+    nested: list["_JoinInfo"] = field(default_factory=list)
 
 
 @dataclass
@@ -944,10 +1069,6 @@ class _CollectionInfo:
     @property
     def base_table_qualified(self) -> str | None:
         return self.tables[0][1] if self.tables else None
-
-    @property
-    def table_map(self) -> dict[str, str]:
-        return dict(self.tables)
 
 
 @dataclass
@@ -965,6 +1086,8 @@ class _ObjectGraphInfo:
 
     relationships: list[Relationship]
     joins: list[_ObjectGraphJoin]
+    objects: dict[str, str] = field(default_factory=dict)
+    unique_keys: dict[str, list[list[str]]] = field(default_factory=dict)
     # Tableau Semantics-layer attributes read from the <object-graph> element:
     #   semantic_layer -> value of the "semantic-layer" attribute (e.g. "true")
     #   is_legacy      -> value of the "is-legacy" attribute (e.g. "false")
@@ -1009,12 +1132,6 @@ def _quote_column_reference(column_name: str) -> str:
     return ".".join(_quote_identifier_if_needed(part) for part in parts if part)
 
 
-def _quote_table_reference(table_name: str) -> str:
-    """Quote a possibly-qualified table reference."""
-    parts = _strip_brackets(table_name).split(".")
-    return ".".join(_quote_sql_identifier(part) for part in parts if part)
-
-
 def _normalize_parent_name(name: str | None) -> str | None:
     """Normalize a Tableau parent-name/table identifier to its logical table name."""
     if not name:
@@ -1023,11 +1140,70 @@ def _normalize_parent_name(name: str | None) -> str | None:
     return stripped.rsplit(".", 1)[-1]
 
 
+def _unique_model_name(name: str, models: dict[str, Model]) -> str:
+    candidate = name
+    index = 1
+    while candidate in models:
+        index += 1
+        candidate = f"{name}_{index}"
+    if candidate != name:
+        record_import_note(
+            "tableau.duplicate_datasource", f"Renamed {name!r} to {candidate!r}", severity="approximated"
+        )
+    return candidate
+
+
+def _logical_field_names(fields: dict[str, tuple[str, str]]) -> dict[str, str]:
+    """Resolve local names and table-qualified physical names to projected columns."""
+    names = {local: local for local in fields}
+    # Several local fields may legitimately refer to the same physical column.
+    for local, (owner, column) in fields.items():
+        names.setdefault(f"{owner}.{column}", local)
+    for local, (owner, _) in fields.items():
+        names[f"{owner}.{local}"] = local
+    return names
+
+
+def _lower_logical_aggregates(model: Model) -> None:
+    """Give the fanout planner a separate aggregate input for each term in e.g. SUM(x)/SUM(y)."""
+    import sqlglot
+    from sqlglot import exp
+
+    occupied = {item.name for item in [*model.dimensions, *model.metrics]}
+    inputs = {
+        (item.agg, item.sql): item.name
+        for item in model.metrics
+        if item.agg and _SIMPLE_SQL_IDENTIFIER_RE.fullmatch(item.name)
+    }
+    for metric in list(model.metrics):
+        if metric.agg or metric.type or not metric.sql:
+            continue
+        expression = sqlglot.parse_one(metric.sql, read="duckdb")
+        aggregates = list(expression.find_all(exp.AggFunc))
+        if not aggregates:
+            continue
+        for aggregate in aggregates:
+            index = len(inputs)
+            while (name := f"__tableau_agg_{index}") in occupied:
+                index += 1
+            operand = Metric(name=name, sql=aggregate.sql(dialect="duckdb"), public=False)
+            if operand.agg is None or aggregate.find_ancestor(exp.AggFunc):
+                raise ValueError(f"Unsupported Tableau logical aggregation in {metric.name}")
+            key = operand.agg, operand.sql
+            if key not in inputs:
+                inputs[key] = name
+                occupied.add(name)
+                model.metrics.append(operand)
+            aggregate.replace(exp.column(inputs[key]))
+        metric.type = "derived"
+        metric.sql = expression.sql(dialect="duckdb")
+
+
 class TableauAdapter(BaseAdapter):
     """Adapter for importing Tableau .tds/.twb/.tdsx/.twbx datasource definitions.
 
     Transforms Tableau definitions into sqlctx format:
-    - Data sources -> Models
+    - Data sources -> Models (one per logical table for collections)
     - Columns with role=dimension -> Dimensions
     - Columns with role=measure -> Metrics
     - Drill paths -> Dimension hierarchies
@@ -1047,108 +1223,109 @@ class TableauAdapter(BaseAdapter):
         graph = SemanticGraph()
         source_path = Path(source)
 
-        if source_path.is_dir():
-            for file_path in sorted(source_path.rglob("*")):
-                if file_path.suffix.lower() in (".tds", ".twb"):
-                    file_graph = self._parse_xml(file_path)
-                    for model in file_graph.models.values():
-                        graph.add_model(model)
-                elif file_path.suffix.lower() in (".tdsx", ".twbx"):
-                    file_graph = self._unzip_and_parse(file_path)
-                    for model in file_graph.models.values():
-                        graph.add_model(model)
-        elif source_path.suffix.lower() in (".tdsx", ".twbx"):
-            graph = self._unzip_and_parse(source_path)
-        else:
-            graph = self._parse_xml(source_path)
-
+        paths = sorted(source_path.rglob("*")) if source_path.is_dir() else [source_path]
+        for path in paths:
+            if not path.is_file() and path != source_path:
+                continue
+            if path.suffix.lower() in (".tdsx", ".twbx"):
+                self._unzip_and_parse(path, graph)
+            elif path == source_path or path.suffix.lower() in (".tds", ".twb"):
+                self._parse_xml(path.read_bytes(), graph)
         return graph
 
-    def _parse_xml(self, xml_path: Path) -> SemanticGraph:
-        """Parse a .tds or .twb XML file."""
-        graph = SemanticGraph()
-        root = _parse_tableau_xml(xml_path)
-
+    def _parse_xml(self, content: bytes, graph: SemanticGraph) -> None:
+        root = _parse_tableau_xml(content)
         if root.tag == "datasource":
-            model = self._parse_datasource(root)
-            if model:
-                graph.add_model(model)
+            self._parse_datasource(root, graph)
         elif root.tag == "workbook":
-            datasources = root.find("datasources")
-            if datasources is not None:
-                for ds_elem in datasources.findall("datasource"):
-                    # Skip the Parameters datasource
-                    name = ds_elem.get("formatted-name") or ds_elem.get("name") or ""
-                    if name.lower() == "parameters":
-                        continue
-                    model = self._parse_datasource(ds_elem)
-                    if model:
-                        graph.add_model(model)
+            sources = root.findall("datasources/datasource")
+            parameters = [
+                ds
+                for ds in sources
+                if any(ds.get(attr, "").casefold() == "parameters" for attr in ("name", "formatted-name"))
+            ]
+            parameter_names = {ds.get("name") for ds in parameters}
+            for worksheet in root.findall("worksheets/worksheet"):
+                names = {ds.get("name", "") for ds in worksheet.findall(".//datasources/datasource")}
+                if len({name for name in names - parameter_names if name and name.casefold() != "parameters"}) > 1:
+                    record_import_note(
+                        "tableau.blend", "Worksheet blending is not modeled", source=worksheet.get("name")
+                    )
+            for ds_elem in sources:
+                if ds_elem not in parameters:
+                    self._parse_datasource(ds_elem, graph)
 
-        return graph
-
-    def _parse_datasource(self, ds_elem: ET.Element) -> Model | None:
-        """Parse a single <datasource> element into a Model."""
-        # Extract name
-        name = ds_elem.get("formatted-name") or ds_elem.get("name") or ds_elem.get("caption")
-        if not name:
-            return None
+    def _parse_datasource(self, ds_elem: ET.Element, graph: SemanticGraph) -> None:
+        original = ds_elem.get("formatted-name") or ds_elem.get("name") or ds_elem.get("caption")
+        if not original:
+            return
+        # Dots delimit model.field in query references. Tableau's generated
+        # federated names often contain dots and may repeat across a workbook.
+        name = original
+        if "." in name:
+            name = (ds_elem.get("caption") or original).replace(".", "_")
+        name = _unique_model_name(name, graph.models)
+        if any(_local_tag(child.tag).split("...")[-1] == "filter" for child in ds_elem.iter()):
+            raise ValueError(f"{name}: Tableau datasource filters cannot be enforced")
+        if any(
+            _local_tag(child.tag).split("...")[-1] == "one-time-sql"
+            or (_get_attr_local(child, "one-time-sql") or "").strip()
+            for child in ds_elem.iter()
+        ):
+            raise ValueError(f"{name}: Tableau initial SQL cannot be applied")
 
         # Extract table reference and join info
         table = None
         sql = None
+        metadata_lookup = self._build_metadata_lookup(ds_elem)
+        fields = self._build_collection_field_sources(metadata_lookup)
+        joins: list[_JoinInfo] = []
         relationships: list[Relationship] = []
         collection_info: _CollectionInfo | None = None
+        single_owner = None
         connection = ds_elem.find("connection")
         if connection is not None:
+            if len(ds_elem.findall("connection")) > 1 or len(connection.findall("relation")) > 1:
+                raise ValueError(f"{name}: multiple independent Tableau relations require separate sources")
             relation = _find_relation_element(connection)
             if relation is not None:
                 rel_type = relation.get("type")
                 if rel_type == "table":
-                    table = _extract_table_name(relation)
-                elif rel_type == "join":
-                    base_table, joins = self._parse_relation_tree(relation)
-                    if joins:
-                        sql = self._build_join_sql(base_table, joins)
-                        relationships = self._extract_relationships(joins)
-                    else:
-                        table = base_table
+                    table = _table_source(relation, connection)
+                    single_owner = relation.get("name") or _normalize_parent_name(relation.get("table"))
                 elif rel_type == "text":
                     # Custom SQL
                     sql = relation.text or relation.get("table")
+                    single_owner = relation.get("name")
                 elif rel_type == "collection":
-                    collection_info = self._parse_collection(relation)
+                    collection_info = self._parse_collection(relation, connection)
                     table = collection_info.base_table_qualified
+                    if len(collection_info.tables) == 1:
+                        single_owner = collection_info.base_table_name
                 elif rel_type in _SET_OPERATION_RELATIONS:
-                    # union / batch-union: stack member relations with UNION ALL
-                    union_sql = self._build_union_sql(relation)
-                    if union_sql:
-                        # Either a multi-member UNION ALL or a single member that
-                        # resolved to a "SELECT * FROM <source>" select. Both are
-                        # derived SQL, not a bare table reference, so store them as
-                        # model.sql; the generator wraps model.sql as "(<sql>) AS t".
-                        sql = union_sql
+                    # A single member is also derived SQL, never a table name.
+                    sql = self._build_union_sql(relation, connection)
                 elif rel_type == "pivot":
                     # Pivot reshapes wide source columns into "Pivot Field Names"/
                     # "Pivot Field Values" outputs. Synthesize UNPIVOT derived SQL
                     # so the model queries those output columns rather than the raw
                     # child table where they do not exist.
-                    pivot_sql = self._build_pivot_sql(relation)
+                    pivot_sql = self._build_pivot_sql(relation, connection)
                     if pivot_sql:
                         sql = pivot_sql
                     else:
                         # Source columns not declared: fall back to the wrapped
                         # child table (best effort for minimal datasources).
-                        base_table, _ = self._parse_relation_tree(relation)
+                        base_table, _ = self._parse_relation_tree(relation, connection)
                         table = base_table
-                elif rel_type in _WRAPPER_RELATIONS:
+                elif rel_type == "join" or rel_type in _WRAPPER_RELATIONS:
                     # subquery / stored-proc / project / text-transform:
                     # derived relations that wrap a child relation or raw SQL.
-                    base_table, joins = self._parse_relation_tree(relation)
+                    base_table, joins = self._parse_relation_tree(relation, connection)
                     if joins:
-                        sql = self._build_join_sql(base_table, joins)
+                        sql = self._build_join_sql(base_table, joins, fields)
                         relationships = self._extract_relationships(joins)
-                    elif base_table is not None and (base_table.startswith("(") or " " in base_table):
+                    elif base_table is not None and base_table.startswith("("):
                         # Returned a subquery/derived expression -> use as SQL.
                         # Strip any outer "AS <alias>" so the generator's own
                         # "(<sql>) AS t" wrapping does not double-alias it.
@@ -1156,18 +1333,42 @@ class TableauAdapter(BaseAdapter):
                     else:
                         table = base_table
 
-        # Build metadata lookup from <metadata-records> before object-graph parsing so
-        # collection sources can build a projected joined SQL model.
-        metadata_lookup = self._build_metadata_lookup(ds_elem)
+        # Bind each local field to its logical table before reading relationships.
+        logical = collection_info is not None and len(collection_info.tables) > 1
+        if joins or logical:
+            # Both joined and logical sources project local field names. Resolve
+            # expressions against that projection, including orphan dimensions.
+            for raw, info in metadata_lookup.items():
+                if (local := _normalize_column_name(raw)) in fields:
+                    info["source_column_name"] = local
+        columns = [col for col in ds_elem if col.tag == "column" or col.tag.endswith(".true...column")]
+        field_names = _logical_field_names(fields)
+        if not logical and not joins:
+            physical = {
+                _normalize_column_name(local): info["source_column_name"]
+                for local, info in metadata_lookup.items()
+                if info.get("source_column_name")
+            }
+            field_names = {ref: physical[local] for ref, local in field_names.items()}
+            field_names.update(physical)
+            if single_owner:
+                for col in columns:
+                    if col.find("calculation") is None:
+                        local = _normalize_column_name(col.get("name", ""))
+                        field_names.setdefault(f"{single_owner}.{local}", physical.get(local, local))
+        if sql and _uses_parameter_sql(sql):
+            record_import_note(
+                "tableau.parameter_sql",
+                "Custom SQL requires workbook parameters",
+                severity="unsupported",
+                location=name,
+            )
+            sql = None
 
         # Parse object-graph for relationships (Tableau 2020.2+ data model)
         # The object-graph is a sibling of <connection>, not inside it
-        object_graph = self._parse_object_graph(ds_elem)
-        if collection_info and object_graph.joins:
-            sql = self._build_collection_sql(collection_info, object_graph.joins, metadata_lookup)
-            table = None if sql else collection_info.base_table_qualified
-            relationships = object_graph.relationships
-        elif not relationships and object_graph.relationships:
+        object_graph = self._parse_object_graph(ds_elem, fields, field_names if logical else {})
+        if not relationships and object_graph.relationships:
             relationships = object_graph.relationships
 
         # Parse columns
@@ -1175,8 +1376,32 @@ class TableauAdapter(BaseAdapter):
         metrics: list[Metric] = []
         seen_column_names: set[str] = set()
 
-        for col_elem in ds_elem.findall("column"):
-            result = self._parse_column(col_elem, metadata_lookup)
+        count_tables: dict[str, str] = {}
+        calculation_owners: dict[str, str | None] = {}
+        calculations = _expanded_calculations(columns)
+        for col_elem in columns:
+            raw_name = col_elem.get("name", "")
+            if raw_name.startswith("[__tableau_internal_object_id__].["):
+                object_id = raw_name.removeprefix("[__tableau_internal_object_id__].[").removesuffix("]")
+                owner = object_graph.objects.get(object_id) or col_elem.get("caption")
+                if not owner:
+                    raise ValueError(f"{name}: unresolved Tableau table count")
+                count_name = _get_attr_local(col_elem, "ossie-name") or re.sub(r"\W+", "_", owner) + "_Count"
+                if count_name in count_tables:
+                    raise ValueError(f"{name}: duplicate Tableau count metric {count_name}")
+                count_tables[count_name] = owner
+                metrics.append(
+                    Metric(
+                        name=count_name,
+                        agg="count",
+                        label=f"{owner} (Count)",
+                        public=col_elem.get("hidden", "").lower() != "true",
+                    )
+                )
+                continue
+            result = self._parse_column(
+                col_elem, metadata_lookup, field_names, fields if logical else None, calculation_owners, calculations
+            )
             if result is None:
                 continue
             seen_column_names.add(result.name)
@@ -1188,23 +1413,14 @@ class TableauAdapter(BaseAdapter):
         # Import orphan columns from metadata-records (physical columns with no
         # explicit <column> element, i.e. never customized by the user in Tableau)
         self._import_orphan_metadata_columns(metadata_lookup, seen_column_names, dimensions, metrics)
+        if count_tables.keys() & seen_column_names:
+            raise ValueError(f"{name}: Tableau count metric conflicts with a field")
 
         # Apply drill-path hierarchies
         self._apply_drill_paths(ds_elem, dimensions)
 
-        # Parse groups as segments
-        segments = self._parse_groups_as_segments(ds_elem)
-
-        # Determine primary key
-        primary_key = self._infer_primary_key(dimensions, metrics, metadata_lookup, collection_info)
-        if collection_info and sql:
-            sql = self._inject_collection_primary_key_sql(
-                sql,
-                primary_key,
-                collection_info,
-                metadata_lookup,
-            )
-            primary_key = "__tableau_pk"
+        # Keep groups on the logical table that owns their source field.
+        groups = self._parse_groups_as_segments(ds_elem)
 
         # Surface Tableau Semantics-layer attributes (semantic-layer / is-legacy)
         # from the object-graph as model metadata so downstream consumers can
@@ -1217,6 +1433,25 @@ class TableauAdapter(BaseAdapter):
             if object_graph.is_legacy is not None:
                 model_metadata["tableau_is_legacy"] = object_graph.is_legacy
 
+        if name != original:
+            model_metadata = {**(model_metadata or {}), "tableau_source_name": original}
+        if collection_info and logical:
+            models = self._add_logical_models(graph, name, collection_info, object_graph, fields, model_metadata)
+            self._assign_logical_fields(models, fields, dimensions, metrics, count_tables, calculation_owners)
+            for level, segment in groups:
+                owner = fields.get(level)
+                target = models[owner[0]] if owner else graph.models[name]
+                target.segments.append(segment)
+            return
+        primary_key = self._infer_primary_key(
+            dimensions,
+            [metric for metric in metrics if metric.name not in count_tables],
+            metadata_lookup,
+            collection_info,
+        )
+        if not table and not sql:
+            primary_key = None
+            record_import_note("tableau.no_tables", f"{name} has no usable source", severity="unsupported")
         model = Model(
             name=name,
             table=table,
@@ -1225,16 +1460,116 @@ class TableauAdapter(BaseAdapter):
             dimensions=dimensions,
             metrics=metrics,
             relationships=relationships,
-            segments=segments,
+            segments=[segment for _, segment in groups],
             metadata=model_metadata,
         )
 
-        return model
+        graph.add_model(model)
+
+    def _add_logical_models(
+        self,
+        graph: SemanticGraph,
+        name: str,
+        collection: _CollectionInfo,
+        objects: _ObjectGraphInfo,
+        fields: dict[str, tuple[str, str]],
+        model_metadata: dict | None,
+    ) -> dict[str, Model]:
+        """Aggregate at the logical table's grain, before unrelated tables can fan out its rows."""
+        models: dict[str, Model] = {}
+        for table, source in collection.tables:
+            if table in models:
+                raise ValueError(f"{name}: duplicate logical table {table}")
+            model_name = (
+                name if not models else _unique_model_name(re.sub(r"\W+", "_", f"{name}_{table}"), graph.models)
+            )
+            projection = [
+                f"{_quote_sql_identifier(column)} AS {_quote_sql_identifier(local)}"
+                for local, (owner, column) in fields.items()
+                if owner == table
+            ]
+            if not projection:
+                raise ValueError(f"{name}: no column bindings for logical table {table}")
+            # A per-scan row identity lets the planner deduplicate join fanout
+            # without assuming a foreign key uniquely identifies a source row.
+            # All inter-table joins use actual Tableau key columns.
+            keys = objects.unique_keys.get(table, [])
+            if not keys:
+                if "__tableau_pk" in fields:
+                    raise ValueError(f"{name}: reserved logical table column __tableau_pk")
+                projection.insert(0, 'ROW_NUMBER() OVER () AS "__tableau_pk"')
+            model = Model(
+                name=model_name,
+                sql=f"SELECT {', '.join(projection)} FROM {source}",
+                primary_key=keys[0] if keys else "__tableau_pk",
+                unique_keys=keys[1:] or None,
+                metadata={**(model_metadata or {}), "tableau_logical_table": table},
+            )
+            graph.add_model(model)
+            models[table] = model
+
+        for join, rel in zip(objects.joins, objects.relationships, strict=True):
+            if join.first_table not in models or join.second_table not in models:
+                raise ValueError(f"{name}: unknown logical relationship endpoint")
+            for left, right in join.column_pairs:
+                if (
+                    fields.get(left, (None,))[0] != join.first_table
+                    or fields.get(right, (None,))[0] != join.second_table
+                ):
+                    raise ValueError(f"{name}: unresolved Tableau relationship columns {left}, {right}")
+            rel.name = models[join.second_table].name
+            models[join.first_table].relationships.append(rel)
+        return models
+
+    def _assign_logical_fields(
+        self,
+        models: dict[str, Model],
+        fields: dict[str, tuple[str, str]],
+        dimensions: list[Dimension],
+        metrics: list[Metric],
+        count_tables: dict[str, str],
+        calculation_owners: dict[str, str | None],
+    ) -> None:
+        root = next(iter(models.values()))
+        for item in [*dimensions, *metrics]:
+            owner = count_tables.get(item.name)
+            if item.name in calculation_owners:
+                owner = calculation_owners[item.name]
+            elif item.name in fields:
+                owner = fields[item.name][0]
+            elif owner is None:
+                raise ValueError(f"{root.name}: unresolved Tableau logical field {item.name}")
+            if owner is not None and owner not in models:
+                raise ValueError(f"{root.name}: unknown logical table {owner} for {item.name}")
+            target = models[owner] if owner else root
+            if isinstance(item, Dimension):
+                target.dimensions.append(item)
+            else:
+                target.metrics.append(item)
+                # Preserve datasource-qualified metric references for simple
+                # identifiers. Other measures remain on their logical table.
+                if target is not root and _SIMPLE_SQL_IDENTIFIER_RE.fullmatch(item.name):
+                    root.metrics.append(
+                        Metric(
+                            name=item.name,
+                            type="derived",
+                            sql="NULL" if item.sql == "NULL" else f"{target.name}.{item.name}",
+                            label=item.label,
+                            public=item.public,
+                            metadata=item.metadata,
+                        )
+                    )
+        for model in models.values():
+            _lower_logical_aggregates(model)
 
     def _parse_column(
         self,
         col_elem: ET.Element,
         metadata_lookup: dict[str, dict],
+        field_names: dict[str, str],
+        logical_fields: dict[str, tuple[str, str]] | None,
+        calculation_owners: dict[str, str | None],
+        calculations: dict[str, str | None],
     ) -> Dimension | Metric | None:
         """Parse a single <column> element into a Dimension or Metric."""
         raw_name = col_elem.get("name")
@@ -1250,9 +1585,7 @@ class TableauAdapter(BaseAdapter):
 
         # Check for calculated field
         calc_elem = col_elem.find("calculation")
-        formula = None
-        if calc_elem is not None:
-            formula = calc_elem.get("formula")
+        formula = calculations.get(col_name) if calc_elem is not None else None
 
         # Try metadata lookup for additional type info
         meta_info = metadata_lookup.get(raw_name, {})
@@ -1263,12 +1596,63 @@ class TableauAdapter(BaseAdapter):
 
         # Translate formula if present
         sql_expr = None
+        if not formula and meta_info.get("source_column_name"):
+            sql_expr = _quote_identifier_if_needed(meta_info["source_column_name"])
         is_translatable = True
         metadata = None
+        if calc_elem is not None and not formula:
+            record_import_note(
+                "tableau.calculation",
+                "Unsupported calculation class, missing formula or unresolved calculation dependency",
+                severity="unsupported",
+                location=col_name,
+            )
+            metadata = {"tableau_calculation": ET.tostring(calc_elem, encoding="unicode")}
+            if logical_fields is not None:
+                source = _normalize_column_name(calc_elem.get("column", "") or calc_elem.get("formula", ""))
+                calculation_owners[col_name] = logical_fields.get(source, (None,))[0]
+            is_translatable = False
         if formula:
-            sql_expr, is_translatable = _translate_formula(formula)
+            spans: list[tuple[str, int, int]] = []
+            protected, _ = _protect_tableau_literals_and_strip_comments(formula, field_refs=spans)
+            refs = {ref for ref, _, _ in spans}
+            if logical_fields is not None:
+                owners = {logical_fields[field_names[ref]][0] for ref in refs if ref in field_names}
+                if len(owners) > 1 or any(ref not in field_names for ref in refs):
+                    record_import_note(
+                        "tableau.logical_calculation",
+                        "Calculation spans tables or unresolved fields",
+                        severity="unsupported",
+                        location=col_name,
+                    )
+                    is_translatable = False
+                calculation_owners[col_name] = next(iter(owners)) if len(owners) == 1 else None
+            elif any("." in ref and ref not in field_names for ref in refs):
+                # Never turn a workbook parameter or a blended field into a
+                # same-named physical column in the current datasource.
+                is_translatable = False
+            if re.search(
+                r"\b(?:USERNAME|FULLNAME|ISMEMBEROF|ISUSERNAME|ISFULLNAME|USERATTRIBUTE|USERATTRIBUTEINCLUDES)\s*\(",
+                protected,
+                re.I,
+            ):
+                record_import_note(
+                    "tableau.identity",
+                    "Tableau identity functions cannot be evaluated",
+                    severity="unsupported",
+                    location=col_name,
+                )
+                is_translatable = False
+            elif is_translatable:
+                sql_expr, is_translatable = _translate_formula(formula, field_names=field_names)
             if not is_translatable:
-                metadata = {"tableau_formula": formula}
+                record_import_note(
+                    "tableau.formula",
+                    "Formula preserved as a hidden placeholder",
+                    severity="unsupported",
+                    location=col_name,
+                )
+                metadata = {"tableau_formula": calc_elem.get("formula")}
 
         # Untranslatable formulas (LOD, table calcs) produce non-queryable fields
         # with NULL sql to prevent raw Tableau syntax in generated SQL
@@ -1277,6 +1661,24 @@ class TableauAdapter(BaseAdapter):
             sql_expr = "NULL"
 
         if role == "measure":
+            # A row-level calculated measure is aggregated *after* evaluating
+            # its expression. Without an agg the planner treats field references
+            # as metrics and [price] * [quantity] becomes SUM(price) * SUM(quantity).
+            aggregate_formula = (
+                is_translatable
+                and formula
+                and any(
+                    m.group(1).lower() in _AGGREGATION_MAP
+                    for m in _FUNC_CALL_RE.finditer(_translate_scalar_extrema(protected))
+                )
+            )
+            if aggregate_formula:
+                aggregation = None
+            elif is_translatable and not aggregation and (not formula or formula.strip() != "1"):
+                aggregation = "sum" if datatype in ("real", "integer") else "count"
+                record_import_note(
+                    "tableau.default_aggregation", f"Inferred {aggregation} for {col_name}", severity="approximated"
+                )
             return self._build_metric(
                 col_name, aggregation, sql_expr, caption, hidden, is_translatable, formula, metadata
             )
@@ -1327,8 +1729,6 @@ class TableauAdapter(BaseAdapter):
 
         # Tableau's "Number of Records" pattern: formula='1' with no aggregation
         # This is equivalent to COUNT(*)
-        # Tableau's "Number of Records" pattern: formula='1' with no aggregation
-        # This is equivalent to COUNT(*)
         if formula and formula.strip() == "1" and not mapped_agg and agg_lower not in _PASSTHROUGH_AGGS:
             return Metric(name=name, agg="count", sql=None, label=caption, public=not hidden)
 
@@ -1366,6 +1766,13 @@ class TableauAdapter(BaseAdapter):
         <connection>, not a direct child of <datasource>. Use recursive search.
         """
         lookup: dict[str, dict] = {}
+        # Some published TDS files only have the local-to-physical <cols>
+        # bindings. Metadata records, when present, add type and aggregation.
+        for mapping in ds_elem.findall("connection/cols/map"):
+            local = mapping.get("key")
+            parts = _FIELD_REF_RE.findall(mapping.get("value", ""))
+            if local and len(parts) == 2:
+                lookup[local] = {"source_table_name": parts[0], "source_column_name": parts[1]}
         metadata_records = ds_elem.find(".//metadata-records")
         if metadata_records is None:
             return lookup
@@ -1378,7 +1785,7 @@ class TableauAdapter(BaseAdapter):
                 continue
             local_name = local_name_elem.text
 
-            info: dict[str, str] = {}
+            info: dict[str, str] = lookup.get(local_name, {})
             local_type_elem = record.find("local-type")
             if local_type_elem is not None and local_type_elem.text:
                 info["local_type"] = local_type_elem.text
@@ -1398,7 +1805,12 @@ class TableauAdapter(BaseAdapter):
                 if normalized_parent:
                     info["source_table_name"] = normalized_parent
 
-            source_column = info.get("remote_alias") or _normalize_column_name(local_name)
+            source_column = (
+                info.get("source_column_name")
+                or record.findtext("remote-name")
+                or info.get("remote_alias")
+                or _normalize_column_name(local_name)
+            )
             if source_column:
                 info["source_column_name"] = source_column
 
@@ -1429,11 +1841,9 @@ class TableauAdapter(BaseAdapter):
 
             local_type = info.get("local_type")
             aggregation = info.get("aggregation", "")
-            remote_alias = info.get("remote_alias")
             agg_lower = aggregation.lower() if aggregation else ""
 
-            # Use remote_alias as the SQL expression (actual DB column name)
-            sql = _quote_identifier_if_needed(remote_alias or col_name)
+            sql = _quote_identifier_if_needed(info.get("source_column_name") or col_name)
 
             # Role inference based on type and aggregation
             is_measure = agg_lower in measure_aggs and local_type in ("real", "integer")
@@ -1468,61 +1878,50 @@ class TableauAdapter(BaseAdapter):
                 if child_name in dim_by_name:
                     dim_by_name[child_name].parent = parent_name
 
-    def _unzip_and_parse(self, zip_path: Path) -> SemanticGraph:
-        """Read bounded metadata XML from a package without extracting assets."""
+    def _unzip_and_parse(self, zip_path: Path, graph: SemanticGraph) -> None:
+        """Read all matching metadata members, bounded across the package."""
         with zipfile.ZipFile(zip_path, "r") as zf:
             members = zf.infolist()
             if len(members) > _MAX_PACKAGE_MEMBERS:
                 raise ValueError("Tableau package exceeds member count limit")
-            # TWBX packages can contain workbook-level .twb files plus packaged
-            # datasource .tds files. Prefer the file type that matches the package.
-            candidates = sorted(
-                (
-                    member
-                    for member in members
-                    if not member.is_dir() and Path(member.filename).suffix.lower() in (".tds", ".twb")
-                ),
-                key=lambda member: member.filename,
-            )
-            preferred_suffixes = (".twb", ".tds") if zip_path.suffix.lower() == ".twbx" else (".tds", ".twb")
-            for suffix in preferred_suffixes:
-                for member in candidates:
-                    if Path(member.filename).suffix.lower() != suffix:
-                        continue
-                    if member.file_size > _MAX_PACKAGE_XML_BYTES:
-                        raise ValueError("Tableau package XML exceeds expanded size limit")
-                    if member.file_size > max(1, member.compress_size) * _MAX_PACKAGE_XML_RATIO:
-                        raise ValueError("Tableau package XML exceeds compression ratio limit")
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        # Never use an archive-controlled name as a filesystem path.
-                        inner_file = Path(tmpdir) / ("metadata" + suffix)
-                        with zf.open(member) as source, inner_file.open("wb") as destination:
-                            total = 0
-                            while chunk := source.read(64 * 1024):
-                                total += len(chunk)
-                                if total > _MAX_PACKAGE_XML_BYTES:
-                                    raise ValueError("Tableau package XML exceeds expanded size limit")
-                                destination.write(chunk)
-                        return self._parse_xml(inner_file)
+            # A workbook can include copies of its embedded datasources.
+            # Prefer workbook definitions there, and datasource definitions in TDSX.
+            suffixes = (".twb", ".tds") if zip_path.suffix.lower() == ".twbx" else (".tds", ".twb")
+            for suffix in suffixes:
+                matches = [m for m in members if not m.is_dir() and Path(m.filename).suffix.lower() == suffix]
+                if matches:
+                    break
+            remaining = _MAX_PACKAGE_XML_BYTES
+            for member in sorted(matches, key=lambda item: item.filename):
+                if member.file_size > remaining:
+                    raise ValueError("Tableau package XML exceeds expanded size limit")
+                if member.file_size > max(1, member.compress_size) * _MAX_PACKAGE_XML_RATIO:
+                    raise ValueError("Tableau package XML exceeds compression ratio limit")
+                with zf.open(member) as source:
+                    content = source.read(remaining + 1)
+                remaining -= len(content)
+                if remaining < 0:
+                    raise ValueError("Tableau package XML exceeds expanded size limit")
+                self._parse_xml(content, graph)
 
-        return SemanticGraph()
-
-    def _parse_collection(self, relation_elem: ET.Element) -> _CollectionInfo:
+    def _parse_collection(self, relation_elem: ET.Element, connection: ET.Element) -> _CollectionInfo:
         """Parse a <relation type="collection"> element (Tableau 2020.2+ data model)."""
         tables: list[tuple[str, str]] = []
 
         # Find all table relations inside the collection
-        for child in relation_elem:
-            child_tag = child.tag if "}" not in child.tag else child.tag.rsplit("}", 1)[-1]
-            if child_tag == "relation" and child.get("type") == "table":
-                tbl_name = child.get("name", "")
-                tbl_qualified = _extract_table_name(child)
-                if tbl_name and tbl_qualified:
-                    tables.append((tbl_name, tbl_qualified))
+        children = _iter_child_relations(relation_elem)
+        for child in children:
+            tbl_name = child.get("name")
+            tbl_qualified = _table_source(child, connection, context="logical" if len(children) > 1 else None)
+            if child.get("type") != "table" or not tbl_name or not tbl_qualified:
+                raise ValueError("Unsupported Tableau logical table source")
+            tables.append((tbl_name, tbl_qualified))
 
         return _CollectionInfo(tables=tables)
 
-    def _parse_object_graph(self, ds_elem: ET.Element) -> _ObjectGraphInfo:
+    def _parse_object_graph(
+        self, ds_elem: ET.Element, fields: dict[str, tuple[str, str]], field_names: dict[str, str]
+    ) -> _ObjectGraphInfo:
         """Parse object-graph elements for relationships (Tableau 2020.2+ data model).
 
         The object-graph defines relationships between tables in a collection.
@@ -1552,7 +1951,9 @@ class TableauAdapter(BaseAdapter):
                 obj_id = obj.get("id", "")
                 obj_caption = obj.get("caption", "")
                 if obj_id:
-                    obj_map[obj_id] = obj_caption or obj_id
+                    relation = obj.find("properties/relation")
+                    source = relation.get("name") if relation is not None else None
+                    obj_map[obj_id] = source or obj_caption or obj_id
 
         # Parse <relationships>
         relationships: list[Relationship] = []
@@ -1562,10 +1963,12 @@ class TableauAdapter(BaseAdapter):
             return _ObjectGraphInfo(
                 relationships=[],
                 joins=[],
+                objects=obj_map,
                 semantic_layer=semantic_layer,
                 is_legacy=is_legacy,
             )
 
+        unique_keys: dict[str, list[list[str]]] = {}
         for rel in rels_elem.findall("relationship"):
             # Extract join columns from expression
             expr = rel.find("expression")
@@ -1582,10 +1985,16 @@ class TableauAdapter(BaseAdapter):
             if first_table and second_table and pairs:
                 field_pairs = [
                     (
-                        lc.rsplit(".", 1)[-1] if "." in lc else lc,
-                        rc.rsplit(".", 1)[-1] if "." in rc else rc,
+                        field_names.get(lc, lc),
+                        field_names.get(rc, rc),
                     )
                     for lc, rc in pairs
+                ]
+                field_pairs = [
+                    (right, left)
+                    if fields.get(left, (None,))[0] == second_table and fields.get(right, (None,))[0] == first_table
+                    else (left, right)
+                    for left, right in field_pairs
                 ]
                 joins.append(
                     _ObjectGraphJoin(
@@ -1594,20 +2003,46 @@ class TableauAdapter(BaseAdapter):
                         column_pairs=field_pairs,
                     )
                 )
-                # Use first pair for Relationship fk/pk
-                fk, pk = field_pairs[0]
+                left = [a for a, _ in field_pairs]
+                right = [b for _, b in field_pairs]
+                left_unique = _get_attr_local(first_ep, "unique-key")
+                right_unique = _get_attr_local(second_ep, "unique-key")
+                for endpoint, columns, unique in (
+                    (first_table, left, left_unique),
+                    (second_table, right, right_unique),
+                ):
+                    if unique == "true" and columns not in unique_keys.setdefault(endpoint, []):
+                        unique_keys[endpoint].append(columns)
+                if left_unique == "true":
+                    # sqlctx stores the foreign key on the target for both types.
+                    kind = "one_to_one" if right_unique == "true" else "one_to_many"
+                    left, right = right, left
+                elif right_unique == "true":
+                    kind = "many_to_one"
+                else:
+                    kind = "many_to_many"
+                    if left_unique is None or right_unique is None:
+                        record_import_note(
+                            "tableau.relationship_cardinality",
+                            f"No unique endpoint for {first_table} and {second_table}; guard fanout on both sides",
+                            severity="approximated",
+                        )
                 relationships.append(
                     Relationship(
                         name=second_table,
-                        type="many_to_one",
-                        foreign_key=fk,
-                        primary_key=pk,
+                        type=kind,
+                        foreign_key=left[0] if len(left) == 1 else left,
+                        primary_key=right[0] if len(right) == 1 else right,
                     )
                 )
+            else:
+                raise ValueError("Unresolved Tableau logical relationship")
 
         return _ObjectGraphInfo(
             relationships=relationships,
             joins=joins,
+            objects=obj_map,
+            unique_keys=unique_keys,
             semantic_layer=semantic_layer,
             is_legacy=is_legacy,
         )
@@ -1624,131 +2059,13 @@ class TableauAdapter(BaseAdapter):
             sources.setdefault(field_name, (table_name, column_name))
         return sources
 
-    def _build_collection_sql(
-        self,
-        collection_info: _CollectionInfo,
-        joins: list[_ObjectGraphJoin],
-        metadata_lookup: dict[str, dict],
-    ) -> str | None:
-        """Build a projected SQL model for Tableau logical-layer collections."""
-        base_table_name = collection_info.base_table_name
-        base_table_qualified = collection_info.base_table_qualified
-        if not base_table_name or not base_table_qualified:
-            return None
-
-        field_sources = self._build_collection_field_sources(metadata_lookup)
-        if not field_sources:
-            return None
-
-        table_map = collection_info.table_map
-        alias_by_table = {table_name: f"j{i}" for i, (table_name, _) in enumerate(collection_info.tables)}
-        connected = {base_table_name}
-        join_clauses: list[str] = []
-        remaining = list(joins)
-
-        while remaining:
-            progressed = False
-            for join in list(remaining):
-                if join.first_table in connected and join.second_table not in connected:
-                    join_clauses.append(
-                        self._build_collection_join_clause(
-                            join.first_table,
-                            join.second_table,
-                            join.column_pairs,
-                            table_map,
-                            alias_by_table,
-                            field_sources,
-                        )
-                    )
-                    connected.add(join.second_table)
-                    remaining.remove(join)
-                    progressed = True
-                elif join.second_table in connected and join.first_table not in connected:
-                    # Reverse the column pairs for the swapped direction
-                    reversed_pairs = [(rc, lc) for lc, rc in join.column_pairs]
-                    join_clauses.append(
-                        self._build_collection_join_clause(
-                            join.second_table,
-                            join.first_table,
-                            reversed_pairs,
-                            table_map,
-                            alias_by_table,
-                            field_sources,
-                        )
-                    )
-                    connected.add(join.first_table)
-                    remaining.remove(join)
-                    progressed = True
-                elif join.first_table in connected and join.second_table in connected:
-                    remaining.remove(join)
-                    progressed = True
-            if not progressed:
-                break
-
-        # Skip unconnected tables rather than CROSS JOIN, which would
-        # introduce cartesian products and corrupt metrics
-        for table_name, qualified_table in collection_info.tables:
-            if table_name not in connected and table_name != base_table_name:
-                pass  # Intentionally omitted: no relationship edge found
-
-        select_clauses = [
-            f"{alias_by_table[table_name]}.{_quote_sql_identifier(column_name)} AS {_quote_sql_identifier(field_name)}"
-            for field_name, (table_name, column_name) in field_sources.items()
-            if table_name in connected
-        ]
-        if not select_clauses:
-            return None
-
-        parts = [
-            "SELECT",
-            "  " + ",\n  ".join(select_clauses),
-            f"FROM {_quote_table_reference(base_table_qualified)} AS {alias_by_table[base_table_name]}",
-        ]
-        parts.extend(join_clauses)
-        return "\n".join(parts)
-
-    def _build_collection_join_clause(
-        self,
-        connected_table: str,
-        joining_table: str,
-        column_pairs: list[tuple[str, str]],
-        table_map: dict[str, str],
-        alias_by_table: dict[str, str],
-        field_sources: dict[str, tuple[str, str]],
-    ) -> str:
-        """Build one LEFT JOIN clause for a logical-layer collection."""
-        joining_table_qualified = table_map[joining_table]
-        on_parts = []
-        for left_field, right_field in column_pairs:
-            left_expr = self._collection_field_sql(connected_table, left_field, alias_by_table, field_sources)
-            right_expr = self._collection_field_sql(joining_table, right_field, alias_by_table, field_sources)
-            on_parts.append(f"{left_expr} = {right_expr}")
-        on_clause = " AND ".join(on_parts)
-        return (
-            f"LEFT JOIN {_quote_table_reference(joining_table_qualified)} AS {alias_by_table[joining_table]} "
-            f"ON {on_clause}"
-        )
-
-    def _collection_field_sql(
-        self,
-        expected_table: str,
-        field_name: str,
-        alias_by_table: dict[str, str],
-        field_sources: dict[str, tuple[str, str]],
-    ) -> str:
-        """Resolve a logical Tableau field name to an aliased physical column."""
-        normalized = _normalize_column_name(field_name)
-        table_name, column_name = field_sources.get(normalized, (expected_table, normalized))
-        alias = alias_by_table.get(table_name, alias_by_table[expected_table])
-        return f"{alias}.{_quote_sql_identifier(column_name)}"
-
     def _infer_primary_key(
         self,
         dimensions: list[Dimension],
         metrics: list[Metric],
         metadata_lookup: dict[str, dict],
         collection_info: _CollectionInfo | None,
-    ) -> str:
+    ) -> str | None:
         """Infer a primary key from actual imported fields instead of hard-coding id."""
         fields: list[tuple[str, str | None]] = []
         field_sources = self._build_collection_field_sources(metadata_lookup)
@@ -1787,50 +2104,28 @@ class TableauAdapter(BaseAdapter):
             return preferred_fields[0]
         if fields:
             return fields[0][0]
-        return "id"
-
-    def _inject_collection_primary_key_sql(
-        self,
-        sql: str,
-        primary_key: str,
-        collection_info: _CollectionInfo,
-        metadata_lookup: dict[str, dict],
-    ) -> str:
-        """Inject a stable projected PK alias into collection SQL."""
-        field_sources = self._build_collection_field_sources(metadata_lookup)
-        base_table = collection_info.base_table_name
-        if not base_table:
-            return sql
-
-        source_table, source_column = field_sources.get(primary_key, (base_table, primary_key))
-        alias_by_table = {table_name: f"j{i}" for i, (table_name, _) in enumerate(collection_info.tables)}
-        pk_expr = (
-            f"{alias_by_table.get(source_table, alias_by_table[base_table])}.{_quote_sql_identifier(source_column)}"
-        )
-        return sql.replace(
-            "SELECT\n",
-            f"SELECT\n  {pk_expr} AS {_quote_sql_identifier('__tableau_pk')},\n",
-            1,
-        )
+        return None
 
     # --- Phase 2: Multi-table joins ---
 
-    def _parse_relation_tree(self, relation_elem: ET.Element) -> tuple[str | None, list[_JoinInfo]]:
+    def _parse_relation_tree(
+        self, relation_elem: ET.Element, connection: ET.Element, *, context: Literal["union", "join"] | None = None
+    ) -> tuple[str | None, list[_JoinInfo]]:
         """Recursively parse <relation> tree into base table + join list."""
         rel_type = relation_elem.get("type")
 
         if rel_type == "table":
-            table_name = _extract_table_name(relation_elem)
+            table_name = _table_source(relation_elem, connection, context=context)
             return (table_name, [])
 
         if rel_type in ("text", "subquery"):
             # Custom SQL / subquery: wrap as a derived subquery with quoted alias.
             name = relation_elem.get("name", "")
             sql_body = (relation_elem.text or "").strip()
-            if sql_body and name:
-                quoted_name = f'"{name}"' if " " in name or "(" in name else name
-                return (f"({sql_body}) AS {quoted_name}", [])
-            return (name or sql_body, [])
+            if not sql_body:
+                raise ValueError("Missing Tableau custom SQL")
+            alias = f" AS {_quote_sql_identifier(name)}" if name else ""
+            return (f"({sql_body}){alias}", [])
 
         if rel_type == "stored-proc":
             # Stored procedure: cannot be joined/unioned. Reference its actual
@@ -1843,11 +2138,10 @@ class TableauAdapter(BaseAdapter):
 
         if rel_type in _SET_OPERATION_RELATIONS:
             # union / batch-union nested in a relation tree: build a subquery.
-            union_sql = self._build_union_sql(relation_elem)
+            union_sql = self._build_union_sql(relation_elem, connection)
             if union_sql:
                 name = relation_elem.get("name", "")
-                quoted_name = f'"{name}"' if name and (" " in name or "(" in name) else name
-                alias = f" AS {quoted_name}" if quoted_name else ""
+                alias = f" AS {_quote_sql_identifier(name)}" if name else ""
                 return (f"({union_sql}){alias}", [])
             return (None, [])
 
@@ -1857,22 +2151,16 @@ class TableauAdapter(BaseAdapter):
             # resolve to the wrapped child's base table/SQL.
             children = _iter_child_relations(relation_elem)
             if children:
-                return self._parse_relation_tree(children[0])
+                return self._parse_relation_tree(children[0], connection, context=context)
             # No nested relation: fall back to a referenced table if present.
-            return (_extract_table_name(relation_elem), [])
+            return (_table_source(relation_elem, connection, context=context), [])
 
         if rel_type != "join":
             return (None, [])
 
-        join_type_raw = relation_elem.get("join", "inner").lower()
-        join_type_map = {
-            "inner": "inner",
-            "left": "left",
-            "right": "right",
-            "full": "full",
-            "cross": "cross",
-        }
-        join_type = join_type_map.get(join_type_raw, "inner")
+        join_type = relation_elem.get("join", "inner").lower()
+        if join_type not in {"inner", "left", "right", "full", "cross"}:
+            raise ValueError(f"Unsupported Tableau join type {join_type}")
 
         # Extract join columns from clause
         column_pairs: list[tuple[str, str]] = []
@@ -1881,45 +2169,53 @@ class TableauAdapter(BaseAdapter):
             expr = clause.find("expression")
             if expr is not None:
                 column_pairs = _extract_join_columns(expr)
+        if (not column_pairs and join_type != "cross") or (clause is not None and join_type == "cross"):
+            raise ValueError("Unsupported Tableau join predicate")
 
         # Parse child relations
-        child_relations = relation_elem.findall("relation")
-        if len(child_relations) < 2:
-            return (None, [])
+        child_relations = _iter_child_relations(relation_elem)
+        if len(child_relations) != 2:
+            raise ValueError("Expected two Tableau join sources")
 
         # First child is left side, second is right side
-        left_table, left_joins = self._parse_relation_tree(child_relations[0])
-        right_table, right_joins = self._parse_relation_tree(child_relations[1])
+        left_table, left_joins = self._parse_relation_tree(child_relations[0], connection, context="join")
+        right_table, right_joins = self._parse_relation_tree(child_relations[1], connection, context="join")
+        if not left_table or not right_table:
+            raise ValueError("Unsupported Tableau join source")
 
         # The right side is being joined
-        right_table_qualified = right_table or ""
-        right_table_name = right_table.rsplit(".", 1)[-1] if right_table else ""
-
-        joins = left_joins + right_joins
-        joins.append(
+        right_table_name = child_relations[1].get("name") or right_table.rsplit(".", 1)[-1].strip('"')
+        left_joins.append(
             _JoinInfo(
                 right_table=right_table_name,
-                right_table_qualified=right_table_qualified,
+                right_table_qualified=right_table,
                 join_type=join_type,
                 column_pairs=column_pairs,
+                nested=right_joins,
             )
         )
 
-        return (left_table, joins)
+        return (left_table, left_joins)
 
-    def _build_join_sql(self, base_table: str | None, joins: list[_JoinInfo]) -> str | None:
-        """Build SELECT * FROM ... JOIN ... ON ... SQL string."""
-        if not base_table or not joins:
-            return None
+    def _build_join_sql(self, base_table: str, joins: list[_JoinInfo], fields: dict[str, tuple[str, str]]) -> str:
+        """Bind each mapped column before a joined derived table can rename duplicates."""
+        projection = [
+            f"{_quote_sql_identifier(owner)}.{_quote_sql_identifier(column)} AS {_quote_sql_identifier(local)}"
+            for local, (owner, column) in fields.items()
+        ]
+        # Partial metadata can omit physical columns still used by calculations.
+        projection.append("*")
+        return f"SELECT {', '.join(projection)} FROM {self._join_source_sql(base_table, joins)}"
 
-        parts = [f"SELECT * FROM {base_table}"]
+    def _join_source_sql(self, base_table: str, joins: list[_JoinInfo]) -> str:
+        parts = [base_table]
         for join in joins:
-            if not join.column_pairs:
-                # Skip joins without extractable ON predicates to avoid
-                # emitting bare JOINs that degrade to cartesian products
+            right = join.right_table_qualified
+            if join.nested:
+                right = f"({self._join_source_sql(right, join.nested)})"
+            parts.append(f"{join.join_type.upper()} JOIN {right}")
+            if join.join_type == "cross":
                 continue
-            join_keyword = join.join_type.upper()
-            parts.append(f"{join_keyword} JOIN {join.right_table_qualified}")
             on_clauses = [
                 f"{_quote_column_reference(lc)} = {_quote_column_reference(rc)}" for lc, rc in join.column_pairs
             ]
@@ -1927,31 +2223,34 @@ class TableauAdapter(BaseAdapter):
 
         return "\n".join(parts)
 
-    def _build_union_sql(self, relation_elem: ET.Element) -> str | None:
-        """Build UNION ALL SQL for a <relation type="union"/"batch-union"> element.
-
-        Tableau unions stack same-shaped member relations vertically. Each member
-        is a nested <relation> (typically type="table", but possibly custom SQL or
-        another derived relation). We resolve each member to a FROM source and
-        combine them with UNION ALL (Tableau unions keep duplicate rows).
-        """
-        members = _iter_child_relations(relation_elem)
-        selects: list[str] = []
-        for member in members:
-            source, joins = self._parse_relation_tree(member)
-            # Only flat sources (no nested joins) are valid union members.
+    def _build_union_sql(self, relation_elem: ET.Element, connection: ET.Element) -> str | None:
+        """Align declared columns by name and honor explicit UNION DISTINCT."""
+        sources: list[tuple[str, list[str]]] = []
+        for member in _iter_child_relations(relation_elem):
+            source, joins = self._parse_relation_tree(member, connection, context="union")
             if not source or joins:
-                continue
-            selects.append(f"SELECT * FROM {source}")
+                raise ValueError("Unsupported Tableau union member")
+            columns = [c.get("name") for c in member.findall("columns/column") if c.get("name")]
+            if len(set(columns)) != len(columns):
+                raise ValueError("Duplicate Tableau union column name")
+            sources.append((source, columns))
 
-        if len(selects) < 2:
-            # A union needs at least two members to be meaningful; otherwise let
-            # the caller fall back to treating it as a single table.
-            return selects[0] if selects else None
+        if not sources:
+            return None
+        all_columns = list(dict.fromkeys(name for _, columns in sources for name in columns))
+        if all_columns and any(not columns for _, columns in sources):
+            raise ValueError("Cannot align Tableau union with partially specified columns")
+        selects = []
+        for source, columns in sources:
+            projection = [
+                _quote_sql_identifier(name) if name in columns else f"NULL AS {_quote_sql_identifier(name)}"
+                for name in all_columns
+            ]
+            selects.append(f"SELECT {', '.join(projection) or '*'} FROM {source}")
+        operator = "UNION" if relation_elem.get("all", "true").lower() == "false" else "UNION ALL"
+        return f"\n{operator}\n".join(selects)
 
-        return "\nUNION ALL\n".join(selects)
-
-    def _build_pivot_sql(self, relation_elem: ET.Element) -> str | None:
+    def _build_pivot_sql(self, relation_elem: ET.Element, connection: ET.Element) -> str | None:
         """Synthesize UNPIVOT SQL for a <relation type="pivot"> element.
 
         A Tableau pivot reshapes a set of wide source columns into two output
@@ -1968,9 +2267,9 @@ class TableauAdapter(BaseAdapter):
         children = _iter_child_relations(relation_elem)
         if not children:
             return None
-        child_table, child_joins = self._parse_relation_tree(children[0])
+        child_table, child_joins = self._parse_relation_tree(children[0], connection)
         # UNPIVOT needs a single concrete FROM source, not a joined/derived tree.
-        if not child_table or child_joins or child_table.startswith("(") or " " in child_table:
+        if not child_table or child_joins or child_table.startswith("("):
             return None
 
         source_columns = _extract_pivot_source_columns(relation_elem)
@@ -1995,7 +2294,7 @@ class TableauAdapter(BaseAdapter):
 
         on_cols = ", ".join(_quote_sql_identifier(col) for col in source_columns)
         return (
-            f"SELECT * FROM (UNPIVOT {_quote_table_reference(child_table)} "
+            f"SELECT * FROM (UNPIVOT {child_table} "
             f"ON {on_cols} "
             f"INTO NAME {_quote_sql_identifier(name_col)} VALUE {_quote_sql_identifier(value_col)})"
         )
@@ -2004,13 +2303,13 @@ class TableauAdapter(BaseAdapter):
         """Extract Relationship objects from parsed joins."""
         relationships: list[Relationship] = []
         for join in joins:
+            if join.nested:
+                relationships.extend(self._extract_relationships(join.nested))
             if not join.column_pairs:
                 continue
 
-            # Use the first column pair for fk/pk (Relationship supports single pair)
-            left_col_full, right_col_full = join.column_pairs[0]
-            left_col = left_col_full.rsplit(".", 1)[-1]
-            right_col = right_col_full.rsplit(".", 1)[-1]
+            left = [a.rsplit(".", 1)[-1] for a, _ in join.column_pairs]
+            right = [b.rsplit(".", 1)[-1] for _, b in join.column_pairs]
 
             rel_type = "many_to_one"
             if join.join_type == "full":
@@ -2020,16 +2319,16 @@ class TableauAdapter(BaseAdapter):
                 Relationship(
                     name=join.right_table,
                     type=rel_type,
-                    foreign_key=left_col,
-                    primary_key=right_col,
+                    foreign_key=left[0] if len(left) == 1 else left,
+                    primary_key=right[0] if len(right) == 1 else right,
                 )
             )
 
         return relationships
 
-    def _parse_groups_as_segments(self, ds_elem: ET.Element) -> list[Segment]:
-        """Convert <group> elements to Segment objects."""
-        segments: list[Segment] = []
+    def _parse_groups_as_segments(self, ds_elem: ET.Element) -> list[tuple[str, Segment]]:
+        """Convert groups to segments paired with their source field."""
+        segments: list[tuple[str, Segment]] = []
 
         for group_elem in ds_elem.findall("group"):
             group_name = group_elem.get("name")
@@ -2054,6 +2353,6 @@ class TableauAdapter(BaseAdapter):
                 escaped = [m.replace("'", "''") for m in members]
                 quoted_members = ", ".join(f"'{m}'" for m in escaped)
                 sql = f"{_quote_identifier_if_needed(level_col)} IN ({quoted_members})"
-                segments.append(Segment(name=group_name, sql=sql))
+                segments.append((level_col, Segment(name=group_name, sql=sql)))
 
         return segments
