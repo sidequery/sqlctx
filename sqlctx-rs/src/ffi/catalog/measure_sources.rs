@@ -312,7 +312,12 @@ pub extern "C" fn sqlctx_snapshot_measure_source(
             .map(|field| required_arg(*field, "field"))
             .collect::<CatalogResult<Vec<_>>>()?;
         crate::semantic_input::with_semantic_stack(|| {
-            Ok(measure_source(model, &requested, all_fields, prefer_rollups))
+            Ok(measure_source(
+                model,
+                &requested,
+                all_fields,
+                prefer_rollups,
+            ))
         })
         .map_err(|error| error.to_string())?
     });

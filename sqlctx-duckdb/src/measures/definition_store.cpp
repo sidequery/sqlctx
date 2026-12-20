@@ -1130,6 +1130,7 @@ bool YardstickDefinitionStoreConfigured(const ClientContext &context) { return !
 
 #if SQLCTX_GRAMMAR_EXTENSION
 static QueryNode *StatementQuery(SQLStatement &statement);
+static bool IsMeasureQuery(const SelectStatement *query);
 
 // MODEL is an alternative way to declare the input of a measure query. Give
 // the native compiler inline declarations so it sees the complete join before
@@ -1166,11 +1167,7 @@ unique_ptr<SQLStatement> CompileModelMeasureQuery(ClientContext &context, const 
         if (!measure_view) {
             if (auto entry = ViewSource(context, input); entry && entry->type == CatalogType::VIEW_ENTRY) {
                 auto &view = entry->Cast<ViewCatalogEntry>();
-                measure_view = dynamic_cast<const MeasureQuery *>(view.query.get()) != nullptr
-#if SQLCTX_GRAMMAR_EXTENSION
-                    || view.tags.contains(SQLCTX_NATIVE_MEASURE)
-#endif
-                    ;
+                measure_view = IsMeasureQuery(view.query.get()) || view.tags.contains(SQLCTX_NATIVE_MEASURE);
             }
         }
     });
@@ -1527,6 +1524,12 @@ optional_ptr<CatalogEntry> PermanentMeasure(ClientContext &context, ViewName nam
     return entry;
 }
 } // namespace
+
+#if SQLCTX_GRAMMAR_EXTENSION
+static bool IsMeasureQuery(const SelectStatement *query) {
+    return dynamic_cast<const MeasureQuery *>(query) != nullptr;
+}
+#endif
 
 bool HasCatalogReference(const string &sql) {
     if (!live_measure_queries.load()) return false;

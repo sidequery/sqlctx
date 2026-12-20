@@ -642,7 +642,9 @@ impl Lowerer<'_, '_> {
             if let Expression::Column(mut column) = node {
                 let table = column.table.as_ref().map(|table| table.name.as_str());
                 if table.is_some_and(|table| {
-                    aliases.iter().any(|alias| alias.eq_ignore_ascii_case(table))
+                    aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(table))
                 }) || (table.is_none() && unqualified)
                 {
                     if local_aliases.contains(&target.to_ascii_lowercase()) {
@@ -722,30 +724,29 @@ impl Lowerer<'_, '_> {
                 qualifier.as_ref().is_none_or(|qualifier| {
                     qualifier.eq_ignore_ascii_case(alias)
                         || (!implicit && qualifier.eq_ignore_ascii_case(model))
-                })
-                    && self.rewriter.graph.get_model(model).is_some_and(|model| {
-                        (!implicit
-                            || model
+                }) && self.rewriter.graph.get_model(model).is_some_and(|model| {
+                    (!implicit
+                        || model
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.get("yardstick").is_some()))
+                        && (!implicit
+                            || !model
                                 .metadata
                                 .as_ref()
-                                .is_some_and(|metadata| metadata.get("yardstick").is_some()))
-                            && (!implicit
-                                || !model
-                                    .metadata
-                                    .as_ref()
-                                    .and_then(|metadata| {
-                                        metadata["sqlctx_measure_view"]["materialized_measures"]
-                                            .as_array()
+                                .and_then(|metadata| {
+                                    metadata["sqlctx_measure_view"]["materialized_measures"]
+                                        .as_array()
+                                })
+                                .is_some_and(|fields| {
+                                    fields.iter().any(|field| {
+                                        field
+                                            .as_str()
+                                            .is_some_and(|field| field.eq_ignore_ascii_case(&name))
                                     })
-                                    .is_some_and(|fields| {
-                                        fields.iter().any(|field| {
-                                            field.as_str().is_some_and(|field| {
-                                                field.eq_ignore_ascii_case(&name)
-                                            })
-                                        })
-                                    }))
-                            && model.get_metric(&name).is_some()
-                    })
+                                }))
+                        && model.get_metric(&name).is_some()
+                })
             })
             .collect::<Vec<_>>();
         match matches.as_slice() {
@@ -2401,7 +2402,13 @@ impl Lowerer<'_, '_> {
         let implicit_visible = call.visible && call.modifiers.is_empty();
         let mut ambient = HashMap::new();
         if let Some(predicate) = outer_where {
-            self.fixed_context(&predicate.this, &model.name, alias, &HashMap::new(), &mut ambient)?;
+            self.fixed_context(
+                &predicate.this,
+                &model.name,
+                alias,
+                &HashMap::new(),
+                &mut ambient,
+            )?;
         }
         let mut filters: Vec<ContextFilter> = Vec::new();
         let mut set_predicates = std::collections::BTreeMap::<String, String>::new();
@@ -3745,9 +3752,8 @@ impl Lowerer<'_, '_> {
         let total_placeholders = statement
             .dfs()
             .filter(|node| {
-                reference(node).is_some_and(|(table, name)| {
-                    table.is_none() && self.calls.contains_key(&name)
-                })
+                reference(node)
+                    .is_some_and(|(table, name)| table.is_none() && self.calls.contains_key(&name))
             })
             .count();
         if total_placeholders == 0 {
@@ -3800,9 +3806,9 @@ impl Lowerer<'_, '_> {
         let mut validated_placeholders = 0usize;
         let mut visited_selects: HashSet<*const Select> = HashSet::new();
 
-        fn visit_node<'a>(
+        fn visit_node(
             lowerer: &Lowerer<'_, '_>,
-            node: &'a Expression,
+            node: &Expression,
             ctes: &HashSet<String>,
             is_measure_model: &impl Fn(&crate::core::Model) -> bool,
             eligible: &mut bool,
@@ -4126,17 +4132,15 @@ impl Lowerer<'_, '_> {
                                     crate::core::literal(expr)
                                 {
                                     if let Ok(ordinal) = raw.parse::<usize>() {
-                                        let star_before = ordinal >= 1
-                                            && select
-                                                .expressions
-                                                .iter()
-                                                .take(ordinal)
-                                                .any(|item| matches!(item, Expression::Star(_)));
+                                        let star_before =
+                                            ordinal >= 1
+                                                && select.expressions.iter().take(ordinal).any(
+                                                    |item| matches!(item, Expression::Star(_)),
+                                                );
                                         if !star_before {
-                                            if let Some(target) =
-                                                ordinal.checked_sub(1).and_then(|i| {
-                                                    select.expressions.get(i)
-                                                })
+                                            if let Some(target) = ordinal
+                                                .checked_sub(1)
+                                                .and_then(|i| select.expressions.get(i))
                                             {
                                                 let inner = match target {
                                                     Expression::Alias(alias) => &alias.this,
