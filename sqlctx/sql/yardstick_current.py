@@ -82,7 +82,8 @@ def current_value_sql(
         values = [assignment.expression.sql(dialect=dialect)]
 
     restrictions = []
-    singleton_ranges = []
+    between_lows = []
+    between_highs = []
     for predicate, bindings in predicates:
         # Replace only the matched dimension. Other column references and
         # volatile calls cannot be replayed to probe a candidate.
@@ -99,12 +100,11 @@ def current_value_sql(
             if not values and isinstance(probe, exp.Between) and probe.this == key:
                 low, high = (probe.args[name] for name in ("low", "high"))
                 if key not in low.find_all(exp.Column) and key not in high.find_all(exp.Column):
-                    # The bounds may be different expressions for the same
-                    # value (including two separate CURRENT captures). A
-                    # wider range must not override a later finite choice.
-                    low_sql = restore(low, bindings).sql(dialect=dialect)
-                    high_sql = restore(high, bindings).sql(dialect=dialect)
-                    singleton_ranges.append(f"CASE WHEN ({low_sql}) = ({high_sql}) THEN ({low_sql}) END")
+                    # Collect all non-negated BETWEEN bounds so both a narrower
+                    # range and kissing ranges (e.g. [2020, 2024] & [2024, 2025])
+                    # prove CURRENT once all BETWEEN predicates are applied.
+                    between_lows.append(restore(low, bindings).sql(dialect=dialect))
+                    between_highs.append(restore(high, bindings).sql(dialect=dialect))
             if values and isinstance(probe, (exp.EQ, exp.NullSafeEQ, exp.In)):
                 # The typed comparison below already enforces this predicate.
                 # Do not duplicate a previous CURRENT capture in the generated SQL.
@@ -112,8 +112,9 @@ def current_value_sql(
                 continue
         restrictions.append(restore(probe, bindings).sql(dialect=dialect))
 
-    if not values and singleton_ranges and dialect == "duckdb":
-        values = singleton_ranges
+    if not values and between_lows and dialect == "duckdb":
+        values = between_lows
+        restrictions.append("(" + " OR ".join(f"__ys_choice.v = ({high})" for high in between_highs) + ")")
         null_safe = False
     type_reference = dimension.sql(dialect=dialect)
     if not values:

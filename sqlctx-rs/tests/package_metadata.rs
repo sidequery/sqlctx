@@ -35,6 +35,7 @@ fn library_crate_types_cover_rust_c_abi_and_python_wasm_artifacts() {
 
     assert!(cargo_toml.contains("crate-type = [\"rlib\"]"));
     assert!(pyo3_cargo_toml.contains("crate-type = [\"cdylib\"]"));
+    assert!(pyo3_cargo_toml.contains("python-adbc = [\"python\", \"sqlctx/python-adbc\"]"));
     assert!(pyproject.contains("manifest-path = \"../crates/sqlctx-pyo3/Cargo.toml\""));
 }
 

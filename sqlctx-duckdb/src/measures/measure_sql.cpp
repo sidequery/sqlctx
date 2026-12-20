@@ -206,7 +206,7 @@ struct DeferredMeasureFunctionInfo : public TableFunctionInfo {
 // Check if query starts with SEMANTIC keyword (case insensitive)
 bool StartsWithSemantic(const std::string &query, std::string &stripped_query) {
     size_t start = 0;
-    while (start < query.size() && std::isspace(query[start])) {
+    while (start < query.size() && std::isspace(static_cast<unsigned char>(query[start]))) {
         start++;
     }
 
@@ -218,12 +218,12 @@ bool StartsWithSemantic(const std::string &query, std::string &stripped_query) {
     }
 
     for (size_t i = 0; i < prefix_len; i++) {
-        if (std::toupper(query[start + i]) != prefix[i]) {
+        if (std::toupper(static_cast<unsigned char>(query[start + i])) != prefix[i]) {
             return false;
         }
     }
 
-    if (start + prefix_len < query.size() && !std::isspace(query[start + prefix_len])) {
+    if (start + prefix_len < query.size() && !std::isspace(static_cast<unsigned char>(query[start + prefix_len]))) {
         return false;
     }
 
@@ -1573,7 +1573,7 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
                     permanent_snapshots.push_back(snapshot);
                     has_snapshot = false;
                 }
-                rewritten_statements.push_back(result.clean_sql);
+                rewritten_statements.push_back(result.clean_sql ? result.clean_sql : statement);
             } else {
                 rewritten_statements.push_back(statement);
             }
@@ -1638,7 +1638,7 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
                     used_temporary_views.push_back(view_name);
                 }
             }
-            string expanded_sql(result.expanded_sql);
+            string expanded_sql(result.expanded_sql ? result.expanded_sql : "");
             string warnings = AggregateWarnings(result);
 #if SQLCTX_GRAMMAR_EXTENSION
             if (!pending_temporary_views.empty()) {
@@ -2685,7 +2685,7 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
         }
 
         if (result.had_aggregate) {
-            string expanded_sql(result.expanded_sql);
+            string expanded_sql(result.expanded_sql ? result.expanded_sql : "");
             string warnings = AggregateWarnings(result);
             yardstick_free_aggregate_result(result);
 
@@ -2927,6 +2927,10 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
         if (original_parser.statements.size() == 1) {
             parse_scope.CaptureMacroParameters(*original_parser.statements[0]);
         }
+        bool explain_only = original_parser.statements.size() == 1 &&
+                            original_parser.statements[0]->type == StatementType::EXPLAIN_STATEMENT &&
+                            original_parser.statements[0]->Cast<ExplainStatement>().explain_type !=
+                                ExplainType::EXPLAIN_ANALYZE;
         if (original_parser.statements.size() == 1 &&
             !(data.temporary_batch && IsTemporaryCreateViewStatement(sql)) &&
             (!NeedsYardstickBinding(context, *original_parser.statements[0]) ||
@@ -2939,7 +2943,7 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
             // Resolve it in this transaction before falling back to DuckDB.
             if (auto model = CompileSqlctxModelStatement(context, *original_parser.statements[0],
                     ReferencesReopenedSqlctxMeasure(context, *original_parser.statements[0]) ||
-                    yardstick_has_aggregate(sql.c_str()) ? sql : "", true, explicit_semantic)) {
+                    yardstick_has_aggregate(sql.c_str()) ? sql : "", !explain_only && !plan_only, explicit_semantic)) {
                 return binder->Bind(*model);
             }
             if (original_parser.statements[0]->type != StatementType::DROP_STATEMENT) {
@@ -2950,10 +2954,6 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
             NormalizeMeasureDimensions(context, sql, *original_parser.statements[0], dimensions);
         }
         sql = RewriteNativeMeasurePivots(sql);
-        bool explain_only = original_parser.statements.size() == 1 &&
-                            original_parser.statements[0]->type == StatementType::EXPLAIN_STATEMENT &&
-                            original_parser.statements[0]->Cast<ExplainStatement>().explain_type !=
-                                ExplainType::EXPLAIN_ANALYZE;
         bool temporary_create = false;
         if (original_parser.statements.size() == 1 &&
             original_parser.statements[0]->type == StatementType::CREATE_STATEMENT) {
@@ -3161,12 +3161,18 @@ static unique_ptr<TableRef> DeferredMeasureSelectBindReplace(ClientContext &cont
     // StoredQueryBindReplace reports precomputed warnings before entering
     // this callback. Only a one-argument query still needs to emit them.
     bool report_warnings = input.inputs.size() == 1;
+    if (input.inputs.empty() || input.inputs[0].IsNull()) {
+        throw InvalidInputException("yardstick() SQL argument cannot be NULL");
+    }
     string sql = input.inputs[0].GetValue<string>();
     string body;
     bool explicit_semantic = StartsWithSemantic(sql, body);
     if (explicit_semantic) sql = std::move(body);
     NativeYardstickParseScope parse_scope(info.parser_info.get(), YardstickContextParserOptions(context));
     if (input.binder && info.saved_view) {
+        if (input.inputs.size() < 3 || input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
+            throw InvalidInputException("Saved yardstick view arguments cannot be NULL");
+        }
         auto &catalog = input.binder->EntryRetriever().GetSearchPath().GetDefault().GetCatalog();
         RelocateNativeMeasureSQL(sql, Identifier(input.inputs[1].GetValue<string>()), catalog);
         if (input.inputs[2].GetValue<bool>()) {
@@ -3404,7 +3410,7 @@ BoundStatement yardstick_bind(ClientContext &context, Binder &binder,
             }
 
             if (result.had_aggregate) {
-                string expanded_sql(result.expanded_sql);
+                string expanded_sql(result.expanded_sql ? result.expanded_sql : "");
                 string warnings = AggregateWarnings(result);
                 yardstick_free_aggregate_result(result);
 
@@ -3436,7 +3442,15 @@ BoundStatement yardstick_bind(ClientContext &context, Binder &binder,
 //=============================================================================
 
 static unique_ptr<TableRef> StoredQueryBindReplace(ClientContext &context, TableFunctionBindInput &input) {
-    if (input.inputs.size() > 1) HandleAggregateWarnings(context, input.inputs[1].GetValue<string>());
+    if (input.inputs.empty() || input.inputs[0].IsNull()) {
+        throw InvalidInputException("yardstick() SQL argument cannot be NULL");
+    }
+    if (input.inputs.size() > 1) {
+        if (input.inputs[1].IsNull()) {
+            throw InvalidInputException("yardstick() warning argument cannot be NULL");
+        }
+        HandleAggregateWarnings(context, input.inputs[1].GetValue<string>());
+    }
     if (input.binder) input.binder->GetStatementProperties().always_require_rebind = true;
 #if SQLCTX_GRAMMAR_EXTENSION
     return DeferredMeasureSelectBindReplace(context, input);

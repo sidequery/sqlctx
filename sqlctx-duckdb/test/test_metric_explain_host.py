@@ -157,3 +157,5 @@ def test_metric_context_uses_each_select_scope(setup):
         "select aggregate(revenue) as revenue from yard_sales order by revenue",
         {("yard_sales.revenue", "aggregate", "caller")},
     )
+    (plan,) = execute("explain(select aggregate(revenue) from yard_sales);", setup=setup)
+    assert "yard_sales.revenue (aggregate) = caller" in plan[0]["explain_value"]

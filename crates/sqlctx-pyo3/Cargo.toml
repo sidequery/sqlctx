@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 [features]
 default = []
 python = ["sqlctx/python", "dep:pyo3"]
-python-adbc = ["sqlctx/python-adbc", "dep:pyo3"]
+python-adbc = ["python", "sqlctx/python-adbc"]
 
 [dependencies]
 sqlctx = { path = "../../sqlctx-rs", default-features = false }

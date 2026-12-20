@@ -1406,8 +1406,8 @@ extern "C" YardstickAggregateCallList* yardstick_find_aggregates(const char* sql
                 call.end_pos = info.end_pos;
 
                 if (!info.modifiers.empty()) {
+                    call.modifiers = new YardstickAtModifier[info.modifiers.size()] {};
                     call.modifier_count = info.modifiers.size();
-                    call.modifiers = new YardstickAtModifier[call.modifier_count];
                     for (size_t j = 0; j < info.modifiers.size(); j++) {
                         call.modifiers[j] = info.modifiers[j];
                     }
@@ -3925,8 +3925,8 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                                       result->native_parsed ? &cte_names : nullptr);
         }
         if (!tables.empty()) {
+            result->tables = new YardstickTableRef[tables.size()] {};
             result->table_count = tables.size();
-            result->tables = new YardstickTableRef[result->table_count];
             std::copy(tables.begin(), tables.end(), result->tables);
             result->primary_table = safe_strdup(tables[0].table_name);
         }
@@ -4439,13 +4439,13 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
         }
 
         if (!references.empty()) {
+            result->at_references = new YardstickMeasureReference[references.size()] {};
             result->at_reference_count = references.size();
-            result->at_references = new YardstickMeasureReference[references.size()];
             std::copy(references.begin(), references.end(), result->at_references);
         }
         if (!items.empty()) {
+            result->items = new YardstickSelectItem[items.size()] {};
             result->item_count = items.size();
-            result->items = new YardstickSelectItem[result->item_count];
             for (size_t i = 0; i < items.size(); i++) {
                 result->items[i] = items[i];
             }
@@ -4466,11 +4466,13 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                     joined.emplace(StringUtil::Lower(YsName(name)), key);
                 }
             }
-            result->join_names = new const char*[joined.size()];
-            result->join_expressions = new const char*[joined.size()];
-            for (auto &entry : joined) {
-                result->join_names[result->join_name_count] = safe_strdup(entry.first);
-                result->join_expressions[result->join_name_count++] = safe_strdup(entry.second);
+            if (!joined.empty()) {
+                result->join_names = new const char*[joined.size()] {};
+                result->join_expressions = new const char*[joined.size()] {};
+                for (auto &entry : joined) {
+                    result->join_names[result->join_name_count] = safe_strdup(entry.first);
+                    result->join_expressions[result->join_name_count++] = safe_strdup(entry.second);
+                }
             }
         }
 
@@ -4503,8 +4505,8 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
         result->has_group_by = !select_node->groups.grouping_sets.empty();
         if (!select_node->groups.group_expressions.empty()) {
             result->has_group_by = true;
+            result->group_by_cols = new const char*[select_node->groups.group_expressions.size()] {};
             result->group_by_count = select_node->groups.group_expressions.size();
-            result->group_by_cols = new const char*[result->group_by_count];
 
             for (size_t i = 0; i < select_node->groups.group_expressions.size(); i++) {
 #if SQLCTX_GRAMMAR_EXTENSION
@@ -4531,7 +4533,7 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
             vector<YardstickJoinEquality> mappings;
             for (auto &key : join_group_keys) keys.Map(*key, mappings);
             if (!mappings.empty()) {
-                result->join_equalities = new YardstickJoinEquality[mappings.size()];
+                result->join_equalities = new YardstickJoinEquality[mappings.size()] {};
                 result->join_equality_count = mappings.size();
                 std::copy(mappings.begin(), mappings.end(), result->join_equalities);
             }

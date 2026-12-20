@@ -256,12 +256,20 @@ fn join_key(probe: &Select, owner: &Option<String>, name: &str) -> bool {
             .iter()
             .any(|key| key.name.eq_ignore_ascii_case(name))
             || join.on.as_ref().is_some_and(|on| {
-                on.dfs().any(|node| {
-                    reference(node).is_some_and(|(table, field)| {
+                let Ok(mut encoded) = encode(on) else {
+                    return false;
+                };
+                let mut matched = false;
+                let _ = map_columns(&mut encoded, &mut |node| {
+                    if reference(&node).is_some_and(|(table, field)| {
                         field.eq_ignore_ascii_case(name)
                             && (table == *owner || table.is_none() || owner.is_none())
-                    })
-                })
+                    }) {
+                        matched = true;
+                    }
+                    Ok(node)
+                });
+                matched
             })
     })
 }
@@ -296,8 +304,19 @@ pub(super) fn equivalent_key<'a>(
                 [(&eq.left, &eq.right), (&eq.right, &eq.left)]
                     .into_iter()
                     .find_map(|(foreign, local)| {
-                        (reference(foreign).as_ref() == Some(key)
-                            && reference(local)?.0.as_deref() == Some(alias))
+                        let same_key = reference(foreign).is_some_and(|(table, field)| {
+                            field.eq_ignore_ascii_case(&key.1)
+                                && match (&table, &key.0) {
+                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                        });
+                        (same_key
+                            && reference(local)?
+                                .0
+                                .as_deref()
+                                .is_some_and(|table| table.eq_ignore_ascii_case(alias)))
                         .then_some(local)
                     })
             }
@@ -395,7 +414,9 @@ impl Lowerer<'_, '_> {
                 return Ok(node);
             };
             let owned = match &owner {
-                Some(table) => table == alias || table == &model.name,
+                Some(table) => {
+                    table.eq_ignore_ascii_case(alias) || table.eq_ignore_ascii_case(&model.name)
+                }
                 None => {
                     model.get_dimension(&name).is_some()
                         || (self.has_wildcard_source(&model.name)?
@@ -467,12 +488,20 @@ impl Lowerer<'_, '_> {
             if let Some(key) = key {
                 Ok(key)
             } else if let Some(table) = probe.joins.iter().find_map(|join| {
-                join.on.as_ref()?.dfs().find_map(|term| {
-                    let (owner, field) = reference(term)?;
-                    (field.eq_ignore_ascii_case(&name))
-                        .then_some(owner)
-                        .flatten()
-                })
+                let on = join.on.as_ref()?;
+                let mut encoded = encode(on).ok()?;
+                let mut found = None;
+                let _ = map_columns(&mut encoded, &mut |term| {
+                    if found.is_none() {
+                        if let Some((Some(owner), field)) = reference(&term) {
+                            if field.eq_ignore_ascii_case(&name) {
+                                found = Some(owner);
+                            }
+                        }
+                    }
+                    Ok(term)
+                });
+                found
             }) {
                 self.remap(node, &[], &table, true)
             } else {
@@ -593,7 +622,7 @@ impl Lowerer<'_, '_> {
             return Ok(());
         }
         let owner = table_name_and_alias(relation)
-            .is_some_and(|(name, renamed)| renamed.unwrap_or(name) == alias);
+            .is_some_and(|(name, renamed)| renamed.unwrap_or(name).eq_ignore_ascii_case(alias));
         self.source(relation)?;
         if let Some(marker) = marker.filter(|_| owner) {
             // The struct is constructed *before* null extension, so unmatched
@@ -661,8 +690,9 @@ impl Lowerer<'_, '_> {
                 return Err(invalid("Cannot replay a POSITIONAL join at measure grain"));
             }
             if matches!(join.kind, JoinKind::AsOf | JoinKind::AsOfLeft)
-                && table_name_and_alias(&join.this)
-                    .is_some_and(|(name, renamed)| renamed.unwrap_or(name) == alias)
+                && table_name_and_alias(&join.this).is_some_and(|(name, renamed)| {
+                    renamed.unwrap_or(name).eq_ignore_ascii_case(alias)
+                })
             {
                 return Err(invalid(
                     "Cannot replay a measure on the right of an ASOF join",
@@ -688,7 +718,9 @@ impl Lowerer<'_, '_> {
                     for term in terms {
                         if !term.dfs().any(|node| {
                             reference(node).is_some_and(|(owner, field)| {
-                                owner.as_deref().is_none_or(|table| table == alias)
+                                owner
+                                    .as_deref()
+                                    .is_none_or(|table| table.eq_ignore_ascii_case(alias))
                                     && removed.contains(&field.to_lowercase())
                             })
                         }) {

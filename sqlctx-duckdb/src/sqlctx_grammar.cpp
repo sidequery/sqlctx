@@ -46,7 +46,7 @@ public:
     MatcherResult MatchAtomic(MatchState &state) const override {
         auto token = state.token_iterator.Current();
         if (!token || !StringUtil::CIEquals(token->text, "CURRENT")) return MatcherResult::Failure();
-        struct Scope { bool context = false; bool query = false; bool assignment = false; bool value = false; };
+        struct Scope { bool context = false; bool query = false; bool started = false; bool assignment = false; bool value = false; };
         vector<Scope> scopes(1);
         string previous;
         for (idx_t i = 0; i < state.token_iterator.Size(); ++i) {
@@ -57,18 +57,25 @@ public:
             if (word == "(") {
                 Scope scope;
                 scope.context = previous == "AT";
+                scopes.back().started = true;
                 scopes.push_back(scope);
             } else if (word == ")") {
                 if (scopes.size() > 1) scopes.pop_back();
-            } else if (word == "SELECT" || word == "VALUES" || word == "WITH" || word == "FROM" ||
-                       word == "TABLE" || word == "PIVOT" || word == "UNPIVOT") {
+            } else if (word == "SELECT" ||
+                       (!scopes.back().started &&
+                        (word == "VALUES" || word == "WITH" || word == "FROM" ||
+                         word == "TABLE" || word == "PIVOT" || word == "UNPIVOT"))) {
                 scopes.back().query = true;
+                scopes.back().started = true;
             } else if (scopes.back().context) {
                 auto &scope = scopes.back();
                 if (word == "SET") { scope.assignment = true; scope.value = false; }
                 else if (word == "WHERE") { scope.assignment = false; scope.value = true; }
                 else if ((word == "=" || word == "IN") && scope.assignment) scope.value = true;
                 else if (word == "ALL" || word == "VISIBLE") { scope.assignment = false; scope.value = false; }
+                scope.started = true;
+            } else {
+                scopes.back().started = true;
             }
             previous = word;
         }
@@ -190,6 +197,16 @@ static string ContextClauseSQL(PEGTransformer &transformer, ParseResult &result,
     return sql;
 }
 
+static auto ExpressionResult(PEGTransformer &transformer, unique_ptr<ParsedExpression> expression) {
+#if SQLCTX_ARENA_TRANSFORM
+    return transformer.MakeResult<unique_ptr<ParsedExpression>>(std::move(expression));
+#else
+    unique_ptr<TransformResultValue> result =
+        make_uniq<TypedTransformResult<unique_ptr<ParsedExpression>>>(std::move(expression));
+    return result;
+#endif
+}
+
 static auto TransformContext(PEGTransformer &transformer, ParseResult &result) {
     auto &clauses = result.Cast<ListParseResult>().Child<RepeatParseResult>(2);
     vector<string> modifiers;
@@ -199,7 +216,7 @@ static auto TransformContext(PEGTransformer &transformer, ParseResult &result) {
     }
     unique_ptr<ParsedExpression> expression =
         make_uniq<SqlctxAtExpression>(StringUtil::Join(modifiers, " "), std::move(expressions));
-    return transformer.MakeResult<unique_ptr<ParsedExpression>>(std::move(expression));
+    return ExpressionResult(transformer, std::move(expression));
 }
 
 static auto StartContext(PEGTransformer &transformer, ParseResult &result) {
@@ -210,7 +227,7 @@ static auto TransformCurrent(PEGTransformer &transformer, ParseResult &result) {
     vector<unique_ptr<ParsedExpression>> arguments;
     arguments.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(result.Cast<ListParseResult>().GetChild(1)));
     unique_ptr<ParsedExpression> expression = make_uniq<FunctionExpression>("current", std::move(arguments));
-    return transformer.MakeResult<unique_ptr<ParsedExpression>>(std::move(expression));
+    return ExpressionResult(transformer, std::move(expression));
 }
 
 static auto StartCurrent(PEGTransformer &transformer, ParseResult &result) {

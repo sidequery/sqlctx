@@ -99,6 +99,14 @@ impl Lowerer<'_, '_> {
                 let [column] = columns.as_slice() else {
                     continue;
                 };
+                if let Some((Some(table), _)) = reference(column) {
+                    if !table.eq_ignore_ascii_case(&model.name)
+                        && !table.eq_ignore_ascii_case(alias)
+                        && !table.eq_ignore_ascii_case("_inner")
+                    {
+                        continue;
+                    }
+                }
                 let key = self.signature(column.clone())?;
                 if removed.contains(&key) {
                     continue;
@@ -139,30 +147,42 @@ impl Lowerer<'_, '_> {
                 } else {
                     finite_choices(term)
                 };
-                values.map(|values| (index, values, None))
+                values.map(|values| (index, values))
             });
             // Distinct bound expressions may still evaluate to the same
             // value. Prefer a proven finite domain from a different term
-            // so a wider BETWEEN only restricts that domain.
-            let Some((index, values, bounds)) = bounded.or_else(|| {
-                terms.iter().enumerate().find_map(|(index, term)| {
-                    let Expression::Between(range) = term else {
-                        return None;
-                    };
-                    if range.not
-                        || reference(&range.this).is_none()
-                        || range
-                            .low
-                            .dfs()
-                            .chain(range.high.dfs())
-                            .any(|node| reference(node).is_some())
-                    {
-                        return None;
-                    }
-                    Some((index, vec![&range.low], Some((&range.low, &range.high))))
-                })
-            }) else {
-                continue;
+            // so a wider BETWEEN only restricts that domain. When only
+            // BETWEEN terms exist, collect all of them so a narrower or
+            // kissing range (e.g. BETWEEN 2020 AND 2024 AND BETWEEN 2024 AND 2025)
+            // still proves CURRENT.
+            let (skip_index, values, between_highs) = if let Some((index, values)) = bounded {
+                (Some(index), values, Vec::new())
+            } else {
+                let ranges = terms
+                    .iter()
+                    .filter_map(|term| {
+                        let Expression::Between(range) = term else {
+                            return None;
+                        };
+                        if range.not
+                            || reference(&range.this).is_none()
+                            || range
+                                .low
+                                .dfs()
+                                .chain(range.high.dfs())
+                                .any(|node| reference(node).is_some())
+                        {
+                            return None;
+                        }
+                        Some((&range.low, &range.high))
+                    })
+                    .collect::<Vec<_>>();
+                if ranges.is_empty() {
+                    continue;
+                }
+                let lows = ranges.iter().map(|(low, _)| *low).collect::<Vec<_>>();
+                let highs = ranges.iter().map(|(_, high)| *high).collect::<Vec<_>>();
+                (None, lows, highs)
             };
             let values = values
                 .into_iter()
@@ -185,7 +205,9 @@ impl Lowerer<'_, '_> {
                 }
             }
             let mut checks = vec![
-                if matches!(terms[index], Expression::Or(_) | Expression::NullSafeEq(_)) {
+                if skip_index.is_some_and(|index| {
+                    matches!(terms[index], Expression::Or(_) | Expression::NullSafeEq(_))
+                }) {
                     "choice IS NOT DISTINCT FROM typed"
                 } else {
                     "choice = typed"
@@ -202,8 +224,12 @@ impl Lowerer<'_, '_> {
                  AND TRY(CAST(typed AS HUGEINT) + 1) IS DISTINCT FROM choice ELSE TRUE END"
                     .to_owned(),
             ];
-            if let Some((low, high)) = bounds {
-                checks.push(format!("({}) = ({})", self.sql(low)?, self.sql(high)?));
+            if !between_highs.is_empty() {
+                let high_checks = between_highs
+                    .into_iter()
+                    .map(|high| Ok(format!("converted.typed = ({})", self.sql(high)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                checks.push(format!("({})", high_checks.join(" OR ")));
             }
             checks.extend(
                 constants
@@ -211,7 +237,7 @@ impl Lowerer<'_, '_> {
                     .filter_map(|(sql, removed)| (!removed.contains(&key)).then_some(sql.clone())),
             );
             for (position, term) in terms.iter().enumerate() {
-                if position == index && !matches!(term, Expression::Or(_)) {
+                if skip_index == Some(position) && !matches!(term, Expression::Or(_)) {
                     continue;
                 }
                 let mut probe = encode(term)?;

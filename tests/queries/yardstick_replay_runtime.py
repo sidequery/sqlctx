@@ -327,6 +327,7 @@ class YardstickReplayRuntime:
                 rewriter = QueryRewriter(
                     self.layer.graph,
                     dialect=self.adapter.dialect,
+                    model_columns=self.layer._get_model_columns,
                     use_rust_rewriter=self.layer._rust_module is not None,
                     rust_no_fallback=True,
                 )

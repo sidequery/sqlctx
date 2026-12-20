@@ -41,6 +41,7 @@ def repository(tmp_path, monkeypatch):
         "sqlctx-rs/pyproject.toml",
         "crates/dax-pyo3/pyproject.toml",
         "crates/dax-pyo3/Cargo.toml",
+        "crates/sqlctx-pyo3/Cargo.toml",
         "Cargo.lock",
         "uv.lock",
     ):
@@ -105,7 +106,12 @@ PUSH = "Commit version bump and create tag"
 
 def test_version_bump_keeps_runtime_targets_and_pins(repository):
     root = WORKFLOW.parents[2]
-    for path in ("pyproject.toml", "sqlctx-rs/pyproject.toml", "crates/dax-pyo3/pyproject.toml"):
+    for path in (
+        "pyproject.toml",
+        "sqlctx-rs/pyproject.toml",
+        "crates/dax-pyo3/pyproject.toml",
+        "crates/sqlctx-pyo3/Cargo.toml",
+    ):
         shutil.copy(root / path, path)
 
     def metadata(directory="."):
@@ -129,6 +135,7 @@ def test_version_bump_keeps_runtime_targets_and_pins(repository):
         {**repository, "PYTHON": sys.executable, "NEW_VERSION": "42.0.1"},
     )
     assert metadata()["version"] == metadata("sqlctx-rs")["version"] == "42.0.1"
+    assert tomllib.loads(Path("crates/sqlctx-pyo3/Cargo.toml").read_text())["package"]["version"] == "42.0.1"
     assert metadata()["optional-dependencies"]["dax"] == ["sqlctx-dax>=42.0.1"]
     after, opt_in_after = runtime_dependencies()
     assert str(after.specifier) == "==42.0.1"

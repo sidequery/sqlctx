@@ -229,10 +229,13 @@ def test_caller_ctes_qualifiers_and_trivia_cannot_change_model_inputs(store):
         select aggregate(semantic.orders.revenue), aggregate(semantic.lines.sales)
         from semantic.orders join semantic.lines on semantic.orders.id = semantic.lines.order_id
         where semantic.lines.sku = 'A';
+        select aggregate(SEMANTIC.orders.revenue), aggregate(SEMANTIC.lines.sales)
+        from SEMANTIC.orders join SEMANTIC.lines on SEMANTIC.orders.id = SEMANTIC.lines.order_id
+        where SEMANTIC.lines.sku = 'A';
         """,
         setup=FACTS + store + ORDERS + LINE_VIEW,
     )
-    assert [tuple(map(int, rows[0].values())) for rows in results] == [(100, 10)] * 5
+    assert [tuple(map(int, rows[0].values())) for rows in results] == [(100, 10)] * 6
 
 
 @pytest.mark.parametrize("store", ["", STORE], ids=["local", "shared"])
@@ -249,6 +252,36 @@ def test_mixed_join_only_needs_referenced_metrics_and_dependencies(store):
     )
     simple, derived = execute(f"{FILTERED}; {FILTERED.replace('o.revenue', 'o.aov')};", setup=setup)
     assert tuple(map(int, simple[0].values())) == tuple(map(int, derived[0].values())) == (100, 10)
+    # USING / CROSS JOIN with no metrics referenced on orders must not pull in
+    # unrelated private or cumulative metrics.
+    using_setup = (
+        setup + "create view lines_by_id as select order_id as id, sku, sum(amount) as measure sales from raw_lines;"
+    )
+    using_rows, cross_rows = execute(
+        """
+        select aggregate(l.sales)::bigint as sales
+        from orders o join lines_by_id l using (id)
+        where l.sku = 'A';
+        select aggregate(l.sales)::bigint as sales
+        from orders o cross join lines l
+        where l.sku = 'A';
+        """,
+        setup=using_setup,
+    )
+    assert using_rows == [{"sales": 10}]
+    assert cross_rows == [{"sales": 21}]
+    # SELECT * on a model with private metrics omits the private metric instead
+    # of failing the measure-source translation.
+    (star_rows,) = execute(
+        "select o.* exclude (revenue, n_orders), aggregate(o.revenue)::bigint as rev, "
+        "aggregate(l.sales)::bigint as sales" + JOIN + " where o.region = 'E' group by o.id, o.region;",
+        setup=FACTS
+        + store
+        + ORDERS
+        + LINE_VIEW
+        + "metric (name other, model orders, agg sum, sql gross, public false);",
+    )
+    assert star_rows == [{"id": 2, "region": "E", "rev": 100, "sales": 9}]
     execute(FILTERED.replace("o.revenue", "o.rolling"), setup=setup, error="cannot be evaluated over input rows")
 
 
@@ -269,3 +302,16 @@ def test_quoted_model_metric_uses_caller_context(store):
     )
     assert list(rows[0]) == ["Gross Sales", "sales"]
     assert tuple(map(int, rows[0].values())) == (100, 10)
+
+
+def test_three_part_struct_access_not_wrapped_as_model_metric():
+    (rows,) = execute(
+        "select t.o.revenue as nested, aggregate(o.revenue) as metric "
+        "from orders o join (select 1 as id, {'revenue': 7} as o) t on o.id = t.id;",
+        setup=FACTS + ORDERS + LINE_VIEW,
+    )
+    assert [(int(r["nested"]), int(r["metric"])) for r in rows] == [(7, 100)]
+
+
+def test_yardstick_table_function_rejects_null_sql():
+    execute("select * from yardstick(NULL);", error="cannot be NULL")

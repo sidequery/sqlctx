@@ -201,6 +201,7 @@ pub(crate) fn import_measure_view(key: &str, mut view: MeasureView) {
     view.view_name = key.to_owned();
     MEASURE_VIEW_NAMESPACES.with(|stack| {
         if let Some(views) = stack.borrow_mut().last_mut() {
+            remove_measure_view_case_insensitive(views, key);
             views.insert(key.to_owned(), view);
         }
     });
@@ -6099,7 +6100,10 @@ pub fn expand_aggregate(sql: &str) -> AggregateExpandResult {
 
     // Get measure view if this table has one
     let views = measure_views_snapshot();
-    let measure_view = views.get(&table_name);
+    let measure_view = views
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&table_name))
+        .map(|(_, view)| view);
 
     // Extract all AGGREGATE() calls (without AT modifiers)
     let mut aggregate_calls = extract_all_aggregate_calls(&sql);
@@ -6488,13 +6492,16 @@ fn resolve_measure_source(measure_name: &str, default_table: &str) -> ResolvedMe
     };
 
     // First, check if the measure exists in the default table (query's primary table)
-    if let Some(v) = views.get(default_table) {
+    if let Some((view_name, v)) = views
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(default_table))
+    {
         if let Some(m) = v
             .measures
             .iter()
             .find(|m| m.column_name.eq_ignore_ascii_case(measure_name))
         {
-            return build_resolved(m, v, default_table);
+            return build_resolved(m, v, view_name);
         }
     }
 
