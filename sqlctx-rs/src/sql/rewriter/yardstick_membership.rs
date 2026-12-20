@@ -235,23 +235,42 @@ pub(super) fn hidden_relations(select: &Select) -> HashSet<String> {
     hidden
 }
 
-pub(super) fn join_key(probe: &Select, columns: &[(Option<String>, String)]) -> bool {
-    columns.iter().any(|(owner, name)| {
-        probe.joins.iter().any(|join| {
-            join.using.iter().any(|key| key.name == *name)
-                || join.on.as_ref().is_some_and(|on| {
-                    on.dfs().any(|node| {
-                        reference(node)
-                            .is_some_and(|(table, field)| field == *name && table == *owner)
+pub(super) fn relation_alias(relation: &Expression) -> Option<String> {
+    match relation {
+        Expression::Values(values) => values.alias.as_ref().map(|name| name.name.clone()),
+        Expression::Subquery(query) => query.alias.as_ref().map(|name| name.name.clone()),
+        _ => table_name_and_alias(relation).map(|(name, alias)| alias.unwrap_or(name)),
+    }
+}
+
+pub(super) fn natural(kind: JoinKind) -> bool {
+    matches!(
+        kind,
+        JoinKind::Natural | JoinKind::NaturalLeft | JoinKind::NaturalRight | JoinKind::NaturalFull
+    )
+}
+
+fn join_key(probe: &Select, owner: &Option<String>, name: &str) -> bool {
+    probe.joins.iter().any(|join| {
+        join.using
+            .iter()
+            .any(|key| key.name.eq_ignore_ascii_case(name))
+            || join.on.as_ref().is_some_and(|on| {
+                on.dfs().any(|node| {
+                    reference(node).is_some_and(|(table, field)| {
+                        field.eq_ignore_ascii_case(name)
+                            && (table == *owner || table.is_none() || owner.is_none())
                     })
                 })
-        })
+            })
     })
 }
 
 pub(super) struct Group {
     pub(super) signature: String,
     pub(super) expression: Expression,
+    pub(super) outer: Expression,
+    pub(super) local: Expression,
     pub(super) optional: bool,
 }
 
@@ -293,6 +312,182 @@ pub(super) fn equivalent_key<'a>(
 }
 
 impl Lowerer<'_, '_> {
+    fn probe_name(&self, stem: &str) -> String {
+        let mut name = stem.to_owned();
+        while self.reserved.contains(&name) {
+            name.push('_');
+        }
+        name
+    }
+
+    /// Resolve shared public names before expanding views to raw fact rows.
+    /// Hidden aggregate inputs and private membership columns must never
+    /// silently become NATURAL join predicates.
+    pub(super) fn bind_natural_joins(
+        &self,
+        select: &mut Select,
+        sources: &[(String, String)],
+    ) -> Result<()> {
+        if !select.joins.iter().any(|join| natural(join.kind))
+            || !sources.iter().any(|(name, _)| {
+                self.rewriter.graph.get_model(name).is_some_and(|model| {
+                    model.metadata.as_ref().is_some_and(|meta| {
+                        meta.get("yardstick").is_some() && meta.get("sqlctx_measure_view").is_none()
+                    })
+                })
+            })
+        {
+            return Ok(());
+        }
+        let unknown = || {
+            SqlctxError::YardstickBinding(
+                "Cannot determine NATURAL join keys. Use explicit USING or ON.".into(),
+            )
+        };
+        let Some((left, _)) = sources.first() else {
+            return Err(unknown());
+        };
+        let model = self.rewriter.graph.get_model(left).ok_or_else(unknown)?;
+        let right = self
+            .joined_outputs(select, &sources[..1])?
+            .ok_or_else(unknown)?;
+        let wildcard = self.has_wildcard_source(left)?;
+        let mut keys = right
+            .into_iter()
+            .filter(|name| {
+                model.get_dimension(name).is_some()
+                    || (wildcard
+                        && self
+                            .rewriter
+                            .wildcard_column
+                            .is_some_and(|lookup| lookup(left, name)))
+            })
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return Err(unknown());
+        }
+        keys.sort();
+        let join = &mut select.joins[0];
+        join.using = keys.into_iter().map(Identifier::quoted).collect();
+        join.kind = match join.kind {
+            JoinKind::NaturalLeft => JoinKind::Left,
+            JoinKind::NaturalRight => JoinKind::Right,
+            JoinKind::NaturalFull => JoinKind::Full,
+            _ => JoinKind::Inner,
+        };
+        Ok(())
+    }
+
+    /// Keep the three scopes distinct: the joined probe, the caller's
+    /// group, and the measure source alone after VISIBLE is dropped.
+    pub(super) fn membership_group(
+        &self,
+        probe: &Select,
+        model: &Model,
+        alias: &str,
+        expression: Expression,
+        optional: bool,
+    ) -> Result<Option<Group>> {
+        let mut relevant = true;
+        let mut local = encode(&expression)?;
+        map_columns(&mut local, &mut |node| {
+            let Some((owner, name)) = reference(&node) else {
+                return Ok(node);
+            };
+            let owned = match &owner {
+                Some(table) => table == alias || table == &model.name,
+                None => {
+                    model.get_dimension(&name).is_some()
+                        || (self.has_wildcard_source(&model.name)?
+                            && self
+                                .rewriter
+                                .wildcard_column
+                                .is_none_or(|lookup| lookup(&model.name, &name)))
+                }
+            };
+            if !owned && !join_key(probe, &owner, &name) {
+                relevant = false;
+            }
+            let key = equivalent_key(probe, alias, &node).cloned().unwrap_or(node);
+            let owner = reference(&key)
+                .and_then(|(owner, _)| owner)
+                .unwrap_or_default();
+            self.remap(key, &[&owner], alias, true)
+        })?;
+        if !relevant {
+            return Ok(None);
+        }
+        let local: Expression = decode(local)?;
+        let mut outer = encode(&expression)?;
+        map_columns(&mut outer, &mut |node| {
+            let Some((None, name)) = reference(&node) else {
+                return Ok(node);
+            };
+            // USING keys preserve the left input except on RIGHT and FULL
+            // joins. Qualify every occurrence, including inside expressions,
+            // so it cannot bind to the aggregate's own input column.
+            let mut key = None;
+            for join in &probe.joins {
+                if !join
+                    .using
+                    .iter()
+                    .any(|field| field.name.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                let left = match key {
+                    Some(key) => key,
+                    None => {
+                        let left = probe
+                            .from
+                            .as_ref()
+                            .and_then(|from| from.expressions.first())
+                            .and_then(relation_alias)
+                            .ok_or_else(|| invalid("Expected a named USING source"))?;
+                        self.remap(node.clone(), &[], &left, true)?
+                    }
+                };
+                key = Some(if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
+                    let right = relation_alias(&join.this)
+                        .ok_or_else(|| invalid("Expected a named USING source"))?;
+                    let right = self.remap(node.clone(), &[], &right, true)?;
+                    if join.kind == JoinKind::Full {
+                        self.expression(&format!(
+                            "COALESCE({}, {})",
+                            self.sql(&left)?,
+                            self.sql(&right)?
+                        ))?
+                    } else {
+                        right
+                    }
+                } else {
+                    left
+                });
+            }
+            if let Some(key) = key {
+                Ok(key)
+            } else if let Some(table) = probe.joins.iter().find_map(|join| {
+                join.on.as_ref()?.dfs().find_map(|term| {
+                    let (owner, field) = reference(term)?;
+                    (field.eq_ignore_ascii_case(&name))
+                        .then_some(owner)
+                        .flatten()
+                })
+            }) {
+                self.remap(node, &[], &table, true)
+            } else {
+                self.remap(node, &[], alias, true)
+            }
+        })?;
+        Ok(Some(Group {
+            signature: self.signature(local.clone())?,
+            expression,
+            outer: decode(outer)?,
+            local,
+            optional,
+        }))
+    }
+
     // ROW_NUMBER() OVER () is stable only within a single scan. Share that
     // scan among the outer view, its membership probes, and the aggregate.
     pub(super) fn materialize_facts(
@@ -316,44 +511,72 @@ impl Lowerer<'_, '_> {
             while self.reserved.contains(&name) || facts.to_lowercase().contains(&name) {
                 name.push('_');
             }
-            let sql = format!("WITH {name} AS MATERIALIZED ({facts}) SELECT * FROM {name}");
-            let mut parsed = parse_sql_with_dialect(&sql, DialectType::DuckDB)?;
-            let Expression::Select(mut replacement) = parsed.remove(0) else {
-                unreachable!()
-            };
-            let with = replacement.with.take().unwrap();
-            let target = &with.ctes[0].this;
+            let mut parsed = parse_sql_with_dialect(facts, DialectType::DuckDB)?;
+            let target = parsed.remove(0);
             if statement
                 .dfs()
-                .filter(|node| *node == target)
+                .filter(|node| **node == target)
                 .take(2)
                 .count()
-                < 2
+                == 2
             {
-                continue;
+                statement = Self::hoist(statement, &name, target)?;
             }
-            let replacement = Expression::Select(replacement);
-            statement = polyglot_sql::traversal::transform_all(statement, &|node| {
-                Ok(if &node == target {
-                    replacement.clone()
-                } else {
-                    node
-                })
-            })
-            .map_err(|error| invalid(error.to_string()))?;
-            let Expression::Select(outer) = &mut statement else {
-                unreachable!()
-            };
-            if let Some(existing) = &mut outer.with {
-                existing.ctes.extend(with.ctes);
-            } else {
-                outer.with = Some(with);
+        }
+        // DuckDB cannot flatten a correlated FULL JOIN against a materialized
+        // fact CTE. Hoist just the generated, uncorrelated join and keep the
+        // comparison to the caller's group in the original scope.
+        if !seen.is_empty() {
+            let marker = self.probe_name("__ys_full_member");
+            let mut probes = Vec::new();
+            for node in statement.dfs() {
+                let Expression::Select(probe) = node else {
+                    continue;
+                };
+                if matches!(probe.expressions.first(), Some(Expression::Alias(field)) if field.alias.name == marker)
+                    && probe.joins.iter().any(|join| join.kind == JoinKind::Full)
+                    && !probes.contains(node)
+                {
+                    probes.push(node.clone());
+                }
+            }
+            for (index, target) in probes.into_iter().enumerate() {
+                let name = self.probe_name(&format!("__ys_full_join_{index}"));
+                statement = Self::hoist(statement, &name, target)?;
             }
         }
         let Expression::Select(select) = statement else {
             unreachable!()
         };
         Ok(*select)
+    }
+
+    fn hoist(statement: Expression, name: &str, target: Expression) -> Result<Expression> {
+        let sql = format!("WITH {name} AS MATERIALIZED (SELECT 1) SELECT * FROM {name}");
+        let mut parsed = parse_sql_with_dialect(&sql, DialectType::DuckDB)?;
+        let Expression::Select(mut replacement) = parsed.remove(0) else {
+            unreachable!()
+        };
+        let mut with = replacement.with.take().unwrap();
+        let replacement = Expression::Select(replacement);
+        let mut statement = polyglot_sql::traversal::transform_all(statement, &|node| {
+            Ok(if node == target {
+                replacement.clone()
+            } else {
+                node
+            })
+        })
+        .map_err(|error| invalid(error.to_string()))?;
+        let Expression::Select(outer) = &mut statement else {
+            unreachable!()
+        };
+        with.ctes[0].this = target;
+        if let Some(existing) = &mut outer.with {
+            existing.ctes.extend(with.ctes);
+        } else {
+            outer.with = Some(with);
+        }
+        Ok(statement)
     }
 
     fn membership_source(
@@ -504,44 +727,31 @@ impl Lowerer<'_, '_> {
         };
         let mut conditions = Vec::new();
         let mut member = self.expression(&output)?;
+        let member_name = if projected && probe.joins.iter().any(|join| join.kind == JoinKind::Full)
+        {
+            self.probe_name("__ys_full_member")
+        } else {
+            self.probe_name("__ys_member")
+        };
         if !groups.is_empty() {
-            member = member.alias("__ys_member");
+            member = member.alias(&member_name);
         }
         probe.expressions.push(member);
         for (index, group) in groups.iter().enumerate() {
             if removed.contains(&group.signature) {
                 continue;
             }
-            let key = self.sql(&group.expression)?;
-            let mut outer_key = key.clone();
-            if let Some((None, name)) = reference(&group.expression) {
-                if let Some(join) = probe
-                    .joins
-                    .iter()
-                    .find(|join| join.using.iter().any(|using| using.name == name))
-                {
-                    if let Some((source, renamed)) = table_name_and_alias(&join.this) {
-                        let right = self.sql(&Expression::Identifier(Identifier::quoted(
-                            renamed.unwrap_or(source),
-                        )))?;
-                        outer_key = if join.kind == JoinKind::Full {
-                            let (source, renamed) =
-                                table_name_and_alias(&probe.from.as_ref().unwrap().expressions[0])
-                                    .ok_or_else(|| invalid("Expected a named USING source"))?;
-                            let left = self.sql(&Expression::Identifier(Identifier::quoted(
-                                renamed.unwrap_or(source),
-                            )))?;
-                            format!("COALESCE({left}.{key},{right}.{key})")
-                        } else {
-                            format!("{right}.{key}")
-                        };
-                    }
-                }
-            }
+            let outer_key = self.sql(&group.outer)?;
             let label = format!("__ys_key_{index}");
-            probe
-                .expressions
-                .push(group.expression.clone().alias(&label));
+            probe.expressions.push(
+                if probe.joins.is_empty() {
+                    &group.local
+                } else {
+                    &group.expression
+                }
+                .clone()
+                .alias(&label),
+            );
             // Apply the correlation outside the joined scope. Otherwise
             // GROUPING binds the probe alias instead of the caller's key.
             let comparison = format!("{label} IS NOT DISTINCT FROM ANY_VALUE({outer_key})");
@@ -561,12 +771,9 @@ impl Lowerer<'_, '_> {
         }
         let mut sql = self.sql(&Expression::Select(Box::new(probe)))?;
         if !groups.is_empty() {
-            let mut name = "__ys_visible".to_owned();
-            while self.reserved.contains(&name) {
-                name.push('_');
-            }
+            let name = self.probe_name("__ys_visible");
             sql = format!(
-                "SELECT __ys_member FROM ({sql}) AS {name}{}",
+                "SELECT {member_name} FROM ({sql}) AS {name}{}",
                 predicate_clause(&conditions)
             );
         }

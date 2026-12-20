@@ -177,7 +177,7 @@ fn map_columns(
     value: &mut Value,
     callback: &mut impl FnMut(Expression) -> Result<Expression>,
 ) -> Result<()> {
-    map_columns_with_bindings(value, callback, &HashSet::new())
+    map_columns_with_bindings(value, callback, &HashSet::new(), false)
 }
 
 fn map_grouping_columns(
@@ -219,7 +219,11 @@ fn map_columns_with_bindings(
     value: &mut Value,
     callback: &mut impl FnMut(Expression) -> Result<Expression>,
     bindings: &HashSet<String>,
+    skip_aggregates: bool,
 ) -> Result<()> {
+    if skip_aggregates && aggregate_context(value) {
+        return Ok(());
+    }
     match value {
         Value::Object(fields) => {
             if fields.len() == 1 && fields.contains_key("select") {
@@ -235,7 +239,12 @@ fn map_columns_with_bindings(
                         .filter_map(|parameter| parameter["name"].as_str())
                         .map(str::to_ascii_lowercase),
                 );
-                return map_columns_with_bindings(&mut lambda["body"], callback, &bindings);
+                return map_columns_with_bindings(
+                    &mut lambda["body"],
+                    callback,
+                    &bindings,
+                    skip_aggregates,
+                );
             }
             // Polyglot represents bare type-keyword column names such as DATE
             // as Identifier expressions, including when originally quoted.
@@ -250,12 +259,12 @@ fn map_columns_with_bindings(
                 return Ok(());
             }
             for child in fields.values_mut() {
-                map_columns_with_bindings(child, callback, bindings)?;
+                map_columns_with_bindings(child, callback, bindings, skip_aggregates)?;
             }
         }
         Value::Array(children) => {
             for child in children {
-                map_columns_with_bindings(child, callback, bindings)?;
+                map_columns_with_bindings(child, callback, bindings, skip_aggregates)?;
             }
         }
         _ => {}
@@ -1169,6 +1178,32 @@ impl Lowerer<'_, '_> {
                 }
             } else {
                 if single && self.source_dialect == DialectType::DuckDB {
+                    // An imported view exposes its declared columns only.
+                    // In particular, don't group by a private fact-ID list.
+                    if let Expression::Star(star) = &projection {
+                        let (name, alias) = &sources[0];
+                        let model = self.rewriter.graph.get_model(name).unwrap();
+                        if model.metadata.as_ref().is_some_and(|meta| {
+                            meta.get("yardstick").is_some()
+                                && meta.get("sqlctx_measure_view").is_none()
+                        }) && !self.has_wildcard_source(name)?
+                            && !model.dimensions.is_empty()
+                            && star.table.as_ref().is_none_or(|table| table.name == *alias)
+                            && star.except.is_none()
+                            && star.replace.is_none()
+                            && star.rename.is_none()
+                        {
+                            projections.extend(model.dimensions.iter().map(|dimension| {
+                                let mut item = Expression::qualified_column(alias, &dimension.name);
+                                if let Expression::Column(column) = &mut item {
+                                    column.name = Identifier::quoted(&dimension.name);
+                                    column.table = Some(Identifier::quoted(alias));
+                                }
+                                item
+                            }));
+                            continue;
+                        }
+                    }
                     if let Some(fields) =
                         self.excluded_measure_star(&projection, &sources[0].0, &sources[0].1)?
                     {
@@ -1347,7 +1382,7 @@ impl Lowerer<'_, '_> {
             }
             let metric = model.get_metric(&name).unwrap();
             let formula = encode(&self.expression(metric.sql.as_deref().unwrap_or(&name))?)?;
-            if contains_kind(&formula, "window") || contains_kind(&formula, "window_function") {
+            if has_scope_window(&formula) {
                 continue;
             }
             let marker = self.register(Call {
@@ -1381,6 +1416,7 @@ impl Lowerer<'_, '_> {
             return self.window_select(select, &sources, &scope_calls);
         }
         self.changed = true;
+        self.bind_natural_joins(&mut select, &sources)?;
         let wildcard_source = single
             && self.source_dialect == DialectType::DuckDB
             && self.has_wildcard_source(&sources[0].0)?;
@@ -1555,20 +1591,32 @@ impl Lowerer<'_, '_> {
             .unwrap_or_default();
         let joined_outputs = self.joined_outputs(&select, &sources)?;
         if let Some(rhs) = &joined_outputs {
-            // SELECT * views have no declared dimensions. The right side's
-            // known outputs identify unqualified keys owned by the left.
-            for group in &mut groups {
-                let mut value = encode(&*group)?;
+            // Resolve both halves of an equijoin the same way as its group
+            // keys. CURRENT must recognize ON id=y as well as ON d.id=v.y.
+            let right = membership::relation_alias(&select.joins[0].this);
+            let qualify = |expression: &mut Expression, grouping: bool| -> Result<()> {
+                let mut value = encode(&*expression)?;
                 map_columns(&mut value, &mut |node| {
                     if let Some((None, name)) = reference(&node) {
                         let name = name.to_ascii_lowercase();
-                        if !rhs.contains(&name) && !output_aliases.contains(&name) {
+                        if rhs.contains(&name) {
+                            if let Some(right) = &right {
+                                return self.remap(node, &[], right, true);
+                            }
+                        } else if !grouping || !output_aliases.contains(&name) {
                             return self.remap(node, &[], &sources[0].1, true);
                         }
                     }
                     Ok(node)
                 })?;
-                *group = decode(value)?;
+                *expression = decode(value)?;
+                Ok(())
+            };
+            for group in &mut groups {
+                qualify(group, true)?;
+            }
+            if let Some(on) = &mut select.joins[0].on {
+                qualify(on, false)?;
             }
         }
         let mut context_aliases = HashMap::new();
@@ -1741,8 +1789,9 @@ impl Lowerer<'_, '_> {
             || source.schema.is_some()
             || source.catalog.is_some()
             || source.name.name != *model
-            || !matches!(join.kind, JoinKind::Inner | JoinKind::Left)
-            || (join.on.is_none() && join.using.is_empty())
+            || (!membership::natural(join.kind)
+                && (!matches!(join.kind, JoinKind::Inner | JoinKind::Left)
+                    || (join.on.is_none() && join.using.is_empty())))
             || !self
                 .rewriter
                 .graph
@@ -1761,6 +1810,17 @@ impl Lowerer<'_, '_> {
                     && table.catalog.is_none()
                     && table.column_aliases.is_empty() =>
             {
+                if let Some(right) = self.rewriter.graph.get_model(&table.name.name) {
+                    if !self.has_wildcard_source(&right.name)? {
+                        return Ok(Some(
+                            right
+                                .dimensions
+                                .iter()
+                                .map(|field| field.name.to_ascii_lowercase())
+                                .collect(),
+                        ));
+                    }
+                }
                 let Some(cte) = select
                     .with
                     .as_ref()
@@ -2110,19 +2170,54 @@ impl Lowerer<'_, '_> {
         // SemanticInput normalizes a metric without an explicit aggregation to
         // Derived. Preserve the distinction between a formula of measures and
         // complete aggregate/window SQL supplied by the Yardstick adapter.
-        if metric.r#type == MetricType::Derived && !has_aggregate_semantics(&encode(&expression)?) {
-            let mut value = encode(expression)?;
-            map_columns(&mut value, &mut |node| {
-                if let Some((table, dependency)) = reference(&node) {
-                    if let Some(local) = nested.calls.get(&dependency) {
-                        if let Some((_, target)) = reference(&local.argument) {
-                            let mut combined = call.clone();
-                            combined.modifiers.extend(local.modifiers.clone());
+        let derived = metric.r#type == MetricType::Derived;
+        let raw_aggregate = !derived || has_scope_aggregate(&encode(&expression)?);
+        if raw_aggregate {
+            // Bind physical inputs before injecting nested measures. Rebinding
+            // those subqueries would capture their correlations to the caller.
+            expression = self.remap(
+                expression,
+                &[model_name, alias, &format!("{model_name}_cte")],
+                "_inner",
+                true,
+            )?;
+        }
+        if derived {
+            let mut value = encode(&expression)?;
+            map_columns_with_bindings(
+                &mut value,
+                &mut |node| {
+                    if let Some((table, dependency)) = reference(&node) {
+                        if let Some(local) = nested.calls.get(&dependency) {
+                            if let Some((_, target)) = reference(&local.argument) {
+                                let mut combined = call.clone();
+                                combined.modifiers.extend(local.modifiers.clone());
+                                return self.measure(
+                                    model_name,
+                                    alias,
+                                    &target,
+                                    &combined,
+                                    groups,
+                                    outer_where,
+                                    joined_visibility,
+                                    single,
+                                    context_aliases,
+                                    visiting,
+                                    correlated,
+                                );
+                            }
+                        }
+                        if table.as_ref().is_none_or(|table| {
+                            table == model_name
+                                || table == alias
+                                || (raw_aggregate && table == "_inner")
+                        }) && model.get_metric(&dependency).is_some()
+                        {
                             return self.measure(
                                 model_name,
                                 alias,
-                                &target,
-                                &combined,
+                                &dependency,
+                                call,
                                 groups,
                                 outer_where,
                                 joined_visibility,
@@ -2133,30 +2228,18 @@ impl Lowerer<'_, '_> {
                             );
                         }
                     }
-                    if table
-                        .as_ref()
-                        .is_none_or(|table| table == model_name || table == alias)
-                        && model.get_metric(&dependency).is_some()
-                    {
-                        return self.measure(
-                            model_name,
-                            alias,
-                            &dependency,
-                            call,
-                            groups,
-                            outer_where,
-                            joined_visibility,
-                            single,
-                            context_aliases,
-                            visiting,
-                            correlated,
-                        );
-                    }
-                }
-                Ok(node)
-            })?;
-            visiting.remove(name);
-            return decode(value);
+                    Ok(node)
+                },
+                &HashSet::new(),
+                true,
+            )?;
+            if !raw_aggregate {
+                visiting.remove(name);
+                return decode(value);
+            }
+            // A mixed formula still needs a fact-grain aggregate around
+            // its raw terms. Nested measures already own their row scopes.
+            expression = decode(value)?;
         }
         let declaration = model
             .metadata
@@ -2176,20 +2259,13 @@ impl Lowerer<'_, '_> {
                             .is_some_and(|field| field.eq_ignore_ascii_case(name))
                     })
                 })
-            && (contains_kind(&encode(&expression)?, "window")
-                || contains_kind(&encode(&expression)?, "window_function"));
+            && has_scope_window(&encode(&expression)?);
         if materialized_window {
             // Plain AGGREGATE sums the view's materialized window values. AT
             // instead recomputes the defining window in its evaluation context.
             expression =
                 self.expression(&format!("SUM(_inner.\"{}\")", name.replace('"', "\"\"")))?;
         }
-        expression = self.remap(
-            expression,
-            &[model_name, alias, &format!("{model_name}_cte")],
-            "_inner",
-            true,
-        )?;
         let expression_sql = self.sql(&expression)?;
         let mut aggregate = match &metric.agg {
             Some(crate::core::Aggregation::Expression) | None => expression_sql,
@@ -2253,15 +2329,10 @@ impl Lowerer<'_, '_> {
                         || membership::projected(model)
                         || columns.iter().all(|(owner, _)| owner.is_none())
                     {
-                        if (membership::projected(model) && !foreign)
-                            || membership::join_key(probe, &columns)
+                        if let Some(group) =
+                            self.membership_group(probe, model, alias, group, optional)?
                         {
-                            let local = membership::equivalent_key(probe, alias, &group);
-                            joined_groups.push(membership::Group {
-                                signature: self.signature(local.unwrap_or(&group).clone())?,
-                                expression: group,
-                                optional,
-                            });
+                            joined_groups.push(group);
                         }
                         continue;
                     }
@@ -2291,7 +2362,7 @@ impl Lowerer<'_, '_> {
                 }) {
                     continue;
                 }
-                if wildcard_source {
+                if optional || wildcard_source {
                     // Correlate on the qualified group key itself: an output
                     // alias may shadow a physical column or follow the measure.
                     if reference(&outer).is_none() {
@@ -2412,11 +2483,26 @@ impl Lowerer<'_, '_> {
                 }
                 // A surviving group fixes its key even when the WHERE
                 // predicate admits several values across the whole query.
-                for (key, _, outer, _) in &active {
-                    effective.insert(key.clone(), self.expression(outer)?);
+                let grouped = |outer: &str, grouping: Option<&str>| match grouping {
+                    Some(key) => {
+                        self.expression(&format!("CASE WHEN GROUPING({key}) = 0 THEN {outer} END"))
+                    }
+                    None => self.expression(outer),
+                };
+                for (key, _, outer, grouping) in &active {
+                    effective.insert(key.clone(), grouped(outer, grouping.as_deref())?);
                 }
                 for group in &joined_groups {
-                    effective.insert(group.signature.clone(), group.expression.clone());
+                    let key = self.sql(&group.outer)?;
+                    let value = if reference(&group.outer).is_some() {
+                        key.clone()
+                    } else {
+                        format!("ANY_VALUE({key})")
+                    };
+                    effective.insert(
+                        group.signature.clone(),
+                        grouped(&value, group.optional.then_some(key.as_str()))?,
+                    );
                 }
                 Ok(effective)
             };
@@ -2692,6 +2778,19 @@ impl Lowerer<'_, '_> {
             if !replayed && (!joined_groups.is_empty() || projected_filters.is_empty()) {
                 base.push(self.projected_membership(model, alias, &joined_groups, None)?);
             }
+        } else if !replayed {
+            // ALL <key> and SET drop the joined visibility predicate but
+            // retain independent group constraints on the measure source.
+            for group in &joined_groups {
+                let inner = self.remap(group.local.clone(), &[alias], "_inner", true)?;
+                let outer = self.sql(&group.outer)?;
+                active.push((
+                    group.signature.clone(),
+                    self.sql(&inner)?,
+                    format!("ANY_VALUE({outer})"),
+                    group.optional.then_some(outer),
+                ));
+            }
         }
         let no_replacements = std::collections::BTreeMap::new();
         // Like upstream, a global ALL is a deliberate reset of the visible
@@ -2756,9 +2855,7 @@ impl Lowerer<'_, '_> {
                         .is_some_and(|table| table != "_inner")
                 });
         }
-        let sql = if contains_kind(&encode(&expression)?, "window")
-            || contains_kind(&encode(&expression)?, "window_function")
-        {
+        let sql = if has_scope_window(&encode(&expression)?) {
             let message = name.replace('\'', "''");
             format!(
                 "(SELECT CASE WHEN COUNT(*) = 0 THEN NULL WHEN COUNT(DISTINCT __ys_window_value) = 1 THEN MIN(__ys_window_value) ELSE error('Window measure {message} returned multiple values for the evaluation context') END FROM (SELECT _inner.*, {aggregate} AS __ys_window_value FROM {source} AS _inner{}) AS _inner{})",
@@ -3358,7 +3455,7 @@ fn contains_kind(value: &Value, kind: &str) -> bool {
     }
 }
 
-fn has_aggregate_semantics(value: &Value) -> bool {
+fn aggregate_context(value: &Value) -> bool {
     // In addition to the shared aggregate registry, ordered-set and
     // window expressions require independent measure evaluation.
     const CONTEXT_EXPRESSIONS: &[&str] = &[
@@ -3369,35 +3466,36 @@ fn has_aggregate_semantics(value: &Value) -> bool {
         "window",
         "window_function",
     ];
+    crate::core::is_aggregate_ast_node(value)
+        || value.as_object().is_some_and(|fields| {
+            fields.len() == 1
+                && fields
+                    .keys()
+                    .any(|key| CONTEXT_EXPRESSIONS.contains(&key.as_str()))
+        })
+}
+
+// A nested measure may contain its own window, including the generated
+// ROW_NUMBER used for fact identity. That window belongs to its own SELECT.
+fn scope_contains(value: &Value, matches: fn(&Value) -> bool) -> bool {
     match value {
         Value::Object(fields) => {
-            crate::core::is_aggregate_ast_node(value)
-                || (fields.len() == 1
-                    && fields
-                        .keys()
-                        .any(|key| CONTEXT_EXPRESSIONS.contains(&key.as_str())))
-                || fields.values().any(has_aggregate_semantics)
+            !fields.contains_key("select")
+                && (matches(value) || fields.values().any(|child| scope_contains(child, matches)))
         }
-        Value::Array(children) => children.iter().any(has_aggregate_semantics),
+        Value::Array(children) => children.iter().any(|child| scope_contains(child, matches)),
         _ => false,
     }
 }
 
+fn has_scope_window(value: &Value) -> bool {
+    scope_contains(value, |node| {
+        node.get("window").is_some() || node.get("window_function").is_some()
+    })
+}
+
 fn has_scope_aggregate(value: &Value) -> bool {
-    if value.get("select").is_some() {
-        return false;
-    }
-    if crate::core::is_aggregate_ast_node(value)
-        || value.get("window").is_some()
-        || value.get("window_function").is_some()
-    {
-        return true;
-    }
-    match value {
-        Value::Object(fields) => fields.values().any(has_scope_aggregate),
-        Value::Array(children) => children.iter().any(has_scope_aggregate),
-        _ => false,
-    }
+    scope_contains(value, aggregate_context)
 }
 
 fn map_group_items(

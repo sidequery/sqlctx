@@ -11,6 +11,8 @@ from sqlctx.sql.native_rewrite import YardstickBindingError
 from sqlctx.sql.parsing import parse_fragment
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlctx.sql.query_rewriter import QueryRewriter
 
 
@@ -78,7 +80,13 @@ def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str]
 class YardstickVisibility:
     """Project the visible fact set at a caller's grain, before aggregation."""
 
-    def __init__(self, rewriter: QueryRewriter, select: exp.Select, sources: dict[str, str]):
+    def __init__(
+        self,
+        rewriter: QueryRewriter,
+        select: exp.Select,
+        sources: dict[str, str],
+        source_columns: Callable[[str], list[str] | None],
+    ):
         self.rewriter = rewriter
         self.select = select
         self.sources = sources
@@ -87,16 +95,34 @@ class YardstickVisibility:
         self.merged_keys: set[str] = set()
         self.equivalent_keys: dict[tuple[str, str, str], exp.Column] = {}
         self.owners: dict[str, set[str]] = {}
-        for relation in (select.args["from_"].this, *(join.this for join in self.joins)):
+        self.unknown_sources: set[str] = set()
+        relations = [select.args["from_"].this, *(join.this for join in self.joins)]
+        for index, relation in enumerate(relations):
+            alias = relation.alias_or_name.lower()
             columns = relation.alias_column_names
             if not columns and isinstance(relation, exp.Subquery):
                 columns = relation.this.named_selects
-            for name in columns:
-                self.owners.setdefault(name.lower(), set()).add(relation.alias_or_name)
+            names = {name.lower() for name in columns}
+            if not columns and relation.alias_or_name in sources:
+                names = {name.lower() for name in source_columns(sources[relation.alias_or_name]) or []}
+            if not names or "*" in names:
+                self.unknown_sources.add(alias)
+            if index and self.joins[index - 1].method == "NATURAL":
+                # Never let private fact IDs or hidden inputs become join keys.
+                shared = names.intersection(self.owners)
+                if self.unknown_sources or not shared:
+                    raise YardstickBindingError("Cannot determine NATURAL join keys. Use explicit USING or ON.")
+                join = self.joins[index - 1]
+                join.set("method", None)
+                join.set("using", [exp.to_identifier(name, quoted=True) for name in sorted(shared)])
+            for name in names:
+                self.owners.setdefault(name, set()).add(alias)
         for join in self.joins:
             self.merged_keys.update(key.name.lower() for key in join.args.get("using") or [])
             if on := join.args.get("on"):
-                self.join_keys.update((col.table.lower(), col.name.lower()) for col in on.find_all(exp.Column))
+                self.join_keys.update(
+                    (self._owner(col), col.name.lower()) for col in rewriter._columns_without_nested_scopes(on)
+                )
                 # Only a direct equality in a conjunction proves that a
                 # differently named grouping key represents this dimension.
                 for term in rewriter._yardstick_conjuncts(on):
@@ -106,10 +132,16 @@ class YardstickVisibility:
                         if (
                             isinstance(left, exp.Column)
                             and isinstance(right, exp.Column)
-                            and left.table
-                            and right.table
+                            and self._owner(left)
+                            and self._owner(right)
                         ):
-                            self.equivalent_keys[left.table.lower(), left.name.lower(), right.table.lower()] = right
+                            self.equivalent_keys[self._owner(left), left.name.lower(), self._owner(right)] = right
+
+    def _owner(self, column: exp.Column) -> str:
+        if column.table:
+            return column.table.lower()
+        candidates = self.owners.get(column.name.lower(), self.unknown_sources)
+        return next(iter(candidates)) if len(candidates) == 1 else ""
 
     def projected(self, alias: str) -> bool:
         model = self.rewriter.graph.get_model(self.sources[alias])
@@ -153,12 +185,11 @@ class YardstickVisibility:
 
                 def relevant(column: exp.Column) -> bool:
                     name = column.name.lower()
-                    if name in self.merged_keys or (column.table.lower(), name) in self.join_keys:
+                    owner = self._owner(column)
+                    if name in self.merged_keys or (owner, name) in self.join_keys:
                         return True
-                    if column.table:
-                        return column.table == alias
-                    if name in self.owners and alias not in self.owners[name]:
-                        return False
+                    if owner:
+                        return owner == alias.lower()
                     return bool(model.get_dimension(column.name) or self.rewriter._yardstick_view_has_wildcard(model))
 
                 if not all(map(relevant, columns)):
@@ -172,7 +203,7 @@ class YardstickVisibility:
                     if not isinstance(node, exp.Column) or node.table:
                         return node
                     if node.name.lower() not in self.merged_keys:
-                        return exp.column(node.name, table=alias, quoted=True)
+                        return exp.column(node.name, table=self._owner(node) or alias, quoted=True)
                     left = self.select.args["from_"].this.alias_or_name
                     key = exp.column(node.name, table=left, quoted=True)
                     for join in self.joins:
@@ -192,8 +223,8 @@ class YardstickVisibility:
                     outer = f"ANY_VALUE({outer})"
 
                 def local_key(node: exp.Expression) -> exp.Expression:
-                    if isinstance(node, exp.Column) and node.table and node.table.lower() != alias.lower():
-                        key = self.equivalent_keys.get((node.table.lower(), node.name.lower(), alias.lower()))
+                    if isinstance(node, exp.Column) and self._owner(node) != alias.lower():
+                        key = self.equivalent_keys.get((self._owner(node), node.name.lower(), alias.lower()))
                         if key is not None:
                             return key.copy()
                     return node

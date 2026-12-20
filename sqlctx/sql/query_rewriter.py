@@ -3458,17 +3458,10 @@ class QueryRewriter:
             if tokens[i].text.upper() == "AGGREGATE" and tokens[i + 1].token_type == TokenType.L_PAREN:
                 return True
             # Support Yardstick `measure AT (...)` syntax without AGGREGATE wrapper.
-            if tokens[i].token_type == TokenType.VAR and tokens[i + 1].text.upper() == "AT":
+            if (self._is_yardstick_identifier_token(tokens[i]) or tokens[i].token_type == TokenType.R_PAREN) and tokens[
+                i + 1
+            ].text.upper() == "AT":
                 if i + 2 < len(tokens) and tokens[i + 2].token_type == TokenType.L_PAREN:
-                    return True
-            if (
-                i + 3 < len(tokens)
-                and tokens[i].token_type == TokenType.VAR
-                and tokens[i + 1].token_type == TokenType.DOT
-                and tokens[i + 2].token_type == TokenType.VAR
-                and tokens[i + 3].text.upper() == "AT"
-            ):
-                if i + 4 < len(tokens) and tokens[i + 4].token_type == TokenType.L_PAREN:
                     return True
 
         return False
@@ -3775,20 +3768,22 @@ class QueryRewriter:
         # Physical columns take precedence over aliases. A wildcard import needs
         # catalog metadata to prove a name is absent; resolve it only on collision.
         @cache
-        def source_columns(model_name: str) -> set[str] | None:
+        def source_columns(model_name: str) -> list[str] | None:
             model = self.graph.get_model(model_name)
-            names = {dimension.name.lower() for dimension in model.dimensions}
             if self.dialect == "duckdb" and self._yardstick_view_has_wildcard(model):
+                metadata = model.metadata["yardstick"]
+                if visible := metadata.get("visible_source_sql"):
+                    model = model.model_copy(update={"table": None, "sql": visible})
                 columns = self._model_columns(model) if self._model_columns else []
                 if not columns:
                     return None
-                names.update(column["column_name"].lower() for column in columns)
-            return names
+                return [col["column_name"] for col in columns if col["column_name"] != metadata.get("visible_facts")]
+            return [dimension.name for dimension in model.dimensions]
 
         def can_bind_alias(name: str) -> bool:
             for model_name in source_models.values():
                 names = source_columns(model_name)
-                if names is None or name.lower() in names:
+                if names is None or name.lower() in {field.lower() for field in names}:
                     return False
             if not single_model_scope:
                 for relation in (select_scope.args["from_"].this, *(j.this for j in select_scope.args["joins"])):
@@ -3846,7 +3841,7 @@ class QueryRewriter:
                     "Use AGGREGATE at the desired grouping, or aggregate an explicitly grouped subquery."
                 )
 
-        select_scope = self._expand_yardstick_measure_exclusions(select_scope, source_models, default_alias)
+        select_scope = self._expand_yardstick_stars(select_scope, source_models, default_alias, source_columns)
         select_scope = self._expand_yardstick_dimension_references(
             select_scope,
             source_models=source_models,
@@ -3907,23 +3902,28 @@ class QueryRewriter:
                 group_clause = exp.Group(expressions=[expr.copy() for expr in group_candidates])
                 select_scope.set("group", group_clause)
         if group_clause:
-            self._resolve_yardstick_group_ordinals(group_clause, select_scope.expressions)
-        if group_clause and (single_model_scope or self.dialect == "duckdb"):
             group_aliases = {
                 item.alias.lower(): item.this for item in select_scope.expressions if isinstance(item, exp.Alias)
             }
-            group_clause.set(
-                "expressions",
-                [
-                    group_aliases[expr.name.lower()].copy()
-                    if isinstance(expr, exp.Column)
+
+            def resolve_group(expr: exp.Expression) -> exp.Expression:
+                # Resolve only complete grouping items. Literals and columns
+                # inside an expression are inputs, never ordinals or aliases.
+                if isinstance(expr, (exp.Group, exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple, exp.Paren)):
+                    return expr
+                if expr.is_int and 1 <= int(expr.name) <= len(select_scope.expressions):
+                    return select_scope.expressions[int(expr.name) - 1].unalias().copy()
+                if (
+                    (single_model_scope or self.dialect == "duckdb")
+                    and isinstance(expr, exp.Column)
                     and not expr.table
                     and expr.name.lower() in group_aliases
                     and can_bind_alias(expr.name)
-                    else expr
-                    for expr in group_clause.expressions
-                ],
-            )
+                ):
+                    return group_aliases[expr.name.lower()].copy()
+                return expr.copy()
+
+            group_clause.transform(resolve_group, copy=False)
         if group_clause and default_alias and single_model_scope:
             group_clause.set(
                 "expressions",
@@ -3954,7 +3954,7 @@ class QueryRewriter:
         ):
             from sqlctx.sql.yardstick_visibility import YardstickVisibility
 
-            joined_visibility = YardstickVisibility(self, select_scope, source_models)
+            joined_visibility = YardstickVisibility(self, select_scope, source_models, source_columns)
         projection_aliases: dict[str, str] = {}
         for projection in select_scope.expressions:
             if not isinstance(projection, exp.Alias):
@@ -4189,24 +4189,6 @@ class QueryRewriter:
                 expressions.extend(grouped_exprs)
         return expressions
 
-    def _resolve_yardstick_group_ordinals(self, group_clause: exp.Group, projections: list[exp.Expression]) -> None:
-        resolved: list[exp.Expression] = []
-        for group_expr in group_clause.expressions:
-            if isinstance(group_expr, exp.Literal) and not group_expr.is_string:
-                try:
-                    ordinal = int(group_expr.this)
-                except ValueError:
-                    resolved.append(group_expr)
-                    continue
-
-                if 1 <= ordinal <= len(projections):
-                    projection = projections[ordinal - 1]
-                    projection_expr = projection.this if isinstance(projection, exp.Alias) else projection
-                    resolved.append(projection_expr.copy())
-                    continue
-            resolved.append(group_expr)
-        group_clause.set("expressions", resolved)
-
     def _alias_unaliased_yardstick_dimension_expressions(
         self,
         select_scope: exp.Select,
@@ -4360,48 +4342,40 @@ class QueryRewriter:
 
             # Support Yardstick's `measure AT (...)` syntax without AGGREGATE wrapper.
             # Examples: `avg_revenue AT (VISIBLE)`, `o.avg_revenue AT (WHERE ...)`.
-            if token.token_type == TokenType.VAR:
-                measure_start = None
-                measure_end = None
-                at_index = None
+            if self._is_yardstick_identifier_token(token):
+                end = i
                 if (
                     i + 2 < len(tokens)
-                    and tokens[i + 1].text.upper() == "AT"
-                    and tokens[i + 2].token_type == TokenType.L_PAREN
-                ):
-                    measure_start = i
-                    measure_end = i
-                    at_index = i + 1
-                elif (
-                    i + 4 < len(tokens)
                     and tokens[i + 1].token_type == TokenType.DOT
-                    and tokens[i + 2].token_type == TokenType.VAR
-                    and tokens[i + 3].text.upper() == "AT"
-                    and tokens[i + 4].token_type == TokenType.L_PAREN
+                    and self._is_yardstick_identifier_token(tokens[i + 2])
                 ):
-                    measure_start = i
-                    measure_end = i + 2
-                    at_index = i + 3
-
-                if measure_start is not None and measure_end is not None and at_index is not None:
-                    argument_sql = sql[tokens[measure_start].start : tokens[measure_end].end + 1].strip()
-                    modifiers, end_idx = parse_at_chain(at_index, measure_end)
-                    if modifiers:
-                        placeholder = next_placeholder()
-                        calls.append(
-                            _YardstickAggregateCall(
-                                placeholder=placeholder,
-                                argument_sql=argument_sql,
-                                modifiers=modifiers,
-                                include_visible_default=False,
-                            )
+                    end = i + 2
+                start, last = i, end
+                while (
+                    start > 0
+                    and last + 1 < len(tokens)
+                    and tokens[start - 1].token_type == TokenType.L_PAREN
+                    and tokens[last + 1].token_type == TokenType.R_PAREN
+                    and (start < 2 or not self._is_yardstick_identifier_token(tokens[start - 2]))
+                ):
+                    start -= 1
+                    last += 1
+                modifiers, end_idx = parse_at_chain(last + 1, last)
+                if modifiers:
+                    placeholder = next_placeholder()
+                    calls.append(
+                        _YardstickAggregateCall(
+                            placeholder=placeholder,
+                            argument_sql=sql[token.start : tokens[end].end + 1],
+                            modifiers=modifiers,
+                            include_visible_default=False,
                         )
-
-                        segments.append(sql[cursor : tokens[measure_start].start])
-                        segments.append(placeholder)
-                        cursor = tokens[end_idx].end + 1
-                        i = end_idx + 1
-                        continue
+                    )
+                    segments.append(sql[cursor : tokens[start].start])
+                    segments.append(placeholder)
+                    cursor = tokens[end_idx].end + 1
+                    i = end_idx + 1
+                    continue
 
             i += 1
 
@@ -4737,55 +4711,48 @@ class QueryRewriter:
         view_sql = (model.metadata or {}).get("yardstick", {}).get("view_sql")
         return bool(view_sql and any(item.is_star for item in parse_fragment(view_sql, self.dialect).expressions))
 
-    def _expand_yardstick_measure_exclusions(
-        self, select: exp.Select, source_models: dict[str, str], default_alias: str | None
+    def _expand_yardstick_stars(
+        self,
+        select: exp.Select,
+        source_models: dict[str, str],
+        default_alias: str | None,
+        source_columns: Callable[[str], list[str] | None],
     ) -> exp.Select:
-        """Expand an explicitly declared view when its star excludes logical measures."""
-        if self.dialect != "duckdb" or not default_alias:
-            return select
-
-        model = self.graph.get_model(source_models[default_alias])
-        view_sql = (model.metadata or {}).get("yardstick", {}).get("view_sql")
-        if not view_sql:
+        """Infer the caller's grain from public fields, never private membership IDs."""
+        if self.dialect != "duckdb":
             return select
 
         projections = []
-        metrics = {metric.name.lower() for metric in model.metrics}
-        dims = {dimension.name.lower() for dimension in model.dimensions}
-        explicit_view = None
         for projection in select.expressions:
             star = projection.this if isinstance(projection, exp.Column) else projection
-            if (
-                not isinstance(star, exp.Star)
-                or (isinstance(projection, exp.Column) and projection.table != default_alias)
-                or not star.args.get("except_")
-                or star.args.get("replace")
-                or star.args.get("rename")
-            ):
+            if not isinstance(star, exp.Star):
                 projections.append(projection)
                 continue
-
-            excludes = {item.name.lower() for item in star.args["except_"]}
-            if not metrics or metrics - excludes or len(excludes) != len(star.args["except_"]):
+            alias = projection.table if isinstance(projection, exp.Column) else default_alias
+            if not alias or alias not in source_models or not self._is_yardstick_model(source_models[alias]):
+                if not alias and any(
+                    (self.graph.get_model(name).metadata or {}).get("yardstick", {}).get("visible_facts")
+                    for name in source_models.values()
+                ):
+                    raise YardstickBindingError("Use qualified stars or explicit fields for a joined measure view")
                 projections.append(projection)
                 continue
-
-            if explicit_view is None:
-                explicit_view = not self._yardstick_view_has_wildcard(model)
-            if not explicit_view:
+            model = self.graph.get_model(source_models[alias])
+            names = source_columns(model.name)
+            if names is None or star.args.get("replace") or star.args.get("rename"):
+                if model.metadata["yardstick"].get("visible_facts"):
+                    raise YardstickBindingError("Cannot resolve measure view star. Select explicit fields.")
                 projections.append(projection)
                 continue
-
-            unknown = excludes - (dims | metrics)
+            excludes = {item.name.lower() for item in star.args.get("except_") or []}
+            unknown = excludes - {name.lower() for name in names} - {metric.name.lower() for metric in model.metrics}
             if unknown:
                 unknown_name = sorted(unknown)[0]
-                raise ValueError(f'Binder Error: Column "{unknown_name}" in EXCLUDE list not found in {default_alias}')
-
-            visible = [dimension for dimension in model.dimensions if dimension.name.lower() not in excludes]
+                raise ValueError(f'Binder Error: Column "{unknown_name}" in EXCLUDE list not found in {alias}')
+            visible = [name for name in names if name.lower() not in excludes]
             if not visible:
-                projections.append(projection)
-                continue
-            projections.extend(exp.column(dimension.name, table=default_alias, quoted=True) for dimension in visible)
+                raise YardstickBindingError("Measure view star has no visible fields")
+            projections.extend(exp.column(name, table=alias, quoted=True) for name in visible)
 
         select.set("expressions", projections)
         return select
@@ -4948,6 +4915,7 @@ class QueryRewriter:
         single_model_scope: bool,
         visiting: set[tuple[str, str]],
         joined_visibility: YardstickVisibility | None = None,
+        inline_aggregate: exp.Expression | None = None,
     ) -> str:
         model = self.graph.get_model(model_name)
         measure = model.get_metric(measure_name)
@@ -4955,13 +4923,13 @@ class QueryRewriter:
             raise YardstickBindingError(f"Measure '{measure_name}' not found in model '{model_name}'")
 
         visit_key = (model_name, measure_name)
-        if visit_key in visiting:
+        if inline_aggregate is None and visit_key in visiting:
             raise ValueError(f"Circular derived measure reference detected for '{model_name}.{measure_name}'")
 
         is_derived_formula = measure.type == "derived" or (
             not measure.type and not measure.agg and measure.sql and not sql_has_aggregate(measure.sql, self.dialect)
         )
-        if is_derived_formula and measure.sql:
+        if inline_aggregate is None and is_derived_formula and measure.sql:
             visiting.add(visit_key)
             # Replace {model} placeholder (used by LookML adapter) with model alias
             formula_sql, shifts = self._replace_yardstick_aggregate_calls(measure.sql.replace("{model}", model_alias))
@@ -4969,6 +4937,16 @@ class QueryRewriter:
             formula_expr = parse_fragment(formula_sql, self.dialect)
 
             def replace_measure_refs(node: exp.Expression) -> exp.Expression:
+                # A subquery owns its column names. Aggregate leaves read
+                # facts at the declaration's grain, before caller fanout.
+                if isinstance(node, exp.Query):
+                    return node.copy()
+                if self._is_yardstick_model(model_name) and (
+                    isinstance(node, (exp.AggFunc, exp.Filter, exp.WithinGroup, exp.Window))
+                    or isinstance(node, (exp.Anonymous, exp.List))
+                    and expression_has_aggregate(node)
+                ):
+                    return dependency(measure_name, aggregate=node)
                 if not isinstance(node, exp.Column):
                     return node
                 shift = shifted.get(node.name) if not node.table else None
@@ -4982,6 +4960,11 @@ class QueryRewriter:
                     if shift:
                         raise YardstickBindingError(f"Measure '{ref_name}' not found in model '{model_name}'")
                     return node
+                return dependency(ref_name, shift)
+
+            def dependency(
+                ref_name: str, shift: _YardstickAggregateCall | None = None, aggregate: exp.Expression | None = None
+            ) -> exp.Expression:
                 dep_sql = self._build_yardstick_measure_sql(
                     model_alias=model_alias,
                     model_name=model_name,
@@ -4998,17 +4981,23 @@ class QueryRewriter:
                     single_model_scope=single_model_scope,
                     visiting=visiting.copy(),
                     joined_visibility=joined_visibility,
+                    inline_aggregate=aggregate,
                 )
                 return parse_fragment(dep_sql, self.dialect)
 
             rewritten_formula = formula_expr.transform(replace_measure_refs)
             return f"({rewritten_formula.sql(dialect=self.dialect)})"
 
-        agg_expr = self._build_yardstick_aggregation_expr(
-            measure=measure,
-            model_alias=model_alias,
-            model_name=model_name,
-        )
+        if inline_aggregate is None:
+            agg_expr = self._build_yardstick_aggregation_expr(
+                measure=measure,
+                model_alias=model_alias,
+                model_name=model_name,
+            )
+        else:
+            agg_expr = self._rewrite_yardstick_measure_expression(
+                inline_aggregate.sql(dialect=self.dialect), model_alias, model_name, "_inner"
+            )
 
         context_dimensions = (
             joined_visibility.dimensions(model_alias, group_expressions)
@@ -5061,7 +5050,7 @@ class QueryRewriter:
                 table_mapping={model_alias: "_inner", model_name: "_inner"},
                 default_table="_inner" if single_model_scope else None,
             )
-            base_predicates.append(filter_expr.sql(dialect=self.dialect))
+            base_predicates.append(exp.Paren(this=filter_expr).sql(dialect=self.dialect))
 
         predicates = list(base_predicates) + list(set_modifier_predicates) + list(correlation_predicates)
         where_clause = f" WHERE {' AND '.join(predicates)}" if predicates else ""
@@ -5069,7 +5058,11 @@ class QueryRewriter:
         if joined_visibility and joined_visibility.projected(model_alias):
             source_sql = f"({model.metadata['yardstick']['fact_source_sql']})"
 
-        if measure.sql and not measure.agg and self._is_window_measure_expression(measure.sql):
+        if (
+            inline_aggregate.find(exp.Window)
+            if inline_aggregate is not None
+            else (measure.sql and not measure.agg and self._is_window_measure_expression(measure.sql))
+        ):
             pre_where_clause = f" WHERE {' AND '.join(base_predicates)}" if base_predicates else ""
             post_predicates = list(set_modifier_predicates) + list(correlation_predicates)
             post_where_clause = f" WHERE {' AND '.join(post_predicates)}" if post_predicates else ""

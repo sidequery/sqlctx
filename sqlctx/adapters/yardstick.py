@@ -39,7 +39,7 @@ def _supported_metric_aggs() -> set[str]:
     return _extract_literal_strings(annotation)
 
 
-def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[int, str | None]]:
+def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[int, tuple[int, str] | None]]:
     """Remove MEASURE keyword from ``AS MEASURE <alias>`` sequences.
 
     Uses sqlglot's tokenizer so string literals and comments are handled
@@ -48,7 +48,7 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[
     """
     dialect_instance = Dialect.get_or_raise(dialect)
     tokens = list(dialect_instance.tokenize(sql))
-    measures: dict[int, str | None] = {}
+    measures: dict[int, tuple[int, str] | None] = {}
     remove_indices: set[int] = set()
 
     for i in range(len(tokens) - 2):
@@ -64,6 +64,7 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[
             depth = 0
             closing = {}
             start = i
+            shifted = False
             for index in range(i - 1, -1, -1):
                 token = tokens[index]
                 if not depth and token.token_type in (TokenType.COMMA, TokenType.SELECT, TokenType.SEMICOLON):
@@ -81,11 +82,11 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[
                     and depth in closing
                 ):
                     remove_indices.update(range(index, closing[depth] + 1))
-                    measures[alias_start] = ""
-            if measures[alias_start] == "":
+                    shifted = True
+            if shifted:
                 if tokens[start].token_type == TokenType.DISTINCT:
                     start += 1
-                measures[alias_start] = sql[tokens[start].start : tokens[i].start].strip()
+                measures[alias_start] = (tokens[start].start, sql[tokens[start].start : tokens[i].start].strip())
 
     if not remove_indices:
         return sql, {}
@@ -102,20 +103,33 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[
     return "".join(result), measures
 
 
-def _rename_formula(sql: str, aliases: dict[str, exp.Identifier], dialect: str) -> str:
-    """AT expressions are raw SQL. Rename references without changing literal values or function names."""
+def _apply_formula_edits(item: exp.Expression) -> None:
+    """Keep source spans valid across both header and fact binding."""
+    _, sql = item.meta["yardstick_source"]
+    for start, end, replacement in sorted(item.meta["yardstick_edits"], reverse=True):
+        sql = sql[:start] + replacement + sql[end:]
+    item.set("yardstick_formula", sql)
+
+
+def _rename_formula(item: exp.Expression, aliases: dict[str, exp.Identifier], dialect: str) -> None:
+    """Preserve aggregate inputs and subquery-local names in a raw AT expression."""
+    offset, sql = item.meta["yardstick_source"]
+    protected = {
+        identifier.meta["start"] - offset
+        for identifier in item.find_all(exp.Identifier)
+        if "start" in identifier.meta and identifier.find_ancestor(exp.AggFunc, exp.Filter, exp.Subquery)
+    }
     tokens = sqlglot.tokenize(sql, read=dialect)
-    for index in reversed(range(len(tokens))):
-        token = tokens[index]
-        if token.token_type not in {TokenType.VAR, TokenType.IDENTIFIER}:
+    for index, token in enumerate(tokens):
+        if token.token_type not in {TokenType.VAR, TokenType.IDENTIFIER} or token.start in protected:
             continue
         if index and tokens[index - 1].token_type == TokenType.DOT:
             continue
         if index + 1 < len(tokens) and tokens[index + 1].token_type in {TokenType.L_PAREN, TokenType.DOT}:
             continue
         if replacement := aliases.get(token.text.lower()):
-            sql = sql[: token.start] + replacement.sql(dialect=dialect) + sql[token.end + 1 :]
-    return sql
+            item.meta["yardstick_edits"].append((token.start, token.end + 1, replacement.sql(dialect=dialect)))
+    _apply_formula_edits(item)
 
 
 def _bind_view_columns(create: exp.Create, dialect: str) -> None:
@@ -139,8 +153,8 @@ def _bind_view_columns(create: exp.Create, dialect: str) -> None:
         for item in projections:
             if not item.args.get("yardstick_measure"):
                 continue
-            if formula := item.args.get("yardstick_formula"):
-                item.set("yardstick_formula", _rename_formula(formula, aliases, dialect))
+            if item.args.get("yardstick_formula"):
+                _rename_formula(item, aliases, dialect)
             for column in item.find_all(exp.Column):
                 if column.table or column.find_ancestor(exp.AggFunc, exp.Filter, exp.Subquery):
                     continue
@@ -248,8 +262,10 @@ class YardstickAdapter(BaseAdapter):
                             offset = proj.args["alias"].meta.get("start")
                             if offset in measures:
                                 proj.set("yardstick_measure", True)
-                                if measures[offset]:
-                                    proj.set("yardstick_formula", measures[offset])
+                                if source := measures[offset]:
+                                    proj.meta["yardstick_source"] = source
+                                    proj.meta["yardstick_edits"] = []
+                                    proj.set("yardstick_formula", source[1])
                         if (
                             isinstance(stmt, exp.Create)
                             and stmt.kind == "VIEW"
@@ -371,7 +387,14 @@ class YardstickAdapter(BaseAdapter):
                     replacement = exp.Column(this=exp.Star(), table=name)
                 elif joins and item is column:
                     replacement = exp.Alias(this=replacement, alias=column.this.copy())
+                if item.args.get("yardstick_formula"):
+                    offset, _ = item.meta["yardstick_source"]
+                    start = column.parts[0].meta["start"] - offset
+                    end = column.this.meta["end"] + 1 - offset
+                    item.meta["yardstick_edits"].append((start, end, replacement.sql(dialect=self.dialect)))
                 column.replace(replacement)
+            if item.args.get("yardstick_formula"):
+                _apply_formula_edits(item)
 
         if captured and sql:
             base = sqlglot.parse_one(sql, read=self.dialect)
@@ -457,15 +480,16 @@ class YardstickAdapter(BaseAdapter):
         # still contribute to the surviving row's list of facts.
         distinct = select.args.get("distinct")
         payload: exp.Expression
-        if grouped:
-            payload = exp.ArrayAgg(this=fact_id)
-        elif distinct and not distinct.args.get("on"):
-            if select.args.get("qualify") or any(item.find(exp.Window) for item in outputs):
+        if distinct and not distinct.args.get("on"):
+            if grouped or select.args.get("qualify") or any(item.find(exp.Window) for item in outputs):
                 outer = exp.select().distinct()
                 for key in ("order", "limit", "offset"):
                     outer.set(key, visible.args.pop(key, None))
                 visible.set("distinct", None)
-                visible.set("expressions", [*outputs, fact_id.copy()])
+                # A DISTINCT key can represent several input groups. Carry
+                # every group's facts into the key before applying LIMIT.
+                group_facts = exp.alias_(exp.ArrayAgg(this=fact_id.copy()), id_name) if grouped else fact_id.copy()
+                visible.set("expressions", [*outputs, group_facts])
                 visible = outer.from_(visible.subquery(alias.copy()))
                 outputs = [exp.Star(except_=[fact_id.copy()])]
             keys = [
@@ -475,6 +499,10 @@ class YardstickAdapter(BaseAdapter):
                 for item in outputs
             ]
             payload = exp.Window(this=exp.ArrayAgg(this=fact_id), partition_by=keys)
+            if grouped:
+                payload = exp.Anonymous(this="flatten", expressions=[payload])
+        elif grouped:
+            payload = exp.ArrayAgg(this=fact_id)
         else:
             payload = exp.Array(expressions=[fact_id])
         outputs.append(exp.alias_(payload, payload_name))
