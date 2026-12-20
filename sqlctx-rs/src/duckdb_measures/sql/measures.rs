@@ -380,10 +380,9 @@ fn expression_or_identifier(input: &str) -> IResult<&str, String> {
 
 /// Check if SQL contains "AS MEASURE" pattern (case-insensitive)
 pub fn has_as_measure(sql: &str) -> bool {
-    // Quick check using case-insensitive substring matching
-    // The actual parsing uses nom, this is just a fast filter
-    let sql_upper = sql.to_uppercase();
-    sql_upper.contains(" AS MEASURE ")
+    // Routing also sees nested SELECTs. Use the declaration scanner's
+    // token boundaries and separators, including comments and newlines.
+    find_keyword(sql, "AS MEASURE", 0, false).is_some()
 }
 
 /// Check if SQL contains AGGREGATE( function
@@ -1735,18 +1734,8 @@ pub fn has_at_syntax(sql: &str) -> bool {
         char('('),
     ));
 
-    let mut remaining = sql;
-    while !remaining.is_empty() {
-        if pattern(remaining).is_ok() {
-            return true;
-        }
-        if remaining.len() > 1 {
-            remaining = &remaining[1..];
-        } else {
-            break;
-        }
-    }
-    false
+    sql.match_indices(')')
+        .any(|(offset, _)| pattern(&sql[offset..]).is_ok())
 }
 
 /// Parsed AGGREGATE with optional AT
@@ -2488,6 +2477,10 @@ fn parse_alias_span(sql: &str, start: usize) -> Option<(usize, String)> {
 }
 
 fn find_top_level_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
+    find_keyword(sql, keyword, start, true)
+}
+
+fn find_keyword(sql: &str, keyword: &str, start: usize, top_level_only: bool) -> Option<usize> {
     let upper = sql.to_ascii_uppercase();
     let upper_bytes = upper.as_bytes();
     let keyword_upper = keyword.to_uppercase();
@@ -2619,7 +2612,7 @@ fn find_top_level_keyword(sql: &str, keyword: &str, start: usize) -> Option<usiz
             _ => {}
         }
 
-        if depth == 0 {
+        if !top_level_only || depth == 0 {
             if is_multi_word {
                 let mut idx = i;
                 let mut matched = true;
@@ -11036,6 +11029,34 @@ mod tests {
         assert!(!has_as_measure(
             "CREATE VIEW foo AS SELECT SUM(x) AS revenue FROM t"
         ));
+        assert!(!has_as_measure(
+            "SELECT ' AS MEASURE m ', 1 /* AS MEASURE n */"
+        ));
+        assert!(!has_as_measure("SELECT 1 AS measurement, 2 AS measure_id"));
+        assert!(has_as_measure(
+            "SELECT * FROM (SELECT SUM(x) AS\nMEASURE total FROM t)"
+        ));
+    }
+
+    #[test]
+    fn formatted_measure_declarations_are_lowered_without_native_callbacks() {
+        let _catalog = TEST_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+        for declaration in [
+            "AS\nMEASURE total",
+            "as measure\n total",
+            "AS/* note */MeAsUrE\ttotal",
+        ] {
+            let sql = format!("CREATE VIEW formatted_v AS SELECT SUM(x) {declaration} FROM t");
+            let result = process_create_view(&sql);
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert!(result.is_measure_view, "{sql}");
+            assert_eq!(
+                result.clean_sql,
+                "CREATE VIEW formatted_v AS SELECT NULL AS total FROM t"
+            );
+            assert_eq!(result.measures[0].column_name, "total");
+            drop_measure_view("formatted_v");
+        }
     }
 
     #[test]
@@ -11504,6 +11525,10 @@ FROM orders"#;
             "SELECT AGGREGATE(revenue) AT (ALL status) FROM orders"
         ));
         assert!(!has_at_syntax("SELECT AGGREGATE(revenue) FROM orders"));
+        assert!(has_at_syntax(
+            "SELECT 'café', AGGREGATE(金額) AT (ALL) FROM orders"
+        ));
+        assert!(!has_at_syntax("SELECT 金額 FROM orders -- 🦆"));
     }
 
     #[test]
