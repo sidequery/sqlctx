@@ -229,9 +229,11 @@ impl Lowerer<'_, '_> {
         }
         let ctes = self.lineage_ctes(select, &HashMap::new())?;
         let relations = relation_leaves(select);
+        let hidden = membership::hidden_relations(select);
         let direct = relations
             .iter()
             .filter_map(|relation| table_name_and_alias(relation))
+            .filter(|(name, alias)| !hidden.contains(alias.as_ref().unwrap_or(name)))
             .map(|(name, alias)| (name.clone(), alias.unwrap_or(name)))
             .collect::<Vec<_>>();
         for marker in markers {

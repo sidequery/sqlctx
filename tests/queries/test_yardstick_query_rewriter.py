@@ -757,10 +757,23 @@ FROM sales_yearly
 """
     ).fetchall()
     assert rows == [(150.0, 150.0, 150.0, 150.0, 150.0, 225.0)]
+    # VISIBLE intersects the preceding SET. No year satisfies both constraints.
     assert yardstick_layer.sql(
         "SELECT AGGREGATE(revenue) AT (SET year = 2022 VISIBLE SET year = CURRENT year) "
         "FROM sales_yearly WHERE year = 2023"
-    ).fetchall() == [(225.0,)]
+    ).fetchall() == [(None,)]
+
+
+def test_yardstick_current_evaluates_typed_choices_before_replacement(yardstick_layer):
+    assert yardstick_layer.sql(
+        """
+        SELECT AGGREGATE(revenue) AT (SET year IN (2023, 2022+1, NULL) SET year=CURRENT year-1),
+               AGGREGATE(revenue) AT (SET year IN (2022, 2023) VISIBLE SET year=CURRENT year-1),
+               AGGREGATE(revenue) AT (SET year IN (2022, 2023) SET year=CURRENT year-1),
+               AGGREGATE(revenue) AT (WHERE year=2023 AND year<2023 SET year=CURRENT year-1)
+        FROM sales_yearly WHERE year='2023'
+        """
+    ).fetchall() == [(150.0, 150.0, None, None)]
 
 
 @pytest.mark.parametrize("replacement,expected", [("SET year=2022", 150.0), ("ALL year", 375.0)])

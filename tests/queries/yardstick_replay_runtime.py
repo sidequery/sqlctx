@@ -232,8 +232,22 @@ class YardstickReplayRuntime:
         definition = self._resolve_sources(statement)
         model = self._definition_model(definition)
         validation = parsed.expression.copy()
-        if measure and not validation.args.get("group") and not validation.find(exp.Window):
-            validation.set("group", exp.Group(all=True))
+        if measure and not validation.args.get("group"):
+            # DISTINCT, QUALIFY and window expressions operate on the declared
+            # rows. Forcing GROUP BY ALL here changes their binding, so check
+            # row projections and aggregate formulas independently.
+            row_items = [item for item in validation.expressions if not item.args.get("yardstick_measure")]
+            if row_items and (validation.args.get("distinct") or validation.find(exp.Window)):
+                formulas = validation.copy()
+                formulas.set(
+                    "expressions", [item for item in formulas.expressions if item.args.get("yardstick_measure")]
+                )
+                for clause in ("distinct", "order", "qualify", "limit", "offset"):
+                    formulas.set(clause, None)
+                self._execute("EXPLAIN " + formulas.sql(dialect=self.adapter.dialect))
+                validation.set("expressions", row_items)
+            elif not validation.find(exp.Window):
+                validation.set("group", exp.Group(all=True))
         self._execute("EXPLAIN " + validation.sql(dialect=self.adapter.dialect))
         if stored:
             if exists and not parsed.args.get("replace"):
@@ -277,7 +291,11 @@ class YardstickReplayRuntime:
                 try:
                     parsed = sqlglot.parse_one(transformed, read=self.adapter.dialect)
                 except SqlglotError as exc:
-                    raise duckdb.ParserException(f"Parser Error: {exc}") from exc
+                    # A DuckDB macro can overload a built-in with a different
+                    # arity. Let the selected rewriter parse the original query.
+                    if not has_aggregate or statement_tokens[0].token_type != TokenType.SELECT:
+                        raise duckdb.ParserException(f"Parser Error: {exc}") from exc
+                    parsed = None
             if has_aggregate and isinstance(parsed, exp.Command):
                 transformed, _calls = QueryRewriter(
                     self.layer.graph, dialect=self.adapter.dialect
@@ -288,6 +306,7 @@ class YardstickReplayRuntime:
 
     def _rewrite(self, statement: ReplayStatement) -> tuple[str, list[warnings.WarningMessage]]:
         self._install_models(statement.parsed)
+        self.layer._validate_yardstick_join(statement.sql)
         if self.plain_views and isinstance(statement.parsed, exp.Query):
             parsed = statement.parsed.copy()
             for scope in traverse_scope(parsed):

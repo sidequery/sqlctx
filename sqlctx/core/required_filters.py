@@ -125,11 +125,14 @@ def validate_required_filters_sql(graph, sql, *, dialect="duckdb"):
     from sqlglot.optimizer.scope import traverse_scope
 
     from sqlctx.sql.generator import SQLGenerator
+    from sqlctx.sql.native_rewrite import MEASURE_TABLE_FUNCTIONS
 
     parsed = _parse(sql, dialect)
     for table in parsed.find_all(exp.Table):
-        if isinstance(table.this, exp.Anonymous) and table.this.name.lower() == "yardstick":
-            raise ValueError("Required model filters require standard semantic SQL; yardstick() is unsupported")
+        if isinstance(table.this, exp.Anonymous) and table.this.name.lower() in MEASURE_TABLE_FUNCTIONS:
+            raise ValueError(
+                f"Required model filters require standard semantic SQL; {table.this.name}() is unsupported"
+            )
     for scope in traverse_scope(parsed):
         select = scope.expression
         if not isinstance(select, exp.Select):

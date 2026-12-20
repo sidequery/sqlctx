@@ -287,8 +287,9 @@ impl Statement {
         };
         for (i, pair) in tokens.windows(2).enumerate() {
             if pair[1].token_type == TokenType::LParen {
-                statement.yardstick |= ["aggregate", "yardstick", "at"]
+                statement.yardstick |= crate::sql::rewriter::MEASURE_TABLE_FUNCTIONS
                     .iter()
+                    .chain(["aggregate", "at"].iter())
                     .any(|word| keyword(&pair[0], word));
                 statement.ossie |= keyword(&pair[0], "agg");
                 statement.measure_definition |= keyword(&pair[0], "to_measure");
