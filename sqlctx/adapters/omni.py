@@ -1,14 +1,15 @@
 """Omni adapter for importing/exporting Omni Analytics semantic models."""
 
 import re
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import yaml
-from sqlglot import exp
+from sqlglot import exp, parse_one
 
-from sqlctx.adapters.base import BaseAdapter
+from sqlctx.adapters.base import BaseAdapter, graph_only_metric_names, strip_model_qualifier
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
@@ -16,8 +17,281 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_feature, record_import_note
 from sqlctx.paths import output_child
-from sqlctx.sql.fragment import parse_sql_fragment
+from sqlctx.sql.fragment import parse_sql_fragment, protected_sql_spans, rewrite_sql_column_spans
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
+
+_FRAMELESS = {"ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "PERCENT_RANK", "CUME_DIST", "LAG", "LEAD"}
+_DISTINCT_ON = {"sum_distinct_on", "average_distinct_on", "median_distinct_on", "percentile_distinct_on"}
+_GRAPH_TAG = "sqlctx_graph_metric"
+
+
+def validate_omni_dimensions(
+    graph: SemanticGraph, dimensions: list[str], filters: list[str] | None, order_by: list[str] | None
+) -> None:
+    """Catch retained cross-view dimensions before either engine emits row-level SQL."""
+    from sqlctx.validation import QueryValidationError
+
+    fields = set(dimensions)
+    for sql in [*(filters or []), *(f"SELECT 1 ORDER BY {item}" for item in order_by or [])]:
+        expr = parse_sql_fragment(sql)
+        if expr is not None:
+            fields.update(f"{column.table}.{column.name}" for column in expr.find_all(exp.Column) if column.table)
+    for ref in sorted(fields):
+        owner, _, name = ref.partition(".")
+        try:
+            model = graph.get_model(owner)
+        except KeyError:
+            continue
+        dim = model.get_dimension(name) or model.get_dimension(name.rsplit("__", 1)[0])
+        metadata = (dim.metadata or {}) if dim else {}
+        if metadata.get("omni_cross_view_dimension") and dim.sql == metadata.get("omni_lowered_sql"):
+            raise QueryValidationError(f"Omni cross-view dimension {ref} is retained for native export only")
+
+
+def _rewrite_references(sql: str, replace: Callable[[str], str] | None = None) -> str:
+    """Translate Omni references on import or sqlctx's model placeholder on export."""
+    result = []
+    cursor = 0
+    for start, end, kind in protected_sql_spans(sql):
+        if kind != "placeholder":
+            continue
+        if replace and sql[start] == "$":
+            replacement = replace(sql[start + 2 : end - 1].strip())
+        elif not replace and sql[start:end] == "{model}":
+            replacement = "${TABLE}"
+        else:
+            continue
+        result.extend((sql[cursor:start], replacement))
+        cursor = end
+    return "".join((*result, sql[cursor:]))
+
+
+def _is_graph_measure(definition: dict) -> bool:
+    tags = definition.get("tags")
+    return isinstance(tags, list) and _GRAPH_TAG in tags
+
+
+def _compound_columns(compound: Any, owner: str, dimensions: dict) -> list[str]:
+    """Resolve Omni field lists including Snowflake's double-quoted keys."""
+    if not isinstance(compound, list) or not compound or not all(isinstance(key, str) for key in compound):
+        raise ValueError(f"Invalid Omni compound primary key in {owner}")
+    keys = []
+    for item in compound:
+        key = _lower_sql(item, owner, {}).strip()
+        if re.fullmatch(r'"\w+"', key):
+            key = key[1:-1]
+            matching = [name for name in dimensions if name.casefold() == key.casefold()]
+            if key not in dimensions and len(matching) == 1:
+                key = matching[0]
+        if not re.fullmatch(r"\w+", key) or key in keys:
+            raise ValueError(f"Omni compound primary key in {owner} requires distinct local columns")
+        keys.append(key)
+    return keys
+
+
+def _graph_measure(metric: Metric, models: dict[str, Model], owner: str | None) -> tuple[str, dict] | None:
+    """Place plain arithmetic over qualified measures on their one owning view."""
+    supported = {"name", "type", "label", "format", "description"}
+    if metric.type == "ratio":
+        supported.update({"numerator", "denominator"})
+        sql = f"{metric.numerator} / NULLIF({metric.denominator}, 0)"
+    elif metric.type in (None, "derived") and metric.sql:
+        supported.add("sql")
+        sql = metric.sql
+    else:
+        return None
+    if not re.fullmatch(r"[A-Za-z_]\w*", metric.name) or metric.model_dump(exclude_defaults=True, exclude=supported):
+        return None
+    parsed = parse_sql_fragment(sql)
+    arithmetic = (
+        exp.Add,
+        exp.Sub,
+        exp.Mul,
+        exp.Div,
+        exp.Neg,
+        exp.Paren,
+        exp.Nullif,
+        exp.Column,
+        exp.Identifier,
+        exp.Literal,
+    )
+    if not parsed or any(not isinstance(node, arithmetic) for node in parsed.walk()):
+        return None
+    columns = list(parsed.find_all(exp.Column))
+    if not columns:
+        return None
+    owner = owner or columns[0].table
+    model = models.get(owner)
+    if not model or model.get_dimension(metric.name) or model.get_metric(metric.name):
+        return None
+    for column in columns:
+        if (
+            len(column.parts) != 2
+            or column.table != owner
+            or not model.get_metric(column.name)
+            or any(part.quoted for part in column.parts)
+        ):
+            return None
+    expression = rewrite_sql_column_spans(sql, lambda column, source: f"${{{column.table}.{column.name}}}")
+    if expression is None:
+        return None
+    definition = {"sql": expression, "tags": [_GRAPH_TAG]}
+    definition.update(metric.model_dump(include={"description", "format", "label"}, exclude_none=True))
+    return owner, definition
+
+
+def _lower_sql(
+    sql: str,
+    owner: str,
+    dimensions: dict,
+    *,
+    stack: tuple[str, ...] = (),
+    remote: set[str] | None = None,
+) -> str:
+    """Expand local calculated fields and retain other views' qualifiers."""
+
+    def replace(ref: str) -> str:
+        if ref == "TABLE":
+            return "{model}"
+        if not re.fullmatch(r"\w+(?:\.\w+)?", ref):
+            raise ValueError(f"Unsupported Omni field reference {ref!r}")
+        field = ref.removeprefix(f"{owner}.")
+        if "." in field:
+            if remote is not None:
+                remote.add(field)
+            return field
+        definition = dimensions.get(field) or {}
+        expr = definition.get("sql")
+        if not expr or expr == field or expr == "${TABLE}." + field:
+            return field
+        if field in stack:
+            raise ValueError(f"Circular Omni dimension reference {owner}.{field}")
+        value = _lower_sql(expr, owner, dimensions, stack=(*stack, field), remote=remote)
+        return value if re.fullmatch(r'\w+|"(?:""|[^"])*"', value) else f"({value})"
+
+    return _rewrite_references(sql, replace)
+
+
+def _projected_sql(sql: str, owner: str, dimensions: dict) -> str:
+    """Aggregate expressions see projected dimensions, unlike row-level operands."""
+    # A bare column or ${TABLE}.column denotes a physical input. A same-named
+    # calculated dimension would shadow that input in the projected relation.
+    raw = _rewrite_references(sql, lambda ref: owner if ref == "TABLE" else "0")
+    expression = parse_sql_fragment(raw)
+    if expression is not None:
+        for column in expression.find_all(exp.Column):
+            if column.table not in ("", owner):
+                continue
+            definition = dimensions.get(column.name) or {}
+            if definition.get("sql") not in (None, column.name, "${TABLE}." + column.name):
+                raise ValueError(f"Omni calculated dimension shadows physical input {owner}.{column.name}")
+
+    def projected(ref: str) -> str:
+        # A local dimension containing a remote field cannot be projected in
+        # the source CTE. Inline it into the joined aggregate instead.
+        remote = set()
+        reference = "${" + ref + "}"
+        expanded = _lower_sql(reference, owner, dimensions, remote=remote)
+        return expanded if remote else _lower_sql(reference, owner, {})
+
+    return _rewrite_references(sql, projected)
+
+
+def _window_sql(metric: Metric, definitions: dict, owner: str, measures: dict[str, Metric], dimensions: dict) -> str:
+    """Render a window over grouped measures, including the measures' inner aggregates."""
+    definition = definitions[metric.name]
+    window = definition["window"]
+    if not isinstance(window, dict) or set(window) - {
+        "partition_by",
+        "order_by",
+        "offset_start",
+        "offset_end",
+        "offset_type",
+    }:
+        raise ValueError(f"Unsupported Omni window for {metric.name}")
+
+    def field_sql(ref: str) -> str:
+        if not isinstance(ref, str):
+            raise ValueError("Omni window field must be a string")
+        ref = ref.strip()
+        if ref.startswith("${") and ref.endswith("}"):
+            ref = ref[2:-1].strip()
+        field = ref.removeprefix(f"{owner}.")
+        if not re.fullmatch(r"\w+", field):
+            raise ValueError(f"Unsupported Omni window field {ref!r}")
+        base = measures.get(field)
+        if not base:
+            if field in dimensions:
+                remote = set()
+                _lower_sql("${" + field + "}", owner, dimensions, remote=remote)
+                if remote:
+                    raise ValueError(f"Unsupported Omni cross-view window dimension {field!r}")
+            return field
+        if not base.agg or base.filters or (not base.sql and base.agg != "count"):
+            raise ValueError(f"Unsupported Omni window measure reference {field!r}")
+        operand = base.sql or "*"
+        original = (definitions.get(field) or {}).get("sql")
+        if original and _lower_sql(original, owner, dimensions) == operand:
+            # The inner aggregate runs over the dimension already projected
+            # into the CTE. Expanding its SQL again applies calculations twice.
+            operand = _projected_sql(original, owner, dimensions)
+        if base.agg == "count_distinct":
+            return f"COUNT(DISTINCT {operand})"
+        return f"{base.agg.upper()}({operand})"
+
+    body = _rewrite_references(definition.get("sql") or "", field_sql)
+    expr = parse_sql_fragment(body, mask_kinds={"placeholder"}) if body else None
+    if metric.agg or metric.filters or not isinstance(expr, (exp.AggFunc, exp.RowNumber)):
+        raise ValueError(f"Omni window {metric.name} requires a single SQL function")
+
+    def bound(value: int) -> str:
+        if type(value) is not int:
+            raise ValueError("Omni window offsets must be integers")
+        if not value:
+            return "CURRENT ROW"
+        return f"{abs(value)} {'PRECEDING' if value < 0 else 'FOLLOWING'}"
+
+    parts = []
+    partition = window.get("partition_by", [])
+    order = window.get("order_by", [])
+    if not isinstance(partition, list) or not isinstance(order, list):
+        raise ValueError("Omni window partition_by and order_by must be lists")
+    if partition:
+        parts.append("PARTITION BY " + ", ".join(field_sql(field) for field in partition))
+    ordering = []
+    for item in order:
+        if isinstance(item, str):
+            item = {"field": item}
+        if (
+            not isinstance(item, dict)
+            or set(item) - {"field", "desc", "null_sort"}
+            or not isinstance(item.get("desc", False), bool)
+        ):
+            raise ValueError("Invalid Omni window order_by entry")
+        rendered = field_sql(item.get("field"))
+        if item.get("desc"):
+            rendered += " DESC"
+        nulls = item.get("null_sort")
+        if nulls is not None:
+            if nulls not in ("nulls_first", "nulls_last"):
+                raise ValueError("Invalid Omni window null_sort")
+            rendered += " " + nulls.replace("_", " ").upper()
+        ordering.append(rendered)
+    if ordering:
+        parts.append("ORDER BY " + ", ".join(ordering))
+    start, end = window.get("offset_start"), window.get("offset_end")
+    unit = window.get("offset_type", "rows")
+    if unit not in ("rows", "range"):
+        raise ValueError("Invalid Omni window offset_type")
+    if expr.sql_name() not in _FRAMELESS and (start is not None or end is not None or "offset_type" in window):
+        if unit == "range" and (start or end) and len(order) != 1:
+            raise ValueError("An Omni range offset requires a single order_by field")
+        lower = bound(start) if start is not None else "UNBOUNDED PRECEDING"
+        upper = bound(end) if end is not None else ("CURRENT ROW" if order else "UNBOUNDED FOLLOWING")
+        if start is not None and (end is not None or order) and start > (end or 0):
+            raise ValueError("Reversed Omni window offsets")
+        parts.append(f"{unit.upper()} BETWEEN {lower} AND {upper}")
+    return f"{body} OVER ({' '.join(parts)})"
 
 
 class OmniAdapter(BaseAdapter):
@@ -51,11 +325,7 @@ class OmniAdapter(BaseAdapter):
           joins (current Omni). A nested ``relationships:`` key inside
           ``model.yaml`` is also still supported (older exports).
         """
-        graph = SemanticGraph()
-        # Topics are an Omni concept with no native graph slot; expose as attribute.
-        graph.topics = []
         source_path = Path(source)
-        project = graph.metadata.setdefault("omni", {"view_paths": {}, "topics": {}})
 
         # Collect view, topic and relationship files.
         view_files: list[Path] = []
@@ -104,26 +374,69 @@ class OmniAdapter(BaseAdapter):
             else:
                 view_files = [source_path]
 
+        return self.parse_files(source_path, view_files, relationships_files, model_files, topic_files)
+
+    def parse_files(
+        self,
+        source_path: Path,
+        view_files: list[Path],
+        relationships_files: list[Path],
+        model_files: list[Path],
+        topic_files: list[Path],
+    ) -> SemanticGraph:
+        """Resolve a discovered Omni project without re-scanning unrelated files."""
+        graph = SemanticGraph()
+        graph.topics = []
+        project = graph.metadata.setdefault("omni", {"view_paths": {}, "topics": {}})
+        # Older exports refer to schema__table in relationships even when
+        # the view file has neither a reference header nor an explicit name.
+        relationships = [item for path in relationships_files for item in self._load_relationships_list(path)]
+        for model_file in model_files:
+            with model_file.open() as handle:
+                project["model"] = _yaml_safe_load(handle) or {}
+            relationships.extend(project["model"].get("relationships") or [])
+        referenced = {
+            rel[key]
+            for rel in relationships
+            if isinstance(rel, dict)
+            for key in ("join_from_view", "join_to_view")
+            if isinstance(rel.get(key), str)
+        }
         # Parse all views first so relationships/topics can attach to them.
         for view_file in view_files:
-            model = self._parse_view(view_file)
+            model = self._parse_view(view_file, referenced)
             if model:
                 if model.name in graph.models:
                     raise ValueError(f"Duplicate Omni view name {model.name!r}")
+                model._source_file = str(view_file)
+                for local_metric in model.metrics:
+                    local_metric._source_file = str(view_file)
                 graph.add_model(model)
+                # A tag carries only the placement. Re-read the live expression
+                # so editing an exported measure cannot replay stale graph SQL.
+                for key, measure in ((model.metadata or {})["omni_view"].get("measures") or {}).items():
+                    if not _is_graph_measure(measure or {}):
+                        continue
+                    if set(measure) - {"sql", "tags", "description", "format", "label"} or not measure.get("sql"):
+                        raise ValueError(f"Unsupported properties on Omni graph metric {key!r}")
+                    sql = _rewrite_references(measure["sql"], lambda ref: ref)
+                    metric = Metric(
+                        name=key,
+                        type="derived",
+                        sql=sql,
+                        label=measure.get("label"),
+                        description=measure.get("description"),
+                        format=measure.get("format"),
+                    )
+                    if _graph_measure(metric, graph.models, model.name) is None:
+                        raise ValueError(f"Invalid Omni graph metric {key!r} on {model.name!r}")
+                    metric._source_file = str(view_file)
+                    graph.add_metric(metric)
                 project["view_paths"][model.name] = (
                     str(view_file.relative_to(source_path)) if source_path.is_dir() else view_file.name
                 )
 
-        # Parse a global relationships file (bare list of joins).
-        for relationships_file in relationships_files:
-            self._parse_relationships_list(self._load_relationships_list(relationships_file), graph)
-
-        # Parse relationships nested inside a model file (older Omni layout).
-        for model_file in model_files:
-            with model_file.open() as handle:
-                project["model"] = _yaml_safe_load(handle) or {}
-            self._parse_relationships(model_file, graph)
+        self._parse_relationships_list(relationships, graph)
 
         # Parse topics (base view + nested joins).
         for topic_file in topic_files:
@@ -189,7 +502,7 @@ class OmniAdapter(BaseAdapter):
             return []
         return [rel for rel in data if isinstance(rel, dict)]
 
-    def _parse_view(self, file_path: Path) -> Model | None:
+    def _parse_view(self, file_path: Path, referenced: set[str]) -> Model | None:
         """Parse Omni view YAML into sqlctx model.
 
         Args:
@@ -209,76 +522,68 @@ class OmniAdapter(BaseAdapter):
             record_import_note("query_view", detail, severity="unsupported", source="omni", location=str(file_path))
             raise ValueError(detail)
 
-        # Get table reference
+        # Logical references use the header or filename, independently of
+        # the physical catalog, schema and table_name.
+        stem = re.sub(r"\.view(?:\.ya?ml)?$|\.ya?ml$", "", file_path.name, flags=re.IGNORECASE)
+        header = re.search(r"^\s*#\s*Reference this view as\s+[`\"']?([\w]+)", text, re.MULTILINE)
         schema = view.get("schema")
         table_name = view.get("table_name") or view.get("table")
-
-        if schema and table_name:
-            table = f"{schema}.{table_name}"
-        elif table_name:
-            table = table_name
-        else:
-            table = None
-
-        # Derive the view name. Omni references a view as ``{schema}__{table_name}``
-        # when it is scoped to a schema (see the "Reference this view as ..." header
-        # Omni emits), otherwise by its file stem. An explicit ``name:`` always wins.
-        # For schema-less views the file stem is the identifier that relationships and
-        # topics reference, so it must be used even when ``table_name`` differs from it
-        # (e.g. ``views/orders.yaml`` with ``table_name: fact_orders`` is the ``orders``
-        # view, not ``fact_orders``). Using ``table_name`` there would silently drop any
-        # ``join_from_view: orders`` relationship.
-        header = re.search(r"^\s*#\s*Reference this view as\s+[`\"']?([\w]+)", text, re.MULTILINE)
-        name = view.get("name") or (header.group(1) if header else None)
-        if not name:
-            if schema and table_name:
-                name = f"{schema}__{table_name}"
-            else:
-                # Strip the ``.view`` suffix Omni adds to view filenames.
-                stem = file_path.name
-                for suffix in (".view.yaml", ".view.yml", ".yaml", ".yml", ".view"):
-                    if stem.lower().endswith(suffix):
-                        stem = stem[: -len(suffix)]
-                        break
-                name = stem
-
-        if table is None and schema:
-            implicit_table = re.sub(r"\.view(?:\.ya?ml)?$|\.ya?ml$", "", file_path.name)
-            table = f"{schema}.{implicit_table}"
-
-        # Get SQL for query-based views
+        legacy = f"{schema}__{table_name}" if schema and table_name else None
+        fallback = legacy if legacy and legacy in referenced and stem not in referenced else stem
+        name = view.get("name") or (header.group(1) if header else fallback)
         sql = view.get("sql")
+        table = None
+        if not sql:
+            if view.get("catalog") and not schema:
+                raise ValueError(f"Omni catalog requires a schema in {name}")
+            if not schema and not view.get("table_name") and view.get("table"):
+                # The legacy table shorthand can be a qualified SQL source.
+                table = view["table"]
+            else:
+                parts = (view.get("catalog"), schema, table_name or stem)
+                table = ".".join(exp.to_identifier(part).sql() for part in parts if part)
 
         # Parse dimensions
         dimensions = []
-        primary_key = None
+        keys = []
+        fields = view.get("dimensions") or {}
 
-        for dim_name, dim_def in (view.get("dimensions") or {}).items():
+        for dim_name, dim_def in fields.items():
             if dim_def is None:
                 dim_def = {}
 
-            dim = self._parse_dimension(dim_name, dim_def)
+            dim = self._parse_dimension(dim_name, dim_def, name, fields)
             if dim:
                 dimensions.append(dim)
 
                 # Check for primary key
                 if dim_def.get("primary_key") is True:
-                    primary_key = dim.name
+                    keys.append(dim.name)
 
-        # Without a flagged dimension the key is unknown. Assume the conventional
-        # ``id`` only when the view declares that column; never invent one.
-        if primary_key is None and any(dim.name == "id" for dim in dimensions):
-            primary_key = "id"
+        compound = view.get("custom_compound_primary_key_sql")
+        if compound is not None:
+            keys = _compound_columns(compound, name, fields)
+        primary_key = keys[0] if len(keys) == 1 else keys or None
 
         # Parse measures
         metrics = []
         for measure_name, measure_def in (view.get("measures") or {}).items():
             if measure_def is None:
                 measure_def = {}
+            if _is_graph_measure(measure_def):
+                continue
 
-            metric = self._parse_measure(measure_name, measure_def)
+            metric = self._parse_measure(measure_name, measure_def, name, fields)
             if metric:
                 metrics.append(metric)
+
+        by_name = {metric.name: metric for metric in metrics}
+        for metric in metrics:
+            definition = view["measures"][metric.name] or {}
+            if "window" in definition:
+                metric.sql = _window_sql(metric, view["measures"], name, by_name, fields)
+            if definition.get("sql") != metric.sql:
+                metric.metadata = {**(metric.metadata or {}), "omni_lowered_sql": metric.sql}
 
         # Use description if available, otherwise use label
         description = view.get("description")
@@ -296,7 +601,7 @@ class OmniAdapter(BaseAdapter):
             metadata={"omni_view": deepcopy(view)},
         )
 
-    def _parse_dimension(self, name: str, dim_def: dict[str, Any]) -> Dimension | None:
+    def _parse_dimension(self, name: str, dim_def: dict[str, Any], owner: str, fields: dict) -> Dimension | None:
         """Parse Omni dimension definition.
 
         Args:
@@ -307,7 +612,7 @@ class OmniAdapter(BaseAdapter):
             Dimension instance or None
         """
         # Map Omni types to sqlctx types
-        dim_type_str = dim_def.get("type", "string")
+        dim_type_str = dim_def.get("type", "timestamp" if "timeframes" in dim_def else "string")
         type_mapping = {
             "string": "categorical",
             "number": "numeric",
@@ -318,14 +623,17 @@ class OmniAdapter(BaseAdapter):
 
         dim_type = type_mapping.get(dim_type_str, "categorical")
 
-        # Get SQL - replace ${TABLE} or ${view.field} references with {model}
         sql = dim_def.get("sql", name)
+        remote = set()
         if sql:
-            sql = sql.replace("${TABLE}", "{model}")
-            # Simplify ${view.field} to just field for now
-            import re
-
-            sql = re.sub(r"\$\{[^.]+\.([^}]+)\}", r"\1", sql)
+            sql = _lower_sql(sql, owner, fields, stack=(name,), remote=remote)
+            if remote:
+                record_import_note(
+                    "cross_view_dimension",
+                    f"{owner}.{name} references another view and is retained for Omni export only.",
+                    severity="unsupported",
+                    source="omni",
+                )
 
         # Handle timeframes for time dimensions. Omni allows multiple timeframes per
         # time dimension; map the first to the base granularity and keep the full
@@ -355,6 +663,10 @@ class OmniAdapter(BaseAdapter):
 
         # Preserve Omni-specific dimension metadata that has no first-class field.
         metadata: dict[str, Any] = {}
+        if remote:
+            metadata["omni_cross_view_dimension"] = True
+        if dim_def.get("sql") and sql != dim_def["sql"]:
+            metadata["omni_lowered_sql"] = sql
         for key in ("synonyms", "all_values", "sample_values", "suggestion_list", "bin_boundaries"):
             if key in dim_def and dim_def[key] is not None:
                 metadata[key] = dim_def[key]
@@ -380,7 +692,7 @@ class OmniAdapter(BaseAdapter):
             metadata=metadata or None,
         )
 
-    def _parse_measure(self, name: str, measure_def: dict[str, Any]) -> Metric | None:
+    def _parse_measure(self, name: str, measure_def: dict[str, Any], owner: str, fields: dict) -> Metric | None:
         """Parse Omni measure definition.
 
         Args:
@@ -393,12 +705,16 @@ class OmniAdapter(BaseAdapter):
         # Check for time comparison pattern first (date_offset_from_query + cancel_query_filter)
         filter_defs = measure_def.get("filters", {})
         if filter_defs:
+            if not isinstance(filter_defs, dict):
+                raise ValueError(f"Unsupported Omni filters in {owner}.{name}")
             for field, conditions in filter_defs.items():
                 if isinstance(conditions, dict):
                     has_offset = "date_offset_from_query" in conditions
                     has_cancel = conditions.get("cancel_query_filter") is True
 
                     if has_offset and has_cancel:
+                        if len(filter_defs) != 1 or len(conditions) != 2:
+                            raise ValueError(f"Unsupported Omni filter on time comparison {owner}.{name}")
                         # This is a time comparison measure
                         offset_str = conditions["date_offset_from_query"]
 
@@ -429,9 +745,7 @@ class OmniAdapter(BaseAdapter):
                             },
                         )
 
-        # Map Omni aggregate types to sqlctx aggregations. Omni has several
-        # aggregate types that sqlctx does not model natively; map them to the
-        # closest supported aggregation and preserve the original in metadata.
+        # Only map aggregations with the same native semantics.
         agg_type_str = measure_def.get("aggregate_type", "")
         type_mapping = {
             "count": "count",
@@ -442,6 +756,10 @@ class OmniAdapter(BaseAdapter):
             "min": "min",
             "max": "max",
             "median": "median",
+            "stddev": "stddev",
+            "stddev_pop": "stddev_pop",
+            "variance": "variance",
+            "variance_pop": "variance_pop",
             # Omni percentile/list and the *_distinct_on variants have no direct
             # sqlctx aggregation. The distinct-on measures deduplicate rows by a
             # custom primary key before aggregating; collapsing them to a plain
@@ -451,34 +769,67 @@ class OmniAdapter(BaseAdapter):
             # metadata) rather than mislabeling the aggregation.
         }
 
+        if not isinstance(agg_type_str, str):
+            raise ValueError(f"Invalid Omni aggregate_type in {owner}.{name}")
         agg = type_mapping.get(agg_type_str)
-
-        # Get SQL - replace ${view.field} references
         sql = measure_def.get("sql")
+        if agg and agg != "count" and not sql:
+            raise ValueError(f"Missing SQL for Omni aggregate_type {agg_type_str!r} in {owner}.{name}")
+        remote = set()
         if sql:
-            import re
-
-            # Replace ${view.field} with just field
-            sql = re.sub(r"\$\{[^.]+\.([^}]+)\}", r"\1", sql)
+            sql = _lower_sql(sql, owner, fields, remote=remote)
+        # A simple aggregate's operand is projected before joins. Keep
+        # remote fields inside a full derived expression at the joined grain.
+        if remote and filter_defs:
+            raise ValueError(f"Unsupported Omni filter on cross-view aggregate {owner}.{name}")
+        if sql and (remote or (not agg and not filter_defs and agg_type_str not in _DISTINCT_ON)):
+            sql = _projected_sql(measure_def["sql"], owner, fields)
+        if agg and sql and remote:
+            sql = f"COUNT(DISTINCT {sql})" if agg == "count_distinct" else f"{agg.upper()}({sql})"
+            agg = None
+        elif agg_type_str and not agg:
+            if agg_type_str in _DISTINCT_ON:
+                record_import_note(
+                    "aggregate_type",
+                    f"{owner}.{name} retains {agg_type_str} for Omni export only. Its key-based deduplication is unsupported.",
+                    severity="unsupported",
+                    source="omni",
+                )
+            elif agg_type_str == "percentile" and sql:
+                percentile = measure_def.get("percentile")
+                if type(percentile) not in (int, float) or not 0 <= percentile <= 100:
+                    raise ValueError(f"Invalid Omni percentile in {owner}.{name}")
+                sql = f"QUANTILE_CONT({sql}, {percentile / 100})"
+            elif agg_type_str == "list" and sql:
+                sql = f"LISTAGG({sql}, ', ')"
+            else:
+                raise ValueError(f"Unknown Omni aggregate_type or missing SQL for {agg_type_str!r} in {owner}.{name}")
 
         # Parse regular filters
         filters = []
         if filter_defs:
             for field, conditions in filter_defs.items():
-                if isinstance(conditions, dict):
-                    # Skip time comparison filters
-                    if "date_offset_from_query" in conditions and conditions.get("cancel_query_filter") is True:
-                        continue
-
+                if isinstance(field, str) and isinstance(conditions, dict) and conditions:
+                    reference = field if field.startswith("${") else "${" + field + "}"
+                    if not re.fullmatch(r"\$\{\s*\w+(?:\.\w+)?\s*\}", reference):
+                        raise ValueError(f"Unsupported Omni filter field {field!r} in {owner}.{name}")
+                    field_sql = _lower_sql(reference, owner, fields, remote=remote)
+                    if remote:
+                        raise ValueError(f"Unsupported Omni cross-view filter {field!r} in {owner}.{name}")
                     for operator, value in conditions.items():
-                        rendered = self._render_filter(field, operator, value)
-                        if rendered:
-                            filters.append(rendered)
+                        rendered = self._render_filter(field_sql, operator, value)
+                        if not rendered:
+                            raise ValueError(f"Unsupported Omni filter {field}.{operator} in {owner}.{name}")
+                        filters.append(rendered)
+                else:
+                    raise ValueError(f"Unsupported Omni filter for {field} in {owner}.{name}")
 
         # Preserve Omni-specific measure metadata that has no first-class field.
         metadata: dict[str, Any] = {}
         if agg_type_str:
             metadata["aggregate_type"] = agg_type_str
+        if agg_type_str and not agg:
+            metadata["omni_wrapped_aggregate"] = True
         if filter_defs:
             metadata["omni_filters"] = {"source": deepcopy(filter_defs), "lowered": filters or None}
         if measure_def.get("synonyms") is not None:
@@ -490,11 +841,14 @@ class OmniAdapter(BaseAdapter):
 
         # Determine metric type
         metric_type = None
-        if not agg and sql:
+        if not agg and sql and not filters:
             # Custom SQL without standard aggregation
             metric_type = "derived"
 
-        return Metric(
+        # Let Metric split a plain SQL aggregate into its function and
+        # operand when a filter has to run before aggregation. Derived
+        # expressions would otherwise silently ignore the filter.
+        metric = Metric(
             name=name,
             type=metric_type,
             agg=agg,
@@ -505,13 +859,17 @@ class OmniAdapter(BaseAdapter):
             format=measure_def.get("format"),
             metadata=metadata or None,
         )
+        if filters and not agg:
+            if not metric.agg or agg_type_str:
+                raise ValueError(f"Unsupported Omni filter on derived measure {owner}.{name}")
+            metric.metadata = {**metadata, "omni_inferred_aggregate": metric.agg}
+        return metric
 
     @staticmethod
     def _render_filter(field: str, operator: str, value: Any) -> str | None:
         """Render an Omni filter condition into a SQL WHERE fragment.
 
-        Supports the documented Omni filter operators. Unknown operators are
-        skipped (returns ``None``).
+        Return ``None`` for an unknown operator so the caller can reject it.
         """
 
         def quote(val: Any) -> str:
@@ -520,12 +878,25 @@ class OmniAdapter(BaseAdapter):
                 return "TRUE" if val else "FALSE"
             if isinstance(val, (int, float)):
                 return str(val)
-            return f"'{val}'"
+            return "'" + str(val).replace("'", "''") + "'"
 
+        if isinstance(value, (list, tuple)):
+            if not value or any(isinstance(item, (list, dict)) or item is None for item in value):
+                return None
+            if operator == "between" and len(value) == 2:
+                return f"{field} BETWEEN {quote(value[0])} AND {quote(value[1])}"
+            if operator in ("is", "is_not", "not"):
+                op = "IN" if operator == "is" else "NOT IN"
+                return f"{field} {op} ({', '.join(map(quote, value))})"
+            return None
+        if isinstance(value, dict):
+            return None
         if operator == "is":
-            return f"{field} = {quote(value)}"
+            return f"{field} IS NULL" if value is None else f"{field} = {quote(value)}"
         if operator in ("is_not", "not"):
-            return f"{field} != {quote(value)}"
+            return f"{field} IS NOT NULL" if value is None else f"{field} != {quote(value)}"
+        if value is None:
+            return None
         if operator == "greater_than":
             return f"{field} > {quote(value)}"
         if operator == "greater_than_or_equal_to":
@@ -534,14 +905,10 @@ class OmniAdapter(BaseAdapter):
             return f"{field} < {quote(value)}"
         if operator == "less_than_or_equal_to":
             return f"{field} <= {quote(value)}"
-        if operator == "contains":
-            return f"{field} LIKE '%{value}%'"
-        if operator == "starts_with":
-            return f"{field} LIKE '{value}%'"
-        if operator == "ends_with":
-            return f"{field} LIKE '%{value}'"
-        if operator == "between" and isinstance(value, (list, tuple)) and len(value) == 2:
-            return f"{field} BETWEEN {quote(value[0])} AND {quote(value[1])}"
+        if operator in ("contains", "starts_with", "ends_with"):
+            escaped = str(value).replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            pattern = ("" if operator == "starts_with" else "%") + escaped + ("" if operator == "ends_with" else "%")
+            return f"{field} LIKE {quote(pattern)}" + (" ESCAPE '!'" if escaped != str(value) else "")
         return None
 
     def _parse_time_offset_to_comparison(self, offset: str) -> str:
@@ -602,22 +969,6 @@ class OmniAdapter(BaseAdapter):
         # If no known suffix, return as-is and let user fix it
         return comparison_name
 
-    def _parse_relationships(self, model_file: Path, graph: SemanticGraph) -> None:
-        """Parse relationships nested inside an Omni model file (older layout).
-
-        Args:
-            model_file: Path to model.yaml file
-            graph: Semantic graph to add relationships to
-        """
-        with open(model_file) as f:
-            model_def = _yaml_safe_load(f)
-
-        if not model_def or not isinstance(model_def, dict):
-            return
-
-        relationships_list = model_def.get("relationships") or []
-        self._parse_relationships_list(relationships_list, graph)
-
     def _parse_relationships_list(self, relationships_list: list[dict[str, Any]], graph: SemanticGraph) -> None:
         """Parse a list of Omni join definitions into relationships.
 
@@ -643,16 +994,30 @@ class OmniAdapter(BaseAdapter):
             from_view = rel_def.get("join_from_view")
             to_view = rel_def.get("join_to_view")
 
-            if not from_view or not to_view:
+            if not graph.models:
+                # A standalone relationships.yaml or model.yaml contains no
+                # view definitions. The project directory supplies both ends.
+                record_import_note(
+                    "relationship",
+                    f"Load the Omni project directory to resolve the join from {from_view!r} to {to_view!r}.",
+                    severity="unsupported",
+                    source="omni",
+                )
                 continue
+            if not from_view or not to_view:
+                raise ValueError("Omni relationship requires join_from_view and join_to_view")
+            if rel_def.get("where_sql"):
+                raise ValueError("Omni where_sql cannot be discarded or folded into a join predicate")
+            if rel_def.get("join_from_view_as"):
+                raise ValueError("Omni join_from_view_as requires a source role")
+            role = rel_def.get("join_to_view_as") or to_view
+            if role == from_view or (role != to_view and role in graph.models):
+                raise ValueError(f"Omni relationship role {role!r} conflicts with an existing view")
 
             rel_type_str = rel_def.get("relationship_type", "many_to_one")
-            rel_type = type_mapping.get(rel_type_str, "many_to_one")
-
-            # Extract foreign/primary keys from on_sql: ${from.col} = ${to.col}
-            on_sql = rel_def.get("on_sql", "")
-            foreign_key, primary_key = self._keys_from_on_sql(on_sql, from_view, to_view, rel_type)
-            join_sql = self._join_sql(on_sql, from_view, to_view) if on_sql else None
+            if rel_type_str not in type_mapping:
+                raise ValueError(f"Unsupported Omni relationship_type {rel_type_str!r}")
+            rel_type = type_mapping[rel_type_str]
 
             # Preserve Omni join metadata with no first-class field.
             metadata: dict[str, Any] = {}
@@ -674,22 +1039,57 @@ class OmniAdapter(BaseAdapter):
                 metadata["reversible"] = rel_def["reversible"]
             if rel_type_str == "assumed_many_to_one":
                 metadata["assumed"] = True
-
-            if from_view in graph.models:
-                relationship = Relationship(
-                    name=to_view,
-                    type=rel_type,
-                    foreign_key=foreign_key,
-                    primary_key=primary_key,
-                    sql=join_sql if foreign_key is None or primary_key is None else None,
-                    metadata=metadata or None,
+            for key in ("id", "join_to_view_as", "join_to_view_as_label"):
+                if key in rel_def:
+                    metadata[key] = rel_def[key]
+            if from_view not in graph.models:
+                raise ValueError(f"Unknown Omni relationship source {from_view!r}")
+            if to_view not in graph.models:
+                # Partial projects may declare joins to a separately loaded model.
+                record_import_note(
+                    "relationship",
+                    f"Omni relationship {from_view}.{role} references unloaded view {to_view!r}",
+                    severity="unsupported",
+                    source="omni",
                 )
-                graph.models[from_view].relationships.append(relationship)
+            on_sql = rel_def.get("on_sql")
+            if not on_sql:
+                raise ValueError(f"Missing Omni on_sql for {from_view!r} -> {to_view!r}")
+            if "{{" in on_sql:
+                raise ValueError("Templated Omni join predicates cannot be imported as executable SQL")
+            predicate = parse_sql_fragment(_rewrite_references(on_sql, lambda ref: ref))
+            if predicate is None:
+                raise ValueError(f"Invalid Omni on_sql: {on_sql}")
+            # Omni accepts the alias and the original view in the same predicate.
+            # On a self join, the unaliased name always denotes the source.
+            if to_view != from_view and role != to_view:
+                for column in predicate.find_all(exp.Column):
+                    if column.table == to_view:
+                        column.set("table", exp.to_identifier(role))
+            foreign_key, primary_key = self._join_keys(predicate, from_view, role, rel_type)
+            if rel_type == "many_to_many" and not foreign_key:
+                raise ValueError("Omni many-to-many relationships require equality keys")
+            join_sql = None
+            if not foreign_key:
+                sources = {from_view: graph.models[from_view], role: graph.models.get(to_view)}
+                join_sql = self._join_sql(predicate, from_view, role, sources)
+                if join_sql != self._join_sql(predicate, from_view, role):
+                    metadata["omni_join_predicate"] = predicate.sql()
+            relationship = Relationship(
+                name=role,
+                target_model=to_view if role != to_view else None,
+                type=rel_type,
+                foreign_key=foreign_key,
+                primary_key=primary_key,
+                sql=join_sql,
+                metadata=metadata or None,
+            )
+            graph.models[from_view].relationships.append(relationship)
 
     @staticmethod
-    def _keys_from_on_sql(
-        on_sql: str, from_view: str, to_view: str, rel_type: str = "many_to_one"
-    ) -> tuple[str | None, str | None]:
+    def _join_keys(
+        predicate: exp.Expression, from_view: str, to_view: str, rel_type: str
+    ) -> tuple[str | list[str] | None, str | list[str] | None]:
         """Extract ``(foreign_key, primary_key)`` from an Omni ``on_sql`` join.
 
         The relationship is always attached to ``from_view`` with ``name=to_view``,
@@ -703,38 +1103,53 @@ class OmniAdapter(BaseAdapter):
           from_view column (the local key). Assigning these the other way around
           reverses the join and produces invalid SQL.
         """
-        from_column = None
-        to_column = None
-        match = re.fullmatch(r"\s*\$\{([^}.]+)\.([^}]+)\}\s*=\s*\$\{([^}.]+)\.([^}]+)\}\s*", on_sql)
-        if match:
-            columns = {match[1]: match[2], match[3]: match[4]}
-            from_column, to_column = columns.get(from_view), columns.get(to_view)
-
+        source_keys, target_keys = [], []
+        predicate = predicate.unnest()
+        for pair in predicate.flatten() if isinstance(predicate, exp.And) else [predicate]:
+            if not isinstance(pair, exp.EQ) or not all(
+                isinstance(side, exp.Column) and len(side.parts) == 2 for side in (pair.left, pair.right)
+            ):
+                return None, None
+            columns = {side.table: side.name for side in (pair.left, pair.right)}
+            if set(columns) != {from_view, to_view}:
+                return None, None
+            source_keys.append(columns[from_view])
+            target_keys.append(columns[to_view])
         if rel_type in ("one_to_many", "one_to_one"):
-            # to_view (related model) holds the foreign key; from_view contributes its key.
-            return to_column, from_column
-        # many_to_one (and default): from_view holds the foreign key.
-        return from_column, to_column
+            source_keys, target_keys = target_keys, source_keys
+        if len(source_keys) == 1:
+            return source_keys[0], target_keys[0]
+        return source_keys, target_keys
 
     @staticmethod
-    def _join_sql(on_sql: str, from_view: str, to_view: str) -> str:
+    def _join_sql(
+        predicate: exp.Expression, from_view: str, to_view: str, sources: dict[str, Model | None] | None = None
+    ) -> str:
         """Translate the full predicate, including non-equi and compound joins."""
-        if "{{" in on_sql:
-            raise ValueError("Templated Omni join predicates cannot be imported as executable SQL")
-        normalized = re.sub(
-            r"('(?:''|[^'])*')|\$\{([^}]+)\}",
-            lambda match: match[0] if match[1] else match[2],
-            on_sql,
-        )
-        predicate = parse_sql_fragment(normalized)
-        if predicate is None:
-            raise ValueError(f"Invalid Omni on_sql: {on_sql}")
+
+        def calculated(model: Model | None, name: str) -> str | None:
+            dim = model.get_dimension(name) if model else None
+            if dim and (sql := strip_model_qualifier(dim.sql_expr)) != name:
+                return sql
+            return None
 
         def rewrite(node):
             if isinstance(node, exp.Column):
-                if node.table not in (from_view, to_view):
+                if len(node.parts) != 2 or node.table not in (from_view, to_view):
                     raise ValueError(f"Unsupported Omni join reference {node.sql()!r}")
                 side = "{from}" if node.table == from_view else "{to}"
+                # Custom join predicates read physical inputs in the native
+                # engine. Translate each calculated field on its own side.
+                model = sources.get(node.table) if sources else None
+                if sql := calculated(model, node.name):
+                    expression = parse_sql_fragment(sql)
+                    if expression is None:
+                        raise ValueError(f"Invalid Omni join dimension {node.sql()!r}")
+                    for column in expression.find_all(exp.Column):
+                        if column.table or calculated(model, column.name):
+                            raise ValueError(f"Ambiguous physical input in Omni join dimension {node.sql()!r}")
+                        column.set("table", exp.Var(this=side))
+                    return expression if isinstance(expression, exp.Column) else exp.Paren(this=expression)
                 return exp.Var(this=f"{side}.{node.this.sql()}")
             return node
 
@@ -783,7 +1198,13 @@ class OmniAdapter(BaseAdapter):
             for joined_view, nested in joins_map.items():
                 joined_views.append(joined_view)
                 edges.append((parent, joined_view))
-                walk(joined_view, nested)
+                parent_model = graph.models.get(parent)
+                relation = (
+                    next((rel for rel in parent_model.relationships if rel.name == joined_view), None)
+                    if parent_model
+                    else None
+                )
+                walk(relation.related_model if relation else joined_view, nested)
 
         walk(base_view, joins)
 
@@ -801,7 +1222,7 @@ class OmniAdapter(BaseAdapter):
             parent_model = graph.models.get(parent)
             if parent_model is None:
                 continue
-            if any(rel.related_model == joined_view for rel in parent_model.relationships):
+            if any(joined_view in (rel.name, rel.related_model) for rel in parent_model.relationships):
                 continue
             parent_model.relationships.append(
                 Relationship(
@@ -825,24 +1246,39 @@ class OmniAdapter(BaseAdapter):
 
         resolved_models = resolve_model_inheritance(graph.models)
 
-        local_metrics = [metric for model in resolved_models.values() for metric in model.metrics]
-        graph_only = [name for name, metric in graph.metrics.items() if metric not in local_metrics]
-        if graph_only:
-            detail = "Graph-level metrics have no omni model placement: " + ", ".join(graph_only)
+        placed: dict[str, dict] = {}
+        rejected = []
+        for name in graph_only_metric_names(graph, resolved_models):
+            metric = graph.metrics[name]
+            result = _graph_measure(metric, resolved_models, graph.metric_owners.get(name))
+            if result is None:
+                rejected.append(name)
+            else:
+                owner, definition = result
+                placed.setdefault(owner, {})[name] = definition
+        if rejected:
+            detail = "Graph-level metrics have no omni model placement: " + ", ".join(rejected)
             record_export_feature("graph_metrics", "rejected", source="omni", detail=detail)
             raise ValueError(detail)
 
-        for model in resolved_models.values():
-            for rel in model.relationships:
-                if rel.name != rel.related_model:
-                    raise ValueError(
-                        "Omni export cannot represent relationship role "
-                        f"'{rel.name}' independently of target view '{rel.related_model}'"
-                    )
-
         project = graph.metadata.get("omni", {})
         self._validate_topics(project.get("topics", {}), resolved_models)
+        for model in resolved_models.values():
+            for rel in model.relationships:
+                if not rel.active or rel.type == "cross" or rel.through:
+                    raise ValueError(f"Unsupported Omni relationship {model.name}.{rel.name}")
+                if rel.name != rel.related_model and (
+                    rel.related_model not in resolved_models
+                    or rel.name in resolved_models
+                    or not re.fullmatch(r"[A-Za-z_]\w*", rel.name)
+                ):
+                    raise ValueError(
+                        f"Omni export cannot represent relationship role {rel.name!r} "
+                        f"with target view {rel.related_model!r}"
+                    )
 
+        # Reject invalid view definitions before creating a partial project.
+        views = {model.name: self._export_view(model) for model in resolved_models.values()}
         output_path.mkdir(parents=True, exist_ok=True)
 
         # Create views directory
@@ -851,7 +1287,9 @@ class OmniAdapter(BaseAdapter):
 
         # Export each model as a view file
         for model in resolved_models.values():
-            view = self._export_view(model)
+            view = views[model.name]
+            if model.name in placed:
+                view.setdefault("measures", {}).update(placed[model.name])
             relative = project.get("view_paths", {}).get(model.name)
             file_path = (
                 self._project_path(output_path, relative)
@@ -860,6 +1298,10 @@ class OmniAdapter(BaseAdapter):
             )
             file_path.parent.mkdir(parents=True, exist_ok=True)
             with open(file_path, "w") as f:
+                # Omni's git layout resolves view identity from the header,
+                # independently of the optional name in the YAML mapping.
+                if relative and re.fullmatch(r"[A-Za-z_]\w*", model.name):
+                    f.write(f"# Reference this view as {model.name}\n")
                 yaml.dump(view, f, default_flow_style=False, sort_keys=False)
 
         # Keep model-wide configuration and topics independent of join definitions.
@@ -895,11 +1337,19 @@ class OmniAdapter(BaseAdapter):
             if not isinstance(joins, dict):
                 return
             for target, nested in joins.items():
-                if target not in models:
+                relation = next(
+                    (
+                        rel
+                        for rel in models[parent].relationships
+                        if target in (rel.name, rel.related_model) and rel.active
+                    ),
+                    None,
+                )
+                if target not in models and (not relation or relation.related_model not in models):
                     reject(path, f"references missing view {target!r}")
-                if not any(rel.active and rel.related_model == target for rel in models[parent].relationships):
+                if not relation:
                     reject(path, f"references removed or inactive relationship {parent}.{target}")
-                walk(path, target, nested)
+                walk(path, relation.related_model, nested)
 
         for path, topic in topics.items():
             if not isinstance(topic, dict) or not topic.get("base_view"):
@@ -922,6 +1372,7 @@ class OmniAdapter(BaseAdapter):
         view["name"] = model.name
         original_dimensions = view.pop("dimensions", {}) or {}
         original_measures = view.pop("measures", {}) or {}
+        original_compound = view.get("custom_compound_primary_key_sql")
 
         if model.description:
             if "description" in view:
@@ -929,19 +1380,19 @@ class OmniAdapter(BaseAdapter):
             elif "label" not in view:
                 view["label"] = model.description
 
-        for key in ("schema", "catalog", "table_name", "table", "sql"):
+        for key in ("schema", "catalog", "table_name", "table", "sql", "custom_compound_primary_key_sql"):
             view.pop(key, None)
         if not model.description:
             view.pop("description", None)
             view.pop("label", None)
 
-        # Extract schema and table
-        if model.table and "." in model.table:
-            parts = model.table.split(".", 1)
-            view["schema"] = parts[0]
-            view["table_name"] = parts[1]
-        elif model.table:
-            view["table_name"] = model.table
+        if model.table:
+            source = parse_one(model.table, into=exp.Table)
+            if not 1 <= len(source.parts) <= 3 or not all(isinstance(part, exp.Identifier) for part in source.parts):
+                raise ValueError(f"Unsupported Omni table {model.table!r}")
+            view.update(
+                zip(("catalog", "schema", "table_name")[-len(source.parts) :], (part.name for part in source.parts))
+            )
 
         if model.sql:
             view["sql"] = model.sql
@@ -950,6 +1401,14 @@ class OmniAdapter(BaseAdapter):
 
         # Export dimensions
         dimensions: dict[str, Any] = {}
+        # A reference can change meaning even if its own SQL was not edited.
+        # Compare with the live, already expanded dimension SQL independently
+        # of declaration order before restoring native field references.
+        current = {dim.name: {"sql": _rewrite_references(dim.sql)} if dim.sql else {} for dim in model.dimensions}
+
+        def unchanged(sql: str) -> bool:
+            return _lower_sql(sql, model.name, original_dimensions) == _lower_sql(sql, model.name, current)
+
         for dim in model.dimensions:
             dim_def: dict[str, Any] = deepcopy(original_dimensions.get(dim.name) or {})
             for key in ("type", "sql", "label", "description", "format", "primary_key", "timeframes"):
@@ -962,13 +1421,22 @@ class OmniAdapter(BaseAdapter):
                 "time": "timestamp",
                 "boolean": "yesno",
             }
-            if dim.type in type_mapping:
+            original_dim = original_dimensions.get(dim.name) or {}
+            if dim.type == "time" and original_dim.get("type") == "date":
+                dim_def["type"] = "date"
+            elif dim.type in type_mapping:
                 dim_def["type"] = type_mapping[dim.type]
 
             # Add SQL - convert {model} to ${TABLE}
-            if dim.sql and dim.sql != dim.name:
-                sql = dim.sql.replace("{model}", "${TABLE}")
-                dim_def["sql"] = sql
+            if (
+                dim.sql
+                and dim.sql == (dim.metadata or {}).get("omni_lowered_sql")
+                and original_dim.get("sql")
+                and unchanged(original_dim["sql"])
+            ):
+                dim_def["sql"] = original_dim["sql"]
+            elif dim.sql and dim.sql != dim.name:
+                dim_def["sql"] = current[dim.name]["sql"]
 
             if dim.label:
                 dim_def["label"] = dim.label
@@ -1018,26 +1486,36 @@ class OmniAdapter(BaseAdapter):
                         raise ValueError(f"Unsupported Omni time granularities: {sorted(unsupported)!r}")
                     if grains:
                         dim_def["timeframes"] = [granularity_mapping[grain] for grain in grains]
+                if "timeframes" in dim_def and "timeframes" in original_dim and "type" not in original_dim:
+                    dim_def.pop("type", None)
 
             # Mark primary key
-            if dim.name == model.primary_key:
+            if model.primary_key_columns == [dim.name]:
                 dim_def["primary_key"] = True
 
             dimensions[dim.name] = dim_def
 
         # Omni marks the key on a dimension. Declare a key column that is not
-        # already a dimension so import does not assume ``id``.
+        # already a dimension so the key survives re-import.
         if len(model.primary_key_columns) == 1 and model.primary_key_columns[0] not in dimensions:
             dimensions[model.primary_key_columns[0]] = {"hidden": True, "primary_key": True}
+        if len(model.primary_key_columns) > 1:
+            for key in model.primary_key_columns:
+                dimensions.setdefault(key, {"hidden": True})
+            compound = model.primary_key_columns
+            if original_compound and _compound_columns(original_compound, model.name, dimensions) == compound:
+                compound = original_compound
+            view["custom_compound_primary_key_sql"] = compound
 
         if dimensions:
             view["dimensions"] = dimensions
 
         # Export measures
         measures: dict[str, Any] = {}
+        by_name = {metric.name: metric for metric in model.metrics}
         for metric in model.metrics:
             measure_def: dict[str, Any] = deepcopy(original_measures.get(metric.name) or {})
-            for key in ("aggregate_type", "sql", "label", "description", "format", "filters"):
+            for key in ("aggregate_type", "sql", "label", "description", "format", "filters", "window"):
                 measure_def.pop(key, None)
 
             # Handle time_comparison metrics specially
@@ -1055,7 +1533,7 @@ class OmniAdapter(BaseAdapter):
                         raise ValueError(f"Omni time comparison {metric.name!r} requires a local aggregate base metric")
                     measure_def["aggregate_type"] = "average" if base.agg == "avg" else base.agg
                     if base.sql:
-                        measure_def["sql"] = base.sql.replace("{model}", "${TABLE}")
+                        measure_def["sql"] = _rewrite_references(base.sql)
                     time_offset = metric.time_offset or self._comparison_type_to_offset(metric.comparison_type)
                     time_field = model.default_time_dimension or "created_at"
                     measure_def["filters"] = {
@@ -1090,24 +1568,52 @@ class OmniAdapter(BaseAdapter):
                     raise ValueError(f"Unsupported Omni aggregation {metric.agg!r}")
                 measure_def["aggregate_type"] = type_mapping[metric.agg]
 
-            elif (metric.metadata or {}).get("aggregate_type") not in (
-                None,
-                "",
-                "count",
-                "count_distinct",
-                "sum",
-                "average",
-                "avg",
-                "min",
-                "max",
-                "median",
-            ):
+            elif (metric.metadata or {}).get("aggregate_type") in _DISTINCT_ON:
                 measure_def["aggregate_type"] = metric.metadata["aggregate_type"]
 
-            if metric.sql:
-                # Convert {model} references
-                sql = metric.sql.replace("{model}", "${TABLE}")
-                measure_def["sql"] = sql
+            original = original_measures.get(metric.name) or {}
+            inferred = (metric.metadata or {}).get("omni_inferred_aggregate")
+            if metric.type == "ratio":
+                inputs = [(ref or "").removeprefix(model.name + ".") for ref in (metric.numerator, metric.denominator)]
+                if metric.filters or any(ref not in by_name or ref == metric.name for ref in inputs):
+                    raise ValueError(f"Unsupported Omni ratio {model.name}.{metric.name}")
+                numerator, denominator = (f"${{{model.name}.{ref}}}" for ref in inputs)
+                measure_def["sql"] = f"{numerator} / NULLIF({denominator}, 0)"
+            elif (
+                metric.sql
+                and metric.sql == (metric.metadata or {}).get("omni_lowered_sql")
+                and original.get("sql")
+                and (not inferred or inferred == metric.agg)
+                and unchanged(original["sql"])
+                and (
+                    "window" not in original
+                    or metric.sql == _window_sql(metric, original_measures, model.name, by_name, current)
+                )
+            ):
+                measure_def["sql"] = original["sql"]
+                if inferred:
+                    measure_def.pop("aggregate_type", None)
+                if not metric.agg and (metric.metadata or {}).get("omni_wrapped_aggregate"):
+                    measure_def["aggregate_type"] = original["aggregate_type"]
+                if not metric.agg and "window" in original:
+                    measure_def["window"] = original["window"]
+            elif metric.sql:
+                sql = metric.sql
+                if (
+                    metric.type == "derived"
+                    and not metric.agg
+                    and measure_def.get("aggregate_type") not in _DISTINCT_ON
+                ):
+                    # Edited derived expressions run over projected fields.
+                    # Restore their logical references, even if the original
+                    # structured window is no longer valid after a base edit.
+                    def projected_ref(column, source):
+                        if not column.table and column.name in current and not column.this.quoted:
+                            return "${" + column.name + "}"
+                        return None
+
+                    sql = rewrite_sql_column_spans(sql, projected_ref, mask_kinds={"placeholder"}) or sql
+                measure_def["sql"] = _rewrite_references(sql)
 
             if metric.label:
                 measure_def["label"] = metric.label
@@ -1120,10 +1626,19 @@ class OmniAdapter(BaseAdapter):
             for key in ("synonyms", "percentile", "custom_primary_key_sql"):
                 if key in (metric.metadata or {}):
                     measure_def[key] = deepcopy(metric.metadata[key])
+            if measure_def.get("aggregate_type") not in ("percentile", "percentile_distinct_on"):
+                measure_def.pop("percentile", None)
 
             # Preserve the original structured filters for an unedited imported measure.
             original_filters = (metric.metadata or {}).get("omni_filters")
-            if original_filters and metric.filters == original_filters["lowered"]:
+            if (
+                original_filters
+                and metric.filters == original_filters["lowered"]
+                and all(
+                    unchanged(field if field.startswith("${") else "${" + field + "}")
+                    for field in original_filters["source"]
+                )
+            ):
                 measure_def["filters"] = deepcopy(original_filters["source"])
             # Export filters
             elif metric.filters:
@@ -1137,11 +1652,7 @@ class OmniAdapter(BaseAdapter):
                     exp.LTE: "less_than_or_equal_to",
                 }
                 for filter_str in metric.filters:
-                    normalized = re.sub(
-                        r"('(?:''|[^'])*')|\{model\}\.",
-                        lambda match: match[0] if match[1] else "",
-                        filter_str,
-                    )
+                    normalized = strip_model_qualifier(filter_str)
                     predicate = parse_sql_fragment(normalized)
                     if type(predicate) not in operators or not isinstance(predicate.left, exp.Column):
                         raise ValueError(f"Unsupported Omni metric filter {filter_str!r}")
@@ -1162,7 +1673,9 @@ class OmniAdapter(BaseAdapter):
                         value = -float(value.this.this)
                     else:
                         raise ValueError(f"Unsupported Omni metric filter value in {filter_str!r}")
-                    field = predicate.left.sql()
+                    field = predicate.left.sql().removeprefix(model.name + ".")
+                    if _lower_sql("${" + field + "}", model.name, current) != field:
+                        raise ValueError(f"Omni dimension changes the meaning of metric filter {filter_str!r}")
                     operator = operators[type(predicate)]
                     if operator in filters_dict.get(field, {}):
                         raise ValueError(f"Repeated Omni metric filter operator for {field!r}")
@@ -1228,7 +1741,7 @@ class OmniAdapter(BaseAdapter):
                         join_type = mapped_type
                 rel_def = {
                     "join_from_view": model.name,
-                    "join_to_view": rel.name,
+                    "join_to_view": rel.related_model,
                     "join_type": join_type,
                 }
 
@@ -1237,6 +1750,12 @@ class OmniAdapter(BaseAdapter):
                     continue
                 if "reversible" in (rel.metadata or {}):
                     rel_def["reversible"] = rel.metadata["reversible"]
+                if rel.name != rel.related_model:
+                    rel_def["join_to_view_as"] = rel.name
+                    if "join_to_view_as_label" in metadata:
+                        rel_def["join_to_view_as_label"] = metadata["join_to_view_as_label"]
+                if "id" in metadata:
+                    rel_def["id"] = metadata["id"]
 
                 # Map relationship type
                 type_mapping = {
@@ -1246,6 +1765,8 @@ class OmniAdapter(BaseAdapter):
                     "many_to_many": "many_to_many",
                 }
                 rel_def["relationship_type"] = type_mapping.get(rel.type, "many_to_one")
+                if rel.type == "many_to_one" and metadata.get("assumed"):
+                    rel_def["relationship_type"] = "assumed_many_to_one"
 
                 # Build on_sql. Which side holds the foreign vs. primary key
                 # depends on cardinality (see Relationship): for many_to_one the
@@ -1261,10 +1782,16 @@ class OmniAdapter(BaseAdapter):
                     from_key = rel.foreign_key or f"{rel.name}_id"
                     to_key = rel.primary_key or (target.primary_key if target else None) or "id"
                 if rel.sql:
+                    join_sql = rel.sql
+                    if "omni_join_predicate" in metadata:
+                        original = parse_sql_fragment(metadata["omni_join_predicate"])
+                        sources = {model.name: model, rel.name: target}
+                        if original is not None and self._join_sql(original, model.name, rel.name, sources) == join_sql:
+                            join_sql = self._join_sql(original, model.name, rel.name)
                     normalized = re.sub(
                         r"('(?:''|[^'])*')|\{(from|to)\}",
                         lambda match: match[0] if match[1] else f"__omni_{match[2]}",
-                        rel.sql,
+                        join_sql,
                     )
                     predicate = parse_sql_fragment(normalized)
                     if predicate is None:
@@ -1272,7 +1799,7 @@ class OmniAdapter(BaseAdapter):
 
                     def rewrite(node):
                         if isinstance(node, exp.Column):
-                            names = {"__omni_from": model.name, "__omni_to": rel.related_model}
+                            names = {"__omni_from": model.name, "__omni_to": rel.name}
                             if node.table not in names:
                                 raise ValueError(f"Unsupported Omni join reference {node.sql()!r}")
                             return exp.Var(this=f"${{{names[node.table]}.{node.name}}}")

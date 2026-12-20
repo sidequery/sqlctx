@@ -1383,6 +1383,10 @@ class SemanticLayer:
 
         if not metrics and not dimensions:
             raise QueryValidationError("Query must have at least one metric or dimension")
+        if "omni" in self.graph.metadata:
+            from sqlctx.adapters.omni import validate_omni_dimensions
+
+            validate_omni_dimensions(self.graph, dimensions, filters, order_by)
         for name, value in (("limit", limit), ("offset", offset)):
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
                 raise QueryValidationError(f"{name} must be a non-negative integer")

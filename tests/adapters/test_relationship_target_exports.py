@@ -241,7 +241,7 @@ dimensions:
             "id": "billing_customer",
             "target": "customers",
             "type": "many_to_one",
-            "join_sql": "customer_id = ${billing_customer}.customer_key",
+            "join_sql": "${customer_id} = ${billing_customer.customer_key}",
         }
     ]
 
@@ -251,14 +251,28 @@ dimensions:
     assert reparsed_relationship.related_model == "customers"
 
 
-def test_omni_export_rejects_role_alias_without_independent_target_slot(tmp_path):
+def test_omni_export_preserves_role_alias_and_uses_canonical_target(tmp_path):
+    import duckdb
+
+    from sqlctx import SemanticLayer
+
     output = tmp_path / "omni"
-    with pytest.raises(
-        ValueError,
-        match="Omni export cannot represent relationship role 'billing_customer'.*target view 'customers'",
-    ):
-        OmniAdapter().export(_aliased_graph(), output)
-    assert not output.exists()
+    adapter = OmniAdapter()
+    adapter.export(_aliased_graph(), output)
+    join = yaml.safe_load((output / "relationships.yaml").read_text())[0]
+    assert join["join_to_view"] == "customers"
+    assert join["join_to_view_as"] == "billing_customer"
+    assert join["on_sql"] == "${orders.customer_id} = ${billing_customer.customer_key}"
+    layer = SemanticLayer(auto_register=False)
+    layer.graph = adapter.parse(output)
+    role = layer.graph.models["orders"].relationships[0]
+    assert (role.name, role.related_model) == ("billing_customer", "customers")
+    with duckdb.connect() as db:
+        db.execute("create table orders as select * from (values (1, 20), (2, 99)) t(order_id, customer_id)")
+        db.execute("create table customers as select 20 as customer_key")
+        sql = layer.compile(dimensions=["orders.order_id", "billing_customer.customer_key"])
+        assert sorted(db.execute(sql).fetchall()) == [(1, 20), (2, None)]
+    layer.adapter.close()
 
 
 def test_thoughtspot_export_preserves_path_role_and_uses_canonical_table():
