@@ -6,9 +6,9 @@ from sqlctx import Dimension, Metric, Model, SemanticLayer
 from sqlctx.loaders import load_from_directory
 
 
-@pytest.fixture(params=["python", "auto"])
-def layer(request, tmp_path):
-    with SemanticLayer(connection="duckdb:///:memory:", engine=request.param) as layer:
+@pytest.fixture
+def layer(tmp_path):
+    with SemanticLayer(connection="duckdb:///:memory:") as layer:
         layer.adapter.execute(
             "create table t as select * from (values (1,'w',10),(2,'w',30),(3,'e',80)) x(id,region,amount)"
         )

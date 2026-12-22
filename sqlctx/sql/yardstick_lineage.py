@@ -238,6 +238,9 @@ class MeasureLineage:
             return relation, None
 
         where = filters[0]
+        view = self.relation_model(query.args["from_"].this, ctes)
+        if where is not None and view is not None and "yardstick" in (view.metadata or {}):
+            where = exp.Where(this=self._expand_filter_aliases(query, view, columns_only=True))
         renamed = {
             item.unalias().name.lower(): item.alias_or_name
             for item in query.expressions
@@ -360,6 +363,31 @@ class MeasureLineage:
         query = _name_columns(query, relation.alias_column_names) if query is not None else None
         return query if isinstance(query, exp.Select) else None
 
+    def _expand_filter_aliases(self, query: exp.Select, source: Model, columns_only: bool = False) -> exp.Expression:
+        """Replace projection aliases in a relation's WHERE, where source columns take precedence."""
+        fields = {field.name.lower() for field in (*source.dimensions, *source.metrics)}
+        if any(item.is_star for item in parse_fragment(_view_sql(source), self.dialect).expressions):
+            physical = self.rewriter._get_model_columns(source)
+            if not physical:
+                # The view may have a column with this name. Binding fails if it does not.
+                return query.args["where"].this
+            fields |= {column["column_name"].lower() for column in physical}
+        aliases = {
+            item.alias.lower(): item.this
+            for item in query.expressions
+            if isinstance(item, exp.Alias)
+            and item.alias.lower() not in fields
+            and (isinstance(item.this, exp.Column) or not columns_only)
+        }
+
+        def expand(column: exp.Column) -> exp.Expression:
+            value = aliases.get(column.name.lower())
+            if value is None:
+                return column.copy()
+            return value.copy() if isinstance(value, exp.Column) else exp.Paren(this=value.copy())
+
+        return bind_source_columns(query.args["where"].this, set(), expand)
+
     def _compose(
         self,
         query: exp.Select,
@@ -449,10 +477,11 @@ class MeasureLineage:
             raise _HiddenRowsError({name.lower() for name in exposed})
 
         relation_sql = f"({source.sql}) AS __ys_source" if source.sql else str(source.table)
-        if where := query.args.get("where"):
-            if reads_measure(where.this):
+        if query.args.get("where"):
+            predicate = self._expand_filter_aliases(query, source)
+            if reads_measure(predicate):
                 raise _HiddenRowsError({name.lower() for name in exposed})
-            condition = bind_source_columns(where.this, qualifiers, resolve).sql(dialect=self.dialect)
+            condition = bind_source_columns(predicate, qualifiers, resolve).sql(dialect=self.dialect)
             relation_sql += f" WHERE {condition}"
 
         # Renamed measures keep their siblings, which derived formulas can read.

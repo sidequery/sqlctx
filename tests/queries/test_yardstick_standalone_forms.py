@@ -1,6 +1,6 @@
 """Yardstick forms the Python engine evaluates without the DuckDB extension.
 
-The ``auto`` cases check that a query Rust cannot compile falls back to Python.
+Rust cannot compile these forms, so lanes that select Rust reach Python through the permitted fallback.
 """
 
 import pytest
@@ -18,10 +18,10 @@ create view s as select year, detail, sum(amount) as measure revenue from nested
 """
 
 
-@pytest.fixture(params=["python", "auto"])
-def layer(request, tmp_path):
+@pytest.fixture
+def layer(tmp_path):
     (tmp_path / "measures.sql").write_text(VIEWS)
-    with SemanticLayer(connection="duckdb:///:memory:", engine=request.param) as layer:
+    with SemanticLayer(connection="duckdb:///:memory:", fallback=True) as layer:
         layer.adapter.execute(
             "create table t as select * from (values (2023,'w',10),(2024,'w',30),(2023,'e',80)) x(year,region,amount)"
         )
@@ -72,6 +72,12 @@ def test_aggregate_clauses(layer, tmp_path, sql, expected):
             "select region, aggregate(revenue) filter (where region = 'w') over () from v group by region",
             [("e", 40), ("w", 40)],
         ),
+        # The 1 in year + 1 is a value, not the first projection.
+        (
+            "select year + 1 as y, aggregate(revenue) over () from v group by year + 1",
+            [(2024, 120), (2025, 120)],
+        ),
+        ("select year + 1 as y, aggregate(revenue) over () from v group by 1", [(2024, 120), (2025, 120)]),
     ],
 )
 def test_aggregate_over_recomputes_the_measure_for_each_frame(layer, sql, expected):
@@ -96,6 +102,11 @@ def test_aggregate_over_recomputes_the_measure_for_each_frame(layer, sql, expect
         (
             "pivot v on region using aggregate(revenue) at (all region) group by year",
             [(2023, 90, 90), (2024, None, 30)],
+        ),
+        (
+            "with c as (select year as y, region, revenue from v where y = 2023) "
+            "pivot c on region using aggregate(revenue) at (all y) group by y",
+            [(2023, 80, 40)],
         ),
         # AT (ALL) discards the source's own filter. A plain AGGREGATE keeps it.
         (
@@ -155,6 +166,17 @@ def test_inline_measures(layer, sql, expected):
             [(30,)],
         ),
         ("select aggregate(revenue) from (select * from v where year = 2023) q", [(90,)]),
+        ("with c as (select year as y, revenue from v where y = 2024) select aggregate(revenue) from c", [(30,)]),
+        (
+            "with c as (select year + 1 as y, region, revenue from v where y = 2024 and region = 'e') "
+            "select y, aggregate(revenue) from c",
+            [(2024, 80)],
+        ),
+        # A source column takes precedence over an alias with the same name.
+        (
+            "with c as (select year + 1 as year, revenue from v where year = 2024) select year, aggregate(revenue) from c",
+            [(2025, 30)],
+        ),
     ],
 )
 def test_measures_through_filtered_relations(layer, sql, expected):
