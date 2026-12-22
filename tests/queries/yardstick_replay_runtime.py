@@ -276,6 +276,16 @@ class YardstickReplayRuntime:
                 token.text.upper() == "AGGREGATE" and following.token_type == TokenType.L_PAREN
                 for token, following in zip(statement_tokens, statement_tokens[1:])
             )
+            first = statement_tokens[0].token_type
+            declares_inline = first in (TokenType.SELECT, TokenType.WITH) and any(
+                alias.token_type == TokenType.ALIAS and keyword.text.upper() == "MEASURE"
+                for alias, keyword in zip(statement_tokens, statement_tokens[1:])
+            )
+            pivots = has_aggregate and any(token.token_type == TokenType.PIVOT for token in statement_tokens)
+            if declares_inline or pivots:
+                # Only the rewriter knows these forms, so give it the original text.
+                statements.append(ReplayStatement(text, None, True))
+                continue
             try:
                 parsed = self.adapter._parse_statements(text)[0]
             except SqlglotError as exc:

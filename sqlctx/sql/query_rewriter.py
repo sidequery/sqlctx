@@ -8,8 +8,9 @@ from __future__ import annotations
 import os
 import re
 import warnings
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Sequence
+from copy import copy
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -31,7 +32,9 @@ from sqlctx.sql.native_rewrite import (
 from sqlctx.sql.planner import CandidatePlan, RewriteExplanation, SemanticQueryPlan
 from sqlctx.validation import QueryValidationError
 
-_YARDSTICK_SYNTAX_HINT_RE = re.compile(r"\b(?:SEMANTIC|AGGREGATE|AT)\b|\{", re.IGNORECASE)
+_YARDSTICK_SYNTAX_HINT_RE = re.compile(r"\b(?:SEMANTIC|AGGREGATE|AT|AS\s+MEASURE)\b|\{", re.IGNORECASE)
+_INLINE_MEASURE_RE = re.compile(r"\bAS\s+MEASURE\s+[\w\"]", re.IGNORECASE)
+_PIVOT_RE = re.compile(r"\bPIVOT\b", re.IGNORECASE)
 
 if TYPE_CHECKING:
     import sqlglot
@@ -39,6 +42,14 @@ if TYPE_CHECKING:
     from sqlglot.errors import SqlglotError
     from sqlglot.tokens import TokenType
 
+    from sqlctx.sql.cte_references import (
+        catalog_table_names,
+        is_cte_reference,
+        mark_cte_references,
+        rename_captured_ctes,
+        rename_ctes_in_fragment,
+        rewrite_subqueries,
+    )
     from sqlctx.sql.generator import DATE_GRANULARITIES, SQLGenerator
     from sqlctx.sql.parsing import parse_fragment
     from sqlctx.sql.yardstick_visibility import YardstickVisibility
@@ -48,6 +59,8 @@ if TYPE_CHECKING:
 def _load_python_planner() -> None:
     """Keep the Python optimizer's dependencies out of native-only processes."""
     global sqlglot, exp, SqlglotError, TokenType, DATE_GRANULARITIES, SQLGenerator, parse_fragment
+    global catalog_table_names, is_cte_reference, mark_cte_references
+    global rename_captured_ctes, rename_ctes_in_fragment, rewrite_subqueries
     global _EXPECTED_REWRITE_FAILURES
 
     import sqlglot
@@ -55,6 +68,14 @@ def _load_python_planner() -> None:
     from sqlglot.errors import SqlglotError
     from sqlglot.tokens import TokenType
 
+    from sqlctx.sql.cte_references import (
+        catalog_table_names,
+        is_cte_reference,
+        mark_cte_references,
+        rename_captured_ctes,
+        rename_ctes_in_fragment,
+        rewrite_subqueries,
+    )
     from sqlctx.sql.generator import DATE_GRANULARITIES, SQLGenerator
     from sqlctx.sql.parsing import parse_fragment
 
@@ -68,6 +89,21 @@ class _YardstickAggregateCall:
     argument_sql: str
     modifiers: list[str]
     include_visible_default: bool
+    distinct: bool = False
+    order_sql: str | None = None
+    filter_sql: str | None = None
+    window_sql: str | None = None
+
+    @property
+    def decorated(self) -> bool:
+        return self.distinct or any(sql is not None for sql in (self.order_sql, self.filter_sql, self.window_sql))
+
+    def rewrite_context(self, rewrite: Callable[[str], str]) -> None:
+        """Apply a scope rename to every clause held as text."""
+        self.modifiers = [rewrite(modifier) for modifier in self.modifiers]
+        for name in ("order_sql", "filter_sql", "window_sql"):
+            if (sql := getattr(self, name)) is not None:
+                setattr(self, name, rewrite(sql))
 
 
 @dataclass
@@ -246,6 +282,10 @@ class QueryRewriter:
             or any(model.security is not None or model.invariant_filters for model in self.graph.models.values())
         ):
             raise ValueError("yardstick() is not supported while semantic security controls are active")
+        if uses_yardstick and not uses_table_function and not self._rust_no_fallback:
+            if missing := self._python_only_yardstick_capabilities(sql):
+                self._select_python_fallback(UnsupportedSemanticFeaturesError(missing))
+                return None
         if not uses_yardstick:
             from sqlctx.sql.ossie_discovery import is_ossie_discovery
             from sqlctx.sql.ossie_relational import RelationalCompiler, _measure_syntax
@@ -322,14 +362,82 @@ class QueryRewriter:
         except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as exc:
             if self._rust_no_fallback:
                 raise
-            self.rust_fallback_reason = f"{type(exc).__name__}: {exc}"
-            self.last_engine_selection = {"engine": "python", "reason": self.rust_fallback_reason}
+            self._select_python_fallback(exc)
+            return None
+        except YardstickBindingError:
+            # Rust follows a measure through SELECT * only. Python can also
+            # compose a relation that filters or renames the measure view.
+            if self._rust_no_fallback or not self._reads_measure_through_relation(sql):
+                raise
+            self._select_python_fallback(UnsupportedSemanticFeaturesError(["query.yardstick_measure_lineage"]))
             return None
         except ValueError:
             if uses_yardstick and not strict:
                 self.last_engine_selection = {"engine": "passthrough", "reason": "Invalid Yardstick query"}
                 return sql
             raise
+
+    def _select_python_fallback(self, error: ValueError) -> None:
+        self.rust_fallback_reason = f"{type(error).__name__}: {error}"
+        self.last_engine_selection = {"engine": "python", "reason": self.rust_fallback_reason}
+
+    def _python_only_yardstick_capabilities(self, sql: str) -> list[str]:
+        """List the Yardstick forms in a query that only the Python engine evaluates.
+
+        Rust rejects most of these. It binds LATERAL keys and struct fields to
+        the wrong grain, so those must not reach it either.
+        """
+        if self.dialect != "duckdb":
+            return []
+        if _INLINE_MEASURE_RE.search(sql):
+            return ["query.yardstick_inline_measure"]
+        try:
+            transformed, calls = self._replace_yardstick_aggregate_calls(
+                self._expand_yardstick_curly_measure_references(sql)
+            )
+        except YardstickBindingError:
+            # The Python rewrite reports what is unsupported about the call.
+            return ["query.yardstick_aggregate_clauses"]
+        except ValueError:
+            return []
+        capabilities = set()
+        if any(call.window_sql is not None for call in calls):
+            capabilities.add("query.yardstick_window")
+        if any(call.decorated and call.window_sql is None for call in calls):
+            capabilities.add("query.yardstick_aggregate_clauses")
+        if calls and _PIVOT_RE.search(transformed):
+            capabilities.add("query.yardstick_pivot")
+        if capabilities:
+            return sorted(capabilities)
+        try:
+            parsed = mark_cte_references(parse_fragment(transformed, self.dialect))
+        except SqlglotError:
+            return []
+        for select in parsed.find_all(exp.Select):
+            sources = self._extract_source_models_from_select(select)
+            if not any(self._is_yardstick_model(name) for name in sources.values()):
+                continue
+            if any(isinstance(join.this, exp.Lateral) for join in select.args.get("joins") or []):
+                capabilities.add("query.yardstick_lateral_join")
+            fields = select.copy()
+            self._separate_struct_fields(fields, sources)
+            if fields != select:
+                capabilities.add("query.yardstick_struct_field")
+        return sorted(capabilities)
+
+    def _reads_measure_through_relation(self, sql: str) -> bool:
+        """Return whether a CTE or subquery hides the measure view behind a filter or projection."""
+        try:
+            transformed, calls = self._replace_yardstick_aggregate_calls(
+                self._expand_yardstick_curly_measure_references(sql)
+            )
+            parsed = self._bind_ctes(parse_fragment(transformed, self.dialect), calls)
+            return self._bind_yardstick_relations(parsed, {call.placeholder: call for call in calls}, {}) is not self
+        except YardstickBindingError:
+            # Python explains why it cannot compose this relation either.
+            return True
+        except (SqlglotError, ValueError):
+            return False
 
     def rewrite(self, sql: str, strict: bool = True, user_attributes: dict | None = None) -> str:
         """Rewrite with the requested engine, falling back only for typed capability failures."""
@@ -490,7 +598,7 @@ class QueryRewriter:
 
         # Parse SQL
         try:
-            parsed = parse_fragment(sql, self.dialect)
+            parsed = self._bind_ctes(parse_fragment(sql, self.dialect))
         except SqlglotError as e:
             if strict:
                 raise ValueError(f"Failed to parse SQL: {e}") from e
@@ -553,12 +661,48 @@ class QueryRewriter:
         # Otherwise, treat as simple semantic layer query
         return cache_result(self._rewrite_simple_query(parsed))
 
+    def _bind_ctes(self, parsed: exp.Expression, calls: Sequence[_YardstickAggregateCall] = ()) -> exp.Expression:
+        """Resolve CTE names before any table is treated as a semantic model."""
+
+        def rewrite_nested(query: str) -> str:
+            return self._rewrite_yardstick_query(query) if self._looks_like_yardstick_query(query) else query
+
+        for call in calls:
+            call.rewrite_context(lambda text: rewrite_subqueries(text, rewrite_nested, self.dialect))
+        if parsed.find(exp.With) is None:
+            return parsed
+        mark_cte_references(parsed)
+        renames = rename_captured_ctes(
+            parsed,
+            is_model=lambda table: table.name in self.graph.models or table.name == "metrics",
+            source_names=self._model_source_names,
+        )
+        parsed.meta["sqlctx_cte_renames"] = renames
+        for call in calls if renames else ():
+            call.rewrite_context(lambda text: rename_ctes_in_fragment(text, renames, self.dialect))
+        return parsed
+
+    def _model_source_names(self) -> set[str]:
+        """Return the unqualified physical tables that model expansion can read."""
+        names: set[str] = set()
+        for model in self.graph.models.values():
+            relations = [model.sql] if model.sql else [f"SELECT 1 FROM {model.table or model.name}"]
+            expressions = [field.sql for field in (*model.dimensions, *model.metrics) if field.sql]
+            relations += [f"SELECT {sql}" for sql in expressions if re.search(r"\bselect\b", sql, re.IGNORECASE)]
+            for relation in relations:
+                try:
+                    names |= catalog_table_names(parse_fragment(relation.replace("{model}", "__model"), self.dialect))
+                except SqlglotError:
+                    # Model SQL that SQLGlot cannot parse is reported when it is expanded.
+                    continue
+        return names
+
     def _source_aliases(self, select: exp.Select) -> dict[str, str]:
         """Map source aliases in this SELECT scope to semantic model names."""
         aliases: dict[str, str] = {}
 
         def add_table(table_expr: exp.Expression | None) -> None:
-            if not isinstance(table_expr, exp.Table):
+            if not isinstance(table_expr, exp.Table) or is_cte_reference(table_expr):
                 return
             model_name = table_expr.name
             if model_name in self.graph.models or model_name == "metrics":
@@ -670,7 +814,7 @@ class QueryRewriter:
                 return self._passthrough_explanation(sql, reason="multiple_statements")
 
         try:
-            parsed = parse_fragment(sql, self.dialect)
+            parsed = self._bind_ctes(parse_fragment(sql, self.dialect))
         except SqlglotError as e:
             if strict:
                 raise ValueError(f"Failed to parse SQL: {e}") from e
@@ -3454,6 +3598,16 @@ class QueryRewriter:
         if self._contains_yardstick_curly_measure_reference(sql, tokens):
             return True
 
+        if tokens[0].token_type in {TokenType.SELECT, TokenType.WITH} and _INLINE_MEASURE_RE.search(sql):
+            for alias, keyword, name in zip(tokens, tokens[1:], tokens[2:]):
+                if (
+                    alias.token_type == TokenType.ALIAS
+                    and keyword.token_type == TokenType.VAR
+                    and keyword.text.upper() == "MEASURE"
+                    and self._is_yardstick_identifier_token(name)
+                ):
+                    return True
+
         for i in range(len(tokens) - 1):
             if tokens[i].text.upper() == "AGGREGATE" and tokens[i + 1].token_type == TokenType.L_PAREN:
                 return True
@@ -3537,7 +3691,7 @@ class QueryRewriter:
         if not self._graph_has_yardstick_models():
             return False
         try:
-            parsed = sqlglot.parse_one(sql, dialect=self.dialect)
+            parsed = mark_cte_references(sqlglot.parse_one(sql, dialect=self.dialect))
         except SqlglotError:
             return False
         return isinstance(parsed, exp.Select) and self._contains_implicit_yardstick_measure_query(parsed)
@@ -3679,6 +3833,12 @@ class QueryRewriter:
         tokens = sqlglot.tokenize(sql, read=self.dialect)
         has_semantic_prefix = bool(tokens and tokens[0].text.upper() == "SEMANTIC")
         sql = self._expand_yardstick_curly_measure_references(sql)
+        declarations: dict[str, str] = {}
+        if self.dialect == "duckdb" and _INLINE_MEASURE_RE.search(sql):
+            from sqlctx.sql.yardstick_lineage import extract_inline_declarations
+
+            sql, declarations = extract_inline_declarations(sql, self.dialect)
+            allow_plain_measures = allow_plain_measures or bool(declarations)
         transformed_sql, calls = self._replace_yardstick_aggregate_calls(sql)
 
         # SEMANTIC prefix without AGGREGATE: fall back to normal SQL rewrite path.
@@ -3691,16 +3851,73 @@ class QueryRewriter:
                 user_attributes=getattr(self, "_rewrite_user_attributes", None),
             )
 
+        if self.dialect == "duckdb" and calls and _PIVOT_RE.search(transformed_sql):
+            from sqlctx.sql.yardstick_lineage import wrap_pivot_cells
+
+            transformed_sql = wrap_pivot_cells(transformed_sql, {call.placeholder for call in calls}, self.dialect)
         try:
-            parsed = parse_fragment(transformed_sql, self.dialect)
+            parsed = self._bind_ctes(parse_fragment(transformed_sql, self.dialect), calls)
         except SqlglotError as e:
             raise ValueError(f"Failed to parse Yardstick SQL: {e}") from e
 
+        call_map = {call.placeholder: call for call in calls}
+        if self.dialect == "duckdb":
+            lowering = self._bind_yardstick_relations(parsed, call_map, declarations)
+            if lowering is not self:
+                return lowering._rewrite_yardstick_scopes(parsed, call_map, strict, allow_plain_measures)
+        return self._rewrite_yardstick_scopes(parsed, call_map, strict, allow_plain_measures)
+
+    def _bind_yardstick_relations(
+        self,
+        parsed: exp.Expression,
+        call_map: dict[str, _YardstickAggregateCall],
+        declarations: dict[str, str],
+    ) -> QueryRewriter:
+        """Lower PIVOT and replace relations that forward measures with temporary views.
+
+        Return a rewriter that can resolve those views, or this one if there are none.
+        """
+        if not declarations and not (
+            call_map and (parsed.find(exp.Pivot) or parsed.find(exp.CTE) or parsed.find(exp.Subquery))
+        ):
+            return self
+        from sqlctx.sql.yardstick_lineage import (
+            MeasureLineage,
+            declare_inline,
+            lower_pivots,
+            overlay_models,
+            visible_cte_queries,
+        )
+
+        cte_renames = parsed.meta.get("sqlctx_cte_renames")
+        inline_models = {
+            name: declare_inline(name, declaration, self.dialect, cte_renames)
+            for name, declaration in declarations.items()
+        }
+
+        lineage = MeasureLineage(self, inline_models)
+        lineage.bind_inline_sources(parsed)
+        lower_pivots(parsed, call_map, lineage)
+        for select in list(parsed.find_all(exp.Select)):
+            lineage.bind_scope(select, call_map, visible_cte_queries(select))
+        lineage.drop_unused_ctes(parsed)
+        if not inline_models and not lineage.derived:
+            return self
+        lowering = copy(self)
+        lowering.graph = overlay_models(self.graph, {**inline_models, **lineage.derived})
+        return lowering
+
+    def _rewrite_yardstick_scopes(
+        self,
+        parsed: exp.Expression,
+        call_map: dict[str, _YardstickAggregateCall],
+        strict: bool,
+        allow_plain_measures: bool,
+    ) -> str:
         select_scopes = list(parsed.find_all(exp.Select))
         if not select_scopes:
             raise ValueError("Yardstick rewrite requires a SELECT query or statement containing SELECT")
 
-        call_map = {call.placeholder: call for call in calls}
         placeholder_names = set(call_map)
         if unwrapped := self._try_unwrap_plain_model_aggregates(parsed, call_map):
             return self._rewrite_python(
@@ -3725,6 +3942,10 @@ class QueryRewriter:
             else:
                 rewritten_root = rewritten_scope
 
+        if rewritten_root.find(exp.Pivot):
+            from sqlctx.sql.yardstick_lineage import render_with_pivots
+
+            return render_with_pivots(rewritten_root, self.dialect)
         return rewritten_root.sql(dialect=self.dialect)
 
     def _try_unwrap_plain_model_aggregates(
@@ -3737,7 +3958,7 @@ class QueryRewriter:
             return None
         parsed_args: dict[str, exp.Column] = {}
         for placeholder, call in call_map.items():
-            if call.modifiers or not call.include_visible_default:
+            if call.modifiers or call.decorated or not call.include_visible_default:
                 return None
             try:
                 arg = parse_fragment(call.argument_sql, self.dialect)
@@ -3754,21 +3975,9 @@ class QueryRewriter:
         models_by_lower = {name.lower(): model for name, model in self.graph.models.items()}
         graph_metrics_lower = {name.lower() for name in self.graph.metrics}
 
-        def visible_ctes_for(node: exp.Expression) -> set[str]:
-            names: set[str] = set()
-            current: exp.Expression | None = node
-            while current is not None:
-                with_clause = current.args.get("with_")
-                if with_clause is not None:
-                    for cte in with_clause.expressions:
-                        if cte.alias:
-                            names.add(cte.alias.lower())
-                current = current.parent
-            return names
-
         # Never unwrap if any non-shadowed Yardstick/measure view participates anywhere.
         for table in parsed.find_all(exp.Table):
-            if not table.db and not table.catalog and table.name.lower() in visible_ctes_for(table):
+            if is_cte_reference(table):
                 continue
             model = models_by_lower.get(table.name.lower())
             if model is not None and is_measure_model(model):
@@ -3818,7 +4027,7 @@ class QueryRewriter:
             if from_clause.this.db or from_clause.this.catalog:
                 return None
             from_name = from_clause.this.name
-            if from_name.lower() in visible_ctes_for(select_scope):
+            if is_cte_reference(from_clause.this):
                 return None
             from_alias = from_clause.this.alias or from_name
             virtual_metrics = from_name.lower() == "metrics"
@@ -3901,6 +4110,8 @@ class QueryRewriter:
 
             normalize_join_scope(select_scope, call_map, initial_placeholders, self)
         source_models = self._extract_source_models_from_select(select_scope)
+        if self.dialect == "duckdb" and source_models:
+            self._separate_struct_fields(select_scope, source_models)
         if not source_models:
             if initial_placeholders:
                 raise YardstickBindingError(
@@ -3908,9 +4119,17 @@ class QueryRewriter:
                 )
             return select_scope
 
+        if any(call_map[name].window_sql is not None for name in initial_placeholders):
+            from sqlctx.sql.yardstick_windows import rewrite_window_select
+
+            return rewrite_window_select(self, select_scope, call_map, placeholder_names, source_models)
+
         # Only default-qualify unaliased columns when this scope truly has a single source relation.
         single_model_scope = len(source_models) == 1 and self._has_single_source_relation(select_scope)
         default_alias = next(iter(source_models)) if single_model_scope else None
+        reads_inline = any(self._is_inline_yardstick_model(name) for name in source_models.values())
+        if reads_inline:
+            select_scope = self._expand_inline_measure_stars(select_scope, source_models, default_alias)
 
         select_scope = self._inject_implicit_yardstick_measure_calls(
             select_scope=select_scope,
@@ -3927,38 +4146,19 @@ class QueryRewriter:
             if not column.table and column.name in placeholder_names
         }
         if not scope_placeholders:
-            return select_scope
+            if not reads_inline:
+                return select_scope
+            # A measure view without a measure still returns one row per group.
+            if not select_scope.args.get("group") and not any(
+                expression_has_aggregate(item) or item.find(exp.Window) for item in select_scope.expressions
+            ):
+                select_scope.set("group", exp.Group(all=True))
+            return self._rewrite_source_model_relations(select_scope)
 
-        # Physical columns take precedence over aliases. A wildcard import needs
-        # catalog metadata to prove a name is absent; resolve it only on collision.
-        @cache
-        def source_columns(model_name: str) -> list[str] | None:
-            model = self.graph.get_model(model_name)
-            if self.dialect == "duckdb" and self._yardstick_view_has_wildcard(model):
-                metadata = model.metadata["yardstick"]
-                if visible := metadata.get("visible_source_sql"):
-                    model = model.model_copy(update={"table": None, "sql": visible})
-                columns = self._model_columns(model) if self._model_columns else []
-                if not columns:
-                    return None
-                return [col["column_name"] for col in columns if col["column_name"] != metadata.get("visible_facts")]
-            return [dimension.name for dimension in model.dimensions]
+        source_columns = cache(self._yardstick_source_columns)
 
         def can_bind_alias(name: str) -> bool:
-            for model_name in source_models.values():
-                names = source_columns(model_name)
-                if names is None or name.lower() in {field.lower() for field in names}:
-                    return False
-            if not single_model_scope:
-                for relation in (select_scope.args["from_"].this, *(j.this for j in select_scope.args["joins"])):
-                    if relation.alias_or_name in source_models:
-                        continue
-                    columns = relation.alias_column_names
-                    if not columns and isinstance(relation, exp.Subquery):
-                        columns = relation.this.named_selects
-                    if not columns or "*" in columns or name.lower() in {column.lower() for column in columns}:
-                        return False
-            return True
+            return self._yardstick_alias_is_free(name, select_scope, source_models, single_model_scope, source_columns)
 
         if single_model_scope and self.dialect == "duckdb":
             measure_aliases: dict[str, exp.Expression] = {}
@@ -3970,8 +4170,11 @@ class QueryRewriter:
                     if not column.table and column.name.lower() in measure_aliases and can_bind_alias(column.name)
                 }
                 if replacements:
+                    # Keep the alias one operand: z * 2 must not become a + 1 * 2.
                     expanded = expression.transform(
-                        lambda node: replacements[id(node)].copy() if id(node) in replacements else node,
+                        lambda node: exp.Paren(this=replacements[id(node)].copy())
+                        if id(node) in replacements
+                        else node,
                         copy=False,
                     )
                     if isinstance(projection, exp.Alias):
@@ -4041,7 +4244,14 @@ class QueryRewriter:
             expr_obj = projection.this if isinstance(projection, exp.Alias) else projection
             is_metric = self._expression_contains_yardstick_placeholder(expr_obj, scope_placeholders)
             has_metric_projection = has_metric_projection or is_metric
-            if is_metric or isinstance(expr_obj, (exp.Literal, exp.Null, exp.Boolean)):
+            # A constant does not split the total, so an empty input still returns one row.
+            # A function without columns, such as random(), can differ per row.
+            constant = not any(
+                isinstance(node, (exp.Column, exp.Star, exp.Query))
+                or (isinstance(node, exp.Func) and not isinstance(node, exp.Cast))
+                for node in expr_obj.walk()
+            )
+            if is_metric or constant:
                 continue
             if not expression_has_aggregate(expr_obj) and not expr_obj.find(exp.Window):
                 group_candidates.append(expr_obj)
@@ -4180,9 +4390,94 @@ class QueryRewriter:
             rewritten.set("group", exp.Group(expressions=[exp.Tuple()]))
         rewritten = self._inline_yardstick_order_by_subquery_aliases(rewritten)
         rewritten = self._rewrite_source_model_relations(rewritten)
-        if joined_visibility:
-            joined_visibility.materialize_facts(rewritten)
+        if joined_visibility and not getattr(self, "_defer_fact_materialization", False):
+            from sqlctx.sql.yardstick_visibility import materialize_facts
+
+            models = [self.graph.get_model(name) for name in dict.fromkeys(source_models.values())]
+            materialize_facts(rewritten, models)
         return rewritten
+
+    def _separate_struct_fields(self, select: exp.Select, source_models: dict[str, str]) -> None:
+        """Rewrite detail.field, which parses as table.column, to a field of the column ``detail``."""
+        relations: set[str] = set()
+        scope: exp.Expression | None = select
+        while scope is not None:
+            if isinstance(scope, exp.Select):
+                holders = [
+                    scope.args.get("from_"),
+                    *(scope.args.get("joins") or []),
+                    *(scope.args.get("laterals") or []),
+                ]
+                relations |= {holder.this.alias_or_name.lower() for holder in holders if holder is not None}
+                relations |= {holder.alias_or_name.lower() for holder in holders if holder is not None}
+            scope = scope.parent
+        for column in self._columns_without_nested_scopes(select):
+            field = self._struct_field(column, source_models, relations)
+            if field is None:
+                continue
+            projection = column.parent is select and column.arg_key == "expressions"
+            column.replace(exp.alias_(field, column.name, quoted=True) if projection else field)
+
+    def _struct_field(
+        self, column: exp.Column, source_models: dict[str, str], relations: Collection[str] = ()
+    ) -> exp.Expression | None:
+        """Return detail.field as a field access if ``detail`` is a measure view's column."""
+        parts = column.parts
+        if len(parts) < 2 or isinstance(column.this, exp.Star):
+            return None
+        qualified = parts[0].name.lower() in {*relations, *(name.lower() for name in source_models)}
+        if qualified and len(parts) == 2:
+            return None
+        root, *fields = parts[1:] if qualified else parts
+        if not any(
+            root.name.lower() == name.lower()
+            for model_name in set(source_models.values())
+            for name in self._yardstick_source_columns(model_name) or []
+        ):
+            return None
+        base = exp.column(root.copy(), table=parts[0].copy() if qualified else None)
+        return exp.Dot.build([base, *(part.copy() for part in fields)])
+
+    def _yardstick_source_columns(self, model_name: str) -> list[str] | None:
+        """List a measure source's public columns, or None if a star hides them.
+
+        A wildcard import needs catalog metadata to prove that a name is absent.
+        """
+        model = self.graph.get_model(model_name)
+        if self.dialect == "duckdb" and self._yardstick_view_has_wildcard(model):
+            metadata = model.metadata["yardstick"]
+            if visible := metadata.get("visible_source_sql"):
+                model = model.model_copy(update={"table": None, "sql": visible})
+            columns = self._model_columns(model) if self._model_columns else []
+            if not columns:
+                return None
+            return [col["column_name"] for col in columns if col["column_name"] != metadata.get("visible_facts")]
+        return [dimension.name for dimension in model.dimensions]
+
+    def _yardstick_alias_is_free(
+        self,
+        name: str,
+        select_scope: exp.Select,
+        source_models: dict[str, str],
+        single_model_scope: bool,
+        source_columns: Callable[[str], list[str] | None] | None = None,
+    ) -> bool:
+        """Return whether a name can only mean a SELECT alias. Physical columns take precedence."""
+        source_columns = source_columns or self._yardstick_source_columns
+        for model_name in source_models.values():
+            names = source_columns(model_name)
+            if names is None or name.lower() in {field.lower() for field in names}:
+                return False
+        if not single_model_scope:
+            for relation in (select_scope.args["from_"].this, *(j.this for j in select_scope.args["joins"])):
+                if relation.alias_or_name in source_models:
+                    continue
+                columns = relation.alias_column_names
+                if not columns and isinstance(relation, exp.Subquery):
+                    columns = relation.this.named_selects
+                if not columns or "*" in columns or name.lower() in {column.lower() for column in columns}:
+                    return False
+        return True
 
     def _inline_yardstick_order_by_subquery_aliases(self, select_scope: exp.Select) -> exp.Select:
         """Inline subquery-backed SELECT aliases inside compound ORDER BY expressions.
@@ -4418,6 +4713,21 @@ class QueryRewriter:
                 cursor += 1
             i = 1
 
+        def text_at(index: int) -> str:
+            return tokens[index].text.upper() if index < len(tokens) else ""
+
+        def closing_parenthesis(index: int, message: str) -> int:
+            depth = 0
+            while index < len(tokens):
+                if tokens[index].token_type == TokenType.L_PAREN:
+                    depth += 1
+                elif tokens[index].token_type == TokenType.R_PAREN:
+                    depth -= 1
+                    if depth == 0:
+                        return index
+                index += 1
+            raise ValueError(message)
+
         def parse_at_chain(start_idx: int, default_end_idx: int) -> tuple[list[str], int]:
             modifiers: list[str] = []
             end_idx = default_end_idx
@@ -4426,18 +4736,7 @@ class QueryRewriter:
                 k + 1 < len(tokens) and tokens[k].text.upper() == "AT" and tokens[k + 1].token_type == TokenType.L_PAREN
             ):
                 m_open = k + 1
-                depth = 0
-                m_close = m_open
-                while m_close < len(tokens):
-                    if tokens[m_close].token_type == TokenType.L_PAREN:
-                        depth += 1
-                    elif tokens[m_close].token_type == TokenType.R_PAREN:
-                        depth -= 1
-                        if depth == 0:
-                            break
-                    m_close += 1
-                if m_close >= len(tokens):
-                    raise ValueError("Invalid AT (...) modifier: unclosed parenthesis")
+                m_close = closing_parenthesis(m_open, "Invalid AT (...) modifier: unclosed parenthesis")
 
                 mod_start = tokens[m_open].end + 1
                 mod_end = tokens[m_close].start
@@ -4466,25 +4765,28 @@ class QueryRewriter:
                     # Support qualified function syntax like `schema.AGGREGATE(...)`.
                     # The qualifier is syntactic noise for Yardstick resolution.
                     func_start = tokens[i - 2].start
-                j = i + 1
-                depth = 0
-                while j < len(tokens):
-                    if tokens[j].token_type == TokenType.L_PAREN:
-                        depth += 1
-                    elif tokens[j].token_type == TokenType.R_PAREN:
-                        depth -= 1
-                        if depth == 0:
-                            break
-                    j += 1
-                if j >= len(tokens):
-                    raise ValueError("Invalid AGGREGATE() call: unclosed parenthesis")
-
-                arg_start = tokens[i + 1].end + 1
-                arg_end = tokens[j].start
-                argument_sql = sql[arg_start:arg_end].strip()
-                if not self._is_yardstick_aggregate_argument(argument_sql):
+                j = closing_parenthesis(i + 1, "Invalid AGGREGATE() call: unclosed parenthesis")
+                argument = self._parse_yardstick_aggregate_argument(sql[tokens[i + 1].end + 1 : tokens[j].start])
+                if argument is None:
                     i = j + 1
                     continue
+                argument_sql, distinct, order_sql = argument
+
+                filter_sql = window_sql = None
+                if text_at(j + 1) == "FILTER" and text_at(j + 2) == "(" and text_at(j + 3) == "WHERE":
+                    close = closing_parenthesis(j + 2, "Invalid FILTER (...) clause: unclosed parenthesis")
+                    filter_sql = sql[tokens[j + 3].end + 1 : tokens[close].start].strip()
+                    j = close
+                if text_at(j + 1) == "OVER":
+                    close = j + 2
+                    if text_at(close) == "(":
+                        close = closing_parenthesis(close, "Invalid OVER (...) clause: unclosed parenthesis")
+                    window_sql = sql[tokens[j + 2].start : tokens[close].end + 1]
+                    j = close
+                if text_at(j + 1) == "EXPORT_STATE":
+                    raise YardstickBindingError(
+                        "AGGREGATE(...) EXPORT_STATE requires the sqlctx DuckDB extension on DuckDB 2.0 or later"
+                    )
 
                 modifiers, end_idx = parse_at_chain(j + 1, j)
 
@@ -4495,6 +4797,10 @@ class QueryRewriter:
                         argument_sql=argument_sql,
                         modifiers=modifiers,
                         include_visible_default=True,
+                        distinct=distinct,
+                        order_sql=order_sql,
+                        filter_sql=filter_sql,
+                        window_sql=window_sql,
                     )
                 )
 
@@ -4546,35 +4852,29 @@ class QueryRewriter:
         segments.append(sql[cursor:])
         return "".join(segments), calls
 
-    def _is_yardstick_aggregate_argument(self, argument_sql: str) -> bool:
+    def _parse_yardstick_aggregate_argument(self, sql: str) -> tuple[str, bool, str | None] | None:
+        """Split `[DISTINCT] measure [ORDER BY ...]`, or return None for DuckDB's list aggregate."""
+        tokens = sqlglot.tokenize(sql, read=self.dialect)
+        distinct = bool(tokens) and tokens[0].token_type == TokenType.DISTINCT
+        start = tokens[0].end + 1 if distinct else 0
+        order = next((token for token in tokens if token.token_type == TokenType.ORDER_BY), None)
+        measure_sql = sql[start : order.start if order else len(sql)].strip()
         try:
-            argument = parse_fragment(argument_sql, self.dialect)
+            argument = parse_fragment(measure_sql, self.dialect)
         except SqlglotError:
-            return False
-        return isinstance(argument, exp.Column)
-
-    @staticmethod
-    def _visible_cte_names(node: exp.Expression) -> set[str]:
-        names: set[str] = set()
-        current: exp.Expression | None = node
-        while current is not None:
-            with_clause = current.args.get("with_")
-            if with_clause is not None:
-                for cte in with_clause.expressions:
-                    if cte.alias:
-                        names.add(cte.alias.lower())
-            current = current.parent
-        return names
+            return None
+        if not isinstance(argument, exp.Column):
+            return None
+        return measure_sql, distinct, sql[order.end + 1 :].strip() if order else None
 
     def _extract_source_models_from_select(self, select: exp.Select) -> dict[str, str]:
         """Map SQL source aliases to semantic model names."""
         alias_to_model: dict[str, str] = {}
-        visible_ctes = self._visible_cte_names(select)
 
         def add_table(table_expr: exp.Expression | None) -> None:
             if not isinstance(table_expr, exp.Table):
                 return
-            if not table_expr.db and not table_expr.catalog and table_expr.name.lower() in visible_ctes:
+            if is_cte_reference(table_expr):
                 return
             model_name = table_expr.name
             if model_name not in self.graph.models:
@@ -4608,12 +4908,11 @@ class QueryRewriter:
 
     def _rewrite_source_model_relations(self, select: exp.Select) -> exp.Select:
         """Replace semantic model names in FROM/JOIN with their physical source relation."""
-        visible_ctes = self._visible_cte_names(select)
 
         def replace_table(table_expr: exp.Expression | None) -> exp.Expression | None:
             if not isinstance(table_expr, exp.Table):
                 return table_expr
-            if not table_expr.db and not table_expr.catalog and table_expr.name.lower() in visible_ctes:
+            if is_cte_reference(table_expr):
                 return table_expr
 
             model_name = table_expr.name
@@ -4706,7 +5005,7 @@ class QueryRewriter:
                 # DuckDB resolves CURRENT v."year" and a grouped year to the
                 # same key. Keep dots inside quoted identifiers intact.
                 column.this.set("quoted", False)
-        return normalized.sql(dialect=self.dialect).lower()
+        return normalized.sql(dialect=self.dialect, comments=False).lower()
 
     def _resolve_implicit_yardstick_measure_reference(
         self,
@@ -4894,6 +5193,34 @@ class QueryRewriter:
         view_sql = (model.metadata or {}).get("yardstick", {}).get("view_sql")
         return bool(view_sql and any(item.is_star for item in parse_fragment(view_sql, self.dialect).expressions))
 
+    def _is_inline_yardstick_model(self, model_name: str) -> bool:
+        return bool((self.graph.get_model(model_name).metadata or {}).get("yardstick", {}).get("inline"))
+
+    def _expand_inline_measure_stars(
+        self, select: exp.Select, source_models: dict[str, str], default_alias: str | None
+    ) -> exp.Select:
+        """List an inline declaration's fields and measures in place of a star."""
+        projections = []
+        for projection in select.expressions:
+            star = projection.this if isinstance(projection, exp.Column) else projection
+            alias = projection.table if isinstance(projection, exp.Column) else default_alias
+            if not isinstance(star, exp.Star):
+                projections.append(projection)
+                continue
+            names = self._yardstick_source_columns(source_models[alias]) if alias in source_models else None
+            if alias in source_models and not self._is_inline_yardstick_model(source_models[alias]):
+                projections.append(projection)
+                continue
+            if names is None or star.args.get("replace") or star.args.get("rename"):
+                raise YardstickBindingError("Name the columns to select from an inline AS MEASURE query instead of *")
+            excluded = {item.name.lower() for item in star.args.get("except_") or []}
+            names = [*names, *(metric.name for metric in self.graph.get_model(source_models[alias]).metrics)]
+            projections += [
+                exp.column(name, table=alias, quoted=True) for name in names if name.lower() not in excluded
+            ]
+        select.set("expressions", projections)
+        return select
+
     def _expand_yardstick_stars(
         self,
         select: exp.Select,
@@ -5078,6 +5405,20 @@ class QueryRewriter:
         joined_visibility: YardstickVisibility | None = None,
     ) -> str:
         model_alias, model_name, measure_name = self._resolve_yardstick_measure_call(call.argument_sql, source_models)
+        if call.filter_sql is not None and joined_visibility and joined_visibility.joins:
+            condition = parse_fragment(call.filter_sql, self.dialect)
+            if not call.modifiers:
+                # The condition can read any joined relation. It selects matching
+                # rows before each contributing fact is counted once.
+                scope = self._expand_yardstick_dimension_references(
+                    exp.select("1").where(condition), source_models, default_alias, placeholder_names=set()
+                )
+                outer_where = exp.Where(this=exp.and_(outer_where and outer_where.this, scope.args["where"].this))
+                call = replace(call, filter_sql=None)
+            elif not joined_visibility.owns(condition, model_alias):
+                raise YardstickBindingError(
+                    f"FILTER with AT (...) on a joined measure can only read columns of '{model_alias}'"
+                )
         return self._build_yardstick_measure_sql(
             model_alias=model_alias,
             model_name=model_name,
@@ -5092,6 +5433,7 @@ class QueryRewriter:
             single_model_scope=single_model_scope,
             visiting=set(),
             joined_visibility=joined_visibility,
+            decoration=call if call.decorated else None,
         )
 
     def _build_yardstick_measure_sql(
@@ -5110,7 +5452,14 @@ class QueryRewriter:
         visiting: set[tuple[str, str]],
         joined_visibility: YardstickVisibility | None = None,
         inline_aggregate: exp.Expression | None = None,
+        decoration: _YardstickAggregateCall | None = None,
+        facts_predicate: str | None = None,
     ) -> str:
+        """Render one measure as a scalar subquery over its source rows.
+
+        ``facts_predicate`` selects source rows directly and replaces the usual
+        grouping, visibility and AT context.
+        """
         model = self.graph.get_model(model_name)
         measure = model.get_metric(measure_name)
         if not measure:
@@ -5129,6 +5478,10 @@ class QueryRewriter:
             formula_sql, shifts = self._replace_yardstick_aggregate_calls(measure.sql.replace("{model}", model_alias))
             shifted = {call.placeholder: call for call in shifts}
             formula_expr = parse_fragment(formula_sql, self.dialect)
+            if shifts and facts_predicate is not None:
+                raise YardstickBindingError(
+                    f"Measure '{measure_name}' uses AT (...), so it cannot be evaluated over a window frame"
+                )
 
             def replace_measure_refs(node: exp.Expression) -> exp.Expression:
                 # A subquery owns its column names. Aggregate leaves read
@@ -5176,6 +5529,8 @@ class QueryRewriter:
                     visiting=visiting.copy(),
                     joined_visibility=joined_visibility,
                     inline_aggregate=aggregate,
+                    decoration=decoration,
+                    facts_predicate=facts_predicate,
                 )
                 return parse_fragment(dep_sql, self.dialect)
 
@@ -5192,6 +5547,24 @@ class QueryRewriter:
             agg_expr = self._rewrite_yardstick_measure_expression(
                 inline_aggregate.sql(dialect=self.dialect), model_alias, model_name, "_inner"
             )
+
+        call_predicates: list[str] = []
+        if decoration is not None:
+            agg_expr, call_predicates = self._decorate_yardstick_aggregation(
+                agg_expr, decoration, model_alias, model_name
+            )
+
+        is_window_measure = (
+            bool(inline_aggregate.find(exp.Window))
+            if inline_aggregate is not None
+            else bool(measure.sql and not measure.agg and self._is_window_measure_expression(measure.sql))
+        )
+        if facts_predicate is not None:
+            if is_window_measure:
+                raise YardstickBindingError(f"Window measure '{measure_name}' cannot be evaluated over another window")
+            predicates = [facts_predicate, *self._yardstick_measure_filters(measure, model_alias, model_name)]
+            facts_sql = model.metadata["yardstick"]["fact_source_sql"]
+            return f"(SELECT {agg_expr} FROM ({facts_sql}) AS _inner WHERE {' AND '.join(predicates)})"
 
         context_dimensions = (
             joined_visibility.dimensions(model_alias, group_expressions)
@@ -5231,7 +5604,7 @@ class QueryRewriter:
                 equality = f"(GROUPING({grouping_sql}) = 1 OR ({equality}))"
             correlation_predicates.append(equality)
 
-        base_predicates = list(where_modifier_predicates)
+        base_predicates = [*where_modifier_predicates, *call_predicates]
 
         for measure_filter in measure.filters or []:
             # Replace {model} placeholder (used by LookML adapter) with inner alias
@@ -5252,11 +5625,7 @@ class QueryRewriter:
         if joined_visibility and joined_visibility.projected(model_alias):
             source_sql = f"({model.metadata['yardstick']['fact_source_sql']})"
 
-        if (
-            inline_aggregate.find(exp.Window)
-            if inline_aggregate is not None
-            else (measure.sql and not measure.agg and self._is_window_measure_expression(measure.sql))
-        ):
+        if is_window_measure:
             pre_where_clause = f" WHERE {' AND '.join(base_predicates)}" if base_predicates else ""
             post_predicates = list(set_modifier_predicates) + list(correlation_predicates)
             post_where_clause = f" WHERE {' AND '.join(post_predicates)}" if post_predicates else ""
@@ -5272,6 +5641,52 @@ class QueryRewriter:
             )
 
         return f"(SELECT {agg_expr} FROM {source_sql} AS _inner{where_clause})"
+
+    def _yardstick_measure_filters(self, measure, model_alias: str, model_name: str) -> list[str]:
+        """Bind a measure's declared FILTER conditions to its source rows."""
+        predicates = []
+        for measure_filter in measure.filters or []:
+            condition = parse_fragment(measure_filter.replace("{model}", "_inner"), self.dialect)
+            condition = self._rewrite_tables(condition, {model_alias: "_inner", model_name: "_inner"}, "_inner")
+            predicates.append(exp.Paren(this=condition).sql(dialect=self.dialect))
+        return predicates
+
+    def _decorate_yardstick_aggregation(
+        self, aggregation_sql: str, call: _YardstickAggregateCall, model_alias: str, model_name: str
+    ) -> tuple[str, list[str]]:
+        """Return the decorated aggregation and the predicates its source rows must satisfy."""
+        from sqlctx.sql.yardstick_decorations import bind_source_columns, decorate_aggregates
+
+        model = self.graph.get_model(model_name)
+
+        def resolve(column: exp.Column) -> exp.Expression:
+            dimension = model.get_dimension(column.name)
+            if dimension is None:
+                return exp.column(column.this.copy(), table="_inner")
+            definition = parse_fragment(dimension.sql_expr.replace("{model}", "_inner"), self.dialect)
+            if expression_has_aggregate(definition) or definition.find(exp.Window):
+                raise YardstickBindingError(
+                    f"AGGREGATE decorations cannot read '{column.name}' because it is computed from several source rows"
+                )
+            definition = self._rewrite_tables(definition, {model_alias: "_inner", model_name: "_inner"}, "_inner")
+            return exp.Paren(this=definition) if isinstance(definition, exp.Binary) else definition
+
+        def bind(expression: exp.Expression) -> exp.Expression:
+            return bind_source_columns(expression, {model_alias.lower(), model_name.lower()}, resolve)
+
+        predicates = []
+        if call.filter_sql is not None:
+            condition = parse_fragment(call.filter_sql, self.dialect)
+            if expression_has_aggregate(condition):
+                raise YardstickBindingError("AGGREGATE FILTER conditions cannot contain aggregate functions")
+            predicates.append(exp.Paren(this=bind(condition)).sql(dialect=self.dialect))
+        order = []
+        if call.order_sql is not None:
+            order = parse_fragment(f"SELECT 1 ORDER BY {call.order_sql}", self.dialect).args["order"].expressions
+        decorated = decorate_aggregates(
+            parse_fragment(aggregation_sql, self.dialect), distinct=call.distinct, order=[bind(item) for item in order]
+        )
+        return decorated.sql(dialect=self.dialect), predicates
 
     def _build_yardstick_aggregation_expr(self, measure, model_alias: str, model_name: str) -> str:
         if measure.agg:
@@ -5404,6 +5819,10 @@ class QueryRewriter:
                 if wildcard_source:
                     # An output alias can shadow a physical column, or appear after
                     # the measure. Correlate on the qualified grouping key itself.
+                    if not isinstance(outer_expr, exp.Column):
+                        outer_sql = f"ANY_VALUE({outer_sql})"
+                elif projection_alias and model.get_metric(projection_alias) and self.dialect == "duckdb":
+                    # The query's other outputs can use this name for the measure.
                     if not isinstance(outer_expr, exp.Column):
                         outer_sql = f"ANY_VALUE({outer_sql})"
                 elif projection_alias and projection_alias.lower() not in unsafe_aliases:
@@ -5778,7 +6197,7 @@ class QueryRewriter:
         def current_value(target: exp.Expression) -> str:
             from sqlctx.sql.yardstick_current import current_value_sql
 
-            dimension = resolve_dimension(target)
+            dimension = resolve_dimension(parse_context(target.sql(dialect=self.dialect)))
             signature = self._expr_signature_without_tables(dimension)
             grouping = None
             for dim in active_dimensions:
@@ -5820,9 +6239,17 @@ class QueryRewriter:
 
         next_current = 0
 
+        def parse_context(sql: str) -> exp.Expression:
+            root = exp.Paren(this=parse_fragment(sql, self.dialect))
+            if self.dialect == "duckdb":
+                for column in self._columns_without_nested_scopes(root):
+                    if (field := self._struct_field(column, source_models)) is not None:
+                        column.replace(field)
+            return root.this.pop()
+
         def parse_with_current(sql: str) -> tuple[exp.Expression, dict[str, str]]:
             if "CURRENT" not in sql.upper():
-                return parse_fragment(sql, self.dialect), {}
+                return parse_context(sql), {}
             bindings = {}
 
             def capture(target: exp.Expression) -> str:
@@ -5835,10 +6262,7 @@ class QueryRewriter:
                 bindings[marker] = current_value(target)
                 return marker
 
-            return parse_fragment(
-                self._rewrite_current_keyword(sql, capture, source_aliases),
-                self.dialect,
-            ), bindings
+            return parse_context(self._rewrite_current_keyword(sql, capture, source_aliases)), bindings
 
         def restore_current(expression: exp.Expression, bindings: dict[str, str]) -> exp.Expression:
             def restore(node: exp.Expression) -> exp.Expression:
@@ -5922,7 +6346,7 @@ class QueryRewriter:
                     clear_context()
                 else:
                     for target_sql in self._split_all_modifier_targets(modifier):
-                        target = resolve_dimension(parse_fragment(target_sql, self.dialect))
+                        target = resolve_dimension(parse_context(target_sql))
                         remove_dimension(self._expr_signature_without_tables(target))
                 continue
 
@@ -5962,7 +6386,7 @@ class QueryRewriter:
                 set_predicates[target] = restore_current(predicate, bindings)
                 continue
 
-            left_expr = parse_fragment(left_sql, self.dialect)
+            left_expr = parse_context(left_sql)
             resolved_left = resolve_dimension(left_expr)
             target = self._expr_signature_without_tables(resolved_left)
             error = None
@@ -6028,6 +6452,17 @@ class QueryRewriter:
                     table_mapping=names,
                     default_table="_inner" if single_model or projected_source else None,
                 )
+                if term.visible and self.dialect == "duckdb" and predicate.find(exp.Query):
+                    from sqlctx.sql.yardstick_decorations import bind_source_columns
+
+                    # Correlated subqueries must read the recomputed row, not the caller's.
+                    predicate = bind_source_columns(
+                        predicate,
+                        {name.lower() for name in names},
+                        lambda column: exp.column(column.this.copy(), table="_inner")
+                        if column.table
+                        else column.copy(),
+                    )
                 predicate = restore_current(predicate, term.bindings)
                 if projected_source:
                     projected_predicates.append(predicate)
@@ -6067,7 +6502,7 @@ class QueryRewriter:
             )
             membership_applied = True
         return (
-            [] if membership_applied else active_dimensions,
+            [] if membership_applied else [dim for dim in active_dimensions if dim.get("local", True)],
             where_predicates,
             [predicate.sql(dialect=self.dialect) for predicate in set_predicates.values()],
         )
@@ -6752,7 +7187,7 @@ class QueryRewriter:
             return False
 
         table_expr = from_clause.this
-        if isinstance(table_expr, exp.Table):
+        if isinstance(table_expr, exp.Table) and not is_cte_reference(table_expr):
             table_name = table_expr.name
             # "metrics" is a special virtual table for semantic layer
             if table_name == "metrics":
@@ -6840,7 +7275,7 @@ class QueryRewriter:
                 )
 
             joined_model = join.this.name
-            if joined_model not in self.graph.models:
+            if joined_model not in self.graph.models or is_cte_reference(join.this):
                 raise ValueError(
                     "Explicit JOINs from semantic models only support modeled semantic tables. "
                     "Use a semantic subquery first when joining arbitrary SQL."

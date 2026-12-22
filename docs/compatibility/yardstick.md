@@ -149,6 +149,20 @@ The Yardstick adapter works in tandem with sqlctx's query rewriter to support `S
 | `AGGREGATE()` without `SEMANTIC` prefix and without `AT` | Supported |
 | Native DuckDB `aggregate(list, 'function')` | Supported (falls through to DuckDB; not treated as Yardstick syntax) |
 
+### Forms Evaluated by the Python Engine
+
+On DuckDB, the Python engine also evaluates the forms below. The Rust engine does not. With the default `--engine auto`, SQLCtx runs these queries in Python and reports the reason in `--verbose` output. `--engine rust` without `--fallback` rejects most of them. It accepts `LATERAL` and struct-field queries but can return a total that ignores those grouping keys.
+
+| Feature | Status |
+|---------|--------|
+| `AGGREGATE(measure) FILTER (WHERE ...)`, `AGGREGATE(DISTINCT measure)`, `AGGREGATE(measure ORDER BY ...)` | Supported. Each clause applies to the aggregates inside the measure. |
+| `AGGREGATE(measure) OVER (...)` | Partial support. The measure is recomputed from the source rows in each frame, so ratios stay exact and joins do not multiply rows. Only `AT (ALL)` and `AT (VISIBLE)` can follow it. `ORDER BY` inside the call is unsupported for joined sources. |
+| `PIVOT view ON column USING AGGREGATE(measure)` and `FROM view PIVOT (AGGREGATE(measure) FOR ...)` | Supported, including arithmetic between measures |
+| `AS MEASURE` inside a query, subquery, or CTE | Supported for a single `SELECT` with a `FROM` clause |
+| Measures read through a CTE or subquery that filters or renames a view | Supported. A relation that groups, limits, or deduplicates rows raises `YardstickBindingError`. |
+| Grouping by a `LATERAL` join's output or a struct field | Supported |
+| `AGGREGATE(measure) EXPORT_STATE` and the `yardstick_*` state functions | Unsupported. These require the DuckDB extension on DuckDB 2.0 or later. |
+
 ### Upstream Parity Tests
 
 The default test suite replays a vendored Yardstick `measures.test` fixture for stable CI coverage. To check against the live upstream Yardstick repository without copying fixtures into sqlctx, run:

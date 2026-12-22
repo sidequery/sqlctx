@@ -35,6 +35,50 @@ def yardstick_warnings_may_apply(graph: SemanticGraph, sql: str) -> bool:
     ) or any(isinstance(model.metadata, dict) and "yardstick" in model.metadata for model in graph.models.values())
 
 
+_AGGREGATE_CALL_HINT = re.compile(r"\bAGGREGATE\W*\(", re.IGNORECASE)
+_PYTHON_ONLY_CLAUSE_HINT = re.compile(
+    r"\b(?:OVER|FILTER|DISTINCT|ORDER\s+BY|EXPORT_STATE|PIVOT|LATERAL)\b", re.IGNORECASE
+)
+_INLINE_MEASURE_HINT = re.compile(r"\bAS\s+MEASURE\b", re.IGNORECASE)
+
+
+def python_only_yardstick_capabilities(layer: SemanticLayer, sql: str) -> list[str]:
+    """List the Yardstick forms in a query that need the Python engine.
+
+    The text checks keep SQLGlot unloaded for queries that Rust can compile.
+    """
+    if layer.dialect != "duckdb":
+        return []
+    columns = {
+        dimension.name.lower()
+        for model in layer.graph.models.values()
+        if "yardstick" in (model.metadata or {})
+        for dimension in model.dimensions
+    }
+    if not (
+        _INLINE_MEASURE_HINT.search(sql)
+        or (_AGGREGATE_CALL_HINT.search(sql) and _PYTHON_ONLY_CLAUSE_HINT.search(sql))
+        or (columns and re.search(r"\bLATERAL\b", sql, re.IGNORECASE))
+        or any(name.lower() in columns for name in re.findall(r"(\w+)\"?\s*\.", sql))
+    ):
+        return []
+    rewriter = _python_rewriter(layer)
+    return rewriter._python_only_yardstick_capabilities(sql) if rewriter.would_use_yardstick_rewrite(sql) else []
+
+
+def reads_measure_through_relation(layer: SemanticLayer, sql: str) -> bool:
+    """Return whether Python can follow a measure through a relation that Rust cannot."""
+    return layer.dialect == "duckdb" and _python_rewriter(layer)._reads_measure_through_relation(sql)
+
+
+def _python_rewriter(layer: SemanticLayer) -> QueryRewriter:
+    from sqlctx.sql.query_rewriter import QueryRewriter
+
+    return QueryRewriter(
+        layer.graph, dialect=layer.dialect, use_rust_rewriter=False, model_columns=layer._get_model_columns
+    )
+
+
 def _inspect(layer: SemanticLayer | QueryRewriter, sql: str) -> dict:
     payload = _call_semantic_entrypoint(layer._rust_module, "inspect_transport_sql", sql, layer.dialect)
     try:

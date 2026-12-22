@@ -13,7 +13,19 @@ from sqlctx.sql.parsing import parse_fragment
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sqlctx.core.model import Model
     from sqlctx.sql.query_rewriter import QueryRewriter
+
+
+_VOLATILE_FUNCTIONS = {"nextval", "currval", "setval", "rand", "random", "uuid", "gen_random_uuid"}
+
+
+def has_volatile_function(expression: exp.Expression) -> bool:
+    """Return whether evaluating an expression twice can give different rows."""
+    return any(
+        (function.name if isinstance(function, exp.Anonymous) else function.sql_name()).lower() in _VOLATILE_FUNCTIONS
+        for function in expression.find_all(exp.Func)
+    )
 
 
 def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str], rewriter: QueryRewriter) -> None:
@@ -45,7 +57,14 @@ def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str]
     joins = select.args.get("joins") or []
     conflicts = {"_inner", "__ys_visible"}
     if not joins and source.this.alias_or_name.lower() not in conflicts:
-        return
+        # Inside the aggregate subquery, r.y reads a field of a column named r.
+        if not isinstance(source.this, exp.Table) or source.this.name not in rewriter.graph.models:
+            return
+        fields = {dimension.name.lower() for dimension in rewriter.graph.get_model(source.this.name).dimensions}
+        temporary = source.this.name.startswith(("__ys_derived_", "__ys_inline_"))
+        if not temporary and source.this.alias_or_name.lower() not in fields:
+            return
+        conflicts.add(source.this.alias_or_name.lower())
     tables = [source.this, *(join.this for join in joins)]
     names = {table.alias_or_name.lower() for table in tables}
     # A correlated reference such as s.year in a visibility probe can
@@ -56,6 +75,9 @@ def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str]
             conflicts.update(dim.name.lower() for dim in model.dimensions)
             if rewriter._yardstick_view_has_wildcard(model):
                 conflicts.update(names)
+            elif not model.sql:
+                # The recomputation reads the whole table, including columns the view hides.
+                conflicts.update(column["column_name"].lower() for column in rewriter._get_model_columns(model))
     replacements: dict[str, str] = {}
     for table in tables:
         name = table.alias_or_name.lower()
@@ -84,7 +106,7 @@ def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str]
     for placeholder in placeholders:
         call = calls[placeholder]
         call.argument_sql = rename(call.argument_sql)
-        call.modifiers = [rename(modifier) for modifier in call.modifiers]
+        call.rewrite_context(rename)
 
 
 class YardstickVisibility:
@@ -103,15 +125,16 @@ class YardstickVisibility:
         self.joins = select.args.get("joins") or []
         self.join_keys: set[tuple[str, str]] = set()
         self.merged_keys: set[str] = set()
-        self.equivalent_keys: dict[tuple[str, str, str], exp.Column] = {}
+        self.equal_columns: list[dict[tuple[str, str], exp.Column]] = []
         self.owners: dict[str, set[str]] = {}
         self.unknown_sources: set[str] = set()
         relations = [select.args["from_"].this, *(join.this for join in self.joins)]
         for index, relation in enumerate(relations):
             alias = relation.alias_or_name.lower()
             columns = relation.alias_column_names
-            if not columns and isinstance(relation, exp.Subquery):
-                columns = relation.this.named_selects
+            query = relation.this if isinstance(relation, exp.Lateral) else relation
+            if not columns and isinstance(query, exp.Subquery):
+                columns = query.this.named_selects
             names = {name.lower() for name in columns}
             if not columns and relation.alias_or_name in sources:
                 names = {name.lower() for name in source_columns(sources[relation.alias_or_name]) or []}
@@ -138,14 +161,83 @@ class YardstickVisibility:
                 for term in rewriter._yardstick_conjuncts(on):
                     if not isinstance(term, (exp.EQ, exp.NullSafeEQ)):
                         continue
-                    for left, right in ((term.this, term.expression), (term.expression, term.this)):
-                        if (
-                            isinstance(left, exp.Column)
-                            and isinstance(right, exp.Column)
-                            and self._owner(left)
-                            and self._owner(right)
-                        ):
-                            self.equivalent_keys[self._owner(left), left.name.lower(), self._owner(right)] = right
+                    self._equate(term.this, term.expression)
+            if isinstance(join.this, exp.Lateral):
+                self._bind_lateral(join.this)
+
+    def _equate(self, left: exp.Expression, right: exp.Expression) -> None:
+        """Record that two columns are equal, including through a third column."""
+        if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
+            return
+        if not self._owner(left) or not self._owner(right):
+            return
+        merged = {(self._owner(column), column.name.lower()): column for column in (left, right)}
+        separate = []
+        for group in self.equal_columns:
+            if group.keys() & merged.keys():
+                merged = {**group, **merged}
+            else:
+                separate.append(group)
+        self.equal_columns = [*separate, merged]
+
+    def _equal_column(self, column: exp.Column, alias: str) -> exp.Column | None:
+        key = (self._owner(column), column.name.lower())
+        for group in self.equal_columns:
+            if key in group:
+                return next((match for (owner, _), match in group.items() if owner == alias.lower()), None)
+        return None
+
+    def _bind_lateral(self, lateral: exp.Lateral) -> None:
+        """Treat LATERAL outputs that its WHERE ties to an outer relation as join keys."""
+        query = lateral.this.this if isinstance(lateral.this, exp.Subquery) else None
+        where = query.args.get("where") if isinstance(query, exp.Select) else None
+        if where is None:
+            return
+        alias = lateral.alias_or_name
+        relations = [query.args["from_"].this] if query.args.get("from_") else []
+        relations += [join.this for join in query.args.get("joins") or []]
+        local = {relation.alias_or_name.lower() for relation in relations}
+        local_names: set[str] = set()
+        for relation in relations:
+            local_names |= {name.lower() for name in relation.alias_column_names}
+            if isinstance(relation, exp.Subquery):
+                local_names |= {name.lower() for name in relation.this.named_selects}
+
+        def is_local(column: exp.Column) -> bool:
+            return column.table.lower() in local if column.table else column.name.lower() in local_names
+
+        renames = lateral.alias_column_names
+        outputs: list[tuple[str, exp.Expression]] = [
+            (renames[index] if index < len(renames) else item.alias_or_name, item.unalias())
+            for index, item in enumerate(query.expressions)
+            if not item.is_star
+        ]
+        has_star = any(item.is_star for item in query.expressions)
+        for term in self.rewriter._yardstick_conjuncts(where.this):
+            columns = self.rewriter._columns_without_nested_scopes(term)
+            keys = {column.name.lower() for column in columns if is_local(column) or not column.table}
+            if all(map(is_local, columns)):
+                continue
+            exposed = [
+                (name, value)
+                for name, value in outputs
+                if any(column.name.lower() in keys for column in value.find_all(exp.Column))
+            ]
+            if has_star:
+                exposed += [(name, exp.column(name)) for name in keys]
+            for name, value in exposed:
+                self.join_keys.add((alias.lower(), name.lower()))
+                if not isinstance(term, (exp.EQ, exp.NullSafeEQ)) or not isinstance(value, exp.Column):
+                    continue
+                for inner, outer in ((term.this, term.expression), (term.expression, term.this)):
+                    if (
+                        isinstance(inner, exp.Column)
+                        and isinstance(outer, exp.Column)
+                        and inner.name.lower() == value.name.lower()
+                        and is_local(inner)
+                        and not is_local(outer)
+                    ):
+                        self._equate(exp.column(name, table=alias), outer)
 
     def _owner(self, column: exp.Column) -> str:
         if column.table:
@@ -153,35 +245,13 @@ class YardstickVisibility:
         candidates = self.owners.get(column.name.lower(), self.unknown_sources)
         return next(iter(candidates)) if len(candidates) == 1 else ""
 
+    def owns(self, expression: exp.Expression, alias: str) -> bool:
+        """Return whether every column of an expression belongs to one relation."""
+        return all(self._owner(column) == alias.lower() for column in expression.find_all(exp.Column))
+
     def projected(self, alias: str) -> bool:
         model = self.rewriter.graph.get_model(self.sources[alias])
         return bool((model.metadata or {}).get("yardstick", {}).get("visible_source_sql"))
-
-    def materialize_facts(self, query: exp.Select) -> None:
-        """Use one numbering of the input rows for every scan of each projected view."""
-        sources: dict[exp.Expression, list[exp.Subquery]] = {}
-        for name in dict.fromkeys(self.sources.values()):
-            metadata = (self.rewriter.graph.get_model(name).metadata or {}).get("yardstick", {})
-            if sql := metadata.get("fact_source_sql"):
-                sources[parse_fragment(sql, "duckdb")] = []
-        if not sources:
-            return
-        for source in query.find_all(exp.Subquery):
-            if isinstance(source.parent, (exp.From, exp.Join)) and source.this in sources:
-                sources[source.this].append(source)
-
-        # ROW_NUMBER() OVER () is only stable within a single scan. Even a
-        # deterministic source can produce rows in a different parallel order.
-        reserved = {item.name.lower() for item in query.find_all(exp.Identifier)}
-        for index, (facts, uses) in enumerate(sources.items()):
-            if len(uses) < 2:
-                continue
-            name = f"__ys_facts_{index}"
-            while name in reserved:
-                name += "_"
-            for source in uses:
-                source.replace(exp.Table(this=exp.to_identifier(name), alias=source.args.get("alias")))
-            query.with_(name, as_=facts, materialized=True, copy=False)
 
     def dimensions(self, alias: str, groups: list[exp.Expression]) -> list[dict[str, str]]:
         """A key from the other relation partitions the measure only if it joins the sources."""
@@ -234,7 +304,7 @@ class YardstickVisibility:
 
                 def local_key(node: exp.Expression) -> exp.Expression:
                     if isinstance(node, exp.Column) and self._owner(node) != alias.lower():
-                        key = self.equivalent_keys.get((self._owner(node), node.name.lower(), alias.lower()))
+                        key = self._equal_column(node, alias)
                         if key is not None:
                             return key.copy()
                     return node
@@ -252,6 +322,14 @@ class YardstickVisibility:
                         "outer_sql": outer,
                         "grouping_sql": grouping_sql,
                         "probe_sql": sql,
+                        # A key such as k.y in v.y = k.y + 1 selects joined rows, but the
+                        # measure's own rows have no matching value outside the join.
+                        "local": all(
+                            self._owner(column) in ("", alias.lower())
+                            or column.name.lower() in self.merged_keys
+                            or self._equal_column(column, alias) is not None
+                            for column in columns
+                        ),
                     }
                 )
         return dimensions
@@ -308,10 +386,8 @@ class YardstickVisibility:
         if predicate is not None:
             probe.set("where", exp.Where(this=predicate.copy()))
         if replay_join and self.joins:
-            for function in probe.find_all(exp.Func):
-                name = function.name if isinstance(function, exp.Anonymous) else function.sql_name()
-                if name.lower() in {"nextval", "currval", "setval", "rand", "random", "uuid", "gen_random_uuid"}:
-                    raise YardstickBindingError("Cannot replay volatile or unproven join predicate")
+            if has_volatile_function(probe):
+                raise YardstickBindingError("Cannot replay volatile or unproven join predicate")
         probe = self.rewriter._rewrite_source_model_relations(probe)
         model = self.rewriter.graph.get_model(self.sources[alias])
         metadata = (model.metadata or {}).get("yardstick", {})
@@ -345,6 +421,8 @@ class YardstickVisibility:
         projections = [parse_fragment(payload, "duckdb").as_("__ys_member")]
         filters = []
         for index, dimension in enumerate(dimensions):
+            if not replay_join and not dimension["local"]:
+                continue
             label = f"__ys_key_{index}"
             group_key = dimension["probe_sql"] if replay_join else dimension["inner_sql"]
             projections.append(parse_fragment(group_key, "duckdb").as_(label))
@@ -357,3 +435,29 @@ class YardstickVisibility:
         if filters:
             members += " WHERE " + " AND ".join(filters)
         return f"{key} IN ({members})"
+
+
+def materialize_facts(query: exp.Select, models: list[Model]) -> None:
+    """Use one numbering of the input rows for every scan of each projected view."""
+    sources: dict[exp.Expression, list[exp.Subquery]] = {}
+    for model in models:
+        if sql := (model.metadata or {}).get("yardstick", {}).get("fact_source_sql"):
+            sources[parse_fragment(sql, "duckdb")] = []
+    if not sources:
+        return
+    for source in query.find_all(exp.Subquery):
+        if isinstance(source.parent, (exp.From, exp.Join)) and source.this in sources:
+            sources[source.this].append(source)
+
+    # ROW_NUMBER() OVER () is only stable within a single scan. Even a
+    # deterministic source can produce rows in a different parallel order.
+    reserved = {item.name.lower() for item in query.find_all(exp.Identifier)}
+    for index, (facts, uses) in enumerate(sources.items()):
+        if len(uses) < 2:
+            continue
+        name = f"__ys_facts_{index}"
+        while name in reserved:
+            name += "_"
+        for source in uses:
+            source.replace(exp.Table(this=exp.to_identifier(name), alias=source.args.get("alias")))
+        query.with_(name, as_=facts, materialized=True, copy=False)

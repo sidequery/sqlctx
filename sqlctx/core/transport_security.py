@@ -193,9 +193,17 @@ def _plan_transport_sql(
     fallback_reason = getattr(layer, "_rust_unavailable_reason", None) if explicit_engine else None
     if getattr(layer, "_native_active", False):
         from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
-        from sqlctx.sql.native_rewrite import explain_native_sql
+        from sqlctx.sql.native_rewrite import (
+            YardstickBindingError,
+            explain_native_sql,
+            python_only_yardstick_capabilities,
+            reads_measure_through_relation,
+        )
 
+        may_fall_back = not layer._rust_no_fallback and not controls_are_active(layer)
         try:
+            if may_fall_back and (missing := python_only_yardstick_capabilities(layer, query)):
+                raise UnsupportedSemanticFeaturesError(missing)
             plan = explain_native_sql(
                 layer,
                 query,
@@ -207,6 +215,13 @@ def _plan_transport_sql(
         except (RustBackendUnavailableError, UnsupportedSemanticFeaturesError) as exc:
             if layer._rust_no_fallback:
                 raise
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+        except YardstickBindingError:
+            # Rust follows a measure through SELECT * only. Python can also
+            # compose a relation that filters or renames the measure view.
+            if not may_fall_back or not reads_measure_through_relation(layer, query):
+                raise
+            exc = UnsupportedSemanticFeaturesError(["query.yardstick_measure_lineage"])
             fallback_reason = f"{type(exc).__name__}: {exc}"
         else:
             return plan if explain else plan.rewritten_sql
