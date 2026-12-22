@@ -277,6 +277,11 @@ def _stringify_value(value: object) -> str:
         return "NULL"
     if isinstance(value, (date, datetime, time)):
         return value.isoformat()
+    # DuckDB prints NULL, not None, inside nested values.
+    if isinstance(value, list):
+        return f"[{', '.join(_stringify_value(item) for item in value)}]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"'{key}': {_stringify_value(item)}" for key, item in value.items()) + "}"
     return str(value)
 
 
@@ -342,7 +347,14 @@ def _cell_matches(actual: object, expected: object) -> bool:
         except InvalidOperation:
             return False
 
-    return str(actual) == str(expected)
+    return _stringify_value(actual) == str(expected)
+
+
+def _matches_rounded_real(column_type: str, actual: object, token: str) -> bool:
+    """DuckDB's native runner prints an R column that is not exact with three decimals."""
+    if column_type != "R" or not re.fullmatch(r"-?\d+\.\d{3}", token) or actual is None:
+        return False
+    return f"{float(actual):.3f}" == token
 
 
 @pytest.mark.parametrize("expected", ["2023-01-01 12:34:56", "2023-01-01T12:34:56"])
@@ -424,7 +436,10 @@ def _assert_query_rows_match(query: _QueryBlock, actual_rows: list[tuple[object,
             zip(actual_row, expected_tokens, strict=False), start=1
         ):
             expected_value = _parse_expected_cell(expected_token)
-            if _cell_matches(actual_value, expected_value):
+            column_type = query.header.split()[1][col_index - 1 : col_index] if " " in query.header else ""
+            if _cell_matches(actual_value, expected_value) or _matches_rounded_real(
+                column_type, actual_value, expected_token
+            ):
                 continue
 
             pytest.fail(
@@ -899,6 +914,16 @@ def test_replay_compares_large_integer_results_exactly(tmp_path):
     path.write_text("query I\nSELECT 9007199254740993;\n----\n9007199254740992\n")
     with pytest.raises(pytest.fail.Exception, match="Value mismatch"):
         _replay_yardstick_sql_test(path)
+
+
+def test_replay_accepts_native_real_rounding_and_nested_nulls(tmp_path):
+    path = tmp_path / "formatting.test"
+    path.write_text("query RT\nSELECT 140 / 3, [10, NULL];\n----\n46.667\t[10, NULL]\n")
+    _replay_yardstick_sql_test(path)
+    for expected in ("46.668\t[10, NULL]", "46.667\t[10, 0]"):
+        path.write_text(f"query RT\nSELECT 140 / 3, [10, NULL];\n----\n{expected}\n")
+        with pytest.raises(pytest.fail.Exception, match="Value mismatch"):
+            _replay_yardstick_sql_test(path)
 
 
 def test_replay_executes_statement_only_files(tmp_path):
