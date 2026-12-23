@@ -20,6 +20,7 @@ Universal SQL-first semantic layer in Python. Imports from Cube/LookML/dbt/Hex/R
 **Rust runtime and DuckDB extension (experimental):**
 - `sqlctx-rs/` - Rust native runtime, also built as the `sqlctx-rs` Python extension. Python opts in through `sqlctx/rust_bridge.py`, the optional `rust` extra, and `--engine rust|auto`; Python stays the default engine (see `docs/rust-engine-mode.md`).
 - `sqlctx-duckdb/` - DuckDB extension wrapping sqlctx-rs
+  - Build it only with `make` in `sqlctx-duckdb/`. That puts output beside mbx's cache (the external drive on this Mac) and caches C++ through `mbx exec`. `sqlctx-duckdb/scripts/build_dir.sh` prints the folder. Do not run `cmake` into the checkout or link `build/` elsewhere.
 
 CI runs the Rust and DuckDB jobs when their dirs change, and the Rust jobs also when the Python code they exercise changes (bridge, core, SQL, CLI; see the paths filter in `.github/workflows/ci.yml`).
 

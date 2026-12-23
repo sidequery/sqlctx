@@ -1,6 +1,34 @@
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 .DEFAULT_GOAL := all
 
+# The rules below build into the current directory. Run them from the build
+# folder, through mbx when it manages one, so C++ compiles are cached too.
+BUILD_DIR := $(shell "$(PROJ_DIR)scripts/build_dir.sh")
+ifeq ($(BUILD_DIR),)
+$(error No folder to build in)
+endif
+ifneq ($(BUILD_DIR),$(patsubst %/,%,$(realpath $(PROJ_DIR))))
+ifneq ($(realpath $(BUILD_DIR)),$(realpath $(CURDIR)))
+OUTSIDE := 1
+endif
+# mbx caches a compile only if it knows the folders it reads and writes.
+export SQLCTX_DUCKDB_BUILD_DIR := $(BUILD_DIR)
+export MBX_TARGET_DIR := $(BUILD_DIR)
+export TMPDIR := $(BUILD_DIR)/tmp
+EXT_FLAGS += -DSQLCTX_CARGO_TARGET_DIR="$(BUILD_DIR)/cargo"
+endif
+
+ifdef OUTSIDE
+GOALS := $(or $(MAKECMDGOALS),all)
+.PHONY: $(GOALS) outside
+$(GOALS): outside
+	@:
+outside:
+	@mkdir -p "$(TMPDIR)"
+	@echo "Building in $(BUILD_DIR)"
+	+@$(if $(shell command -v mbx),mbx exec --project-root "$(PROJ_DIR)..") $(MAKE) -C "$(BUILD_DIR)" -f "$(PROJ_DIR)Makefile" $(GOALS)
+else
+
 # Configuration of extension
 EXT_NAME=sqlctx
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
@@ -33,8 +61,9 @@ deps:
 		git -C duckdb fetch --depth 1 origin refs/tags/$(DUCKDB_VERSION):refs/tags/$(DUCKDB_VERSION); \
 		git -C duckdb checkout $(DUCKDB_VERSION); \
 	fi
-	@test -f extension-ci-tools/makefiles/duckdb_extension.Makefile || \
+	@test -f $(PROJ_DIR)extension-ci-tools/makefiles/duckdb_extension.Makefile || \
 		(echo "extension-ci-tools is missing from this checkout" && exit 1)
 
 # Include the Makefile from extension-ci-tools
-include extension-ci-tools/makefiles/duckdb_extension.Makefile
+include $(PROJ_DIR)extension-ci-tools/makefiles/duckdb_extension.Makefile
+endif

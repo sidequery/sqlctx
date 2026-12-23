@@ -121,19 +121,20 @@ To reproduce, check out the pinned revision of `sidequery/yardstick` at
 `/path/to/pinned-yardstick`. Run these commands from the project root.
 
 ```sh
+duckdb_dir=$(sqlctx-duckdb/scripts/build_dir.sh)
 DUCKDB_VERSION=v2.0.1 make -C sqlctx-duckdb deps
 uv run --no-project sqlctx-duckdb/scripts/yardstick_upstream.py prepare \
-  --upstream /path/to/pinned-yardstick --duckdb-source sqlctx-duckdb/duckdb
+  --upstream /path/to/pinned-yardstick --duckdb-source "$duckdb_dir/duckdb"
 SQLCTX_YARDSTICK_FIXTURES=/path/to/pinned-yardstick \
   EXTRA_EXTENSION_CONFIGS="$PWD/sqlctx-duckdb/test/yardstick_grammar/extension_config.cmake" \
   DUCKDB_VERSION=v2.0.1 make -C sqlctx-duckdb
 uv run --no-project sqlctx-duckdb/scripts/yardstick_upstream.py run \
   --upstream /path/to/pinned-yardstick \
-  --runner sqlctx-duckdb/build/release/test/unittest \
-  --runner-repository sqlctx-duckdb/build/release/repository \
-  --binary sqlctx-duckdb/build/release/duckdb \
-  --extension sqlctx-duckdb/build/release/extension/sqlctx/sqlctx.duckdb_extension \
-  --grammar-extension sqlctx-duckdb/build/release/extension/yardstick_test_grammar/yardstick_test_grammar.duckdb_extension \
+  --runner "$duckdb_dir/build/release/test/unittest" \
+  --runner-repository "$duckdb_dir/build/release/repository" \
+  --binary "$duckdb_dir/build/release/duckdb" \
+  --extension "$duckdb_dir/build/release/extension/sqlctx/sqlctx.duckdb_extension" \
+  --grammar-extension "$duckdb_dir/build/release/extension/yardstick_test_grammar/yardstick_test_grammar.duckdb_extension" \
   --ducklake-extension /path/to/matching/ducklake.duckdb_extension \
   --output-dir /path/to/task-results
 ```

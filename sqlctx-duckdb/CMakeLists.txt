@@ -11,6 +11,15 @@ set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 project(${TARGET_NAME})
 include_directories(src/include)
 
+if(UNIX)
+    # Catch a direct cmake call that would build on the wrong drive.
+    execute_process(COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_dir.sh" --check "${CMAKE_BINARY_DIR}"
+        RESULT_VARIABLE build_dir_result ERROR_VARIABLE build_dir_error)
+    if(NOT build_dir_result EQUAL 0)
+        message(FATAL_ERROR "${build_dir_error}")
+    endif()
+endif()
+
 # Probe the host headers: extension builds can contain multiple DuckDB checkouts.
 include(CheckCXXSourceCompiles)
 include(CMakePushCheckState)
