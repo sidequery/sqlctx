@@ -1,0 +1,26 @@
+# Security updates only: open-pull-requests-limit: 0 turns off routine version
+# updates and does not limit security updates.
+# Bun lockfiles are omitted because Dependabot has no security updates for them.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      python-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /sqlctx-rs
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      rust-security:
+        applies-to: security-updates
+        patterns: ["*"]
