@@ -27,6 +27,11 @@ SQLCTX_NATIVE_PEG=1 make test DUCKDB_VERSION=v2.0.1
 ./build/release/duckdb -unsigned -cmd "LOAD '$PWD/build/release/extension/sqlctx/sqlctx.duckdb_extension';"
 ```
 
+If [mbx](https://github.com/jdx/mr-boxington) is installed, `make` keeps the DuckDB source and `build/`
+beside mbx's cache instead of in the checkout, and caches the C++ compiles. `scripts/build_dir.sh`
+prints that folder; run the commands that start with `build/` from there. Set
+`SQLCTX_DUCKDB_BUILD_DIR` to choose another folder. A relative path starts at `sqlctx-duckdb`.
+
 For embedded clients, set DuckDB's `allow_unsigned_extensions` database configuration before opening the connection. Community extension installation is planned, but this repository does not yet publish the signed multi-platform artifacts required for `INSTALL sqlctx FROM community`.
 
 The [community registry submission guide](community/README.md) prepares an immutable
@@ -359,8 +364,9 @@ policy isolation, prepared parameters, transactions, temporary tables, retention
 invalid contracts and argument handling. To run it locally after a build:
 
 ```bash
-SQLCTX_DUCKDB_BINARY=build/release/duckdb \
-SQLCTX_DUCKDB_EXTENSION=build/release/extension/sqlctx/sqlctx.duckdb_extension \
+duckdb_dir=$(scripts/build_dir.sh)
+SQLCTX_DUCKDB_BINARY="$duckdb_dir/build/release/duckdb" \
+SQLCTX_DUCKDB_EXTENSION="$duckdb_dir/build/release/extension/sqlctx/sqlctx.duckdb_extension" \
 uv run test/test_semantic_input_host.py
 ```
 
@@ -840,7 +846,7 @@ make
 make test
 
 # Use the extension
-./build/release/duckdb -unsigned
+"$(scripts/build_dir.sh)/build/release/duckdb" -unsigned
 ```
 
 CI builds both released hosts. For 2.0.1, use `make deps DUCKDB_VERSION=v2.0.1`,
