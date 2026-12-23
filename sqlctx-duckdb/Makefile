@@ -3,7 +3,7 @@ PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
 # The rules below build into the current directory. Run them from the build
 # folder, through mbx when it manages one, so C++ compiles are cached too.
-BUILD_DIR := $(shell "$(PROJ_DIR)scripts/build_dir.sh")
+BUILD_DIR := $(shell SQLCTX_DUCKDB_BUILD_DIR="$(SQLCTX_DUCKDB_BUILD_DIR)" "$(PROJ_DIR)scripts/build_dir.sh")
 ifeq ($(BUILD_DIR),)
 $(error No folder to build in)
 endif

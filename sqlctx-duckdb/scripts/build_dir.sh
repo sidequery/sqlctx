@@ -11,7 +11,11 @@ set -eu
 project=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$project
 if [ -n "${SQLCTX_DUCKDB_BUILD_DIR:-}" ]; then
-    root=$SQLCTX_DUCKDB_BUILD_DIR
+    case "$SQLCTX_DUCKDB_BUILD_DIR" in
+    /*) root=$SQLCTX_DUCKDB_BUILD_DIR ;;
+    # The build changes directory, so a relative path needs a fixed start.
+    *) root=$project/$SQLCTX_DUCKDB_BUILD_DIR ;;
+    esac
 elif [ -z "${CI:-}" ] && command -v mbx >/dev/null 2>&1; then
     cache=$(mbx settings get cache_dir)
     case "$cache" in

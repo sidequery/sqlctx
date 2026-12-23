@@ -30,7 +30,7 @@ SQLCTX_NATIVE_PEG=1 make test DUCKDB_VERSION=v2.0.1
 If [mbx](https://github.com/jdx/mr-boxington) is installed, `make` keeps the DuckDB source and `build/`
 beside mbx's cache instead of in the checkout, and caches the C++ compiles. `scripts/build_dir.sh`
 prints that folder; run the commands that start with `build/` from there. Set
-`SQLCTX_DUCKDB_BUILD_DIR` to choose another folder.
+`SQLCTX_DUCKDB_BUILD_DIR` to choose another folder. A relative path starts at `sqlctx-duckdb`.
 
 For embedded clients, set DuckDB's `allow_unsigned_extensions` database configuration before opening the connection. Community extension installation is planned, but this repository does not yet publish the signed multi-platform artifacts required for `INSTALL sqlctx FROM community`.
 
