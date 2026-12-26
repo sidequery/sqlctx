@@ -170,7 +170,7 @@ impl QueryRewriter<'_> {
             }
             Expression::Subquery(mut query) => {
                 query.this = self.rewrite_policy_query(query.this, inherited_ctes, names, true)?;
-                return Ok(Expression::Subquery(query));
+                return self.rewrite_subquery_clauses(query, inherited_ctes, names);
             }
             Expression::Paren(mut paren) => {
                 paren.this =
@@ -264,10 +264,7 @@ impl QueryRewriter<'_> {
             }
         }
         for join in &mut select.joins {
-            join.this = self.rewrite_policy_source(join.this.clone(), &ctes, names)?;
-            if let Some(on) = join.on.take() {
-                join.on = Some(self.rewrite_scalar_scopes(on, &ctes, names)?);
-            }
+            self.rewrite_policy_join(join, &ctes, names)?;
         }
         select.with = with;
         Ok(Expression::Select(select))
@@ -384,6 +381,69 @@ impl QueryRewriter<'_> {
         serde_json::from_value(value).map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
     }
 
+    fn rewrite_subquery_clauses(
+        &self,
+        subquery: Box<polyglot_sql::expressions::Subquery>,
+        ctes: &HashMap<String, Identifier>,
+        names: &mut CteNames,
+    ) -> Result<Expression> {
+        let mut value = serde_json::to_value(Expression::Subquery(subquery))
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+        let fields = value
+            .as_object_mut()
+            .expect("expression node")
+            .values_mut()
+            .next()
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("subquery node");
+        for (name, child) in fields {
+            if name == "this" {
+                continue;
+            }
+            if self.requires_semantic_sources()
+                && matches!(name.as_str(), "pivots" | "lateral_views")
+                && !child.is_null()
+                && !child.as_array().is_some_and(Vec::is_empty)
+            {
+                return Err(unsupported());
+            }
+            self.rewrite_scalar_values(child, ctes, names)?;
+        }
+        serde_json::from_value(value).map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+    }
+
+    fn rewrite_policy_join(
+        &self,
+        join: &mut Join,
+        ctes: &HashMap<String, Identifier>,
+        names: &mut CteNames,
+    ) -> Result<()> {
+        join.this = self.rewrite_policy_source(join.this.clone(), ctes, names)?;
+        if let Some(on) = join.on.take() {
+            join.on = Some(self.rewrite_scalar_scopes(on, ctes, names)?);
+        }
+        let mut value = serde_json::to_value(&*join)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+        if let Some(fields) = value.as_object_mut() {
+            for (name, child) in fields {
+                if matches!(name.as_str(), "this" | "on") {
+                    continue;
+                }
+                if self.requires_semantic_sources()
+                    && matches!(name.as_str(), "pivots" | "lateral_views")
+                    && !child.is_null()
+                    && !child.as_array().is_some_and(Vec::is_empty)
+                {
+                    return Err(unsupported());
+                }
+                self.rewrite_scalar_values(child, ctes, names)?;
+            }
+        }
+        *join = serde_json::from_value(value)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+        Ok(())
+    }
+
     fn rewrite_policy_source(
         &self,
         source: Expression,
@@ -411,7 +471,7 @@ impl QueryRewriter<'_> {
             }
             Expression::Subquery(mut subquery) => {
                 subquery.this = self.rewrite_policy_query(subquery.this, ctes, names, true)?;
-                Ok(Expression::Subquery(subquery))
+                self.rewrite_subquery_clauses(subquery, ctes, names)
             }
             Expression::Alias(mut alias) => {
                 alias.this = self.rewrite_policy_source(alias.this, ctes, names)?;
@@ -427,12 +487,30 @@ impl QueryRewriter<'_> {
             Expression::JoinedTable(mut joined) => {
                 joined.left = self.rewrite_policy_source(joined.left, ctes, names)?;
                 for join in &mut joined.joins {
-                    join.this = self.rewrite_policy_source(join.this.clone(), ctes, names)?;
-                    if let Some(on) = join.on.take() {
-                        join.on = Some(self.rewrite_scalar_scopes(on, ctes, names)?);
+                    self.rewrite_policy_join(join, ctes, names)?;
+                }
+                let mut value = serde_json::to_value(Expression::JoinedTable(joined))
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+                if let Some(fields) = value
+                    .as_object_mut()
+                    .and_then(|obj| obj.values_mut().next())
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    for (name, child) in fields {
+                        if matches!(name.as_str(), "left" | "joins") {
+                            continue;
+                        }
+                        if self.requires_semantic_sources()
+                            && !child.is_null()
+                            && !child.as_array().is_some_and(Vec::is_empty)
+                        {
+                            return Err(unsupported());
+                        }
+                        self.rewrite_scalar_values(child, ctes, names)?;
                     }
                 }
-                Ok(Expression::JoinedTable(joined))
+                serde_json::from_value(value)
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
             }
             other if !self.requires_semantic_sources() => {
                 self.rewrite_scalar_scopes(other, ctes, names)
@@ -631,5 +709,124 @@ mod tests {
         let rewritten = rewriter.rewrite(sql).unwrap();
         assert!(rewritten.contains("SUM("), "{rewritten}");
         assert!(rewritten.contains("physical_orders"), "{rewritten}");
+    }
+
+    #[test]
+    fn subquery_trailing_limit_and_describe_do_not_bypass_security_controls() {
+        let mut graph = SemanticGraph::new();
+        let mut orders = Model::new("orders", "id")
+            .with_table("physical_orders")
+            .with_dimension(Dimension::categorical("status"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        orders.security = Some(crate::core::SecurityPolicy {
+            access: crate::core::AccessRule::Bool(true),
+            row_filters: vec!["status = 'paid'".into()],
+        });
+        graph.add_model(orders).unwrap();
+
+        let rewriter = QueryRewriter::new(&graph);
+        let err = rewriter
+            .rewrite("(SELECT 1) LIMIT (SELECT COUNT(*) FROM secret_table)")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("physical data sources")
+                || err.to_string().contains("Unsupported"),
+            "Subquery trailing LIMIT must not read physical tables: {err}"
+        );
+
+        let desc_err = rewriter.rewrite("DESCRIBE secret_table").unwrap_err();
+        assert!(
+            desc_err.to_string().contains("physical data sources")
+                || desc_err.to_string().contains("Unsupported"),
+            "Non-Ossie DESCRIBE must fall through to policy.rs under security controls: {desc_err}"
+        );
+    }
+
+    #[test]
+    fn adhoc_aggregate_rejects_undeclared_column_and_expands_dimension_sql_under_strict_fields() {
+        let mut graph = SemanticGraph::new();
+        let mut orders = Model::new("orders", "id")
+            .with_table("physical_orders")
+            .with_dimension(Dimension::categorical("status"))
+            .with_dimension(
+                Dimension::categorical("net_amount").with_sql("gross_amount - discount"),
+            )
+            .with_metric(Metric::sum("revenue", "amount"));
+        orders.security = Some(crate::core::SecurityPolicy {
+            access: crate::core::AccessRule::Bool(true),
+            row_filters: vec!["status = 'paid'".into()],
+        });
+        graph.add_model(orders).unwrap();
+
+        let prepare = |_g: &SemanticGraph, q: &mut crate::sql::SemanticQuery| {
+            q.enforce_visibility = true;
+            Ok(())
+        };
+        let rewriter = QueryRewriter::new(&graph).with_query_preparer(&prepare, "", true);
+
+        // Undeclared physical column must be rejected even inside MAX(...) / ANY_VALUE(...)
+        let err = rewriter
+            .rewrite("SELECT status, MAX(secret_ssn) FROM orders GROUP BY status")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("secret_ssn")
+                || err.to_string().contains("not found")
+                || err.to_string().contains("Unknown"),
+            "expected undeclared column rejection: {err}"
+        );
+
+        // Declared computed dimension must expand its sql_expr() inside ad-hoc aggregate
+        let sql = rewriter
+            .rewrite("SELECT status, MAX(net_amount) FROM orders GROUP BY status")
+            .unwrap();
+        assert!(
+            sql.contains("orders_cte.gross_amount - orders_cte.discount"),
+            "expected dimension sql_expr expansion: {sql}"
+        );
+    }
+
+    #[test]
+    fn with_query_preparer_false_preserves_policy_security_controls() {
+        let mut graph = SemanticGraph::new();
+        let mut orders = Model::new("orders", "id")
+            .with_table("physical_orders")
+            .with_dimension(Dimension::categorical("status"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        orders.security = Some(crate::core::SecurityPolicy {
+            access: crate::core::AccessRule::Bool(true),
+            row_filters: vec!["status = 'paid'".into()],
+        });
+        graph.add_model(orders).unwrap();
+
+        let noop = |_g: &SemanticGraph, _q: &mut crate::sql::SemanticQuery| Ok(());
+        let rewriter = QueryRewriter::new(&graph).with_query_preparer(&noop, "", false);
+        assert!(
+            rewriter.rewrite("SELECT * FROM raw_secret_table").is_err(),
+            "with_query_preparer(..., false) must not clear policy-derived security_controls"
+        );
+    }
+
+    #[test]
+    fn select_star_validates_required_filters_after_star_expansion() {
+        let mut graph = SemanticGraph::new();
+        let mut orders = Model::new("orders", "id")
+            .with_table("physical_orders")
+            .with_dimension(Dimension::categorical("status"))
+            .with_dimension(Dimension::time("order_date"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        orders.required_filters = vec!["order_date".into()];
+        graph.add_model(orders).unwrap();
+
+        let rewriter = QueryRewriter::new(&graph);
+        assert!(
+            rewriter.rewrite("SELECT * FROM orders").is_err(),
+            "SELECT * must trigger required_filters validation after star expansion"
+        );
+        assert!(
+            rewriter
+                .rewrite("SELECT * FROM orders WHERE order_date >= '2026-01-01'")
+                .is_ok(),
+            "SELECT * with required filter satisfied should succeed"
+        );
     }
 }

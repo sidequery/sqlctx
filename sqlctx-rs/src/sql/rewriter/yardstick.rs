@@ -457,16 +457,26 @@ impl Lowerer<'_, '_> {
             }
         }
     }
+}
 
+fn substitute_model_alias(sql: &str, alias: &str) -> Result<String> {
+    let quoted = format!("\"{}\"", alias.replace('"', "\"\""));
+    crate::core::replace_model_placeholder(sql, Some(&quoted))
+}
+
+impl Lowerer<'_, '_> {
     fn normalize(&mut self, sql: &str) -> Result<(String, bool)> {
         let stream = tokens(sql, self.source_dialect)?;
         self.reserved
             .extend(stream.iter().map(|token| token.text.to_lowercase()));
-        let semantic = stream
-            .first()
-            .is_some_and(|token| token.text.eq_ignore_ascii_case("SEMANTIC"));
-        let mut cursor = if semantic { stream[0].span.end } else { 0 };
-        let mut index = usize::from(semantic);
+        let mut semantic = false;
+        let mut cursor = 0usize;
+        let mut index = 0usize;
+        while index < stream.len() && stream[index].text.eq_ignore_ascii_case("SEMANTIC") {
+            semantic = true;
+            cursor = stream[index].span.end;
+            index += 1;
+        }
         let mut output = String::new();
         while index < stream.len() {
             let mut start = index;
@@ -512,7 +522,14 @@ impl Lowerer<'_, '_> {
                     argument = None;
                 }
                 visible = true;
-                if index >= 2 && stream[index - 1].token_type == TokenType::Dot {
+                if index >= 2
+                    && stream[index - 1].token_type == TokenType::Dot
+                    && stream[index - 2].span.start >= cursor
+                    && matches!(
+                        stream[index - 2].token_type,
+                        TokenType::Var | TokenType::Identifier | TokenType::QuotedIdentifier
+                    )
+                {
                     start = index - 2;
                 }
                 // Keep DuckDB's complete aggregate syntax as an authored AST
@@ -533,17 +550,17 @@ impl Lowerer<'_, '_> {
                     .get(end + 1)
                     .is_some_and(|token| token.text.eq_ignore_ascii_case("OVER"))
                 {
-                    end += 2;
-                    if stream
-                        .get(end)
-                        .is_some_and(|token| token.token_type == TokenType::LParen)
-                    {
-                        end = matching(&stream, end)?;
+                    let next = end + 2;
+                    if next >= stream.len() {
+                        return Err(invalid("Expected window specification after OVER"));
                     }
-                    if end < stream.len() {
-                        window =
-                            Some(sql[stream[index].span.start..stream[end].span.end].to_owned());
-                    }
+                    end = if stream[next].token_type == TokenType::LParen {
+                        matching(&stream, next)?
+                    } else {
+                        next
+                    };
+                    window =
+                        Some(sql[stream[index].span.start..stream[end].span.end].to_owned());
                 }
                 if stream
                     .get(end + 1)
@@ -597,7 +614,11 @@ impl Lowerer<'_, '_> {
             };
             let mut clauses = Vec::new();
             loop {
-                (start, end) = at_operand_bounds(&stream, start, end)?;
+                let (next_start, next_end) = at_operand_bounds(&stream, start, end)?;
+                if stream[next_start].span.start >= cursor {
+                    start = next_start;
+                    end = next_end;
+                }
                 if !(stream
                     .get(end + 1)
                     .is_some_and(|token| token.text.eq_ignore_ascii_case("AT"))
@@ -613,6 +634,9 @@ impl Lowerer<'_, '_> {
                     &sql[stream[open].span.end..stream[end].span.start],
                     self.source_dialect,
                 )?);
+            }
+            if stream[start].span.start < cursor {
+                return Err(invalid("Overlapping aggregate or modifier span"));
             }
             output.push_str(&sql[cursor..stream[start].span.start]);
             output.push_str(&self.register(Call {
@@ -993,7 +1017,7 @@ impl Lowerer<'_, '_> {
                     }
                     if let Some(dimension) = model.get_dimension(&name) {
                         let expression =
-                            self.expression(&dimension.sql_expr().replace("{model}", alias))?;
+                            self.expression(&substitute_model_alias(dimension.sql_expr(), alias)?)?;
                         return self.remap(expression, &[model_name, alias], alias, true);
                     }
                     if table.is_none() && single {
@@ -2155,7 +2179,7 @@ impl Lowerer<'_, '_> {
                 "Circular derived measure reference '{model_name}.{name}'"
             )));
         }
-        let raw = metric.sql_expr().replace("{model}", alias);
+        let raw = substitute_model_alias(metric.sql_expr(), alias)?;
         let mut nested = Lowerer {
             rewriter: self.rewriter,
             source_dialect: self.source_dialect,
@@ -2392,7 +2416,7 @@ impl Lowerer<'_, '_> {
                                     })
                         });
                     if !unsafe_alias {
-                        outer = Expression::Identifier(Identifier::new(output_alias));
+                        outer = Expression::Identifier(Identifier::quoted(output_alias));
                     }
                 }
                 context.push((signature, self.sql(&inner)?, self.sql(&outer)?, grouping));
@@ -2668,7 +2692,10 @@ impl Lowerer<'_, '_> {
                                             .filter(|_| !membership::projected(model))
                                         {
                                             let expression = self.expression(
-                                                &dimension.sql_expr().replace("{model}", alias),
+                                                &substitute_model_alias(
+                                                    dimension.sql_expr(),
+                                                    alias,
+                                                )?,
                                             )?;
                                             return self.remap(
                                                 expression,
@@ -2873,7 +2900,7 @@ impl Lowerer<'_, '_> {
         let sql = if has_scope_window(&encode(&expression)?) {
             let message = name.replace('\'', "''");
             format!(
-                "(SELECT CASE WHEN COUNT(*) = 0 THEN NULL WHEN COUNT(DISTINCT __ys_window_value) = 1 THEN MIN(__ys_window_value) ELSE error('Window measure {message} returned multiple values for the evaluation context') END FROM (SELECT _inner.*, {aggregate} AS __ys_window_value FROM {source} AS _inner{}) AS _inner{})",
+                "(SELECT CASE WHEN COUNT(*) = 0 THEN NULL WHEN COUNT(DISTINCT __ys_window_value) + MAX(CASE WHEN __ys_window_value IS NULL THEN 1 ELSE 0 END) = 1 THEN MIN(__ys_window_value) ELSE error('Window measure {message} returned multiple values for the evaluation context') END FROM (SELECT _inner.*, {aggregate} AS __ys_window_value FROM {source} AS _inner{}) AS _inner{})",
                 predicate_clause(&base),
                 predicate_clause(&post)
             )
@@ -2908,7 +2935,8 @@ impl Lowerer<'_, '_> {
             .map(|dimension| dimension.name.to_lowercase())
             .collect::<HashSet<_>>();
         for dimension in &model.dimensions {
-            let expression = self.expression(&dimension.sql_expr().replace("{model}", alias))?;
+            let expression =
+                self.expression(&substitute_model_alias(dimension.sql_expr(), alias)?)?;
             map_columns(&mut encode(expression)?, &mut |node| {
                 if let Some((_, name)) = reference(&node) {
                     source_names.insert(name.to_lowercase());
@@ -4782,6 +4810,46 @@ mod tests {
                 .to_string()
                 .contains("volatile or unproven predicate"),
             "{volatile}"
+        );
+    }
+
+    #[test]
+    fn yardstick_malformed_syntax_and_repeated_semantic_do_not_panic_or_overflow() {
+        let graph = at_graph();
+        let rewriter = QueryRewriter::new(&graph);
+
+        // Trailing AGGREGATE(m) OVER must return an error, not panic OOB
+        assert!(rewriter
+            .rewrite("SELECT AGGREGATE(revenue) OVER FROM orders_v")
+            .is_err());
+
+        // Chained AGGREGATE(a).AGGREGATE(b) must not panic on inverted slice
+        let _ = rewriter.rewrite("SELECT AGGREGATE(revenue).AGGREGATE(revenue) FROM orders_v");
+
+        // Deeply repeated SEMANTIC prefix must not stack overflow
+        let repeated = format!(
+            "{}SELECT year, AGGREGATE(revenue) FROM orders_v",
+            "SEMANTIC ".repeat(5000)
+        );
+        let _ = rewriter.rewrite(&repeated);
+    }
+
+    #[test]
+    fn yardstick_quotes_output_alias_and_model_alias_safely() {
+        let graph = at_graph();
+        let rewriter = QueryRewriter::new(&graph);
+        let sql = rewriter
+            .rewrite(
+                r#"SELECT "a; DROP TABLE x --".year, AGGREGATE("a; DROP TABLE x --".revenue) AS "evil; DROP TABLE y --" FROM orders_v AS "a; DROP TABLE x --""#,
+            )
+            .unwrap();
+        assert!(
+            sql.contains(r#""evil; DROP TABLE y --""#),
+            "output_alias must remain quoted: {sql}"
+        );
+        assert!(
+            sql.contains(r#""a; DROP TABLE x --""#),
+            "table alias must remain quoted: {sql}"
         );
     }
 }

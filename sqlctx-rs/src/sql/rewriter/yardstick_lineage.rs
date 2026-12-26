@@ -100,6 +100,12 @@ impl Lowerer<'_, '_> {
         };
         if !table.column_aliases.is_empty()
             || table.table_sample.is_some()
+            || table.catalog.is_some()
+            || table
+                .schema
+                .as_ref()
+                .is_some_and(|schema| !schema.name.eq_ignore_ascii_case("semantic"))
+            || !self.rewriter.names_model(table)
             || self.rewriter.graph.get_model(&table.name.name).is_none()
             || star
                 .except

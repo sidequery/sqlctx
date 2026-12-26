@@ -9,14 +9,14 @@ fn identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 fn display(value: &str) -> String {
-    if value.starts_with('"') && value.ends_with('"') {
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
         value[1..value.len() - 1].replace("\"\"", "\"")
     } else {
         value.into()
     }
 }
 fn name_key(value: &str) -> String {
-    if value.starts_with('"') {
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
         display(value)
     } else {
         value.to_uppercase()
@@ -26,6 +26,16 @@ fn metadata<'a>(value: &'a Option<Value>, key: &str) -> Option<&'a str> {
     value.as_ref()?.get(key)?.as_str()
 }
 fn rows(names: &[&str], rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        return format!(
+            "SELECT {} WHERE 1 = 0",
+            names
+                .iter()
+                .map(|name| format!("CAST(NULL AS VARCHAR) AS {}", identifier(name)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     rows.iter()
         .map(|row| {
             format!(
@@ -40,6 +50,14 @@ fn rows(names: &[&str], rows: &[Vec<String>]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" UNION ALL ")
+}
+
+fn current_catalog_expr(output: DialectType) -> String {
+    if output == DialectType::ClickHouse {
+        "currentDatabase()".into()
+    } else {
+        "CURRENT_CATALOG".into()
+    }
 }
 
 impl QueryRewriter<'_> {
@@ -115,7 +133,7 @@ impl QueryRewriter<'_> {
             for (registered_name, descriptors) in views {
                 let parsed =
                     parse_rewrite_input(&format!("SELECT * FROM {registered_name}"), input)?;
-                let Expression::Select(select) = &parsed[0] else {
+                let Some(Expression::Select(select)) = parsed.first() else {
                     continue;
                 };
                 let Some(from) = &select.from else { continue };
@@ -214,7 +232,7 @@ impl QueryRewriter<'_> {
                     })
                     .collect();
                 if let [(_, _, _, columns, _)] = matches.as_slice() {
-                    if self.security_controls {
+                    if self.requires_semantic_sources() {
                         return Err(policy::unsupported());
                     }
                     let data: Vec<_> = columns
@@ -241,7 +259,12 @@ impl QueryRewriter<'_> {
                         ],
                         &data,
                     );
-                    let parsed = parse_rewrite_input(&sql, DialectType::DuckDB)?.remove(0);
+                    let parsed = parse_rewrite_input(&sql, DialectType::DuckDB)?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            SqlctxError::SqlGeneration("Empty DESCRIBE metadata query".into())
+                        })?;
                     return Ok(Some(crate::semantic_input::dialects::emit(
                         parsed,
                         DialectType::DuckDB,
@@ -254,9 +277,9 @@ impl QueryRewriter<'_> {
                 Expression::Select(_) | Expression::Union(_)
             ) {
                 if !self.ossie_relational_query_relevant(&describe.target, input)? {
-                    return Ok(Some(sql.to_owned()));
+                    return Ok(None);
                 }
-                if self.security_controls {
+                if self.requires_semantic_sources() {
                     return Err(policy::unsupported());
                 }
                 let query = crate::semantic_input::dialects::emit(
@@ -301,14 +324,19 @@ impl QueryRewriter<'_> {
                     ],
                     &data,
                 );
-                let parsed = parse_rewrite_input(&sql, DialectType::DuckDB)?.remove(0);
+                let parsed = parse_rewrite_input(&sql, DialectType::DuckDB)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        SqlctxError::SqlGeneration("Empty DESCRIBE metadata query".into())
+                    })?;
                 return Ok(Some(crate::semantic_input::dialects::emit(
                     parsed,
                     DialectType::DuckDB,
                     output,
                 )?));
             }
-            return Ok(Some(sql.to_owned()));
+            return Ok(None);
         }
         let mut changed = false;
         let statement = binding::transform_nodes(statement, &mut |node| {
@@ -326,7 +354,7 @@ impl QueryRewriter<'_> {
             if kind != "columns" && kind != "tables" {
                 return Ok(None);
             }
-            if self.security_controls {
+            if self.requires_semantic_sources() {
                 return Err(policy::unsupported());
             }
             let names: &[&str] = if kind == "columns" {
@@ -348,7 +376,7 @@ impl QueryRewriter<'_> {
                 let catalog = catalog
                     .as_deref()
                     .map(literal)
-                    .unwrap_or("CURRENT_CATALOG".into());
+                    .unwrap_or_else(|| current_catalog_expr(output));
                 if kind == "tables" {
                     data.push(vec![
                         catalog.clone(),
@@ -397,7 +425,7 @@ impl QueryRewriter<'_> {
                         catalog
                             .as_deref()
                             .map(literal)
-                            .unwrap_or("CURRENT_CATALOG".into()),
+                            .unwrap_or_else(|| current_catalog_expr(output)),
                         literal(&display(scope)),
                         literal(&display(name))
                     )
@@ -405,13 +433,26 @@ impl QueryRewriter<'_> {
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let sql=format!("SELECT * FROM (SELECT {physical} FROM information_schema.{kind} WHERE NOT ({exclusion}) UNION ALL{by_name} ({})) AS {}",rows(names,&data),identifier(alias));
-            let Expression::Select(select) =
-                parse_rewrite_input(&sql, DialectType::DuckDB)?.remove(0)
+            let Some(Expression::Select(mut select)) =
+                parse_rewrite_input(&sql, DialectType::DuckDB)?
+                    .into_iter()
+                    .next()
             else {
-                unreachable!()
+                return Err(SqlctxError::SqlGeneration(
+                    "Expected SELECT wrapper for information_schema".into(),
+                ));
+            };
+            let Some(source) = select
+                .from
+                .take()
+                .and_then(|from| from.expressions.into_iter().next())
+            else {
+                return Err(SqlctxError::SqlGeneration(
+                    "Expected FROM source for information_schema".into(),
+                ));
             };
             changed = true;
-            Ok(Some(select.from.unwrap().expressions.remove(0)))
+            Ok(Some(source))
         })?;
         if !changed {
             return Ok(None);

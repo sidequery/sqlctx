@@ -28,7 +28,7 @@ pub(crate) fn key(name: &Identifier) -> String {
     }
 }
 fn declared(name: &str) -> Identifier {
-    if name.starts_with('"') && name.ends_with('"') {
+    if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
         Identifier::quoted(name[1..name.len() - 1].replace("\"\"", "\""))
     } else {
         Identifier::new(name)
@@ -1002,11 +1002,21 @@ impl<'a> Compiler<'a> {
             if !self.view_stack.insert(model.name.clone()) {
                 return Err(error("recursive measure view definition"));
             }
-            let result = self.query(
-                relational_input(definition, self.input_dialect, self.graph)?.remove(0),
-                &HashMap::new(),
-                None,
-            );
+            let statement = match relational_input(definition, self.input_dialect, self.graph)
+                .and_then(|mut statements| {
+                    if statements.len() == 1 {
+                        Ok(statements.remove(0))
+                    } else {
+                        Err(error("measure view definition requires one query"))
+                    }
+                }) {
+                Ok(statement) => statement,
+                Err(err) => {
+                    self.view_stack.remove(&model.name);
+                    return Err(err);
+                }
+            };
+            let result = self.query(statement, &HashMap::new(), None);
             self.view_stack.remove(&model.name);
             return result;
         }
@@ -1178,13 +1188,24 @@ impl<'a> Compiler<'a> {
                     if !self.view_stack.insert(view_key.clone()) {
                         return Err(error("recursive measure view definition"));
                     }
-                    let relation = self.query(
-                        relational_input(&definition, self.input_dialect, self.graph)?.remove(0),
-                        &HashMap::new(),
-                        None,
-                    )?;
+                    let statement =
+                        match relational_input(&definition, self.input_dialect, self.graph)
+                            .and_then(|mut statements| {
+                                if statements.len() == 1 {
+                                    Ok(statements.remove(0))
+                                } else {
+                                    Err(error("measure view definition requires one query"))
+                                }
+                            }) {
+                            Ok(statement) => statement,
+                            Err(err) => {
+                                self.view_stack.remove(&view_key);
+                                return Err(err);
+                            }
+                        };
+                    let relation = self.query(statement, &HashMap::new(), None);
                     self.view_stack.remove(&view_key);
-                    relation
+                    relation?
                 } else if let Some(model) = self.model(&table)? {
                     self.model_relation(model, ctes)?
                 } else {
@@ -1933,12 +1954,22 @@ impl<'a> Compiler<'a> {
             };
             let mut sets = vec![Vec::new()];
             for expression in expressions {
+                let options = group_options(expression.clone())?;
+                if sets
+                    .len()
+                    .checked_mul(options.len())
+                    .is_none_or(|total| total > MAX_GROUPING_SETS)
+                {
+                    return Err(error(
+                        "GROUP BY grouping sets expansion exceeds supported limit",
+                    ));
+                }
                 let mut expanded = Vec::new();
                 for prefix in &sets {
-                    for suffix in group_options(expression.clone()) {
+                    for suffix in &options {
                         let mut values = prefix.clone();
                         for value in suffix {
-                            let value = if let Some(number) = numeric_literal(&value) {
+                            let value = if let Some(number) = numeric_literal(value) {
                                 number
                                     .parse::<usize>()
                                     .ok()
@@ -1947,7 +1978,7 @@ impl<'a> Compiler<'a> {
                                     .map(|(_, value)| value.clone())
                                     .ok_or_else(|| error("GROUP BY ordinal is out of range"))?
                             } else {
-                                value
+                                value.clone()
                             };
                             values.push(expand_window_aliases(value, &aliases, &source_names)?);
                         }
@@ -2540,7 +2571,16 @@ impl<'a> Compiler<'a> {
                 group.expressions.clone()
             };
             for expression in expressions {
-                let sets = group_options(expression);
+                let sets = group_options(expression)?;
+                if group_sets
+                    .len()
+                    .checked_mul(sets.len())
+                    .is_none_or(|total| total > MAX_GROUPING_SETS)
+                {
+                    return Err(error(
+                        "GROUP BY grouping sets expansion exceeds supported limit",
+                    ));
+                }
                 let mut product = Vec::new();
                 for previous in &group_sets {
                     for options in &sets {
@@ -2875,6 +2915,9 @@ impl<'a> Compiler<'a> {
                 _ => None,
             };
             if let Some(arguments) = grouping_args {
+                if arguments.len() > 63 {
+                    return Err(error("GROUPING_ID supports at most 63 arguments"));
+                }
                 let mut bits = 0u64;
                 for argument in arguments {
                     let argument = self.scalar(argument.clone(), context, ctes, false)?;
@@ -2935,6 +2978,32 @@ impl<'a> Compiler<'a> {
     }
 }
 
+const MAX_CUBE_ARGS: usize = 8;
+const MAX_GROUPING_SETS: usize = 256;
+
+fn byte_offset(offsets: &[usize], index: usize) -> Result<usize> {
+    offsets
+        .get(index)
+        .copied()
+        .ok_or_else(|| error("token span out of bounds"))
+}
+
+fn apply_non_overlapping_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> Result<String> {
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    let mut prev_end = 0usize;
+    for &(start, end, _) in &edits {
+        if start > end || end > source.len() || start < prev_end {
+            return Err(error("overlapping or invalid token rewrite span"));
+        }
+        prev_end = end;
+    }
+    let mut result = source.to_owned();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        result.replace_range(start..end, &replacement);
+    }
+    Ok(result)
+}
+
 fn expand_alias(node: Expression, aliases: &HashMap<String, Expression>) -> Result<Expression> {
     binding::transform_nodes(node, &mut |node| {
         if aggregate(node)
@@ -2955,25 +3024,31 @@ fn expand_alias(node: Expression, aliases: &HashMap<String, Expression>) -> Resu
         Ok(None)
     })
 }
-fn group_options(node: Expression) -> Vec<Vec<Expression>> {
-    match node {
+fn group_options(node: Expression) -> Result<Vec<Vec<Expression>>> {
+    let sets = match node {
         Expression::Function(function) if function.name.eq_ignore_ascii_case("ROLLUP") => (0
             ..=function.args.len())
             .rev()
             .map(|n| function.args[..n].to_vec())
             .collect(),
-        Expression::Function(function) if function.name.eq_ignore_ascii_case("CUBE") => (0
-            ..(1usize << function.args.len()))
-            .map(|mask| {
-                function
-                    .args
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| mask & (1 << i) != 0)
-                    .map(|(_, value)| value.clone())
-                    .collect()
-            })
-            .collect(),
+        Expression::Function(function) if function.name.eq_ignore_ascii_case("CUBE") => {
+            if function.args.len() > MAX_CUBE_ARGS {
+                return Err(error(format!(
+                    "CUBE supports at most {MAX_CUBE_ARGS} expressions"
+                )));
+            }
+            (0..(1usize << function.args.len()))
+                .map(|mask| {
+                    function
+                        .args
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| mask & (1 << i) != 0)
+                        .map(|(_, value)| value.clone())
+                        .collect()
+                })
+                .collect()
+        }
         Expression::Function(function) if function.name.eq_ignore_ascii_case("GROUPING SETS") => {
             function
                 .args
@@ -2989,16 +3064,23 @@ fn group_options(node: Expression) -> Vec<Vec<Expression>> {
             .rev()
             .map(|n| rollup.expressions[..n].to_vec())
             .collect(),
-        Expression::Cube(cube) => (0..(1usize << cube.expressions.len()))
-            .map(|mask| {
-                cube.expressions
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| mask & (1 << i) != 0)
-                    .map(|(_, expr)| expr.clone())
-                    .collect()
-            })
-            .collect(),
+        Expression::Cube(cube) => {
+            if cube.expressions.len() > MAX_CUBE_ARGS {
+                return Err(error(format!(
+                    "CUBE supports at most {MAX_CUBE_ARGS} expressions"
+                )));
+            }
+            (0..(1usize << cube.expressions.len()))
+                .map(|mask| {
+                    cube.expressions
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| mask & (1 << i) != 0)
+                        .map(|(_, expr)| expr.clone())
+                        .collect()
+                })
+                .collect()
+        }
         Expression::GroupingSets(sets) => sets
             .expressions
             .into_iter()
@@ -3009,7 +3091,13 @@ fn group_options(node: Expression) -> Vec<Vec<Expression>> {
             })
             .collect(),
         other => vec![vec![other]],
+    };
+    if sets.len() > MAX_GROUPING_SETS {
+        return Err(error(format!(
+            "GROUPING SETS supports at most {MAX_GROUPING_SETS} sets"
+        )));
     }
+    Ok(sets)
 }
 fn append_limit(body: &mut String, select: &Select) -> Result<()> {
     if let Some(limit) = &select.limit {
@@ -3077,8 +3165,8 @@ fn protect_wildcard_identifiers(source: &str, dialect: DialectType) -> Result<Pr
                         .map_err(|err| error(err.to_string()))?,
                 );
                 edits.push((
-                    offsets[token.span.start],
-                    offsets[token.span.end],
+                    byte_offset(&offsets, token.span.start)?,
+                    byte_offset(&offsets, token.span.end)?,
                     placeholder,
                 ));
             }
@@ -3120,6 +3208,14 @@ fn protect_wildcard_identifiers(source: &str, dialect: DialectType) -> Result<Pr
         if start == index - 2 {
             continue;
         }
+        let span_start = byte_offset(&offsets, tokens[start].span.start)?;
+        let span_end = byte_offset(&offsets, tokens[index - 2].span.end)?;
+        if edits
+            .iter()
+            .any(|&(edit_start, edit_end, _)| span_start < edit_end && edit_start < span_end)
+        {
+            return Err(error("overlapping wildcard rename and qualified star"));
+        }
         let mut serial = qualified_stars.len();
         let placeholder = loop {
             let candidate = format!("__ossie_qualified_star_{serial}");
@@ -3144,17 +3240,9 @@ fn protect_wildcard_identifiers(source: &str, dialect: DialectType) -> Result<Pr
             })
             .collect();
         qualified_stars.insert(placeholder.clone(), parts);
-        edits.push((
-            offsets[tokens[start].span.start],
-            offsets[tokens[index - 2].span.end],
-            placeholder,
-        ));
+        edits.push((span_start, span_end, placeholder));
     }
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
-    let mut protected = source.to_owned();
-    for (start, end, replacement) in edits {
-        protected.replace_range(start..end, &replacement);
-    }
+    let protected = apply_non_overlapping_edits(source, edits)?;
     Ok(ProtectedWildcards {
         source: protected,
         originals,
@@ -3235,7 +3323,8 @@ fn relational_input(
         input,
         DialectType::Generic | DialectType::DuckDB | DialectType::PostgreSQL
     ) && crate::adapters::ossie::is_converter_scope(graph);
-    ossie_input(&preprocess_query(source, iso_weekdays)?, input)
+    let (preprocessed, _) = preprocess_query_with_flag(source, iso_weekdays)?;
+    ossie_input(&preprocessed, input)
 }
 
 #[cfg(feature = "python")]
@@ -3243,9 +3332,14 @@ pub(crate) fn preprocess_measure_syntax(source: &str) -> Result<String> {
     preprocess_query(source, false)
 }
 
+#[cfg(feature = "python")]
+fn preprocess_query(source: &str, iso_weekdays: bool) -> Result<String> {
+    Ok(preprocess_query_with_flag(source, iso_weekdays)?.0)
+}
+
 /// Translate the draft's illustrative marker using lexer spans, never textual
 /// replacements in string literals or quoted identifiers.
-fn preprocess_query(source: &str, iso_weekdays: bool) -> Result<String> {
+fn preprocess_query_with_flag(source: &str, iso_weekdays: bool) -> Result<(String, bool)> {
     let tokens = polyglot_sql::Dialect::get(DialectType::DuckDB)
         .tokenize(source)
         .map_err(|err| error(err.to_string()))?;
@@ -3256,9 +3350,21 @@ fn preprocess_query(source: &str, iso_weekdays: bool) -> Result<String> {
         .collect::<Vec<_>>();
     let mut depth = 0i32;
     let mut boundaries = HashMap::new();
+    let mut after_select: HashSet<i32> = HashSet::new();
     let mut edits = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
+    let mut has_measure_syntax = false;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
         use polyglot_sql::tokens::TokenType;
+        if token.text.eq_ignore_ascii_case("TO_MEASURE")
+            && !matches!(
+                token.token_type,
+                TokenType::String | TokenType::QuotedIdentifier
+            )
+        {
+            has_measure_syntax = true;
+        }
         // Polyglot folds DOW and DAYOFWEEK to the same field. Preserve native
         // DOW while applying the converter's Monday=1 rule to DAYOFWEEK.
         if iso_weekdays
@@ -3280,8 +3386,8 @@ fn preprocess_query(source: &str, iso_weekdays: bool) -> Result<String> {
                 )
             {
                 edits.push((
-                    offsets[token.span.start],
-                    offsets[token.span.end],
+                    byte_offset(&offsets, token.span.start)?,
+                    byte_offset(&offsets, token.span.end)?,
                     "ISODOW".to_string(),
                 ));
             } else if call.eq_ignore_ascii_case("DATE_PART")
@@ -3289,42 +3395,75 @@ fn preprocess_query(source: &str, iso_weekdays: bool) -> Result<String> {
                 && token.token_type == TokenType::String
             {
                 edits.push((
-                    offsets[token.span.start],
-                    offsets[token.span.end],
+                    byte_offset(&offsets, token.span.start)?,
+                    byte_offset(&offsets, token.span.end)?,
                     "'isodow'".to_string(),
                 ));
             }
         }
         if token.token_type == TokenType::LParen {
+            after_select.remove(&depth);
             depth += 1;
         } else if token.token_type == TokenType::RParen {
+            after_select.remove(&depth);
             depth -= 1;
-        }
-        if token.token_type == TokenType::Select || token.token_type == TokenType::Comma {
+        } else if token.token_type == TokenType::Select {
             boundaries.insert(depth, token.span.end);
+            after_select.insert(depth);
+        } else if token.token_type == TokenType::Comma {
+            boundaries.insert(depth, token.span.end);
+            after_select.remove(&depth);
+        } else if after_select.remove(&depth)
+            && matches!(token.token_type, TokenType::Distinct | TokenType::All)
+        {
+            let mut end_span = token.span.end;
+            if token.token_type == TokenType::Distinct
+                && tokens
+                    .get(index + 1)
+                    .is_some_and(|next| next.token_type == TokenType::On)
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|next| next.token_type == TokenType::LParen)
+            {
+                let mut paren_depth = 0usize;
+                let mut scan = index + 2;
+                while scan < tokens.len() {
+                    if tokens[scan].token_type == TokenType::LParen {
+                        paren_depth += 1;
+                    } else if tokens[scan].token_type == TokenType::RParen {
+                        paren_depth -= 1;
+                        if paren_depth == 0 {
+                            end_span = tokens[scan].span.end;
+                            index = scan;
+                            break;
+                        }
+                    }
+                    scan += 1;
+                }
+            }
+            boundaries.insert(depth, end_span);
         }
         if token.token_type == TokenType::To
             && tokens.get(index + 1).is_some_and(|next| {
                 next.token_type == TokenType::Var && next.text.eq_ignore_ascii_case("MEASURE")
             })
         {
+            has_measure_syntax = true;
             let start = *boundaries
                 .get(&depth)
                 .ok_or_else(|| error("TO MEASURE must follow a select expression"))?;
-            edits.push((offsets[start], offsets[start], " TO_MEASURE(".to_string()));
+            let start_byte = byte_offset(&offsets, start)?;
+            edits.push((start_byte, start_byte, " TO_MEASURE(".to_string()));
             edits.push((
-                offsets[token.span.start],
-                offsets[tokens[index + 1].span.end],
+                byte_offset(&offsets, token.span.start)?,
+                byte_offset(&offsets, tokens[index + 1].span.end)?,
                 ")".to_string(),
             ));
         }
+        index += 1;
     }
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
-    let mut result = source.to_string();
-    for (start, end, replacement) in edits {
-        result.replace_range(start..end, &replacement);
-    }
-    Ok(result)
+    let result = apply_non_overlapping_edits(source, edits)?;
+    Ok((result, has_measure_syntax))
 }
 
 impl QueryRewriter<'_> {
@@ -3386,18 +3525,22 @@ impl QueryRewriter<'_> {
         input: DialectType,
         output: DialectType,
     ) -> Result<Option<String>> {
-        if !self.has_ossie_relational_models()
+        let has_models = self.has_ossie_relational_models();
+        if !has_models
             && !source.to_ascii_uppercase().contains("TO_MEASURE")
             && !source.to_ascii_uppercase().contains("TO MEASURE")
         {
             return Ok(None);
         }
-        if self.security_controls {
-            return Err(error(
-                "security-controlled relational queries require explicit policy preparation",
-            ));
+        let iso_weekdays = matches!(
+            input,
+            DialectType::Generic | DialectType::DuckDB | DialectType::PostgreSQL
+        ) && crate::adapters::ossie::is_converter_scope(self.graph);
+        let (preprocessed, has_measure_syntax) = preprocess_query_with_flag(source, iso_weekdays)?;
+        if !has_models && !has_measure_syntax {
+            return Ok(None);
         }
-        let mut statements = relational_input(source, input, self.graph)?;
+        let mut statements = ossie_input(&preprocessed, input)?;
         if statements.len() != 1 {
             return Err(error("one query is required"));
         }
@@ -3422,6 +3565,11 @@ impl QueryRewriter<'_> {
         };
         if !self.ossie_relational_query_relevant(&statements[0], input)? {
             return Ok(None);
+        }
+        if self.security_controls {
+            return Err(error(
+                "security-controlled relational queries require explicit policy preparation",
+            ));
         }
         let zero_rows = matches!(&statements[0], Expression::Select(select)
             if select.limit.as_ref().is_some_and(|limit| numeric_literal(&limit.this) == Some("0"))
@@ -3587,5 +3735,56 @@ mod view_binding_tests {
                 assert_eq!(bound_view_name(&graph, &table, dialect), None);
             }
         }
+    }
+
+    #[test]
+    fn cube_expansion_is_bounded_and_distinct_to_measure_is_preserved() {
+        let mut graph = SemanticGraph::new();
+        graph
+            .add_model(
+                Model::new("orders", "id")
+                    .with_table("orders")
+                    .with_dimension(crate::core::Dimension::categorical("status"))
+                    .with_metric(crate::core::Metric::sum("revenue", "amount")),
+            )
+            .unwrap();
+
+        let rewriter = QueryRewriter::new(&graph);
+        // 9-arg CUBE exceeds MAX_CUBE_ARGS (8) and must fail cleanly instead of OOMing
+        let cube_sql = "SELECT a1, a2, a3, a4, a5, a6, a7, a8, a9, AGG(m) FROM (SELECT a1, a2, a3, a4, a5, a6, a7, a8, a9, TO_MEASURE(SUM(x)) AS m FROM orders) t GROUP BY CUBE(a1, a2, a3, a4, a5, a6, a7, a8, a9)";
+        assert!(
+            rewriter.rewrite(cube_sql).is_err(),
+            "CUBE with >8 args must be rejected"
+        );
+
+        // String literal containing 'to measure' must not falsely trigger security rejection
+        let mut sec_graph = SemanticGraph::new();
+        let mut sec_orders = Model::new("orders", "id")
+            .with_table("orders")
+            .with_dimension(crate::core::Dimension::categorical("status"))
+            .with_metric(crate::core::Metric::sum("revenue", "amount"));
+        sec_orders.security = Some(crate::core::SecurityPolicy {
+            access: crate::core::AccessRule::Bool(true),
+            row_filters: vec!["status != 'deleted'".into()],
+        });
+        sec_graph.add_model(sec_orders).unwrap();
+        let noop = |_g: &SemanticGraph, _q: &mut crate::sql::SemanticQuery| Ok(());
+        let secured = QueryRewriter::new(&sec_graph).with_query_preparer(&noop, "", true);
+        let literal_sql = secured
+            .rewrite("SELECT status, revenue FROM orders WHERE status = 'to measure'")
+            .unwrap();
+        assert!(literal_sql.contains("'to measure'"), "{literal_sql}");
+
+        // Backward TO MEASURE scan must not swallow DISTINCT
+        let (rewritten, had_measure) = preprocess_query_with_flag(
+            "SELECT DISTINCT SUM(amount) TO MEASURE AS rev FROM orders",
+            false,
+        )
+        .unwrap();
+        assert!(had_measure);
+        assert!(
+            rewritten.to_ascii_uppercase().contains("SELECT DISTINCT TO_MEASURE("),
+            "DISTINCT must stay outside TO_MEASURE: {rewritten}"
+        );
     }
 }

@@ -404,6 +404,11 @@ impl Bindings {
                 "Ad hoc aggregate expressions require a single semantic model in FROM".into(),
             )
         })?;
+        let base_model = self
+            .graph
+            .get_model(&base)
+            .ok_or_else(|| SqlctxError::Validation(format!("Model '{base}' not found")))?
+            .clone();
         let normalized = transform_nodes(expression.clone(), &mut |node| {
             if matches!(node, Expression::Select(_) | Expression::Subquery(_)) {
                 self.validate_subquery(node.clone(), &HashSet::new(), None)?;
@@ -421,19 +426,52 @@ impl Bindings {
                     "Ad hoc aggregate expressions can only reference columns from the base semantic model".into(),
                 ));
             }
+            let (dim_base, granularity) = split_granularity(field);
+            let dimension = base_model.get_dimension(dim_base);
+            let metric = base_model.get_metric(field);
+            if self.strict_fields && dimension.is_none() && metric.is_none() {
+                return Err(self.unknown_field(&reference));
+            }
             // Validate original public/private fields, not the synthetic metric
-            // name. The SQL itself keeps physical aggregate-input semantics.
+            // name. Expand declared dimensions to their SQL expressions so
+            // computed/renamed dimensions resolve to physical columns.
             self.aggregate_inputs.push(reference.clone());
+            if let Some(dimension) = dimension {
+                let dim_sql = dimension.sql_with_granularity(granularity);
+                let dim_sql = crate::core::replace_model_placeholder(&dim_sql, None)
+                    .unwrap_or_else(|_| dim_sql.replace("{model}.", ""));
+                let parsed = parse_sql_with_dialect(&dim_sql, DialectType::DuckDB)?;
+                if parsed.len() == 1 {
+                    let expr = transform_nodes(parsed.into_iter().next().unwrap(), &mut |inner| {
+                        if let Expression::Column(col) = inner {
+                            if col
+                                .table
+                                .as_ref()
+                                .is_some_and(|t| t.name.eq_ignore_ascii_case(&base))
+                            {
+                                let mut stripped = col.clone();
+                                stripped.table = None;
+                                return Ok(Some(Expression::Column(stripped)));
+                            }
+                        }
+                        Ok(None)
+                    })?;
+                    return Ok(Some(if matches!(expr, Expression::Column(_)) {
+                        expr
+                    } else {
+                        Expression::Paren(Box::new(polyglot_sql::expressions::Paren {
+                            this: expr,
+                            trailing_comments: Vec::new(),
+                        }))
+                    }));
+                }
+            }
             let mut column = column.clone();
             column.table = None;
             column.name.name = field.to_owned();
             Ok(Some(Expression::Column(column)))
         })?;
-        let mut model = self
-            .graph
-            .get_model(&base)
-            .expect("validated base model")
-            .clone();
+        let mut model = base_model;
         let name = loop {
             // Double underscores delimit time granularities in field references.
             let name = format!("sd_adhoc_metric_{}", self.next_metric);
@@ -481,12 +519,13 @@ impl Bindings {
             };
             let reference = self.resolve(column)?;
             let dimension = reference.split_once('.').and_then(|(table, field)| {
+                let (base_field, granularity) = split_granularity(field);
                 self.graph
                     .get_model(table)?
-                    .get_dimension(field)
-                    .map(|dim| (table, dim))
+                    .get_dimension(base_field)
+                    .map(|dim| (table, dim, granularity))
             });
-            let Some((table, dimension)) = dimension else {
+            let Some((table, dimension, granularity)) = dimension else {
                 if all {
                     return Ok(());
                 }
@@ -500,7 +539,9 @@ impl Bindings {
                 ));
             }
             owner = Some(table.to_owned());
-            let sql = dimension.sql_with_granularity(None).replace("{model}.", "");
+            let sql = dimension
+                .sql_with_granularity(granularity)
+                .replace("{model}.", "");
             replacements.insert(
                 (
                     column.table.as_ref().map(|t| t.name.clone()),
@@ -841,7 +882,7 @@ impl QueryRewriter<'_> {
         let mut sources = base.as_ref().map_or_else(Vec::new, |base| {
             vec![(base.clone(), alias.unwrap_or_else(|| base.clone()))]
         });
-        let join_filters = self.bind_explicit_joins(&select.joins, &mut sources)?;
+        let join_filters = self.bind_explicit_joins(&select.joins, &mut sources, ctes)?;
         // The SELECT list is the whole projection; a model's default time
         // dimension must not become a grouping key the result never shows.
         let query = SemanticQuery {
@@ -860,7 +901,11 @@ impl QueryRewriter<'_> {
             strict_fields: self.security_controls,
             secured_subquery: self.security_controls && nested,
         };
+        let had_star = has_star_projection(&select.expressions);
         bindings.expand_stars(&mut select)?;
+        if had_star && self.required_filters {
+            crate::semantic_input::required_filters::validate_select(self.graph, &select)?;
+        }
         let mut projections = Vec::new();
         let mut aliases = HashSet::new();
         let mut projected_references = HashMap::new();
@@ -1000,14 +1045,17 @@ impl QueryRewriter<'_> {
             bindings.query.order_by.clear();
         } else if crate::semantic_input::policies::active(&bindings.graph) {
             use crate::semantic_input::policies;
-            bindings.query.prepared_policies = policies::prepare_for_rewrite(
+            bindings.query.order_by = bindings.aggregate_inputs;
+            let prepared = policies::prepare_for_rewrite(
                 &bindings.graph,
                 &policies::native(&bindings.graph),
                 &bindings.query,
                 None,
                 false,
                 self.emitted_dialect.get().unwrap_or(DialectType::DuckDB),
-            )?;
+            );
+            bindings.query.order_by.clear();
+            bindings.query.prepared_policies = prepared?;
         }
         let mut generator = SqlGenerator::new(&bindings.graph);
         if let Some(dialect) = self.emitted_dialect.get() {
@@ -1045,12 +1093,31 @@ impl QueryRewriter<'_> {
         &self,
         joins: &[Join],
         sources: &mut Vec<(String, String)>,
+        ctes: &HashMap<String, Identifier>,
     ) -> Result<Vec<String>> {
+        fn unqualified_table_name(source: &Expression) -> Option<&str> {
+            match source {
+                Expression::Table(table) if table.schema.is_none() && table.catalog.is_none() => {
+                    Some(&table.name.name)
+                }
+                Expression::Alias(alias) => unqualified_table_name(&alias.this),
+                Expression::Paren(paren) => unqualified_table_name(&paren.this),
+                _ => None,
+            }
+        }
         let mut filters = Vec::new();
         for join in joins {
             if !matches!(join.kind, JoinKind::Inner | JoinKind::Left) {
                 return Err(SqlctxError::Validation(
                     "Explicit semantic JOINs support INNER and LEFT joins only".into(),
+                ));
+            }
+            if unqualified_table_name(&join.this)
+                .is_some_and(|name| ctes.contains_key(&name.to_ascii_lowercase()))
+            {
+                return Err(SqlctxError::Validation(
+                    "Explicit JOINs from semantic models only support modeled semantic tables"
+                        .into(),
                 ));
             }
             let (target, alias) = table_name_and_alias(&join.this).ok_or_else(|| {
@@ -1064,9 +1131,28 @@ impl QueryRewriter<'_> {
                         .into(),
                 )
             })?;
+            let join_json = serde_json::to_value(join)
+                .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+            let is_natural = join_json
+                .get("natural")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let has_extra = join_json
+                .get("match_condition")
+                .is_some_and(|v| !v.is_null())
+                || join_json
+                    .get("pivots")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+            if is_natural || has_extra {
+                return Err(relationship_error(&target));
+            }
             let alias = alias.unwrap_or_else(|| target.clone());
             let mut all_sources = sources.clone();
             all_sources.push((target.clone(), alias.clone()));
+            if join.on.is_some() && !join.using.is_empty() {
+                return Err(relationship_error(&target));
+            }
             if let Some(on) = &join.on {
                 let pairs = equality_pairs(on).ok_or_else(|| relationship_error(&target))?;
                 let mut actual = HashSet::new();
@@ -1115,6 +1201,34 @@ impl QueryRewriter<'_> {
                     .zip(step.to_keys.iter().cloned())
                     .collect();
                 if actual != expected {
+                    return Err(relationship_error(&target));
+                }
+            } else if !join.using.is_empty() {
+                let actual: HashSet<_> = join
+                    .using
+                    .iter()
+                    .map(|col| (col.name.clone(), col.name.clone()))
+                    .collect();
+                let matched = sources.iter().any(|(other, _)| {
+                    if other == &target {
+                        return false;
+                    }
+                    let Ok(path) = self.graph.find_join_path(other, &target) else {
+                        return false;
+                    };
+                    if path.steps.len() != 1 {
+                        return false;
+                    }
+                    let step = &path.steps[0];
+                    let expected: HashSet<_> = step
+                        .from_keys
+                        .iter()
+                        .cloned()
+                        .zip(step.to_keys.iter().cloned())
+                        .collect();
+                    actual == expected
+                });
+                if !matched {
                     return Err(relationship_error(&target));
                 }
             } else {

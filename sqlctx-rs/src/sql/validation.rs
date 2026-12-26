@@ -1,9 +1,10 @@
 //! Query-only boundary for network execution surfaces. Local database APIs can
 //! still perform explicit updates and semantic rewriting remains general purpose.
 
-use polyglot_sql::{traversal::ExpressionWalk, Expression};
+use polyglot_sql::{traversal::ExpressionWalk, DialectType, Expression};
 
-use super::rewriter::parse_sql_with_large_stack;
+use crate::error::SqlctxError;
+use super::rewriter::run_with_large_stack;
 
 fn is_query(expression: &Expression) -> bool {
     match expression {
@@ -23,21 +24,31 @@ fn is_query(expression: &Expression) -> bool {
 /// This limits statement authority; database grants still govern functions and
 /// tables accessible to SELECT statements.
 pub fn require_query_only_sql(sql: &str) -> Result<(), String> {
-    let statements = parse_sql_with_large_stack(sql).map_err(|error| error.to_string())?;
-    if statements.len() != 1 || !is_query(&statements[0]) {
-        return Err("SQL execution only supports one query statement".into());
-    }
-    for node in statements[0].dfs() {
-        if node.is_statement() && !is_query(node) {
-            return Err("SQL execution does not support nested non-query statements".into());
+    let sql = sql.to_owned();
+    run_with_large_stack(move || {
+        let statements = crate::semantic_input::dialects::parse_many(&sql, DialectType::Generic)?;
+        if statements.len() != 1 || !is_query(&statements[0]) {
+            return Err(SqlctxError::SqlParse(
+                "SQL execution only supports one query statement".into(),
+            ));
         }
-        if let Expression::Select(select) = node {
-            if select.into.is_some() || !select.locks.is_empty() {
-                return Err("SQL execution does not support SELECT INTO or locking clauses".into());
+        for node in statements[0].dfs() {
+            if node.is_statement() && !is_query(node) {
+                return Err(SqlctxError::SqlParse(
+                    "SQL execution does not support nested non-query statements".into(),
+                ));
+            }
+            if let Expression::Select(select) = node {
+                if select.into.is_some() || !select.locks.is_empty() {
+                    return Err(SqlctxError::SqlParse(
+                        "SQL execution does not support SELECT INTO or locking clauses".into(),
+                    ));
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -87,5 +98,15 @@ mod tests {
         ] {
             assert!(require_query_only_sql(sql).is_ok(), "rejected {sql}");
         }
+    }
+
+    #[test]
+    fn query_only_handles_nested_query_on_small_caller_stack() {
+        let nested = format!("SELECT {}1{}", "(".repeat(25), ")".repeat(25));
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || require_query_only_sql(&nested))
+            .unwrap();
+        assert!(handle.join().unwrap().is_ok());
     }
 }
