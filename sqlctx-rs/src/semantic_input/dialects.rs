@@ -384,62 +384,98 @@ pub(crate) fn generate_preserving_null_order(
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
-fn fill_source_null_order_defaults(
-    expression: Expression,
-    source: DialectType,
-) -> Result<Expression> {
-    // BigQuery, MySQL, and T-SQL sort NULLs smallest (ASC -> NULLS FIRST,
-    // DESC -> NULLS LAST), opposite to DuckDB/PostgreSQL/Snowflake.
-    if !matches!(
-        source,
-        DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL
-    ) {
-        return Ok(expression);
-    }
-    polyglot_sql::traversal::transform_all(expression, &|node| {
-        if let Expression::Ordered(mut ordered) = node {
-            if ordered.nulls_first.is_none() {
-                ordered.nulls_first = Some(!ordered.desc);
+fn collect_source_null_order_defaults(value: &Value, defaults: &mut Vec<bool>) {
+    match value {
+        Value::Object(fields) => {
+            if fields.contains_key("this")
+                && fields.contains_key("desc")
+                && fields.contains_key("nulls_first")
+            {
+                let desc = fields["desc"].as_bool().unwrap_or(false);
+                let nulls_first = fields["nulls_first"].as_bool().unwrap_or(!desc);
+                defaults.push(nulls_first);
             }
-            Ok(Expression::Ordered(ordered))
-        } else {
-            Ok(node)
+            for child in fields.values() {
+                collect_source_null_order_defaults(child, defaults);
+            }
         }
-    })
-    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+        Value::Array(values) => {
+            for child in values {
+                collect_source_null_order_defaults(child, defaults);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_source_null_order_defaults(value: &mut Value, defaults: &mut std::slice::Iter<'_, bool>) {
+    match value {
+        Value::Object(fields) => {
+            if fields.contains_key("this")
+                && fields.contains_key("desc")
+                && fields.contains_key("nulls_first")
+            {
+                if let Some(&nulls_first) = defaults.next() {
+                    fields.insert("nulls_first".into(), Value::Bool(nulls_first));
+                } else if fields["nulls_first"].is_null() {
+                    let desc = fields["desc"].as_bool().unwrap_or(false);
+                    fields.insert("nulls_first".into(), Value::Bool(!desc));
+                }
+            }
+            for child in fields.values_mut() {
+                apply_source_null_order_defaults(child, defaults);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                apply_source_null_order_defaults(child, defaults);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn transpile(sql: &str, source: DialectType, target: DialectType) -> Result<String> {
     let sql = super::literals::source_sql(sql, source)?;
     #[cfg(target_arch = "wasm32")]
     crate::wasm_sql_guard::check(&sql, source)?;
-    let mut statements = if target == DialectType::DuckDB
-        && matches!(
-            source,
-            DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL
-        ) {
-        let parsed = configured(source)
-            .parse(&sql)
-            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-        parsed
-            .into_iter()
-            .map(|statement| {
-                let statement = fill_source_null_order_defaults(statement, source)?;
-                let transformed = configured(target)
-                    .transform(statement)
-                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                generate_preserving_null_order(&transformed, target, source)
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Dialect::get(source)
-            .transpile(&sql, target)
-            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?
-    };
+    let mut statements = Dialect::get(source)
+        .transpile(&sql, target)
+        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
     if statements.len() != 1 {
         return Err(SqlctxError::SqlParse("Expected one SQL statement".into()));
     }
-    super::dates::normalize_transpiled(&statements.remove(0), source, target)
+    let mut transpiled = statements.remove(0);
+    // BigQuery, MySQL, and T-SQL sort NULLs smallest (ASC -> NULLS FIRST,
+    // DESC -> NULLS LAST), opposite to DuckDB/PostgreSQL/Snowflake. Preserve
+    // those defaults after Dialect::transpile so all dialect-specific
+    // normalizations (such as BigQuery DATE_DIFF) remain intact.
+    if target == DialectType::DuckDB
+        && matches!(
+            source,
+            DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL
+        )
+        && sql.to_ascii_uppercase().contains("ORDER")
+    {
+        if let Ok(source_ast) = parse(&sql, source) {
+            let source_json = serde_json::to_value(&source_ast)
+                .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+            let mut defaults = Vec::new();
+            collect_source_null_order_defaults(&source_json, &mut defaults);
+            if !defaults.is_empty() {
+                if let Ok(duck_ast) = parse(&transpiled, DialectType::DuckDB) {
+                    let mut duck_json = serde_json::to_value(&duck_ast)
+                        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+                    apply_source_null_order_defaults(&mut duck_json, &mut defaults.iter());
+                    if let Ok(updated) = serde_json::from_value::<Expression>(duck_json) {
+                        transpiled =
+                            generate_preserving_null_order(&updated, DialectType::DuckDB, source)?;
+                    }
+                }
+            }
+        }
+    }
+    super::dates::normalize_transpiled(&transpiled, source, target)
 }
 
 pub(crate) fn parse(sql: &str, source: DialectType) -> Result<Expression> {
@@ -894,7 +930,7 @@ pub(crate) fn duckdb_table(table: &str) -> String {
                 || (is_bare_sql_identifier(words[0])
                     && words[1].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')))
         {
-            return format!("{} {}", quote_dotted_table_parts(words[0]), words[1]);
+            return format!("{} AS {}", quote_dotted_table_parts(words[0]), words[1]);
         }
         quote_dotted_table_parts(table)
     } else {
@@ -1369,11 +1405,11 @@ mod tests {
     fn ossie_adjust_sql_preserves_model_placeholder_and_duckdb_table_preserves_space_alias() {
         let adjusted = ossie_adjust_sql(
             "{model}.xs[0]",
-            DialectType::BigQuery,
+            DialectType::Snowflake,
             Some(Fragment::Scalar),
         )
         .unwrap();
-        assert!(adjusted.contains("{model}."), "{adjusted}");
+        assert_eq!(adjusted, "{model}.xs[1]", "{adjusted}");
         assert_eq!(duckdb_table("my-proj.orders o"), "\"my-proj\".orders AS o");
         assert_eq!(duckdb_table("orders o"), "orders AS o");
     }

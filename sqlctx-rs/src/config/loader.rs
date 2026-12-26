@@ -38,6 +38,8 @@ struct ParsedConfig {
     graph_metadata: Option<serde_json::Value>,
     /// Dataset ownership mapping for Ossie dataset-scoped metrics.
     metric_scopes: HashMap<String, String>,
+    /// Whether strict Ossie metric scoping is active on the resulting graph.
+    strict_metric_scope: bool,
     /// When true, relationships are declared explicitly; skip FK inference.
     explicit_relationships: bool,
 }
@@ -113,13 +115,21 @@ pub fn load_from_string(content: &str) -> Result<SemanticGraph> {
 
 /// Load a semantic graph from YAML with parsing metadata used by Python bridge.
 pub fn load_from_string_with_metadata(content: &str) -> Result<LoadedGraphMetadata> {
-    load_literal_yaml_with_metadata(&substitute_env_vars(content))
+    load_yaml_with_metadata_inner(content, true)
 }
 
 /// Parse caller-supplied YAML literally, without access to process environment variables.
 pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetadata> {
+    load_yaml_with_metadata_inner(content, false)
+}
+
+fn load_yaml_with_metadata_inner(content: &str, expand_env: bool) -> Result<LoadedGraphMetadata> {
     let format = detect_format(content)?;
-    let parsed = parse_literal_content_with_extends(content, format)?;
+    let parsed = if expand_env {
+        parse_content_with_extends(content, format)?
+    } else {
+        parse_literal_content_with_extends(content, format)?
+    };
     let ParsedConfig {
         models,
         extends_map,
@@ -131,6 +141,7 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
         graph_metrics,
         graph_metadata,
         metric_scopes,
+        strict_metric_scope,
         ..
     } = parsed;
     let model_order: Vec<String> = models.iter().map(|model| model.name.clone()).collect();
@@ -165,7 +176,7 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
         }
     }
     register_graph_metrics(&mut graph, &graph_metrics)?;
-    if !metric_scopes.is_empty() {
+    if strict_metric_scope || !metric_scopes.is_empty() {
         graph.set_metric_scopes(metric_scopes)?;
     }
     for parameter in top_level_parameters {
@@ -614,6 +625,7 @@ fn load_sources_with_metadata(
     let mut explicit_rel_models: HashSet<String> = HashSet::new();
     let mut merged_graph_metadata: Option<serde_json::Value> = None;
     let mut all_metric_scopes: HashMap<String, String> = HashMap::new();
+    let mut any_strict_metric_scope = false;
 
     for (path, content) in sources {
         let ext = Path::new(&path)
@@ -644,6 +656,7 @@ fn load_sources_with_metadata(
                     graph_metrics,
                     graph_metadata,
                     metric_scopes,
+                    strict_metric_scope,
                     explicit_relationships,
                 } = parsed;
 
@@ -675,6 +688,7 @@ fn load_sources_with_metadata(
                 all_saved_queries.extend(saved_queries);
                 all_graph_metrics.extend(graph_metrics);
                 all_metric_scopes.extend(metric_scopes);
+                any_strict_metric_scope |= strict_metric_scope;
                 merge_graph_metadata(&mut merged_graph_metadata, graph_metadata);
             }
             Some("sql") => {
@@ -756,7 +770,7 @@ fn load_sources_with_metadata(
         }
     }
     register_graph_metrics(&mut graph, &all_graph_metrics)?;
-    if !all_metric_scopes.is_empty() {
+    if any_strict_metric_scope || !all_metric_scopes.is_empty() {
         graph.set_metric_scopes(all_metric_scopes)?;
     }
     for parameter in all_top_level_parameters {
@@ -986,9 +1000,46 @@ fn substitute_env_vars(content: &str) -> String {
         .into_owned()
 }
 
-/// Parse content and return extends map for inheritance resolution
+fn substitute_env_vars_in_yaml_value(value: &mut serde_yaml::Value) {
+    match value {
+        serde_yaml::Value::String(text) => {
+            *text = substitute_env_vars(text);
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                substitute_env_vars_in_yaml_value(item);
+            }
+        }
+        serde_yaml::Value::Mapping(mapping) => {
+            for (_, v) in mapping.iter_mut() {
+                substitute_env_vars_in_yaml_value(v);
+            }
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            substitute_env_vars_in_yaml_value(&mut tagged.value);
+        }
+        _ => {}
+    }
+}
+
+/// Parse content and return extends map for inheritance resolution.
+///
+/// Environment variable substitution runs *after* YAML parsing on scalar string
+/// values only (and only for native `Sqlctx` configs) so newlines inside env var
+/// values cannot inject YAML keys (e.g., overriding `security:`), and Cube
+/// (`${CUBE}`) or Ossie (`$BODY$`) documents are never corrupted.
 fn parse_content_with_extends(content: &str, format: ConfigFormat) -> Result<ParsedConfig> {
-    parse_literal_content_with_extends(&substitute_env_vars(content), format)
+    match format {
+        ConfigFormat::Sqlctx => {
+            let mut root: serde_yaml::Value = serde_yaml::from_str(content)
+                .map_err(|e| SqlctxError::Validation(format!("YAML parse error: {e}")))?;
+            substitute_env_vars_in_yaml_value(&mut root);
+            let serialized = serde_yaml::to_string(&root)
+                .map_err(|e| SqlctxError::Validation(format!("YAML serialize error: {e}")))?;
+            parse_literal_content_with_extends(&serialized, format)
+        }
+        _ => parse_literal_content_with_extends(content, format),
+    }
 }
 
 fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Result<ParsedConfig> {
@@ -1054,6 +1105,7 @@ fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Re
                 models: scope.models,
                 graph_metrics: scope.metrics,
                 metric_scopes,
+                strict_metric_scope: true,
                 explicit_relationships: true,
                 ..Default::default()
             })
@@ -2690,5 +2742,38 @@ sql_segments: |
     fn test_versioned_ossie_semantic_model_routes_to_ossie_forward_adapter() {
         let yaml = "version: '0.1.1'\nsemantic_model:\n  - name: shop\n    datasets: []\n";
         assert_eq!(detect_format(yaml).unwrap(), ConfigFormat::Ossie);
+    }
+
+    #[test]
+    fn test_env_substitution_cannot_inject_yaml_structure_via_newlines() {
+        std::env::set_var(
+            "SQLCTX_TEST_INJECT_NEWLINE",
+            "harmless\n    security:\n      access: true",
+        );
+        let yaml = r#"
+models:
+  - name: orders
+    table: orders
+    primary_key: id
+    description: ${SQLCTX_TEST_INJECT_NEWLINE}
+    security:
+      access: false
+"#;
+        let loaded = load_from_string_with_metadata(yaml).unwrap();
+        let orders = loaded.graph.get_model("orders").unwrap();
+        assert_eq!(
+            orders.security.as_ref().map(|s| &s.access),
+            Some(&crate::core::AccessRule::Bool(false)),
+            "newline in env var must not override security policy"
+        );
+        assert!(
+            orders
+                .description
+                .as_deref()
+                .unwrap_or("")
+                .contains("security:"),
+            "newline content should stay inside the description string scalar"
+        );
+        std::env::remove_var("SQLCTX_TEST_INJECT_NEWLINE");
     }
 }

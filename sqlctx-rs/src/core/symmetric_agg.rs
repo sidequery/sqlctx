@@ -119,7 +119,7 @@ pub fn build_symmetric_aggregate_sql_with_key_expr(
         ),
         SqlDialect::Postgres => (
             format!("(hashtextextended({pk_col}::text, 0)::numeric * 1000000000000::numeric)"),
-            format!("CAST(COALESCE({measure_col}, 0) AS numeric)"),
+            format!("CAST(COALESCE({measure_col}, 0) AS NUMERIC)"),
         ),
         SqlDialect::Snowflake => (
             format!("(HASH({pk_col})::NUMBER(38, 0) * 1000000000000::NUMBER(38, 0))"),

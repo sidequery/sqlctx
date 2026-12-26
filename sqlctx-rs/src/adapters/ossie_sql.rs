@@ -354,8 +354,17 @@ fn source_sql(expression: &Expression) -> polyglot_sql::Result<String> {
     Dialect::get(DialectType::Snowflake).generate(expression)
 }
 
+fn parse_one_guarded(sql: &str, dialect: DialectType) -> polyglot_sql::Result<Expression> {
+    let mut expressions = crate::semantic_input::dialects::parse_many(sql, dialect)
+        .map_err(|error| invalid(error.to_string()))?;
+    if expressions.len() != 1 {
+        return Err(invalid("Expected a single SQL expression"));
+    }
+    Ok(expressions.remove(0))
+}
+
 fn parse_source(sql: &str) -> polyglot_sql::Result<Expression> {
-    polyglot_sql::parse_one(sql, DialectType::Snowflake)
+    parse_one_guarded(sql, DialectType::Snowflake)
 }
 
 fn extract(part: &str, value: Expression) -> polyglot_sql::Result<Expression> {
@@ -586,7 +595,7 @@ fn iso_weekday(value: Expression, target: DialectType) -> polyglot_sql::Result<E
         }
         DialectType::Databricks => {
             let date = Dialect::get(target).generate(&value)?;
-            polyglot_sql::parse_one(
+            parse_one_guarded(
                 &format!(
                     "(UNIX_DATE(CAST({date} AS DATE)) - {} + 1)",
                     databricks_monday(&date)
@@ -601,7 +610,7 @@ fn iso_weekday(value: Expression, target: DialectType) -> polyglot_sql::Result<E
             let sql = format!(
                 "(DATE_DIFF(DATE({date}), DATE_TRUNC(DATE({date}), WEEK(MONDAY)), DAY) + 1)"
             );
-            polyglot_sql::parse_one(&sql, target)
+            parse_one_guarded(&sql, target)
         }
         _ => Err(invalid("Unsupported ISO weekday target")),
     }
@@ -631,7 +640,7 @@ fn iso_week_difference(
     if target == DialectType::BigQuery {
         // Timestamp arguments select TIMESTAMP_DIFF, which has no WEEK
         // granularity. Convert both to dates before counting Mondays.
-        return polyglot_sql::parse_one(
+        return parse_one_guarded(
             &format!("DATE_DIFF({}, {}, WEEK(MONDAY))", date(end)?, date(start)?),
             target,
         );
@@ -647,7 +656,7 @@ fn iso_week_difference(
         DialectType::ClickHouse => format!("dateDiff('week', {start}, {end})"),
         _ => return Err(invalid("Unsupported ISO week target")),
     };
-    polyglot_sql::parse_one(&sql, target)
+    parse_one_guarded(&sql, target)
 }
 
 // The query compilers use DuckDB as an intermediate dialect. Polyglot leaves
@@ -881,7 +890,7 @@ fn normalize(
                     )))
                 }
             };
-            polyglot_sql::parse_one(&sql, target)
+            parse_one_guarded(&sql, target)
         }
         Expression::DateDiff(function) if converter && target == DialectType::ClickHouse => {
             let unit = function
@@ -897,7 +906,7 @@ fn normalize(
             ))))
         }
         Expression::CurrentTime(_) if target == DialectType::DuckDB => {
-            polyglot_sql::parse_one("LOCALTIME", target)
+            parse_one_guarded("LOCALTIME", target)
         }
         Expression::DateAdd(function) if target == DialectType::DuckDB => duckdb_date_add_ast(
             &format!("{:?}", function.unit),
@@ -960,7 +969,7 @@ fn normalize(
                     )))
                 }
             };
-            polyglot_sql::parse_one(&sql, target)
+            parse_one_guarded(&sql, target)
         }
         Expression::Log(function) if function.base.is_some() => {
             let base = function.base.unwrap();
@@ -1060,17 +1069,64 @@ fn normalize(
         Expression::Function(function) => {
             let name = function.name.to_uppercase();
             let args = &function.args;
+            // Polyglot parses Snowflake REGEXP_LIKE and DATE_TRUNC as generic Function nodes.
+            if name == "REGEXP_LIKE" && args.len() == 2 {
+                return match target {
+                    DialectType::DuckDB => Ok(Expression::Function(Box::new(Function::new(
+                        "REGEXP_MATCHES",
+                        vec![args[0].clone(), args[1].clone()],
+                    )))),
+                    DialectType::Snowflake => Ok(Expression::Gt(Box::new(BinaryOp::new(
+                        Expression::Function(Box::new(Function::new(
+                            "REGEXP_INSTR",
+                            vec![args[0].clone(), args[1].clone()],
+                        ))),
+                        Expression::number(0),
+                    )))),
+                    _ => Ok(Expression::Function(function)),
+                };
+            }
+            if name == "DATE_TRUNC" && args.len() == 2 {
+                let unit_str = match crate::core::literal(&args[0]) {
+                    Some(polyglot_sql::expressions::Literal::String(u)) => Some(u.to_uppercase()),
+                    _ => match &args[0] {
+                        Expression::Var(v) => Some(v.this.to_uppercase()),
+                        Expression::Identifier(id) => Some(id.name.to_uppercase()),
+                        Expression::Column(col) if col.table.is_none() => {
+                            Some(col.name.name.to_uppercase())
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(unit) = unit_str {
+                    match unit.as_str() {
+                        "YEAR" | "QUARTER" | "MONTH" | "WEEK" | "DAY" | "HOUR" | "MINUTE"
+                        | "SECOND" => {
+                            if unit == "WEEK"
+                                && matches!(target, DialectType::BigQuery | DialectType::Snowflake)
+                            {
+                                return Ok(week_trunc_ast(args[1].clone(), target));
+                            }
+                        }
+                        other => {
+                            return Err(invalid(format!(
+                                "Unsupported OSSIE_SQL_2026 truncation part {other:?}"
+                            )));
+                        }
+                    }
+                }
+            }
             let rendered = args
                 .iter()
                 .map(source_sql)
                 .collect::<polyglot_sql::Result<Vec<_>>>()?;
             if target == DialectType::DuckDB {
                 match (name.as_str(), rendered.as_slice()) {
-                    ("CURRENT_TIME", []) => return polyglot_sql::parse_one("LOCALTIME", target),
+                    ("CURRENT_TIME", []) => return parse_one_guarded("LOCALTIME", target),
                     ("CURRENT_TIMESTAMP", []) => {
-                        return polyglot_sql::parse_one("CURRENT_TIMESTAMP", target)
+                        return parse_one_guarded("CURRENT_TIMESTAMP", target)
                     }
-                    ("CURRENT_DATE", []) => return polyglot_sql::parse_one("CURRENT_DATE", target),
+                    ("CURRENT_DATE", []) => return parse_one_guarded("CURRENT_DATE", target),
                     ("DATEADD", [unit, _, _]) => {
                         return duckdb_date_add_ast(unit, args[1].clone(), args[2].clone())
                     }

@@ -9412,29 +9412,30 @@ models:
         assert!(meta.contains("\"referenced_table_name\":\"users\""));
 
         // Multi-model derived graph metric validates join path between disconnected models
-        let disconnected_yaml = r#"
-models:
-  - name: orders
-    table: orders
-    primary_key: id
-    metrics:
-      - name: rev
-        agg: sum
-        sql: amount
-  - name: costs
-    table: costs
-    primary_key: id
-    metrics:
-      - name: spend
-        agg: sum
-        sql: amount
-metrics:
-  - name: profit
-    type: derived
-    sql: orders.rev - costs.spend
-"#;
-        let runtime = SqlctxRuntime::from_yaml(disconnected_yaml).unwrap();
-        let errs = runtime.validate_query_references(&["profit".into()], &[]);
+        let mut disconnected_graph = SemanticGraph::new();
+        disconnected_graph
+            .add_model(
+                Model::new("orders", "id")
+                    .with_table("orders")
+                    .with_metric(Metric::sum("rev", "amount")),
+            )
+            .unwrap();
+        disconnected_graph
+            .add_model(
+                Model::new("costs", "id")
+                    .with_table("costs")
+                    .with_metric(Metric::sum("spend", "amount")),
+            )
+            .unwrap();
+        disconnected_graph
+            .add_metric(Metric::derived("profit", "orders.rev - costs.spend"))
+            .unwrap();
+        let errs = validate_query_references(
+            &disconnected_graph,
+            &["profit".into()],
+            &[],
+            &QueryValidationContext::default(),
+        );
         assert!(
             errs.iter().any(|e| e.contains("No join path")),
             "expected join path error, got {errs:?}"

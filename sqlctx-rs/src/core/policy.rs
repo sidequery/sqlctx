@@ -358,10 +358,12 @@ fn replace_policy_markers(
                 }
             };
             *value = value.replace(&output.marker, &output.text);
-        } else if token.token_type == TokenType::Identifier
-            && sql
-                .get(start..end)
-                .is_some_and(|raw| raw.starts_with('"') && raw.ends_with('"'))
+        } else if matches!(
+            token.token_type,
+            TokenType::Identifier | TokenType::QuotedIdentifier
+        ) && sql
+            .get(start..end)
+            .is_some_and(|raw| raw.starts_with('"') && raw.ends_with('"'))
             && token.text.trim() == output.marker
         {
             // Backwards compatibility for legacy standalone "{{ user.attr }}" templates.
@@ -604,14 +606,11 @@ mod tests {
             render_row_filter(evil, &user),
             Err(PolicyError::RowFilter { .. })
         ));
+        // Flat non-constant list literal exceeds POLICY_TEMPLATE_FUEL VM instructions without deep recursion.
+        let huge_list = format!("[{}]|length > 0", vec!["user"; 105_000].join(","));
         assert!(matches!(
-            evaluate_access(
-                &AccessRule::Expression(
-                    "range(1000)|list|length > 0 and range(100000)|list|length > 0".into()
-                ),
-                Some(&user)
-            ),
-            Err(PolicyError::AccessExpression { .. })
+            evaluate_access(&AccessRule::Expression(huge_list), Some(&user)),
+            Err(PolicyError::AccessExpression { detail, .. }) if detail.contains("fuel")
         ));
     }
 }

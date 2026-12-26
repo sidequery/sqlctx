@@ -141,7 +141,7 @@ pub(crate) fn merge_security_policies(
             if p_expr == c_expr {
                 AccessRule::Expression(p.clone())
             } else {
-                AccessRule::Expression(format!("(({p_expr}) and ({c_expr}))"))
+                AccessRule::Expression(format!("({p_expr}) and ({c_expr})"))
             }
         }
     };

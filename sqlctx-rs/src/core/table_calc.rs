@@ -366,11 +366,11 @@ mod tests {
     fn test_percentile_includes_partition_by() {
         let calc = TableCalculation::new("pct_in_cat", TableCalcType::Percentile)
             .with_field("revenue")
-            .with_partition_by(vec!["category".into()])
-            .with_order_by(vec!["revenue".into()]);
+            .with_percentile(0.5)
+            .with_partition_by(vec!["category".into()]);
         let sql = calc.to_sql().unwrap();
+        assert!(sql.contains("QUANTILE_CONT(revenue, 0.5)"), "{sql}");
         assert!(sql.contains("PARTITION BY category"), "{sql}");
-        assert!(sql.contains("ORDER BY revenue"), "{sql}");
     }
 
     #[test]

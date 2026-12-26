@@ -1292,8 +1292,9 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
         fields: &HashMap<String, BTreeSet<String>>,
         metrics: &HashMap<String, BTreeSet<String>>,
         draft: bool,
+        from_nonportable: bool,
     ) -> Result<()> {
-        if draft && label == "OSSIE_SQL_2026" {
+        if draft && (label == "OSSIE_SQL_2026" || from_nonportable) {
             if let Some(function) = agg_function(value) {
                 let argument = agg_argument(function).map_err(SqlctxError::Validation)?;
                 let column = &argument["column"];
@@ -1364,12 +1365,12 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
         match value {
             Value::Object(object) => {
                 for child in object.values() {
-                    check(child, label, owner, fields, metrics, draft)?;
+                    check(child, label, owner, fields, metrics, draft, from_nonportable)?;
                 }
             }
             Value::Array(values) => {
                 for child in values {
-                    check(child, label, owner, fields, metrics, draft)?;
+                    check(child, label, owner, fields, metrics, draft, from_nonportable)?;
                 }
             }
             _ => {}
@@ -1460,28 +1461,29 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
             let expression = &declaration["expression"];
             let mut variants = Vec::new();
             if let Some(sql) = expression["sql"].as_str() {
-                variants.push(("OSSIE_SQL_2026", sql));
+                variants.push(("OSSIE_SQL_2026", sql, false));
             }
-            for variant in expression["dialects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(
-                    expression["nonportable_dialects"]
-                        .as_array()
-                        .into_iter()
-                        .flatten(),
-                )
-            {
+            for variant in expression["dialects"].as_array().into_iter().flatten() {
                 if let (Some(label), Some(sql)) =
                     (variant["dialect"].as_str(), variant["expression"].as_str())
                 {
                     if label != "OSSIE_SQL_2026" || expression.get("sql").is_none() {
-                        variants.push((label, sql));
+                        variants.push((label, sql, false));
                     }
                 }
             }
-            for (label, sql) in variants {
+            for variant in expression["nonportable_dialects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let (Some(label), Some(sql)) =
+                    (variant["dialect"].as_str(), variant["expression"].as_str())
+                {
+                    variants.push((label, sql, true));
+                }
+            }
+            for (label, sql, from_nonportable) in variants {
                 if sql.trim().is_empty() || label.trim().is_empty() {
                     diagnostics.push(diagnostic(
                         "ossie.semantic.expression.text_empty",
@@ -1489,6 +1491,11 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
                         &pointer,
                         scope_id,
                     ));
+                    continue;
+                }
+                // `OSSIE_SQL_2026` inside `nonportable_dialects` is deliberately distinct
+                // from portable `expression.sql` and is never selected for lowering.
+                if from_nonportable && label == "OSSIE_SQL_2026" {
                     continue;
                 }
                 let dialect = match label {
@@ -1511,9 +1518,15 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
                 match parsed {
                     Ok(ast) if metric => {
                         let value = serde_json::to_value(ast).expect("serializable SQL AST");
-                        if let Err(error) =
-                            check(&value, label, owner.as_deref(), &fields, &metrics, draft)
-                        {
+                        if let Err(error) = check(
+                            &value,
+                            label,
+                            owner.as_deref(),
+                            &fields,
+                            &metrics,
+                            draft,
+                            from_nonportable,
+                        ) {
                             diagnostics.push(diagnostic(
                                 "ossie.semantic.metric.reference_invalid",
                                 error.to_string(),

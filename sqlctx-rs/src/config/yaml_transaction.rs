@@ -385,7 +385,11 @@ impl YamlBatch {
                 "Model files changed while waiting, retry apply".into(),
             ));
         }
-        let pending = pending(&paths, (!dry_run).then_some(root))?;
+        // Bound directory opens at the chosen project root; single-file opens still
+        // check same-owner ancestor directories so a nested file cannot silently
+        // overwrite an active multi-file project journal.
+        let boundary = (!dry_run && path.is_dir()).then_some(root);
+        let pending = pending(&paths, boundary)?;
         let mut files = BTreeMap::new();
         for file in paths {
             // Only a retrying writer may use the physical, partially

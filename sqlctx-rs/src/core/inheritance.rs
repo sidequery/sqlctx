@@ -427,7 +427,7 @@ mod tests {
             row_filters: vec!["tier = 'pro'".into()],
         });
 
-        let merged = merge_model(&base, &child);
+        let merged = merge_model(&child, &base);
         assert_eq!(merged.visibility.as_deref(), Some("internal"));
         let sec = merged.security.as_ref().expect("merged security");
         assert_eq!(

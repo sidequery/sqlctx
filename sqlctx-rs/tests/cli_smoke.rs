@@ -760,7 +760,8 @@ fn cli_preagg_apply_resumes_one_generation_across_nested_files() {
     assert!(!marker.exists());
 
     // Force the actual publisher to fail after replacing the first file.
-    // The editor's save must survive and the journal must remain intact.
+    // The editor's save must survive, already-written files roll back cleanly,
+    // and no orphaned journal remains (TLA+ RecommendationApply::Rollback).
     fs::write(&orders, model("orders")).unwrap();
     fs::write(&returns, model("returns")).unwrap();
     let batch = sqlctx::config::YamlBatch::open(&root, false).unwrap();
@@ -773,15 +774,43 @@ fn cli_preagg_apply_resumes_one_generation_across_nested_files() {
     fs::write(&returns, "# edited").unwrap();
     assert!(batch.publish(updates).is_err());
     assert_eq!(fs::read_to_string(&returns).unwrap(), "# edited");
-    assert_eq!(fs::read_to_string(&orders).unwrap(), after_orders);
-    assert!(marker.is_file());
+    assert_eq!(fs::read_to_string(&orders).unwrap(), model("orders"));
+    assert!(!marker.exists());
+
+    // Now simulate an abrupt mid-publish crash after writing `orders` but before
+    // `returns`, leaving `.sqlctx-apply.pending` on disk for crash-recovery checks.
+    fs::write(&orders, &after_orders).unwrap();
+    fs::write(&returns, model("returns")).unwrap();
+    let canonical_root = root.canonicalize().unwrap();
+    let rel_orders = orders
+        .canonicalize()
+        .unwrap()
+        .strip_prefix(&canonical_root)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let rel_returns = returns
+        .canonicalize()
+        .unwrap()
+        .strip_prefix(&canonical_root)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let crash_journal = serde_json::json!({
+        "version": 1,
+        "files": [
+            {"path": rel_orders, "original": model("orders"), "rendered": after_orders},
+            {"path": rel_returns, "original": model("returns"), "rendered": after_returns}
+        ]
+    });
+    fs::write(&marker, serde_json::to_vec(&crash_journal).unwrap()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(marker.metadata().unwrap().permissions().mode() & 0o077, 0);
     }
-    // With the conflict resolved, readers see a single old generation.
-    fs::write(&returns, model("returns")).unwrap();
+    // Readers see a single old generation while the crash journal is pending.
     let before = sqlctx::load_from_directory(&root).unwrap();
     for name in ["orders", "returns"] {
         assert!(before.get_model(name).unwrap().pre_aggregations.is_empty());
