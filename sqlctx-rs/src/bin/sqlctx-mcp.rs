@@ -3,13 +3,18 @@
 //! This binary provides Rust-native MCP tools for semantic model introspection
 //! and query compilation/execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "mcp-adbc")]
+use std::time::Duration;
 
 #[cfg(feature = "mcp-adbc")]
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
+use polyglot_sql::expressions::Select;
+use polyglot_sql::{traversal::ExpressionWalk, Dialect, DialectType, Expression, TokenType};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
@@ -25,16 +30,27 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use sqlctx::core::AccessRule;
+#[cfg(feature = "mcp-adbc")]
+use sqlctx::db::ConnectionSpec;
 use sqlctx::runtime::interpolate_query_filters;
 #[cfg(feature = "mcp-adbc")]
 use sqlctx::{
     chart_auto_detect_columns, chart_encoding_type, chart_format_label, chart_select_type,
 };
 #[cfg(feature = "mcp-adbc")]
-use sqlctx::{execute_with_adbc, AdbcExecutionRequest, AdbcExecutionResult, AdbcValue};
+use sqlctx::{AdbcExecutionRequest, AdbcExecutionResult, AdbcValue};
 use sqlctx::{Metric, Model, Relationship, RelationshipType, SemanticQuery, SqlctxRuntime};
+#[cfg(feature = "mcp-adbc")]
+use tokio::sync::Semaphore;
 
 const CATALOG_RESOURCE_URI: &str = "semantic://catalog";
+const DEFAULT_MAX_CONCURRENT_QUERIES: usize = 8;
+const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_MAX_RESULT_ROWS: usize = 100_000;
+const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(feature = "mcp-adbc")]
+const DEFAULT_MAX_CHART_ROWS: usize = 10_000;
 #[cfg(feature = "mcp-adbc")]
 const CHART_COLORS: [&str; 8] = [
     "#2E5EAA", "#E8702A", "#4C9A2A", "#9B59B6", "#1ABC9C", "#E74C3C", "#F39C12", "#34495E",
@@ -49,35 +65,141 @@ type ConnectionOption = (OptionConnection, OptionValue);
 #[cfg(not(feature = "mcp-adbc"))]
 type ConnectionOption = (String, String);
 
+fn redact_uri_for_log(uri: &str) -> String {
+    #[cfg(feature = "mcp-adbc")]
+    {
+        ConnectionSpec::redact_url(uri)
+    }
+    #[cfg(not(feature = "mcp-adbc"))]
+    {
+        if let Some(scheme_idx) = uri.find("://") {
+            let after_scheme = &uri[scheme_idx + 3..];
+            if let Some(at_idx) = after_scheme.find('@') {
+                let prefix = &uri[..scheme_idx + 3];
+                let rest = &after_scheme[at_idx + 1..];
+                let host_only = rest.split('?').next().unwrap_or(rest);
+                return format!("{prefix}<redacted>@{host_only}");
+            }
+            if let Some(q_idx) = uri.find('?') {
+                return format!("{}?<redacted>", &uri[..q_idx]);
+            }
+        }
+        uri.to_string()
+    }
+}
+
 #[cfg_attr(not(feature = "mcp-adbc"), allow(dead_code))]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct SqlctxMcpServer {
     runtime: Arc<SqlctxRuntime>,
+    enforce_visibility: bool,
+    user_attributes: Option<JsonMap<String, JsonValue>>,
     adbc_driver: Option<String>,
     adbc_uri: Option<String>,
     adbc_entrypoint: Option<String>,
     database_options: Vec<DatabaseOption>,
     connection_options: Vec<ConnectionOption>,
+    #[cfg(feature = "mcp-adbc")]
+    adbc_semaphore: Arc<Semaphore>,
+    max_concurrent_queries: usize,
+    query_timeout_secs: u64,
+    max_result_rows: usize,
+    max_result_bytes: usize,
     tool_router: ToolRouter<Self>,
 }
 
-#[derive(Debug, Default)]
+impl fmt::Debug for SqlctxMcpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqlctxMcpServer")
+            .field("enforce_visibility", &self.enforce_visibility)
+            .field(
+                "user_attributes",
+                &self.user_attributes.as_ref().map(|_| "<redacted>"),
+            )
+            .field("adbc_driver", &self.adbc_driver)
+            .field(
+                "adbc_uri",
+                &self.adbc_uri.as_deref().map(redact_uri_for_log),
+            )
+            .field("adbc_entrypoint", &self.adbc_entrypoint)
+            .field("database_options_count", &self.database_options.len())
+            .field("connection_options_count", &self.connection_options.len())
+            .field("max_concurrent_queries", &self.max_concurrent_queries)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("max_result_rows", &self.max_result_rows)
+            .field("max_result_bytes", &self.max_result_bytes)
+            .finish()
+    }
+}
+
 struct ServerConfig {
     models_path: String,
+    enforce_visibility: bool,
+    user_attributes: Option<JsonMap<String, JsonValue>>,
     adbc_driver: Option<String>,
     adbc_uri: Option<String>,
     adbc_entrypoint: Option<String>,
     database_options: Vec<DatabaseOption>,
     connection_options: Vec<ConnectionOption>,
+    max_concurrent_queries: usize,
+    query_timeout_secs: u64,
+    max_result_rows: usize,
+    max_result_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            models_path: String::new(),
+            enforce_visibility: false,
+            user_attributes: None,
+            adbc_driver: None,
+            adbc_uri: None,
+            adbc_entrypoint: None,
+            database_options: Vec::new(),
+            connection_options: Vec::new(),
+            max_concurrent_queries: DEFAULT_MAX_CONCURRENT_QUERIES,
+            query_timeout_secs: DEFAULT_QUERY_TIMEOUT_SECS,
+            max_result_rows: DEFAULT_MAX_RESULT_ROWS,
+            max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
+        }
+    }
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("models_path", &self.models_path)
+            .field("enforce_visibility", &self.enforce_visibility)
+            .field(
+                "user_attributes",
+                &self.user_attributes.as_ref().map(|_| "<redacted>"),
+            )
+            .field("adbc_driver", &self.adbc_driver)
+            .field(
+                "adbc_uri",
+                &self.adbc_uri.as_deref().map(redact_uri_for_log),
+            )
+            .field("adbc_entrypoint", &self.adbc_entrypoint)
+            .field("database_options_count", &self.database_options.len())
+            .field("connection_options_count", &self.connection_options.len())
+            .field("max_concurrent_queries", &self.max_concurrent_queries)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("max_result_rows", &self.max_result_rows)
+            .field("max_result_bytes", &self.max_result_bytes)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct GetModelsRequest {
     #[serde(default)]
     model_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct QueryRequest {
     #[serde(default)]
     dimensions: Vec<String>,
@@ -106,6 +228,7 @@ struct QueryRequest {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ValidateQueryRequest {
     #[serde(default)]
     dimensions: Vec<String>,
@@ -114,11 +237,13 @@ struct ValidateQueryRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SQLRequest {
     query: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ChartRequest {
     #[serde(default)]
     dimensions: Vec<String>,
@@ -160,15 +285,127 @@ fn default_chart_height() -> usize {
     400
 }
 
+fn evaluate_access_rule(
+    access: &AccessRule,
+    user_attributes: Option<&JsonMap<String, JsonValue>>,
+) -> bool {
+    let AccessRule::Expression(source) = access else {
+        return matches!(access, AccessRule::Bool(true));
+    };
+    let mut expression_source = source.trim();
+    if expression_source.starts_with("{{") && expression_source.ends_with("}}") {
+        expression_source = expression_source[2..expression_source.len() - 2].trim();
+    }
+    let mut environment = minijinja::Environment::new();
+    environment.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+    let empty = JsonMap::new();
+    let attrs = user_attributes.unwrap_or(&empty);
+    let Ok(expression) = environment.compile_expression(expression_source) else {
+        return false;
+    };
+    match expression.eval(json!({ "user": attrs })) {
+        Ok(result) if !result.is_undefined() => result.is_true(),
+        _ => false,
+    }
+}
+
+fn model_is_accessible(
+    model: &Model,
+    enforce_visibility: bool,
+    user_attributes: Option<&JsonMap<String, JsonValue>>,
+) -> bool {
+    if enforce_visibility
+        && model
+            .visibility
+            .as_deref()
+            .is_some_and(|v| !v.eq_ignore_ascii_case("public"))
+    {
+        return false;
+    }
+    if let Some(security) = &model.security {
+        if !evaluate_access_rule(&security.access, user_attributes) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_server_filter(filter: &str) -> Result<(), String> {
+    let trimmed = filter.trim();
+    if trimmed.is_empty() {
+        return Err("Filter expression cannot be empty".to_string());
+    }
+    let dialect = Dialect::get(DialectType::DuckDB);
+    let mut tokens = dialect
+        .tokenize(trimmed)
+        .map_err(|_| "Invalid filter expression".to_string())?;
+    if tokens
+        .last()
+        .is_some_and(|t| t.token_type == TokenType::Eof)
+    {
+        tokens.pop();
+    }
+    if tokens
+        .iter()
+        .any(|t| t.token_type == TokenType::Semicolon)
+    {
+        return Err("Filter contains disallowed SQL: multi-statement input".to_string());
+    }
+    let wrapped = format!("SELECT 1 WHERE {trimmed}");
+    let mut statements = dialect
+        .parse(&wrapped)
+        .map_err(|_| "Invalid filter expression".to_string())?;
+    if statements.len() != 1 {
+        return Err("Filter contains disallowed SQL: multi-statement input".to_string());
+    }
+    let Expression::Select(mut select) = statements.remove(0) else {
+        return Err("Filter contains disallowed SQL".to_string());
+    };
+    let Some(where_clause) = select.where_clause.take() else {
+        return Err("Invalid filter expression".to_string());
+    };
+    select.expressions.clear();
+    select.leading_comments.clear();
+    select.post_select_comments.clear();
+    if *select != Select::new() {
+        return Err("Filter contains disallowed SQL clauses".to_string());
+    }
+    for node in where_clause.this.dfs() {
+        if node.is_statement()
+            || matches!(
+                node,
+                Expression::Select(_)
+                    | Expression::Union(_)
+                    | Expression::Intersect(_)
+                    | Expression::Except(_)
+                    | Expression::Subquery(_)
+                    | Expression::Values(_)
+            )
+        {
+            return Err("Filter contains disallowed SQL".to_string());
+        }
+    }
+    Ok(())
+}
+
 impl SqlctxMcpServer {
     fn new(runtime: SqlctxRuntime, config: ServerConfig) -> Self {
+        let max_concurrent_queries = config.max_concurrent_queries.max(1);
         Self {
             runtime: Arc::new(runtime),
+            enforce_visibility: config.enforce_visibility,
+            user_attributes: config.user_attributes,
             adbc_driver: config.adbc_driver,
             adbc_uri: config.adbc_uri,
             adbc_entrypoint: config.adbc_entrypoint,
             database_options: config.database_options,
             connection_options: config.connection_options,
+            #[cfg(feature = "mcp-adbc")]
+            adbc_semaphore: Arc::new(Semaphore::new(max_concurrent_queries)),
+            max_concurrent_queries,
+            query_timeout_secs: config.query_timeout_secs.max(1),
+            max_result_rows: config.max_result_rows,
+            max_result_bytes: config.max_result_bytes,
             tool_router: Self::tool_router(),
         }
     }
@@ -198,6 +435,10 @@ impl SqlctxMcpServer {
             .map_err(|e| {
             McpError::invalid_params(format!("failed to interpolate query parameters: {e}"), None)
         })?;
+        for filter in &filters {
+            validate_server_filter(filter)
+                .map_err(|message| McpError::invalid_params(message, None))?;
+        }
 
         let mut query = SemanticQuery::new()
             .with_dimensions(request.dimensions.clone())
@@ -207,6 +448,8 @@ impl SqlctxMcpServer {
             .with_parameter_values(parameter_values)
             .with_ungrouped(request.ungrouped)
             .with_use_preaggregations(request.use_preaggregations);
+        query.enforce_visibility = self.enforce_visibility;
+        query.user_attributes = self.user_attributes.clone();
 
         if !request.order_by.is_empty() {
             query = query.with_order_by(request.order_by.clone());
@@ -223,7 +466,7 @@ impl SqlctxMcpServer {
             .map_err(|e| McpError::invalid_params(format!("failed to compile query: {e}"), None))
     }
 
-    fn execute_sql_tool_response(
+    async fn execute_sql_tool_response(
         &self,
         sql: String,
         original_sql: Option<String>,
@@ -243,24 +486,32 @@ impl SqlctxMcpServer {
 
         #[cfg(feature = "mcp-adbc")]
         {
-            let result = self.execute_sql_with_adbc(&sql)?;
+            let result = self
+                .execute_sql_with_adbc(&sql, self.max_result_rows, self.max_result_bytes)
+                .await?;
             let rows = adbc_rows_to_json_rows(&result.columns, &result.rows);
+            let row_count = rows.len();
             let mut response = JsonMap::new();
             response.insert("sql".to_string(), json!(sql));
             if let Some(original_sql) = original_sql {
                 response.insert("original_sql".to_string(), json!(original_sql));
             }
-            response.insert("rows".to_string(), JsonValue::Array(rows.clone()));
-            response.insert("row_count".to_string(), json!(rows.len()));
+            response.insert("rows".to_string(), JsonValue::Array(rows));
+            response.insert("row_count".to_string(), json!(row_count));
             Ok(CallToolResult::structured(JsonValue::Object(response)))
         }
     }
 
     #[cfg(feature = "mcp-adbc")]
-    fn execute_sql_with_adbc(&self, sql: &str) -> Result<AdbcExecutionResult, McpError> {
+    async fn execute_sql_with_adbc(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<AdbcExecutionResult, McpError> {
         sqlctx::sql::require_query_only_sql(sql)
             .map_err(|message| McpError::invalid_params(message, None))?;
-        let Some(driver) = self.adbc_driver.as_ref() else {
+        let Some(driver) = self.adbc_driver.clone() else {
             return Err(McpError::invalid_params(
                 "ADBC driver is not configured. Set SQLCTX_MCP_ADBC_DRIVER or pass --driver."
                     .to_string(),
@@ -268,17 +519,72 @@ impl SqlctxMcpServer {
             ));
         };
 
-        execute_with_adbc(AdbcExecutionRequest {
-            driver: driver.clone(),
+        let permit = self
+            .adbc_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                McpError::internal_error(
+                    "Too many concurrent queries; retry later".to_string(),
+                    None,
+                )
+            })?;
+        let request = AdbcExecutionRequest {
+            driver,
             sql: sql.to_string(),
             uri: self.adbc_uri.clone(),
             entrypoint: self.adbc_entrypoint.clone(),
             database_options: self.database_options.clone(),
             connection_options: self.connection_options.clone(),
-        })
-        .map_err(|e| {
-            McpError::internal_error(format!("failed to execute query via ADBC: {e}"), None)
-        })
+        };
+        let timeout = Duration::from_secs(self.query_timeout_secs.max(1));
+        let redacted_uri = self.adbc_uri.clone();
+
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = done_tx.send(request.execute_bounded(Some(max_rows), Some(max_bytes)));
+        });
+        let exec_result = tokio::task::spawn_blocking(move || done_rx.recv_timeout(timeout))
+            .await
+            .map_err(|_| {
+                McpError::internal_error(
+                    "Query execution terminated unexpectedly".to_string(),
+                    None,
+                )
+            })?;
+
+        match exec_result {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(err)) => {
+                let raw = err.to_string();
+                let redacted = if let Some(uri) = redacted_uri.as_deref() {
+                    raw.replace(uri, &redact_uri_for_log(uri))
+                } else {
+                    raw
+                };
+                eprintln!("sqlctx-mcp ADBC execution error: {redacted}");
+                if redacted.contains("exceeded max") {
+                    Err(McpError::invalid_params(
+                        "Query result exceeded configured row or byte limit".to_string(),
+                        None,
+                    ))
+                } else {
+                    Err(McpError::internal_error(
+                        "Query execution failed".to_string(),
+                        None,
+                    ))
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(McpError::internal_error(
+                "Query execution timed out".to_string(),
+                None,
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(McpError::internal_error(
+                "Query execution terminated unexpectedly".to_string(),
+                None,
+            )),
+        }
     }
 }
 
@@ -293,7 +599,10 @@ impl SqlctxMcpServer {
         let models = payload
             .models
             .iter()
-            .map(model_summary_json)
+            .filter(|model| {
+                model_is_accessible(model, self.enforce_visibility, self.user_attributes.as_ref())
+            })
+            .map(|model| model_summary_json(model, self.enforce_visibility))
             .collect::<Vec<_>>();
         Ok(CallToolResult::structured(json!({ "models": models })))
     }
@@ -310,16 +619,27 @@ impl SqlctxMcpServer {
         let model_map: HashMap<&str, &Model> = payload
             .models
             .iter()
+            .filter(|model| {
+                model_is_accessible(model, self.enforce_visibility, self.user_attributes.as_ref())
+            })
             .map(|model| (model.name.as_str(), model))
             .collect();
 
+        let mut seen = HashSet::new();
         let mut details = Vec::new();
         for model_name in &request.model_names {
+            if !seen.insert(model_name.as_str()) {
+                continue;
+            }
             let Some(model) = model_map.get(model_name.as_str()) else {
                 continue;
             };
 
-            details.push(model_detail_json(model, &model_map));
+            details.push(model_detail_json(
+                model,
+                &model_map,
+                self.enforce_visibility,
+            ));
         }
 
         Ok(CallToolResult::structured(json!({ "models": details })))
@@ -330,7 +650,11 @@ impl SqlctxMcpServer {
         description = "Discover models, relationships, graph-level metrics, and joinable model pairs."
     )]
     async fn get_semantic_graph(&self) -> Result<CallToolResult, McpError> {
-        Ok(CallToolResult::structured(graph_payload(&self.runtime)))
+        Ok(CallToolResult::structured(graph_payload(
+            &self.runtime,
+            self.enforce_visibility,
+            self.user_attributes.as_ref(),
+        )))
     }
 
     #[tool(
@@ -353,9 +677,15 @@ impl SqlctxMcpServer {
         &self,
         Parameters(request): Parameters<ValidateQueryRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let errors = self
-            .runtime
-            .validate_query_references(&request.metrics, &request.dimensions);
+        let mut query = SemanticQuery::new()
+            .with_dimensions(request.dimensions.clone())
+            .with_metrics(request.metrics.clone());
+        query.enforce_visibility = self.enforce_visibility;
+        query.user_attributes = self.user_attributes.clone();
+        let errors = match self.runtime.validate_resolved_query(&query) {
+            Ok(errors) => errors,
+            Err(err) => vec![err.to_string()],
+        };
         Ok(CallToolResult::structured(json!({
             "valid": errors.is_empty(),
             "errors": errors
@@ -387,13 +717,16 @@ impl SqlctxMcpServer {
 
         #[cfg(feature = "mcp-adbc")]
         {
-            let result = self.execute_sql_with_adbc(&sql)?;
+            let result = self
+                .execute_sql_with_adbc(&sql, self.max_result_rows, self.max_result_bytes)
+                .await?;
             let rows = adbc_rows_to_json_rows(&result.columns, &result.rows);
+            let row_count = rows.len();
 
             Ok(CallToolResult::structured(json!({
                 "sql": sql,
                 "rows": rows,
-                "row_count": rows.len()
+                "row_count": row_count
             })))
         }
     }
@@ -412,11 +745,16 @@ impl SqlctxMcpServer {
             .map_err(|message| McpError::invalid_params(message, None))?;
         let sql = self
             .runtime
-            .rewrite(&original_sql)
+            .rewrite_with_context(
+                &original_sql,
+                self.user_attributes.as_ref(),
+                self.enforce_visibility,
+            )
             .map_err(|e| McpError::invalid_params(format!("failed to rewrite SQL: {e}"), None))?;
         sqlctx::sql::require_query_only_sql(&sql)
             .map_err(|message| McpError::invalid_params(message, None))?;
         self.execute_sql_tool_response(sql, Some(original_sql), "run_sql")
+            .await
     }
 
     #[tool(
@@ -468,7 +806,10 @@ impl SqlctxMcpServer {
                 ));
             }
 
-            let result = self.execute_sql_with_adbc(&sql)?;
+            let chart_row_cap = self.max_result_rows.min(DEFAULT_MAX_CHART_ROWS);
+            let result = self
+                .execute_sql_with_adbc(&sql, chart_row_cap, self.max_result_bytes)
+                .await?;
             let rows = adbc_rows_to_json_rows(&result.columns, &result.rows);
             if rows.is_empty() {
                 return Err(McpError::invalid_params(
@@ -483,14 +824,17 @@ impl SqlctxMcpServer {
             } else {
                 request.title.clone()
             };
-            let chart = build_chart_payload(
-                rows,
-                &result.columns,
-                &request.chart_type,
-                &title,
-                request.width,
-                request.height,
-            )?;
+            let columns = result.columns;
+            let chart_type = request.chart_type;
+            let width = request.width;
+            let height = request.height;
+            let chart = tokio::task::spawn_blocking(move || {
+                build_chart_payload(rows, &columns, &chart_type, &title, width, height)
+            })
+            .await
+            .map_err(|_| {
+                McpError::internal_error("Chart rendering task terminated unexpectedly".to_string(), None)
+            })??;
 
             Ok(CallToolResult::structured(json!({
                 "sql": sql,
@@ -535,21 +879,43 @@ impl ServerHandler for SqlctxMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ReadResourceResult, McpError>> + Send + '_ {
         let result = if request.uri == CATALOG_RESOURCE_URI {
-            self.runtime
-                .generate_catalog_metadata("public")
-                .map_err(|e| {
-                    McpError::internal_error(
-                        format!("failed to generate catalog metadata: {e}"),
-                        None,
-                    )
-                })
-                .map(|catalog| {
-                    ReadResourceResult::new(vec![ResourceContents::text(
-                        catalog,
-                        CATALOG_RESOURCE_URI,
-                    )
-                    .with_mime_type("application/json")])
-                })
+            if self.enforce_visibility || self.user_attributes.is_some() {
+                let payload = graph_payload(
+                    &self.runtime,
+                    self.enforce_visibility,
+                    self.user_attributes.as_ref(),
+                );
+                serde_json::to_string(&payload)
+                    .map_err(|e| {
+                        McpError::internal_error(
+                            format!("failed to serialize catalog metadata: {e}"),
+                            None,
+                        )
+                    })
+                    .map(|catalog| {
+                        ReadResourceResult::new(vec![ResourceContents::text(
+                            catalog,
+                            CATALOG_RESOURCE_URI,
+                        )
+                        .with_mime_type("application/json")])
+                    })
+            } else {
+                self.runtime
+                    .generate_catalog_metadata("public")
+                    .map_err(|e| {
+                        McpError::internal_error(
+                            format!("failed to generate catalog metadata: {e}"),
+                            None,
+                        )
+                    })
+                    .map(|catalog| {
+                        ReadResourceResult::new(vec![ResourceContents::text(
+                            catalog,
+                            CATALOG_RESOURCE_URI,
+                        )
+                        .with_mime_type("application/json")])
+                    })
+            }
         } else {
             Err(McpError::resource_not_found(
                 format!("resource not found: {}", request.uri),
@@ -560,7 +926,7 @@ impl ServerHandler for SqlctxMcpServer {
     }
 }
 
-fn model_summary_json(model: &Model) -> JsonValue {
+fn model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValue {
     let mut entry = JsonMap::new();
     entry.insert("name".to_string(), json!(model.name));
     entry.insert("table".to_string(), json!(model.table));
@@ -569,6 +935,7 @@ fn model_summary_json(model: &Model) -> JsonValue {
         json!(model
             .dimensions
             .iter()
+            .filter(|dimension| !enforce_visibility || dimension.public)
             .map(|dimension| dimension.name.clone())
             .collect::<Vec<_>>()),
     );
@@ -577,6 +944,7 @@ fn model_summary_json(model: &Model) -> JsonValue {
         json!(model
             .metrics
             .iter()
+            .filter(|metric| !enforce_visibility || metric.public)
             .map(|metric| metric.name.clone())
             .collect::<Vec<_>>()),
     );
@@ -587,8 +955,8 @@ fn model_summary_json(model: &Model) -> JsonValue {
     JsonValue::Object(entry)
 }
 
-fn graph_model_summary_json(model: &Model) -> JsonValue {
-    let mut entry = match model_summary_json(model) {
+fn graph_model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValue {
+    let mut entry = match model_summary_json(model, enforce_visibility) {
         JsonValue::Object(entry) => entry,
         _ => JsonMap::new(),
     };
@@ -608,27 +976,41 @@ fn graph_model_summary_json(model: &Model) -> JsonValue {
                 .collect(),
         ),
     );
-    if !model.segments.is_empty() {
-        entry.insert(
-            "segments".to_string(),
-            json!(model
-                .segments
-                .iter()
-                .map(|segment| segment.name.clone())
-                .collect::<Vec<_>>()),
-        );
+    let visible_segments: Vec<String> = model
+        .segments
+        .iter()
+        .filter(|segment| !enforce_visibility || segment.public)
+        .map(|segment| segment.name.clone())
+        .collect();
+    if !visible_segments.is_empty() {
+        entry.insert("segments".to_string(), json!(visible_segments));
     }
     if let Some(description) = &model.description {
         entry.insert("description".to_string(), json!(description));
     }
-    if !model.primary_key.is_empty() {
+    if !model.primary_key.is_empty()
+        && (!enforce_visibility
+            || model
+                .dimensions
+                .iter()
+                .find(|d| d.name == model.primary_key)
+                .map_or(true, |d| d.public))
+    {
         entry.insert("primary_key".to_string(), json!(model.primary_key));
     }
     if let Some(default_time_dimension) = &model.default_time_dimension {
-        entry.insert(
-            "default_time_dimension".to_string(),
-            json!(default_time_dimension),
-        );
+        if !enforce_visibility
+            || model
+                .dimensions
+                .iter()
+                .find(|d| d.name == *default_time_dimension)
+                .map_or(true, |d| d.public)
+        {
+            entry.insert(
+                "default_time_dimension".to_string(),
+                json!(default_time_dimension),
+            );
+        }
     }
     JsonValue::Object(entry)
 }
@@ -681,18 +1063,44 @@ fn segment_json(segment: &sqlctx::Segment) -> JsonValue {
     JsonValue::Object(entry)
 }
 
-fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonValue {
+fn model_detail_json(
+    model: &Model,
+    model_map: &HashMap<&str, &Model>,
+    enforce_visibility: bool,
+) -> JsonValue {
     let mut entry = JsonMap::new();
     entry.insert("name".to_string(), json!(model.name));
     entry.insert("table".to_string(), json!(model.table));
-    entry.insert("primary_key".to_string(), json!(model.primary_key));
+    if !enforce_visibility
+        || model
+            .dimensions
+            .iter()
+            .find(|d| d.name == model.primary_key)
+            .map_or(true, |d| d.public)
+    {
+        entry.insert("primary_key".to_string(), json!(model.primary_key));
+    }
     entry.insert(
         "dimensions".to_string(),
-        JsonValue::Array(model.dimensions.iter().map(dimension_json).collect()),
+        JsonValue::Array(
+            model
+                .dimensions
+                .iter()
+                .filter(|dimension| !enforce_visibility || dimension.public)
+                .map(dimension_json)
+                .collect(),
+        ),
     );
     entry.insert(
         "metrics".to_string(),
-        JsonValue::Array(model.metrics.iter().map(metric_json).collect()),
+        JsonValue::Array(
+            model
+                .metrics
+                .iter()
+                .filter(|metric| !enforce_visibility || metric.public)
+                .map(metric_json)
+                .collect(),
+        ),
     );
     entry.insert(
         "relationships".to_string(),
@@ -700,15 +1108,19 @@ fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonVa
             model
                 .relationships
                 .iter()
+                .filter(|rel| model_map.contains_key(rel.name.as_str()))
                 .map(|relationship| relationship_json(model, relationship, model_map))
                 .collect(),
         ),
     );
-    if !model.segments.is_empty() {
-        entry.insert(
-            "segments".to_string(),
-            JsonValue::Array(model.segments.iter().map(segment_json).collect()),
-        );
+    let visible_segments: Vec<JsonValue> = model
+        .segments
+        .iter()
+        .filter(|segment| !enforce_visibility || segment.public)
+        .map(segment_json)
+        .collect();
+    if !visible_segments.is_empty() {
+        entry.insert("segments".to_string(), JsonValue::Array(visible_segments));
     }
     if let Some(description) = &model.description {
         entry.insert("description".to_string(), json!(description));
@@ -717,10 +1129,18 @@ fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonVa
         entry.insert("sql".to_string(), json!(sql));
     }
     if let Some(default_time_dimension) = &model.default_time_dimension {
-        entry.insert(
-            "default_time_dimension".to_string(),
-            json!(default_time_dimension),
-        );
+        if !enforce_visibility
+            || model
+                .dimensions
+                .iter()
+                .find(|d| d.name == *default_time_dimension)
+                .map_or(true, |d| d.public)
+        {
+            entry.insert(
+                "default_time_dimension".to_string(),
+                json!(default_time_dimension),
+            );
+        }
     }
     if let Some(default_grain) = &model.default_grain {
         entry.insert("default_grain".to_string(), json!(default_grain));
@@ -728,20 +1148,28 @@ fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonVa
     JsonValue::Object(entry)
 }
 
-fn graph_payload(runtime: &SqlctxRuntime) -> JsonValue {
+fn graph_payload(
+    runtime: &SqlctxRuntime,
+    enforce_visibility: bool,
+    user_attributes: Option<&JsonMap<String, JsonValue>>,
+) -> JsonValue {
     let payload = runtime.loaded_graph_payload();
-    let models = payload
+    let accessible_models: Vec<&Model> = payload
         .models
         .iter()
-        .map(graph_model_summary_json)
+        .filter(|model| model_is_accessible(model, enforce_visibility, user_attributes))
+        .collect();
+    let models = accessible_models
+        .iter()
+        .map(|model| graph_model_summary_json(model, enforce_visibility))
         .collect::<Vec<_>>();
     let graph_metrics = payload
         .top_level_metrics
         .iter()
+        .filter(|metric| !enforce_visibility || metric.public)
         .map(metric_json)
         .collect::<Vec<_>>();
-    let model_names = payload
-        .models
+    let model_names = accessible_models
         .iter()
         .map(|model| model.name.clone())
         .collect::<Vec<_>>();
@@ -941,7 +1369,7 @@ struct ChartPayload {
 
 #[cfg(feature = "mcp-adbc")]
 fn build_chart_payload(
-    rows: Vec<JsonValue>,
+    mut rows: Vec<JsonValue>,
     columns: &[String],
     requested_type: &str,
     title: &str,
@@ -967,19 +1395,19 @@ fn build_chart_payload(
         .collect::<Vec<_>>();
     let (x, y_cols) = chart_auto_detect_columns(columns, &numeric_flags)
         .map_err(|e| McpError::invalid_params(format!("failed to build chart: {e}"), None))?;
-    let mut chart_rows = rows.clone();
     if x == "index" {
-        for (idx, row) in chart_rows.iter_mut().enumerate() {
+        for (idx, row) in rows.iter_mut().enumerate() {
             if let Some(row) = row.as_object_mut() {
                 row.insert("index".to_string(), json!(idx));
             }
         }
     }
 
-    let x_value_kind = chart_rows
-        .first()
-        .and_then(JsonValue::as_object)
-        .and_then(|row| row.get(&x))
+    let x_value_kind = rows
+        .iter()
+        .filter_map(JsonValue::as_object)
+        .filter_map(|row| row.get(&x))
+        .find(|v| !v.is_null())
         .map(json_value_kind)
         .unwrap_or("other");
     let chart_type = if requested_type == "auto" {
@@ -995,13 +1423,14 @@ fn build_chart_payload(
         ));
     }
 
-    let vega_spec = build_vega_spec(&chart_rows, &x, &y_cols, &chart_type, title, width, height);
+    let row_count = rows.len();
     let png_base64 =
-        render_chart_png_data_url(&chart_rows, &x, &y_cols, &chart_type, width, height);
+        render_chart_png_data_url(&rows, &x, &y_cols, &chart_type, width, height);
+    let vega_spec = build_vega_spec(&rows, &x, &y_cols, &chart_type, title, width, height);
     Ok(ChartPayload {
         vega_spec,
         png_base64,
-        row_count: chart_rows.len(),
+        row_count,
     })
 }
 
@@ -1261,6 +1690,7 @@ fn render_chart_png_data_url(
         .iter()
         .filter_map(JsonValue::as_object)
         .filter_map(|row| row.get(y).and_then(json_number))
+        .filter(|value| value.is_finite())
         .collect::<Vec<_>>();
     if values.is_empty() {
         let png = encode_rgb_png(width as u32, height as u32, &image);
@@ -1503,23 +1933,64 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 fn has_unquoted_semicolon(sql: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev = '\0';
-    for ch in sql.chars() {
-        match ch {
-            '\'' if !in_double && prev != '\\' => in_single = !in_single,
-            '"' if !in_single && prev != '\\' => in_double = !in_double,
-            ';' if !in_single && !in_double => return true,
-            _ => {}
+    let dialect = Dialect::get(DialectType::DuckDB);
+    match dialect.tokenize(sql) {
+        Ok(mut tokens) => {
+            if tokens
+                .last()
+                .is_some_and(|t| t.token_type == TokenType::Eof)
+            {
+                tokens.pop();
+            }
+            tokens.iter().any(|t| t.token_type == TokenType::Semicolon)
         }
-        prev = ch;
+        Err(_) => true,
     }
-    false
+}
+
+fn parse_bool_flag(name: &str, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!("{name} expects a boolean value, got '{other}'")),
+    }
+}
+
+fn load_user_attrs_file(path: &str) -> Result<JsonMap<String, JsonValue>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read user attributes file '{path}': {e}"))?;
+    let parsed: JsonValue = serde_json::from_str(&content)
+        .or_else(|_| serde_yaml::from_str(&content))
+        .map_err(|e| format!("failed to parse user attributes file '{path}': {e}"))?;
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("user attributes file '{path}' must contain a JSON/YAML object"))
 }
 
 fn parse_config() -> Result<ServerConfig, String> {
     let mut models_path: Option<String> = None;
+    let mut enforce_visibility = match env::var("SQLCTX_MCP_ENFORCE_VISIBILITY") {
+        Ok(value) => parse_bool_flag("SQLCTX_MCP_ENFORCE_VISIBILITY", &value)?,
+        Err(_) => false,
+    };
+    let mut user_attrs_file = env::var("SQLCTX_MCP_USER_ATTRS_FILE").ok();
+    let mut max_concurrent_queries = env::var("SQLCTX_MCP_MAX_CONCURRENT_QUERIES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_QUERIES);
+    let mut query_timeout_secs = env::var("SQLCTX_MCP_QUERY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS);
+    let mut max_result_rows = env::var("SQLCTX_MCP_MAX_RESULT_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_RESULT_ROWS);
+    let mut max_result_bytes = env::var("SQLCTX_MCP_MAX_RESULT_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_RESULT_BYTES);
     let mut adbc_driver: Option<String> = env::var("SQLCTX_MCP_ADBC_DRIVER").ok();
     let mut adbc_uri: Option<String> = env::var("SQLCTX_MCP_ADBC_URI").ok();
     let mut adbc_entrypoint: Option<String> = env::var("SQLCTX_MCP_ADBC_ENTRYPOINT").ok();
@@ -1538,49 +2009,78 @@ fn parse_config() -> Result<ServerConfig, String> {
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg.as_str(), None),
+        };
+        let mut take_value = |flag_name: &str| -> Result<String, String> {
+            if let Some(v) = inline_value {
+                Ok(v.to_string())
+            } else {
+                args.next()
+                    .ok_or_else(|| format!("{flag_name} requires a value"))
+            }
+        };
+        match flag {
             "--models" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--models requires a path value".to_string())?;
-                models_path = Some(value);
+                models_path = Some(take_value("--models")?);
+            }
+            "--enforce-visibility" => {
+                enforce_visibility = match inline_value {
+                    Some(v) => parse_bool_flag("--enforce-visibility", v)?,
+                    None => true,
+                };
+            }
+            "--user-attrs-file" => {
+                user_attrs_file = Some(take_value("--user-attrs-file")?);
+            }
+            "--max-concurrent-queries" => {
+                let value = take_value("--max-concurrent-queries")?;
+                max_concurrent_queries = value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-concurrent-queries must be an integer".to_string())?;
+            }
+            "--query-timeout-secs" => {
+                let value = take_value("--query-timeout-secs")?;
+                query_timeout_secs = value
+                    .parse::<u64>()
+                    .map_err(|_| "--query-timeout-secs must be an integer".to_string())?;
+            }
+            "--max-result-rows" => {
+                let value = take_value("--max-result-rows")?;
+                max_result_rows = value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-result-rows must be an integer".to_string())?;
+            }
+            "--max-result-bytes" => {
+                let value = take_value("--max-result-bytes")?;
+                max_result_bytes = value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-result-bytes must be an integer".to_string())?;
             }
             "--driver" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--driver requires a value".to_string())?;
-                adbc_driver = Some(value);
+                adbc_driver = Some(take_value("--driver")?);
             }
             "--uri" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--uri requires a value".to_string())?;
-                adbc_uri = Some(value);
+                adbc_uri = Some(take_value("--uri")?);
             }
             "--entrypoint" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--entrypoint requires a value".to_string())?;
-                adbc_entrypoint = Some(value);
+                adbc_entrypoint = Some(take_value("--entrypoint")?);
             }
             "--dbopt" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--dbopt requires a value".to_string())?;
+                let value = take_value("--dbopt")?;
                 database_options.extend(parse_database_options(&value)?);
             }
             "--connopt" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--connopt requires a value".to_string())?;
+                let value = take_value("--connopt")?;
                 connection_options.extend(parse_connection_options(&value)?);
             }
             "--help" | "-h" => {
                 return Err(
-                    "Usage: sqlctx-mcp [<models_path>] [--models <path>] [--driver <adbc_driver>] [--uri <adbc_uri>] [--entrypoint <driver_entrypoint>] [--dbopt <k=v[,k=v...]>] [--connopt <k=v[,k=v...]>]".to_string()
+                    "Usage: sqlctx-mcp [<models_path>] [--models <path>] [--enforce-visibility] [--user-attrs-file <path>] [--max-concurrent-queries <n>] [--query-timeout-secs <secs>] [--max-result-rows <n>] [--max-result-bytes <bytes>] [--driver <adbc_driver>] [--uri <adbc_uri>] [--entrypoint <driver_entrypoint>] [--dbopt <k=v[,k=v...]>] [--connopt <k=v[,k=v...]>]".to_string()
                 );
             }
-            value if !value.starts_with('-') && models_path.is_none() => {
+            value if !value.starts_with('-') && inline_value.is_none() && models_path.is_none() => {
                 models_path = Some(value.to_string());
             }
             unknown => {
@@ -1591,17 +2091,34 @@ fn parse_config() -> Result<ServerConfig, String> {
         }
     }
 
+    if max_concurrent_queries == 0 {
+        return Err("--max-concurrent-queries must be at least 1".to_string());
+    }
+    if query_timeout_secs == 0 {
+        return Err("--query-timeout-secs must be at least 1".to_string());
+    }
+    let user_attributes = match user_attrs_file {
+        Some(path) => Some(load_user_attrs_file(&path)?),
+        None => None,
+    };
+
     let models_path = models_path
         .or_else(|| env::var("SQLCTX_MCP_MODELS").ok())
         .unwrap_or_else(|| ".".to_string());
 
     Ok(ServerConfig {
         models_path,
+        enforce_visibility,
+        user_attributes,
         adbc_driver,
         adbc_uri,
         adbc_entrypoint,
         database_options,
         connection_options,
+        max_concurrent_queries,
+        query_timeout_secs,
+        max_result_rows,
+        max_result_bytes,
     })
 }
 
@@ -1635,17 +2152,13 @@ fn parse_option_value(value: &str) -> OptionValue {
     }
     if let Some(rest) = value.strip_prefix("float:") {
         if let Ok(parsed) = rest.parse::<f64>() {
-            return OptionValue::Double(parsed);
+            if parsed.is_finite() {
+                return OptionValue::Double(parsed);
+            }
         }
     }
     if let Some(rest) = value.strip_prefix("str:") {
         return OptionValue::String(rest.to_string());
-    }
-    if let Ok(parsed) = value.parse::<i64>() {
-        return OptionValue::Int(parsed);
-    }
-    if let Ok(parsed) = value.parse::<f64>() {
-        return OptionValue::Double(parsed);
     }
     OptionValue::String(value.to_string())
 }
@@ -1735,5 +2248,27 @@ mod security_tests {
             .await
             .expect_err("test has no configured ADBC driver");
         assert!(error.message.contains("ADBC"));
+    }
+
+    #[test]
+    fn mcp_filter_validation_and_strict_deserialization() {
+        assert!(validate_server_filter("orders.status = 'open'").is_ok());
+        assert!(validate_server_filter("1=1; DROP TABLE orders").is_err());
+        assert!(validate_server_filter("1=1 UNION SELECT 1").is_err());
+        assert!(validate_server_filter("1=1 ORDER BY 1").is_err());
+        assert!(!has_unquoted_semicolon("SELECT 'a;b' -- ;"));
+        assert!(has_unquoted_semicolon("SELECT 'a\\''; DROP TABLE x"));
+        assert!(serde_json::from_str::<QueryRequest>(r#"{"unexpected": true}"#).is_err());
+    }
+
+    #[test]
+    fn mcp_debug_redacts_uri_credentials() {
+        let cfg = ServerConfig {
+            adbc_uri: Some("postgresql://alice:s3cr3t@db.example.com/app?token=xyz".into()),
+            ..ServerConfig::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("s3cr3t"));
+        assert!(!rendered.contains("xyz"));
     }
 }

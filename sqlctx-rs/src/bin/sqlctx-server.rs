@@ -4,10 +4,13 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::fmt;
 #[cfg(feature = "runtime-server-adbc")]
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "runtime-server-adbc")]
+use std::time::Duration;
 
 #[cfg(feature = "runtime-server-adbc")]
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
@@ -20,16 +23,20 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use polyglot_sql::expressions::Select;
+use polyglot_sql::{traversal::ExpressionWalk, Dialect, DialectType, Expression, TokenType};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use sqlctx::core::AccessRule;
+#[cfg(feature = "runtime-server-adbc")]
+use sqlctx::db::ConnectionSpec;
 use sqlctx::runtime::interpolate_query_filters;
 #[cfg(feature = "runtime-server-adbc")]
-use sqlctx::{
-    execute_with_adbc, execute_with_adbc_arrow_ipc, write_adbc_arrow_ipc, AdbcExecutionRequest,
-    AdbcValue,
-};
+use sqlctx::{AdbcExecutionRequest, AdbcValue};
 use sqlctx::{Metric, Model, Relationship, RelationshipType, SemanticQuery, SqlctxRuntime};
+#[cfg(feature = "runtime-server-adbc")]
+use tokio::sync::Semaphore;
 #[cfg(feature = "runtime-server-adbc")]
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
@@ -38,7 +45,16 @@ use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 #[folder = "ui/"]
 struct WebUi;
 
-/// Serve a UI asset by path, falling back to index.html for unknown paths (client-side routing).
+fn is_missing_asset_path(path: &str) -> bool {
+    if path.starts_with("assets/") {
+        return true;
+    }
+    let last_segment = path.rsplit('/').next().unwrap_or("");
+    last_segment.contains('.')
+}
+
+/// Serve a UI asset by path, falling back to index.html for client-side routes.
+/// Missing static asset paths (e.g. `/assets/*` or files with extensions) return 404.
 fn serve_ui_asset(path: &str) -> Response {
     let path = if path.is_empty() { "index.html" } else { path };
     if let Some(file) = WebUi::get(path) {
@@ -48,6 +64,9 @@ fn serve_ui_asset(path: &str) -> Response {
             file.data.into_owned(),
         )
             .into_response();
+    }
+    if is_missing_asset_path(path) {
+        return StatusCode::NOT_FOUND.into_response();
     }
     match WebUi::get("index.html") {
         Some(index) => (
@@ -59,9 +78,12 @@ fn serve_ui_asset(path: &str) -> Response {
     }
 }
 
-/// Router fallback: serves the embedded UI for any path not matched by an API route. Public (it is
-/// added after the auth layer), so the static shell loads while data endpoints stay token-gated.
+/// Router fallback: serves the embedded UI for GET/HEAD client-side routes not matched by an API
+/// route. Non-GET/HEAD methods return 405 Method Not Allowed and missing static assets return 404.
 async fn ui_fallback(request: Request) -> Response {
+    if !matches!(request.method(), &Method::GET | &Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     serve_ui_asset(request.uri().path().trim_start_matches('/'))
 }
 
@@ -75,44 +97,156 @@ type ConnectionOption = (OptionConnection, OptionValue);
 type ConnectionOption = (String, String);
 
 const ARROW_STREAM_MEDIA_TYPE: &str = "application/vnd.apache.arrow.stream";
-#[cfg(feature = "runtime-server-adbc")]
+const USER_ATTRS_HEADER: &str = "x-sqlctx-user";
+const DEFAULT_MAX_CONCURRENT_QUERIES: usize = 16;
+const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_MAX_RESULT_ROWS: usize = 100_000;
+const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(all(test, feature = "runtime-server-adbc"))]
 const ARROW_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(feature = "runtime-server-adbc")]
 const ARROW_STREAM_CAPACITY: usize = 8;
 
+fn redact_uri_for_log(uri: &str) -> String {
+    #[cfg(feature = "runtime-server-adbc")]
+    {
+        ConnectionSpec::redact_url(uri)
+    }
+    #[cfg(not(feature = "runtime-server-adbc"))]
+    {
+        if let Some(scheme_idx) = uri.find("://") {
+            let after_scheme = &uri[scheme_idx + 3..];
+            if let Some(at_idx) = after_scheme.find('@') {
+                let prefix = &uri[..scheme_idx + 3];
+                let rest = &after_scheme[at_idx + 1..];
+                let host_only = rest.split('?').next().unwrap_or(rest);
+                return format!("{prefix}<redacted>@{host_only}");
+            }
+            if let Some(q_idx) = uri.find('?') {
+                return format!("{}?<redacted>", &uri[..q_idx]);
+            }
+        }
+        uri.to_string()
+    }
+}
+
 #[cfg_attr(not(feature = "runtime-server-adbc"), allow(dead_code))]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct AppState {
     runtime: Arc<SqlctxRuntime>,
+    enforce_visibility: bool,
+    trust_user_header: bool,
+    default_user_attributes: Option<JsonMap<String, JsonValue>>,
     adbc_driver: Option<String>,
     adbc_uri: Option<String>,
     adbc_entrypoint: Option<String>,
     database_options: Vec<DatabaseOption>,
     connection_options: Vec<ConnectionOption>,
+    #[cfg(feature = "runtime-server-adbc")]
+    adbc_semaphore: Arc<Semaphore>,
+    max_concurrent_queries: usize,
+    query_timeout_secs: u64,
+    max_result_rows: usize,
+    max_result_bytes: usize,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for AppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppState")
+            .field("enforce_visibility", &self.enforce_visibility)
+            .field("trust_user_header", &self.trust_user_header)
+            .field(
+                "default_user_attributes",
+                &self.default_user_attributes.as_ref().map(|_| "<redacted>"),
+            )
+            .field("adbc_driver", &self.adbc_driver)
+            .field(
+                "adbc_uri",
+                &self.adbc_uri.as_deref().map(redact_uri_for_log),
+            )
+            .field("adbc_entrypoint", &self.adbc_entrypoint)
+            .field("database_options_count", &self.database_options.len())
+            .field("connection_options_count", &self.connection_options.len())
+            .field("max_concurrent_queries", &self.max_concurrent_queries)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("max_result_rows", &self.max_result_rows)
+            .field("max_result_bytes", &self.max_result_bytes)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct HttpControls {
     auth_token: Option<String>,
     cors_origins: Vec<String>,
     max_request_body_bytes: usize,
+    trust_user_header: bool,
 }
 
-#[derive(Debug, Default)]
+impl fmt::Debug for HttpControls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpControls")
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("cors_origins", &self.cors_origins)
+            .field("max_request_body_bytes", &self.max_request_body_bytes)
+            .field("trust_user_header", &self.trust_user_header)
+            .finish()
+    }
+}
+
+#[derive(Default)]
 struct ServerConfig {
     models_path: String,
     bind: String,
     auth_token: Option<String>,
     cors_origins: Vec<String>,
     max_request_body_bytes: usize,
+    enforce_visibility: bool,
+    trust_user_header: bool,
+    user_attributes: Option<JsonMap<String, JsonValue>>,
     adbc_driver: Option<String>,
     adbc_uri: Option<String>,
     adbc_entrypoint: Option<String>,
     database_options: Vec<DatabaseOption>,
     connection_options: Vec<ConnectionOption>,
+    max_concurrent_queries: usize,
+    query_timeout_secs: u64,
+    max_result_rows: usize,
+    max_result_bytes: usize,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("models_path", &self.models_path)
+            .field("bind", &self.bind)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("cors_origins", &self.cors_origins)
+            .field("max_request_body_bytes", &self.max_request_body_bytes)
+            .field("enforce_visibility", &self.enforce_visibility)
+            .field("trust_user_header", &self.trust_user_header)
+            .field(
+                "user_attributes",
+                &self.user_attributes.as_ref().map(|_| "<redacted>"),
+            )
+            .field("adbc_driver", &self.adbc_driver)
+            .field(
+                "adbc_uri",
+                &self.adbc_uri.as_deref().map(redact_uri_for_log),
+            )
+            .field("adbc_entrypoint", &self.adbc_entrypoint)
+            .field("database_options_count", &self.database_options.len())
+            .field("connection_options_count", &self.connection_options.len())
+            .field("max_concurrent_queries", &self.max_concurrent_queries)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("max_result_rows", &self.max_result_rows)
+            .field("max_result_bytes", &self.max_result_bytes)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueryRequest {
     #[serde(default)]
     dimensions: Vec<String>,
@@ -139,11 +273,13 @@ struct QueryRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SQLRequest {
     query: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResponseFormatParams {
     format: Option<String>,
     transport: Option<String>,
@@ -163,6 +299,7 @@ enum ResponseFormat {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GetModelsRequest {
     #[serde(default)]
     model_names: Vec<String>,
@@ -293,7 +430,7 @@ fn arrow_response(bytes: Vec<u8>, row_count: usize) -> Response {
     response
 }
 
-#[cfg(feature = "runtime-server-adbc")]
+#[cfg(all(test, feature = "runtime-server-adbc"))]
 fn arrow_chunked_response(
     produce: impl FnOnce(&mut ArrowChunkWriter) -> io::Result<()> + Send + 'static,
 ) -> Response {
@@ -337,19 +474,19 @@ fn arrow_chunked_response(
     response
 }
 
-#[cfg(feature = "runtime-server-adbc")]
+#[cfg(all(test, feature = "runtime-server-adbc"))]
 fn disconnected() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "HTTP client disconnected")
 }
 
-#[cfg(feature = "runtime-server-adbc")]
+#[cfg(all(test, feature = "runtime-server-adbc"))]
 struct ArrowChunkWriter {
     sender: tokio::sync::mpsc::Sender<Bytes>,
     buffer: Vec<u8>,
     chunk_size: usize,
 }
 
-#[cfg(feature = "runtime-server-adbc")]
+#[cfg(all(test, feature = "runtime-server-adbc"))]
 impl ArrowChunkWriter {
     fn new(sender: tokio::sync::mpsc::Sender<Bytes>) -> Self {
         Self {
@@ -372,7 +509,7 @@ impl ArrowChunkWriter {
     }
 }
 
-#[cfg(feature = "runtime-server-adbc")]
+#[cfg(all(test, feature = "runtime-server-adbc"))]
 impl Write for ArrowChunkWriter {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         // Small IPC batches may fit entirely in the buffer. Stop fetching
@@ -399,33 +536,75 @@ impl Write for ArrowChunkWriter {
     }
 }
 
-fn cors_allowed_origin(controls: &HttpControls, request: &Request) -> Option<HeaderValue> {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for i in 0..max_len {
+        let ab = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= (ab ^ bb) as u64;
+    }
+    diff == 0
+}
+
+fn bearer_token_matches(header_value: &str, expected: &str) -> bool {
+    let Some((scheme, token)) = header_value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+#[derive(Clone)]
+struct CorsMatch {
+    origin: HeaderValue,
+    vary_origin: bool,
+    allow_user_header: bool,
+}
+
+fn cors_allowed_origin(controls: &HttpControls, request: &Request) -> Option<CorsMatch> {
     if controls.cors_origins.is_empty() {
         return None;
     }
     let origin = request.headers().get(header::ORIGIN)?.to_str().ok()?;
     if controls.cors_origins.iter().any(|allowed| allowed == "*") {
-        return HeaderValue::from_str(origin).ok();
+        return Some(CorsMatch {
+            origin: HeaderValue::from_static("*"),
+            vary_origin: false,
+            allow_user_header: controls.trust_user_header,
+        });
     }
     controls
         .cors_origins
         .iter()
         .any(|allowed| allowed == origin)
-        .then(|| HeaderValue::from_str(origin).ok())
+        .then(|| {
+            HeaderValue::from_str(origin).ok().map(|origin| CorsMatch {
+                origin,
+                vary_origin: true,
+                allow_user_header: controls.trust_user_header,
+            })
+        })
         .flatten()
 }
 
-fn apply_cors(mut response: Response, origin: Option<HeaderValue>) -> Response {
-    if let Some(origin) = origin {
+fn apply_cors(mut response: Response, cors: Option<CorsMatch>) -> Response {
+    if let Some(cors) = cors {
         let headers = response.headers_mut();
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, cors.origin);
+        if cors.vary_origin {
+            headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        }
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             HeaderValue::from_static("GET,POST,OPTIONS"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization,content-type"),
+            HeaderValue::from_static(if cors.allow_user_header {
+                "authorization,content-type,x-sqlctx-user"
+            } else {
+                "authorization,content-type"
+            }),
         );
         headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -435,14 +614,29 @@ fn apply_cors(mut response: Response, origin: Option<HeaderValue>) -> Response {
     response
 }
 
+fn is_length_limit_error(err: &axum::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(current) = source {
+        if current
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("length limit")
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
 async fn http_controls_middleware(
     State(controls): State<Arc<HttpControls>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let origin = cors_allowed_origin(&controls, &request);
+    let cors = cors_allowed_origin(&controls, &request);
     if request.method() == Method::OPTIONS {
-        return apply_cors(StatusCode::NO_CONTENT.into_response(), origin);
+        return apply_cors(StatusCode::NO_CONTENT.into_response(), cors);
     }
 
     if request.uri().path() != "/readyz" {
@@ -451,45 +645,57 @@ async fn http_controls_middleware(
                 .headers()
                 .get(header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value == format!("Bearer {expected}"));
+                .is_some_and(|value| bearer_token_matches(value, expected));
             if !authorized {
                 let mut response = json_error_response(StatusCode::UNAUTHORIZED, "Unauthorized");
                 response
                     .headers_mut()
                     .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                return apply_cors(response, origin);
+                return apply_cors(response, cors);
             }
         }
     }
 
     if matches!(
         request.method(),
-        &Method::POST | &Method::PUT | &Method::PATCH
+        &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
     ) {
-        if let Some(content_length) = request
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok())
-        {
-            if content_length > controls.max_request_body_bytes {
-                return apply_cors(
-                    json_error_response(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        format!(
-                            "Request body exceeds {} bytes",
-                            controls.max_request_body_bytes
+        if let Some(raw_len) = request.headers().get(header::CONTENT_LENGTH) {
+            match raw_len
+                .to_str()
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+            {
+                Some(content_length) if content_length > controls.max_request_body_bytes => {
+                    return apply_cors(
+                        json_error_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "Request body exceeds {} bytes",
+                                controls.max_request_body_bytes
+                            ),
                         ),
-                    ),
-                    origin,
-                );
+                        cors,
+                    );
+                }
+                None => {
+                    return apply_cors(
+                        json_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid Content-Length header",
+                        ),
+                        cors,
+                    );
+                }
+                _ => {}
             }
         }
 
         let (parts, body) = request.into_parts();
-        let bytes = match to_bytes(body, controls.max_request_body_bytes + 1).await {
+        let read_limit = controls.max_request_body_bytes.saturating_add(1);
+        let bytes = match to_bytes(body, read_limit).await {
             Ok(bytes) if bytes.len() <= controls.max_request_body_bytes => bytes,
-            _ => {
+            Ok(_) => {
                 return apply_cors(
                     json_error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
@@ -498,17 +704,192 @@ async fn http_controls_middleware(
                             controls.max_request_body_bytes
                         ),
                     ),
-                    origin,
+                    cors,
                 );
+            }
+            Err(err) => {
+                let (status, msg) = if is_length_limit_error(&err) {
+                    (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!(
+                            "Request body exceeds {} bytes",
+                            controls.max_request_body_bytes
+                        ),
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "Failed to read request body".to_string(),
+                    )
+                };
+                return apply_cors(json_error_response(status, msg), cors);
             }
         };
         request = Request::from_parts(parts, Body::from(bytes));
     }
 
-    apply_cors(next.run(request).await, origin)
+    apply_cors(next.run(request).await, cors)
 }
 
-fn compile_request(runtime: &SqlctxRuntime, request: &QueryRequest) -> Result<String, String> {
+fn security_controls_active(runtime: &SqlctxRuntime, enforce_visibility: bool) -> bool {
+    if enforce_visibility {
+        return true;
+    }
+    runtime.graph().models().any(|model| {
+        model.security.is_some()
+            || !model.invariant_filters.is_empty()
+            || !model.required_filters.is_empty()
+            || !model.required_filters_or_groups.is_empty()
+    })
+}
+
+fn resolve_user_attributes(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<JsonMap<String, JsonValue>>, (StatusCode, Json<ErrorResponse>)> {
+    if let Some(raw_header) = headers.get(USER_ATTRS_HEADER) {
+        if !state.trust_user_header {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "X-sqlctx-User header is rejected unless --trust-user-header is enabled",
+            ));
+        }
+        let header_str = raw_header.to_str().map_err(|_| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "X-sqlctx-User header must be valid UTF-8",
+            )
+        })?;
+        let parsed: JsonValue = serde_json::from_str(header_str).map_err(|_| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "X-sqlctx-User header must be a valid JSON object",
+            )
+        })?;
+        let obj = parsed.as_object().ok_or_else(|| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "X-sqlctx-User header must be a JSON object",
+            )
+        })?;
+        let mut merged = state.default_user_attributes.clone().unwrap_or_default();
+        for (k, v) in obj {
+            merged.insert(k.clone(), v.clone());
+        }
+        return Ok(Some(merged));
+    }
+    Ok(state.default_user_attributes.clone())
+}
+
+fn evaluate_access_rule(
+    access: &AccessRule,
+    user_attributes: Option<&JsonMap<String, JsonValue>>,
+) -> bool {
+    let AccessRule::Expression(source) = access else {
+        return matches!(access, AccessRule::Bool(true));
+    };
+    let mut expression_source = source.trim();
+    if expression_source.starts_with("{{") && expression_source.ends_with("}}") {
+        expression_source = expression_source[2..expression_source.len() - 2].trim();
+    }
+    let mut environment = minijinja::Environment::new();
+    environment.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+    let empty = JsonMap::new();
+    let attrs = user_attributes.unwrap_or(&empty);
+    let Ok(expression) = environment.compile_expression(expression_source) else {
+        return false;
+    };
+    match expression.eval(json!({ "user": attrs })) {
+        Ok(result) if !result.is_undefined() => result.is_true(),
+        _ => false,
+    }
+}
+
+fn model_is_accessible(
+    model: &Model,
+    enforce_visibility: bool,
+    user_attributes: Option<&JsonMap<String, JsonValue>>,
+) -> bool {
+    if enforce_visibility
+        && model
+            .visibility
+            .as_deref()
+            .is_some_and(|v| !v.eq_ignore_ascii_case("public"))
+    {
+        return false;
+    }
+    if let Some(security) = &model.security {
+        if !evaluate_access_rule(&security.access, user_attributes) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_server_filter(filter: &str) -> Result<(), String> {
+    let trimmed = filter.trim();
+    if trimmed.is_empty() {
+        return Err("Filter expression cannot be empty".to_string());
+    }
+    let dialect = Dialect::get(DialectType::DuckDB);
+    let mut tokens = dialect
+        .tokenize(trimmed)
+        .map_err(|_| "Invalid filter expression".to_string())?;
+    if tokens
+        .last()
+        .is_some_and(|t| t.token_type == TokenType::Eof)
+    {
+        tokens.pop();
+    }
+    if tokens
+        .iter()
+        .any(|t| t.token_type == TokenType::Semicolon)
+    {
+        return Err("Filter contains disallowed SQL: multi-statement input".to_string());
+    }
+    let wrapped = format!("SELECT 1 WHERE {trimmed}");
+    let mut statements = dialect
+        .parse(&wrapped)
+        .map_err(|_| "Invalid filter expression".to_string())?;
+    if statements.len() != 1 {
+        return Err("Filter contains disallowed SQL: multi-statement input".to_string());
+    }
+    let Expression::Select(mut select) = statements.remove(0) else {
+        return Err("Filter contains disallowed SQL".to_string());
+    };
+    let Some(where_clause) = select.where_clause.take() else {
+        return Err("Invalid filter expression".to_string());
+    };
+    select.expressions.clear();
+    select.leading_comments.clear();
+    select.post_select_comments.clear();
+    if *select != Select::new() {
+        return Err("Filter contains disallowed SQL clauses".to_string());
+    }
+    for node in where_clause.this.dfs() {
+        if node.is_statement()
+            || matches!(
+                node,
+                Expression::Select(_)
+                    | Expression::Union(_)
+                    | Expression::Intersect(_)
+                    | Expression::Except(_)
+                    | Expression::Subquery(_)
+                    | Expression::Values(_)
+            )
+        {
+            return Err("Filter contains disallowed SQL".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn compile_request(
+    runtime: &SqlctxRuntime,
+    request: &QueryRequest,
+    enforce_visibility: bool,
+    user_attributes: Option<JsonMap<String, JsonValue>>,
+) -> Result<String, String> {
     let mut filters = request.filters.clone();
     if let Some(where_clause) = &request.where_clause {
         if !where_clause.trim().is_empty() {
@@ -526,6 +907,9 @@ fn compile_request(runtime: &SqlctxRuntime, request: &QueryRequest) -> Result<St
         .collect::<Result<HashMap<_, _>, _>>()?;
     let filters = interpolate_query_filters(runtime.graph(), filters, &parameter_values)
         .map_err(|e| format!("failed to interpolate query parameters: {e}"))?;
+    for filter in &filters {
+        validate_server_filter(filter)?;
+    }
 
     let mut query = SemanticQuery::new()
         .with_dimensions(request.dimensions.clone())
@@ -535,6 +919,8 @@ fn compile_request(runtime: &SqlctxRuntime, request: &QueryRequest) -> Result<St
         .with_parameter_values(parameter_values)
         .with_ungrouped(request.ungrouped)
         .with_use_preaggregations(request.use_preaggregations);
+    query.enforce_visibility = enforce_visibility;
+    query.user_attributes = user_attributes;
 
     if !request.order_by.is_empty() {
         query = query.with_order_by(request.order_by.clone());
@@ -565,7 +951,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
     }))
 }
 
-fn model_summary_json(model: &Model) -> JsonValue {
+fn model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValue {
     let mut entry = JsonMap::new();
     entry.insert("name".to_string(), json!(model.name));
     entry.insert("table".to_string(), json!(model.table));
@@ -574,6 +960,7 @@ fn model_summary_json(model: &Model) -> JsonValue {
         json!(model
             .dimensions
             .iter()
+            .filter(|dimension| !enforce_visibility || dimension.public)
             .map(|dimension| dimension.name.clone())
             .collect::<Vec<_>>()),
     );
@@ -582,6 +969,7 @@ fn model_summary_json(model: &Model) -> JsonValue {
         json!(model
             .metrics
             .iter()
+            .filter(|metric| !enforce_visibility || metric.public)
             .map(|metric| metric.name.clone())
             .collect::<Vec<_>>()),
     );
@@ -592,8 +980,8 @@ fn model_summary_json(model: &Model) -> JsonValue {
     JsonValue::Object(entry)
 }
 
-fn graph_model_summary_json(model: &Model) -> JsonValue {
-    let mut entry = match model_summary_json(model) {
+fn graph_model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValue {
+    let mut entry = match model_summary_json(model, enforce_visibility) {
         JsonValue::Object(entry) => entry,
         _ => JsonMap::new(),
     };
@@ -613,27 +1001,41 @@ fn graph_model_summary_json(model: &Model) -> JsonValue {
                 .collect(),
         ),
     );
-    if !model.segments.is_empty() {
-        entry.insert(
-            "segments".to_string(),
-            json!(model
-                .segments
-                .iter()
-                .map(|segment| segment.name.clone())
-                .collect::<Vec<_>>()),
-        );
+    let visible_segments: Vec<String> = model
+        .segments
+        .iter()
+        .filter(|segment| !enforce_visibility || segment.public)
+        .map(|segment| segment.name.clone())
+        .collect();
+    if !visible_segments.is_empty() {
+        entry.insert("segments".to_string(), json!(visible_segments));
     }
     if let Some(description) = &model.description {
         entry.insert("description".to_string(), json!(description));
     }
-    if !model.primary_key.is_empty() {
+    if !model.primary_key.is_empty()
+        && (!enforce_visibility
+            || model
+                .dimensions
+                .iter()
+                .find(|d| d.name == model.primary_key)
+                .map_or(true, |d| d.public))
+    {
         entry.insert("primary_key".to_string(), json!(model.primary_key));
     }
     if let Some(default_time_dimension) = &model.default_time_dimension {
-        entry.insert(
-            "default_time_dimension".to_string(),
-            json!(default_time_dimension),
-        );
+        if !enforce_visibility
+            || model
+                .dimensions
+                .iter()
+                .find(|d| d.name == *default_time_dimension)
+                .map_or(true, |d| d.public)
+        {
+            entry.insert(
+                "default_time_dimension".to_string(),
+                json!(default_time_dimension),
+            );
+        }
     }
     JsonValue::Object(entry)
 }
@@ -687,18 +1089,44 @@ fn segment_json(segment: &sqlctx::Segment) -> JsonValue {
     JsonValue::Object(entry)
 }
 
-fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonValue {
+fn model_detail_json(
+    model: &Model,
+    model_map: &HashMap<&str, &Model>,
+    enforce_visibility: bool,
+) -> JsonValue {
     let mut entry = JsonMap::new();
     entry.insert("name".to_string(), json!(model.name));
     entry.insert("table".to_string(), json!(model.table));
-    entry.insert("primary_key".to_string(), json!(model.primary_key));
+    if !enforce_visibility
+        || model
+            .dimensions
+            .iter()
+            .find(|d| d.name == model.primary_key)
+            .map_or(true, |d| d.public)
+    {
+        entry.insert("primary_key".to_string(), json!(model.primary_key));
+    }
     entry.insert(
         "dimensions".to_string(),
-        JsonValue::Array(model.dimensions.iter().map(dimension_json).collect()),
+        JsonValue::Array(
+            model
+                .dimensions
+                .iter()
+                .filter(|dimension| !enforce_visibility || dimension.public)
+                .map(dimension_json)
+                .collect(),
+        ),
     );
     entry.insert(
         "metrics".to_string(),
-        JsonValue::Array(model.metrics.iter().map(metric_json).collect()),
+        JsonValue::Array(
+            model
+                .metrics
+                .iter()
+                .filter(|metric| !enforce_visibility || metric.public)
+                .map(metric_json)
+                .collect(),
+        ),
     );
     entry.insert(
         "relationships".to_string(),
@@ -706,15 +1134,19 @@ fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonVa
             model
                 .relationships
                 .iter()
+                .filter(|rel| model_map.contains_key(rel.name.as_str()))
                 .map(|relationship| relationship_json(model, relationship, model_map))
                 .collect(),
         ),
     );
-    if !model.segments.is_empty() {
-        entry.insert(
-            "segments".to_string(),
-            JsonValue::Array(model.segments.iter().map(segment_json).collect()),
-        );
+    let visible_segments: Vec<JsonValue> = model
+        .segments
+        .iter()
+        .filter(|segment| !enforce_visibility || segment.public)
+        .map(segment_json)
+        .collect();
+    if !visible_segments.is_empty() {
+        entry.insert("segments".to_string(), JsonValue::Array(visible_segments));
     }
     if let Some(description) = &model.description {
         entry.insert("description".to_string(), json!(description));
@@ -723,10 +1155,18 @@ fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonVa
         entry.insert("sql".to_string(), json!(sql));
     }
     if let Some(default_time_dimension) = &model.default_time_dimension {
-        entry.insert(
-            "default_time_dimension".to_string(),
-            json!(default_time_dimension),
-        );
+        if !enforce_visibility
+            || model
+                .dimensions
+                .iter()
+                .find(|d| d.name == *default_time_dimension)
+                .map_or(true, |d| d.public)
+        {
+            entry.insert(
+                "default_time_dimension".to_string(),
+                json!(default_time_dimension),
+            );
+        }
     }
     if let Some(default_grain) = &model.default_grain {
         entry.insert("default_grain".to_string(), json!(default_grain));
@@ -734,20 +1174,32 @@ fn model_detail_json(model: &Model, model_map: &HashMap<&str, &Model>) -> JsonVa
     JsonValue::Object(entry)
 }
 
-async fn list_models(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
+async fn list_models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
     let payload = state.runtime.loaded_graph_payload();
-    let models = payload.models.iter().map(model_summary_json).collect();
-    Json(JsonValue::Array(models))
+    let models = payload
+        .models
+        .iter()
+        .filter(|model| model_is_accessible(model, state.enforce_visibility, user_attrs.as_ref()))
+        .map(|model| model_summary_json(model, state.enforce_visibility))
+        .collect();
+    Ok(Json(JsonValue::Array(models)))
 }
 
 async fn get_model(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(model_name): Path<String>,
 ) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
     let payload = state.runtime.loaded_graph_payload();
     let model_map: HashMap<&str, &Model> = payload
         .models
         .iter()
+        .filter(|model| model_is_accessible(model, state.enforce_visibility, user_attrs.as_ref()))
         .map(|model| (model.name.as_str(), model))
         .collect();
     let Some(model) = model_map.get(model_name.as_str()) else {
@@ -757,47 +1209,70 @@ async fn get_model(
         ));
     };
 
-    Ok(Json(model_detail_json(model, &model_map)))
+    Ok(Json(model_detail_json(
+        model,
+        &model_map,
+        state.enforce_visibility,
+    )))
 }
 
 async fn get_models(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(request): Json<GetModelsRequest>,
-) -> Json<JsonValue> {
+) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
     let payload = state.runtime.loaded_graph_payload();
     let model_map: HashMap<&str, &Model> = payload
         .models
         .iter()
+        .filter(|model| model_is_accessible(model, state.enforce_visibility, user_attrs.as_ref()))
         .map(|model| (model.name.as_str(), model))
         .collect();
 
+    let mut seen = std::collections::HashSet::new();
     let mut details = Vec::new();
     for model_name in &request.model_names {
+        if !seen.insert(model_name.as_str()) {
+            continue;
+        }
         let Some(model) = model_map.get(model_name.as_str()) else {
             continue;
         };
 
-        details.push(model_detail_json(model, &model_map));
+        details.push(model_detail_json(
+            model,
+            &model_map,
+            state.enforce_visibility,
+        ));
     }
 
-    Json(JsonValue::Array(details))
+    Ok(Json(JsonValue::Array(details)))
 }
 
-fn graph_payload(runtime: &SqlctxRuntime) -> JsonValue {
+fn graph_payload(
+    runtime: &SqlctxRuntime,
+    enforce_visibility: bool,
+    user_attributes: Option<&JsonMap<String, JsonValue>>,
+) -> JsonValue {
     let payload = runtime.loaded_graph_payload();
-    let models = payload
+    let accessible_models: Vec<&Model> = payload
         .models
         .iter()
-        .map(graph_model_summary_json)
+        .filter(|model| model_is_accessible(model, enforce_visibility, user_attributes))
+        .collect();
+    let models = accessible_models
+        .iter()
+        .map(|model| graph_model_summary_json(model, enforce_visibility))
         .collect::<Vec<_>>();
     let graph_metrics = payload
         .top_level_metrics
         .iter()
+        .filter(|metric| !enforce_visibility || metric.public)
         .map(metric_json)
         .collect::<Vec<_>>();
 
-    let model_names = payload
-        .models
+    let model_names = accessible_models
         .iter()
         .map(|model| model.name.clone())
         .collect::<Vec<_>>();
@@ -826,25 +1301,41 @@ fn graph_payload(runtime: &SqlctxRuntime) -> JsonValue {
     JsonValue::Object(result)
 }
 
-async fn graph(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
-    Json(graph_payload(&state.runtime))
+async fn graph(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
+    Ok(Json(graph_payload(
+        &state.runtime,
+        state.enforce_visibility,
+        user_attrs.as_ref(),
+    )))
 }
 
-fn describe_payload(runtime: &SqlctxRuntime) -> JsonValue {
+fn describe_payload(
+    runtime: &SqlctxRuntime,
+    enforce_visibility: bool,
+    user_attributes: Option<&JsonMap<String, JsonValue>>,
+) -> JsonValue {
     let payload = runtime.loaded_graph_payload();
-    let model_map: HashMap<&str, &Model> = payload
+    let accessible_models: Vec<&Model> = payload
         .models
         .iter()
-        .map(|model| (model.name.as_str(), model))
+        .filter(|model| model_is_accessible(model, enforce_visibility, user_attributes))
         .collect();
-    let models = payload
-        .models
+    let model_map: HashMap<&str, &Model> = accessible_models
         .iter()
-        .map(|model| model_detail_json(model, &model_map))
+        .map(|model| (model.name.as_str(), *model))
+        .collect();
+    let models = accessible_models
+        .iter()
+        .map(|model| model_detail_json(model, &model_map, enforce_visibility))
         .collect::<Vec<_>>();
     let metrics = payload
         .top_level_metrics
         .iter()
+        .filter(|metric| !enforce_visibility || metric.public)
         .map(metric_json)
         .collect::<Vec<_>>();
 
@@ -856,15 +1347,25 @@ fn describe_payload(runtime: &SqlctxRuntime) -> JsonValue {
     })
 }
 
-async fn describe(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
-    Json(describe_payload(&state.runtime))
+async fn describe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
+    Ok(Json(describe_payload(
+        &state.runtime,
+        state.enforce_visibility,
+        user_attrs.as_ref(),
+    )))
 }
 
 async fn compile_query(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(request): Json<QueryRequest>,
 ) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
-    let sql = compile_request(&state.runtime, &request)
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
+    let sql = compile_request(&state.runtime, &request, state.enforce_visibility, user_attrs)
         .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
     Ok(Json(json!({ "sql": sql })))
 }
@@ -876,23 +1377,29 @@ async fn run_query(
     Json(request): Json<QueryRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let response_format = resolve_response_format(&format_params, &headers)?;
-    let sql = compile_request(&state.runtime, &request)
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
+    let sql = compile_request(&state.runtime, &request, state.enforce_visibility, user_attrs)
         .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
-    execute_sql_response(&state, sql, None, "/query/run", response_format)
+    execute_sql_response(&state, sql, None, "/query/run", response_format).await
 }
 
 async fn compile_sql(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(request): Json<SQLRequest>,
 ) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
     let query = normalize_sql(&request.query)
         .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
-    let sql = state.runtime.rewrite(&query).map_err(|e| {
-        json_error(
-            StatusCode::BAD_REQUEST,
-            format!("failed to rewrite SQL: {e}"),
-        )
-    })?;
+    let sql = state
+        .runtime
+        .rewrite_with_context(&query, user_attrs.as_ref(), state.enforce_visibility)
+        .map_err(|e| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                format!("failed to rewrite SQL: {e}"),
+            )
+        })?;
     Ok(Json(json!({ "sql": sql })))
 }
 
@@ -903,17 +1410,21 @@ async fn run_sql(
     Json(request): Json<SQLRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let response_format = resolve_response_format(&format_params, &headers)?;
+    let user_attrs = resolve_user_attributes(&state, &headers)?;
     let original_sql = normalize_sql(&request.query)
         .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
     sqlctx::sql::require_query_only_sql(&original_sql)
         .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
-    let sql = state.runtime.rewrite(&original_sql).map_err(|e| {
-        json_error(
-            StatusCode::BAD_REQUEST,
-            format!("failed to rewrite SQL: {e}"),
-        )
-    })?;
-    execute_sql_response(&state, sql, Some(original_sql), "/sql", response_format)
+    let sql = state
+        .runtime
+        .rewrite_with_context(&original_sql, user_attrs.as_ref(), state.enforce_visibility)
+        .map_err(|e| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                format!("failed to rewrite SQL: {e}"),
+            )
+        })?;
+    execute_sql_response(&state, sql, Some(original_sql), "/sql", response_format).await
 }
 
 async fn run_raw_sql(
@@ -922,13 +1433,70 @@ async fn run_raw_sql(
     headers: HeaderMap,
     Json(request): Json<SQLRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
+    if security_controls_active(&state.runtime, state.enforce_visibility) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Raw SQL execution (/raw) is disabled when security policies, required filters, or visibility enforcement are active",
+        ));
+    }
     let response_format = resolve_response_format(&format_params, &headers)?;
     let sql = normalize_sql(&request.query)
         .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
-    execute_sql_response(&state, sql, None, "/raw", response_format)
+    execute_sql_response(&state, sql, None, "/raw", response_format).await
 }
 
-fn execute_sql_response(
+#[cfg(feature = "runtime-server-adbc")]
+fn sanitize_adbc_error(err: &sqlctx::SqlctxError, state: &AppState) -> (StatusCode, Json<ErrorResponse>) {
+    let raw = err.to_string();
+    let redacted = if let Some(uri) = state.adbc_uri.as_deref() {
+        raw.replace(uri, &redact_uri_for_log(uri))
+    } else {
+        raw
+    };
+    eprintln!("sqlctx-server ADBC execution error: {redacted}");
+    if redacted.contains("exceeded max") {
+        json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Query result exceeded configured row or byte limit",
+        )
+    } else {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Query execution failed",
+        )
+    }
+}
+
+#[cfg(feature = "runtime-server-adbc")]
+async fn run_blocking_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, (StatusCode, Json<ErrorResponse>)> {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    tokio::task::spawn_blocking(move || {
+        let _ = done_tx.send(work());
+    });
+    tokio::task::spawn_blocking(move || match done_rx.recv_timeout(timeout) {
+        Ok(value) => Ok(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Query execution timed out",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Query execution terminated unexpectedly",
+        )),
+    })
+    .await
+    .map_err(|_| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Query execution terminated unexpectedly",
+        )
+    })?
+}
+
+async fn execute_sql_response(
     state: &AppState,
     sql: String,
     original_sql: Option<String>,
@@ -938,19 +1506,19 @@ fn execute_sql_response(
     sqlctx::sql::require_query_only_sql(&sql)
         .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
     match response_format {
-        ResponseFormat::Json => {
-            execute_sql_json(state, sql, original_sql, route_name).map(IntoResponse::into_response)
-        }
+        ResponseFormat::Json => execute_sql_json(state, sql, original_sql, route_name)
+            .await
+            .map(IntoResponse::into_response),
         ResponseFormat::Arrow(ArrowTransport::Buffered) => {
-            execute_sql_arrow(state, sql, route_name)
+            execute_sql_arrow(state, sql, route_name).await
         }
         ResponseFormat::Arrow(ArrowTransport::Chunked) => {
-            execute_sql_arrow_chunked(state, sql, route_name)
+            execute_sql_arrow_chunked(state, sql, route_name).await
         }
     }
 }
 
-fn execute_sql_arrow(
+async fn execute_sql_arrow(
     state: &AppState,
     sql: String,
     route_name: &str,
@@ -976,26 +1544,50 @@ fn execute_sql_arrow(
             ));
         };
 
-        let result = execute_with_adbc_arrow_ipc(AdbcExecutionRequest {
+        let permit = state
+            .adbc_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Too many concurrent queries; retry later",
+                )
+            })?;
+        let request = AdbcExecutionRequest {
             driver,
             sql,
             uri: state.adbc_uri.clone(),
             entrypoint: state.adbc_entrypoint.clone(),
             database_options: state.database_options.clone(),
             connection_options: state.connection_options.clone(),
-        })
-        .map_err(|e| {
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to execute query via ADBC: {e}"),
-            )
-        })?;
+        };
+        let max_rows = Some(state.max_result_rows);
+        let max_bytes = Some(state.max_result_bytes);
+        let timeout = Duration::from_secs(state.query_timeout_secs.max(1));
 
-        Ok(arrow_response(result.bytes, result.row_count))
+        let result = run_blocking_with_timeout(timeout, move || {
+            let _permit = permit;
+            let mut bytes = Vec::new();
+            let row_count = request.stream_arrow_ipc(
+                max_rows,
+                max_bytes,
+                || {},
+                |chunk| {
+                    bytes.extend_from_slice(&chunk);
+                    Ok(())
+                },
+            )?;
+            Ok::<_, sqlctx::SqlctxError>((bytes, row_count))
+        })
+        .await?
+        .map_err(|e| sanitize_adbc_error(&e, state))?;
+
+        Ok(arrow_response(result.0, result.1))
     }
 }
 
-fn execute_sql_arrow_chunked(
+async fn execute_sql_arrow_chunked(
     state: &AppState,
     sql: String,
     route_name: &str,
@@ -1020,6 +1612,17 @@ fn execute_sql_arrow_chunked(
                 "ADBC driver is not configured. Set SQLCTX_SERVER_ADBC_DRIVER or pass --driver.",
             ));
         };
+
+        let permit = state
+            .adbc_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Too many concurrent queries; retry later",
+                )
+            })?;
 
         let request = AdbcExecutionRequest {
             driver,
@@ -1029,15 +1632,119 @@ fn execute_sql_arrow_chunked(
             database_options: state.database_options.clone(),
             connection_options: state.connection_options.clone(),
         };
-        Ok(arrow_chunked_response(move |writer| {
-            write_adbc_arrow_ipc(request, writer)
-                .map(|_| ())
-                .map_err(|err| io::Error::other(format!("failed to execute query via ADBC: {err}")))
-        }))
+        let max_rows = Some(state.max_result_rows);
+        let max_bytes = Some(state.max_result_bytes);
+        let timeout = Duration::from_secs(state.query_timeout_secs.max(1));
+        let redacted_uri = state.adbc_uri.clone();
+
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(ARROW_STREAM_CAPACITY);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let producer = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut ready_tx = Some(ready_tx);
+            let sender_for_chunk = sender.clone();
+            let outcome = request.stream_arrow_ipc(
+                max_rows,
+                max_bytes,
+                || {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                },
+                move |chunk| {
+                    if sender_for_chunk.is_closed() {
+                        return Err(());
+                    }
+                    sender_for_chunk
+                        .blocking_send(Bytes::from(chunk))
+                        .map_err(|_| ())
+                },
+            );
+            match outcome {
+                Ok(_) => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let raw = err.to_string();
+                    let redacted = if let Some(uri) = redacted_uri.as_deref() {
+                        raw.replace(uri, &redact_uri_for_log(uri))
+                    } else {
+                        raw
+                    };
+                    eprintln!("sqlctx-server ADBC chunked stream error: {redacted}");
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(redacted));
+                        return Ok(());
+                    }
+                    Err(io::Error::other("Arrow stream execution failed"))
+                }
+            }
+        });
+
+        let ready_result = tokio::task::spawn_blocking(move || match ready_rx.recv_timeout(timeout) {
+            Ok(inner) => Ok(inner),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Query execution timed out",
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Query execution terminated unexpectedly",
+            )),
+        })
+        .await
+        .map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Query execution terminated unexpectedly",
+            )
+        })??;
+
+        if let Err(err_msg) = ready_result {
+            if err_msg.contains("exceeded max") {
+                return Err(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Query result exceeded configured row or byte limit",
+                ));
+            }
+            return Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Query execution failed",
+            ));
+        }
+
+        let completion = tokio_stream::once(producer)
+            .then(|task| async move {
+                match task.await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(Err(error)),
+                    Err(_) => Some(Err(io::Error::other(
+                        "Arrow producer terminated unexpectedly",
+                    ))),
+                }
+            })
+            .filter_map(std::convert::identity);
+        let stream = ReceiverStream::new(receiver).map(Ok).chain(completion);
+        let mut response = Body::from_stream(stream).into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(ARROW_STREAM_MEDIA_TYPE),
+        );
+        headers.insert("x-sqlctx-dialect", HeaderValue::from_static("generic"));
+        headers.insert(
+            "x-sqlctx-arrow-transport",
+            HeaderValue::from_static("chunked"),
+        );
+        Ok(response)
     }
 }
 
-fn execute_sql_json(
+async fn execute_sql_json(
     state: &AppState,
     sql: String,
     original_sql: Option<String>,
@@ -1064,20 +1771,34 @@ fn execute_sql_json(
             ));
         };
 
-        let result = execute_with_adbc(AdbcExecutionRequest {
+        let permit = state
+            .adbc_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Too many concurrent queries; retry later",
+                )
+            })?;
+        let request = AdbcExecutionRequest {
             driver,
             sql: sql.clone(),
             uri: state.adbc_uri.clone(),
             entrypoint: state.adbc_entrypoint.clone(),
             database_options: state.database_options.clone(),
             connection_options: state.connection_options.clone(),
+        };
+        let max_rows = Some(state.max_result_rows);
+        let max_bytes = Some(state.max_result_bytes);
+        let timeout = Duration::from_secs(state.query_timeout_secs.max(1));
+
+        let result = run_blocking_with_timeout(timeout, move || {
+            let _permit = permit;
+            request.execute_bounded(max_rows, max_bytes)
         })
-        .map_err(|e| {
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to execute query via ADBC: {e}"),
-            )
-        })?;
+        .await?
+        .map_err(|e| sanitize_adbc_error(&e, state))?;
 
         let rows = adbc_rows_to_json_rows(&result.columns, &result.rows);
         let mut response = JsonMap::new();
@@ -1124,19 +1845,39 @@ fn normalize_sql(sql: &str) -> Result<String, String> {
 }
 
 fn has_unquoted_semicolon(sql: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev = '\0';
-    for ch in sql.chars() {
-        match ch {
-            '\'' if !in_double && prev != '\\' => in_single = !in_single,
-            '"' if !in_single && prev != '\\' => in_double = !in_double,
-            ';' if !in_single && !in_double => return true,
-            _ => {}
+    let dialect = Dialect::get(DialectType::DuckDB);
+    match dialect.tokenize(sql) {
+        Ok(mut tokens) => {
+            if tokens
+                .last()
+                .is_some_and(|t| t.token_type == TokenType::Eof)
+            {
+                tokens.pop();
+            }
+            tokens.iter().any(|t| t.token_type == TokenType::Semicolon)
         }
-        prev = ch;
+        Err(_) => true,
     }
-    false
+}
+
+fn parse_bool_flag(name: &str, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!("{name} expects a boolean value, got '{other}'")),
+    }
+}
+
+fn load_user_attrs_file(path: &str) -> Result<JsonMap<String, JsonValue>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read user attributes file '{path}': {e}"))?;
+    let parsed: JsonValue = serde_json::from_str(&content)
+        .or_else(|_| serde_yaml::from_str(&content))
+        .map_err(|e| format!("failed to parse user attributes file '{path}': {e}"))?;
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("user attributes file '{path}' must contain a JSON/YAML object"))
 }
 
 fn parse_config() -> Result<ServerConfig, String> {
@@ -1160,6 +1901,31 @@ fn parse_config() -> Result<ServerConfig, String> {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(1024 * 1024);
+    let mut enforce_visibility = match env::var("SQLCTX_SERVER_ENFORCE_VISIBILITY") {
+        Ok(value) => parse_bool_flag("SQLCTX_SERVER_ENFORCE_VISIBILITY", &value)?,
+        Err(_) => false,
+    };
+    let mut trust_user_header = match env::var("SQLCTX_SERVER_TRUST_USER_HEADER") {
+        Ok(value) => parse_bool_flag("SQLCTX_SERVER_TRUST_USER_HEADER", &value)?,
+        Err(_) => false,
+    };
+    let mut user_attrs_file = env::var("SQLCTX_SERVER_USER_ATTRS_FILE").ok();
+    let mut max_concurrent_queries = env::var("SQLCTX_SERVER_MAX_CONCURRENT_QUERIES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_QUERIES);
+    let mut query_timeout_secs = env::var("SQLCTX_SERVER_QUERY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS);
+    let mut max_result_rows = env::var("SQLCTX_SERVER_MAX_RESULT_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_RESULT_ROWS);
+    let mut max_result_bytes = env::var("SQLCTX_SERVER_MAX_RESULT_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_RESULT_BYTES);
     let mut adbc_driver = env::var("SQLCTX_SERVER_ADBC_DRIVER")
         .ok()
         .or_else(|| env::var("SQLCTX_MCP_ADBC_DRIVER").ok());
@@ -1184,71 +1950,96 @@ fn parse_config() -> Result<ServerConfig, String> {
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg.as_str(), None),
+        };
+        let mut take_value = |flag_name: &str| -> Result<String, String> {
+            if let Some(v) = inline_value {
+                Ok(v.to_string())
+            } else {
+                args.next()
+                    .ok_or_else(|| format!("{flag_name} requires a value"))
+            }
+        };
+        match flag {
             "--models" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--models requires a path value".to_string())?;
-                models_path = Some(value);
+                models_path = Some(take_value("--models")?);
             }
             "--bind" => {
-                bind = args
-                    .next()
-                    .ok_or_else(|| "--bind requires a value".to_string())?;
+                bind = take_value("--bind")?;
             }
             "--auth-token" => {
-                auth_token = Some(
-                    args.next()
-                        .ok_or_else(|| "--auth-token requires a value".to_string())?,
-                );
+                auth_token = Some(take_value("--auth-token")?);
             }
             "--cors-origin" => {
-                cors_origins.push(
-                    args.next()
-                        .ok_or_else(|| "--cors-origin requires a value".to_string())?,
-                );
+                cors_origins.push(take_value("--cors-origin")?);
             }
             "--max-request-body-bytes" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--max-request-body-bytes requires a value".to_string())?;
+                let value = take_value("--max-request-body-bytes")?;
                 max_request_body_bytes = value
                     .parse::<usize>()
                     .map_err(|_| "--max-request-body-bytes must be an integer".to_string())?;
             }
+            "--enforce-visibility" => {
+                enforce_visibility = match inline_value {
+                    Some(v) => parse_bool_flag("--enforce-visibility", v)?,
+                    None => true,
+                };
+            }
+            "--trust-user-header" => {
+                trust_user_header = match inline_value {
+                    Some(v) => parse_bool_flag("--trust-user-header", v)?,
+                    None => true,
+                };
+            }
+            "--user-attrs-file" => {
+                user_attrs_file = Some(take_value("--user-attrs-file")?);
+            }
+            "--max-concurrent-queries" => {
+                let value = take_value("--max-concurrent-queries")?;
+                max_concurrent_queries = value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-concurrent-queries must be an integer".to_string())?;
+            }
+            "--query-timeout-secs" => {
+                let value = take_value("--query-timeout-secs")?;
+                query_timeout_secs = value
+                    .parse::<u64>()
+                    .map_err(|_| "--query-timeout-secs must be an integer".to_string())?;
+            }
+            "--max-result-rows" => {
+                let value = take_value("--max-result-rows")?;
+                max_result_rows = value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-result-rows must be an integer".to_string())?;
+            }
+            "--max-result-bytes" => {
+                let value = take_value("--max-result-bytes")?;
+                max_result_bytes = value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-result-bytes must be an integer".to_string())?;
+            }
             "--driver" => {
-                adbc_driver = Some(
-                    args.next()
-                        .ok_or_else(|| "--driver requires a value".to_string())?,
-                );
+                adbc_driver = Some(take_value("--driver")?);
             }
             "--uri" => {
-                adbc_uri = Some(
-                    args.next()
-                        .ok_or_else(|| "--uri requires a value".to_string())?,
-                );
+                adbc_uri = Some(take_value("--uri")?);
             }
             "--entrypoint" => {
-                adbc_entrypoint = Some(
-                    args.next()
-                        .ok_or_else(|| "--entrypoint requires a value".to_string())?,
-                );
+                adbc_entrypoint = Some(take_value("--entrypoint")?);
             }
             "--dbopt" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--dbopt requires a value".to_string())?;
+                let value = take_value("--dbopt")?;
                 database_options.extend(parse_database_options(&value)?);
             }
             "--connopt" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--connopt requires a value".to_string())?;
+                let value = take_value("--connopt")?;
                 connection_options.extend(parse_connection_options(&value)?);
             }
             "--help" | "-h" => {
                 return Err(
-                    "Usage: sqlctx-server [--models <path>] [--bind <host:port>] [--auth-token <token>] [--cors-origin <origin>] [--max-request-body-bytes <bytes>] [--driver <adbc_driver>] [--uri <adbc_uri>] [--entrypoint <driver_entrypoint>] [--dbopt <k=v[,k=v...]>] [--connopt <k=v[,k=v...]>]".to_string()
+                    "Usage: sqlctx-server [--models <path>] [--bind <host:port>] [--auth-token <token>] [--cors-origin <origin>] [--max-request-body-bytes <bytes>] [--enforce-visibility] [--trust-user-header] [--user-attrs-file <path>] [--max-concurrent-queries <n>] [--query-timeout-secs <secs>] [--max-result-rows <n>] [--max-result-bytes <bytes>] [--driver <adbc_driver>] [--uri <adbc_uri>] [--entrypoint <driver_entrypoint>] [--dbopt <k=v[,k=v...]>] [--connopt <k=v[,k=v...]>]".to_string()
                 );
             }
             unknown => {
@@ -1258,6 +2049,28 @@ fn parse_config() -> Result<ServerConfig, String> {
             }
         }
     }
+
+    if let Some(ref token) = auth_token {
+        if token.trim().is_empty() {
+            return Err("auth token cannot be empty".to_string());
+        }
+    }
+    if trust_user_header && auth_token.is_none() {
+        return Err(
+            "--trust-user-header requires --auth-token (or SQLCTX_SERVER_AUTH_TOKEN) to be configured"
+                .to_string(),
+        );
+    }
+    if max_concurrent_queries == 0 {
+        return Err("--max-concurrent-queries must be at least 1".to_string());
+    }
+    if query_timeout_secs == 0 {
+        return Err("--query-timeout-secs must be at least 1".to_string());
+    }
+    let user_attributes = match user_attrs_file {
+        Some(path) => Some(load_user_attrs_file(&path)?),
+        None => None,
+    };
 
     let models_path = models_path
         .or_else(|| env::var("SQLCTX_SERVER_MODELS").ok())
@@ -1269,11 +2082,18 @@ fn parse_config() -> Result<ServerConfig, String> {
         auth_token,
         cors_origins,
         max_request_body_bytes,
+        enforce_visibility,
+        trust_user_header,
+        user_attributes,
         adbc_driver,
         adbc_uri,
         adbc_entrypoint,
         database_options,
         connection_options,
+        max_concurrent_queries,
+        query_timeout_secs,
+        max_result_rows,
+        max_result_bytes,
     })
 }
 
@@ -1307,18 +2127,16 @@ fn parse_option_value(value: &str) -> OptionValue {
     }
     if let Some(rest) = value.strip_prefix("float:") {
         if let Ok(parsed) = rest.parse::<f64>() {
-            return OptionValue::Double(parsed);
+            if parsed.is_finite() {
+                return OptionValue::Double(parsed);
+            }
         }
     }
     if let Some(rest) = value.strip_prefix("str:") {
         return OptionValue::String(rest.to_string());
     }
-    if let Ok(parsed) = value.parse::<i64>() {
-        return OptionValue::Int(parsed);
-    }
-    if let Ok(parsed) = value.parse::<f64>() {
-        return OptionValue::Double(parsed);
-    }
+    // Keep bare values as strings so numeric-looking credentials (e.g. passwords/tokens)
+    // are never silently coerced to integer/double ADBC options.
     OptionValue::String(value.to_string())
 }
 
@@ -1517,16 +2335,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = Arc::new(AppState {
         runtime: Arc::new(runtime),
+        enforce_visibility: config.enforce_visibility,
+        trust_user_header: config.trust_user_header,
+        default_user_attributes: config.user_attributes,
         adbc_driver: config.adbc_driver,
         adbc_uri: config.adbc_uri,
         adbc_entrypoint: config.adbc_entrypoint,
         database_options: config.database_options,
         connection_options: config.connection_options,
+        #[cfg(feature = "runtime-server-adbc")]
+        adbc_semaphore: Arc::new(Semaphore::new(config.max_concurrent_queries)),
+        max_concurrent_queries: config.max_concurrent_queries,
+        query_timeout_secs: config.query_timeout_secs,
+        max_result_rows: config.max_result_rows,
+        max_result_bytes: config.max_result_bytes,
     });
     let controls = Arc::new(HttpControls {
         auth_token: config.auth_token,
         cors_origins: config.cors_origins,
         max_request_body_bytes: config.max_request_body_bytes,
+        trust_user_header: config.trust_user_header,
     });
 
     let app = Router::new()
@@ -1646,16 +2474,29 @@ mod arrow_stream_tests {
 mod security_tests {
     use super::*;
 
-    #[test]
-    fn execution_formats_reject_non_query_sql_before_driver_access() {
-        let state = AppState {
-            runtime: Arc::new(SqlctxRuntime::from_graph(Default::default())),
+    fn test_state(runtime: SqlctxRuntime, enforce_visibility: bool) -> AppState {
+        AppState {
+            runtime: Arc::new(runtime),
+            enforce_visibility,
+            trust_user_header: false,
+            default_user_attributes: None,
             adbc_driver: None,
             adbc_uri: None,
             adbc_entrypoint: None,
             database_options: vec![],
             connection_options: vec![],
-        };
+            #[cfg(feature = "runtime-server-adbc")]
+            adbc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_QUERIES)),
+            max_concurrent_queries: DEFAULT_MAX_CONCURRENT_QUERIES,
+            query_timeout_secs: DEFAULT_QUERY_TIMEOUT_SECS,
+            max_result_rows: DEFAULT_MAX_RESULT_ROWS,
+            max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_formats_reject_non_query_sql_before_driver_access() {
+        let state = test_state(SqlctxRuntime::from_graph(Default::default()), false);
         for format in [
             ResponseFormat::Json,
             ResponseFormat::Arrow(ArrowTransport::Buffered),
@@ -1663,14 +2504,126 @@ mod security_tests {
         ] {
             for sql in ["DELETE FROM orders", "SELECT 1; DROP TABLE orders"] {
                 let error = execute_sql_response(&state, sql.into(), None, "/sql", format)
+                    .await
                     .expect_err("non-query execution must fail");
                 assert_eq!(error.0, StatusCode::BAD_REQUEST);
                 assert!(error.1.error.contains("query statement"));
             }
             let error = execute_sql_response(&state, "SELECT 1".into(), None, "/sql", format)
+                .await
                 .expect_err("test has no configured ADBC driver");
             assert!(error.1.error.contains("ADBC"));
         }
+    }
+
+    #[tokio::test]
+    async fn raw_sql_is_forbidden_when_visibility_or_policies_are_active() {
+        let state = Arc::new(test_state(
+            SqlctxRuntime::from_graph(Default::default()),
+            true,
+        ));
+        let err = run_raw_sql(
+            State(state),
+            Query(ResponseFormatParams::default()),
+            HeaderMap::new(),
+            Json(SQLRequest {
+                query: "SELECT 1".to_string(),
+            }),
+        )
+        .await
+        .expect_err("/raw must be forbidden under enforce_visibility");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn bearer_compare_is_case_insensitive_on_scheme_and_exact_on_token() {
+        assert!(bearer_token_matches("Bearer secret123", "secret123"));
+        assert!(bearer_token_matches("bearer secret123", "secret123"));
+        assert!(!bearer_token_matches("Bearer secret124", "secret123"));
+        assert!(!bearer_token_matches("Basic secret123", "secret123"));
+        assert!(!bearer_token_matches("secret123", "secret123"));
+    }
+
+    #[test]
+    fn cors_wildcard_emits_star_and_explicit_emits_vary_origin() {
+        let wildcard = HttpControls {
+            auth_token: None,
+            cors_origins: vec!["*".into()],
+            max_request_body_bytes: 1024,
+            trust_user_header: false,
+        };
+        let req = Request::builder()
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        let matched = cors_allowed_origin(&wildcard, &req).unwrap();
+        assert_eq!(matched.origin, "*");
+        assert!(!matched.vary_origin);
+
+        let explicit = HttpControls {
+            auth_token: None,
+            cors_origins: vec!["https://app.example".into()],
+            max_request_body_bytes: 1024,
+            trust_user_header: false,
+        };
+        let req = Request::builder()
+            .header(header::ORIGIN, "https://app.example")
+            .body(Body::empty())
+            .unwrap();
+        let matched = cors_allowed_origin(&explicit, &req).unwrap();
+        assert_eq!(matched.origin, "https://app.example");
+        assert!(matched.vary_origin);
+        let resp = apply_cors(StatusCode::OK.into_response(), Some(matched));
+        assert_eq!(resp.headers().get(header::VARY).unwrap(), "Origin");
+    }
+
+    #[test]
+    fn validate_server_filter_and_semicolon_detection_harden_sql() {
+        assert!(validate_server_filter("orders.status = 'active'").is_ok());
+        assert!(validate_server_filter("1=1; DROP TABLE orders").is_err());
+        assert!(validate_server_filter("1=1 UNION SELECT secret FROM users").is_err());
+        assert!(validate_server_filter("1=1 ORDER BY 1").is_err());
+        assert!(validate_server_filter("id IN (SELECT id FROM secret)").is_err());
+        assert!(!has_unquoted_semicolon("SELECT 'a;b'"));
+        assert!(!has_unquoted_semicolon("SELECT 1 -- ; comment"));
+        assert!(has_unquoted_semicolon("SELECT 'a\\''; DROP TABLE x"));
+        assert!(serde_json::from_str::<QueryRequest>(r#"{"unknown_field": 1}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn ui_fallback_rejects_post_and_missing_assets() {
+        let post_req = Request::builder()
+            .method(Method::POST)
+            .uri("/unknown")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            ui_fallback(post_req).await.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        let missing_asset = Request::builder()
+            .method(Method::GET)
+            .uri("/assets/nonexistent.js")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            ui_fallback(missing_asset).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let controls = HttpControls {
+            auth_token: Some("super-secret-token".into()),
+            cors_origins: vec![],
+            max_request_body_bytes: 1024,
+            trust_user_header: false,
+        };
+        let rendered = format!("{controls:?}");
+        assert!(!rendered.contains("super-secret-token"));
+        assert!(rendered.contains("<redacted>"));
     }
 }
 

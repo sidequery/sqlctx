@@ -116,6 +116,9 @@ fn symbol_kind_for_def(def_type: &str) -> SymbolKind {
     }
 }
 
+const MAX_OPEN_DOCUMENTS: usize = 512;
+const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+
 // LSP positions count UTF-16 code units, while Rust strings use UTF-8 bytes.
 // Clamp invalid positions to the preceding character boundary (or line end).
 fn utf16_column_to_byte(line: &str, column: u32) -> usize {
@@ -134,22 +137,109 @@ fn is_identifier_char(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
 
+fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_digit() || !is_identifier_char(first) {
+        return false;
+    }
+    chars.all(is_identifier_char) && !KEYWORDS.contains(&name.to_ascii_uppercase().as_str())
+}
+
+fn strip_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Mask single-quoted strings, double-quoted strings, `--` line comments, and `/* */` block
+/// comments with spaces of identical byte length (preserving `\n`) so structural scanners never
+/// misinterpret keywords or parentheses inside literals/comments.
+fn mask_sql_trivia(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            out.push(b' ');
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == quote {
+                    out.push(b' ');
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == quote {
+                        out.push(b' ');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                out.push(if c == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                } else {
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    // Safety: we only replaced ASCII delimiters/comment/string bytes with ASCII spaces,
+    // preserving every multi-byte UTF-8 sequence outside strings/comments intact.
+    // Wait: multi-byte UTF-8 inside strings/comments was replaced byte-for-byte with 0x20 (valid ASCII).
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
 fn get_completion_context(text: &str, line: u32, character: u32) -> String {
-    let lines: Vec<&str> = text.split('\n').collect();
+    let masked = mask_sql_trivia(text);
+    let lines: Vec<&str> = masked.split('\n').collect();
+    if lines.is_empty() {
+        return "top_level".to_string();
+    }
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let requested_line = line as usize;
+    let clamped_line = requested_line.min(lines.len() - 1);
     let mut paren_depth: i32 = 0;
     let mut current_def: Option<&str> = None;
-    let max_line = line as usize;
 
-    let mut i = max_line as i32;
-    while i >= 0 {
-        let idx = i as usize;
-        let check_line = if idx == max_line {
-            lines
-                .get(idx)
-                .map(|line_text| &line_text[..utf16_column_to_byte(line_text, character)])
-                .unwrap_or("")
+    for idx in (0..=clamped_line).rev() {
+        let check_line = if idx == requested_line {
+            let raw_line = strip_cr(raw_lines.get(idx).copied().unwrap_or(""));
+            let byte_col = utf16_column_to_byte(raw_line, character);
+            let masked_line = strip_cr(lines[idx]);
+            &masked_line[..byte_col.min(masked_line.len())]
         } else {
-            lines.get(idx).copied().unwrap_or("")
+            strip_cr(lines[idx])
         };
 
         for ch in check_line.chars().rev() {
@@ -160,20 +250,22 @@ fn get_completion_context(text: &str, line: u32, character: u32) -> String {
             }
         }
 
-        let full_line_upper = lines
-            .get(idx)
-            .map(|line_text| line_text.to_ascii_uppercase())
-            .unwrap_or_default();
+        let full_line_upper = strip_cr(lines[idx]).to_ascii_uppercase();
         for keyword in KEYWORDS {
-            if full_line_upper.contains(keyword) && full_line_upper.contains('(') {
-                if paren_depth < 0 {
-                    return format!("inside_{}", keyword.to_ascii_lowercase());
+            if let Some(pos) = full_line_upper.find(keyword) {
+                let before_ok = pos == 0
+                    || !(full_line_upper.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        || full_line_upper.as_bytes()[pos - 1] == b'_');
+                let after = pos + keyword.len();
+                let after_ok = full_line_upper[after..].trim_start().starts_with('(');
+                if before_ok && after_ok {
+                    if paren_depth < 0 {
+                        return format!("inside_{}", keyword.to_ascii_lowercase());
+                    }
+                    current_def = Some(keyword);
                 }
-                current_def = Some(keyword);
             }
         }
-
-        i -= 1;
     }
 
     if paren_depth < 0 {
@@ -187,7 +279,7 @@ fn get_completion_context(text: &str, line: u32, character: u32) -> String {
 
 fn get_word_at_position(text: &str, line: u32, character: u32) -> Option<String> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let line_text = lines.get(line as usize)?;
+    let line_text = strip_cr(lines.get(line as usize)?);
     if line_text.is_empty() {
         return None;
     }
@@ -281,7 +373,7 @@ fn name_edit_for_header(text: &str, start: usize, source: &str) -> Option<TextEd
     }
     let open = start + keyword.len();
     let end = find_matching_definition_end(text, open);
-    if find_definition_name(&text[open..end].to_ascii_lowercase(), open).is_some() {
+    if find_definition_name(&text[open..end], open).is_some() {
         return None;
     }
     let suffix = text[open + 1..end].trim_start();
@@ -310,6 +402,50 @@ struct DefinitionInfo {
     selection_range: Range,
 }
 
+struct LineIndex<'a> {
+    text: &'a str,
+    line_starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { text, line_starts }
+    }
+
+    fn position(&self, offset: usize) -> Position {
+        let clamped = offset.min(self.text.len());
+        let line_idx = match self.line_starts.binary_search(&clamped) {
+            Ok(idx) => idx,
+            Err(next) => next.saturating_sub(1),
+        };
+        let line_start = self.line_starts[line_idx];
+        let mut col = 0u32;
+        for (rel, ch) in self.text[line_start..].char_indices() {
+            if line_start + rel >= clamped {
+                break;
+            }
+            col += ch.len_utf16() as u32;
+        }
+        Position {
+            line: line_idx as u32,
+            character: col,
+        }
+    }
+
+    fn range(&self, start: usize, end: usize) -> Range {
+        Range {
+            start: self.position(start),
+            end: self.position(end),
+        }
+    }
+}
+
 fn offset_to_position(text: &str, offset: usize) -> Position {
     let mut line = 0u32;
     let mut character = 0u32;
@@ -334,16 +470,16 @@ fn range_for_offsets(text: &str, start: usize, end: usize) -> Range {
     }
 }
 
-fn find_matching_definition_end(text: &str, open_offset: usize) -> usize {
+fn find_matching_definition_end_masked(masked: &str, open_offset: usize) -> usize {
     let mut depth = 0i32;
-    for (offset, ch) in text[open_offset..].char_indices() {
+    for (offset, ch) in masked[open_offset..].char_indices() {
         match ch {
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
                 if depth == 0 {
                     let after_close = open_offset + offset + ch.len_utf8();
-                    let rest = &text[after_close..];
+                    let rest = &masked[after_close..];
                     let semicolon_len = rest
                         .chars()
                         .take_while(|ch| ch.is_whitespace())
@@ -356,19 +492,26 @@ fn find_matching_definition_end(text: &str, open_offset: usize) -> usize {
             _ => {}
         }
     }
-    text.len()
+    masked.len()
+}
+
+fn find_matching_definition_end(text: &str, open_offset: usize) -> usize {
+    let masked = mask_sql_trivia(text);
+    find_matching_definition_end_masked(&masked, open_offset)
 }
 
 fn find_definition_name(block: &str, base_offset: usize) -> Option<(String, usize, usize)> {
+    let masked = mask_sql_trivia(block);
+    let masked_bytes = masked.as_bytes();
     let bytes = block.as_bytes();
     let mut idx = 0usize;
-    while idx + 4 <= bytes.len() {
-        if !bytes[idx..].starts_with(b"name") {
+    while idx + 4 <= masked_bytes.len() {
+        if !masked_bytes[idx..idx + 4].eq_ignore_ascii_case(b"name") {
             idx += 1;
             continue;
         }
-        let before_ok =
-            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let before_ok = idx == 0
+            || !(masked_bytes[idx - 1].is_ascii_alphanumeric() || masked_bytes[idx - 1] == b'_');
         let after = idx + 4;
         let after_ok = after < bytes.len() && bytes[after].is_ascii_whitespace();
         if !before_ok || !after_ok {
@@ -420,43 +563,49 @@ fn find_definition_name(block: &str, base_offset: usize) -> Option<(String, usiz
 
 fn extract_definitions(text: &str) -> Vec<DefinitionInfo> {
     let mut definitions = Vec::new();
-    let upper = text.to_ascii_uppercase();
+    let masked = mask_sql_trivia(text);
+    let upper = masked.to_ascii_uppercase();
+    let index = LineIndex::new(text);
     let mut cursor = 0usize;
-    while cursor < text.len() {
+    while cursor < masked.len() {
         let mut next_match: Option<(&str, usize)> = None;
         for keyword in KEYWORDS {
-            if let Some(relative) = upper[cursor..].find(keyword) {
-                let offset = cursor + relative;
+            let mut search_from = cursor;
+            while let Some(relative) = upper[search_from..].find(keyword) {
+                let offset = search_from + relative;
                 let before_ok = offset == 0
-                    || !upper.as_bytes()[offset.saturating_sub(1)].is_ascii_alphanumeric();
+                    || !(upper.as_bytes()[offset - 1].is_ascii_alphanumeric()
+                        || upper.as_bytes()[offset - 1] == b'_');
                 let after_keyword = offset + keyword.len();
                 let after_ok = upper[after_keyword..].trim_start().starts_with('(');
-                if before_ok
-                    && after_ok
-                    && next_match
+                if before_ok && after_ok {
+                    if next_match
                         .as_ref()
                         .is_none_or(|(_, current_offset)| offset < *current_offset)
-                {
-                    next_match = Some((keyword, offset));
+                    {
+                        next_match = Some((keyword, offset));
+                    }
+                    break;
                 }
+                search_from = after_keyword;
             }
         }
 
         let Some((keyword, start_offset)) = next_match else {
             break;
         };
-        let open_offset = text[start_offset..]
+        let open_offset = masked[start_offset..]
             .find('(')
             .map(|relative| start_offset + relative)
             .unwrap_or(start_offset + keyword.len());
-        let end_offset = find_matching_definition_end(text, open_offset);
+        let end_offset = find_matching_definition_end_masked(&masked, open_offset);
         let block = &text[start_offset..end_offset.min(text.len())];
         if let Some((name, name_start, name_end)) = find_definition_name(block, start_offset) {
             definitions.push(DefinitionInfo {
                 def_type: keyword.to_string(),
                 name,
-                range: range_for_offsets(text, start_offset, end_offset),
-                selection_range: range_for_offsets(text, name_start, name_end),
+                range: index.range(start_offset, end_offset),
+                selection_range: index.range(name_start, name_end),
             });
         }
         cursor = end_offset.max(start_offset + keyword.len());
@@ -555,7 +704,7 @@ fn reference_locations(
     word: &str,
     include_declaration: bool,
 ) -> Vec<Location> {
-    if KEYWORDS.contains(&word.to_ascii_uppercase().as_str()) {
+    if word.is_empty() || KEYWORDS.contains(&word.to_ascii_uppercase().as_str()) {
         return Vec::new();
     }
     let definitions = extract_definitions(text);
@@ -564,14 +713,17 @@ fn reference_locations(
         .filter(|definition| definition.name.eq_ignore_ascii_case(word))
         .map(|definition| definition.selection_range)
         .collect::<Vec<_>>();
+    let lower_text = text.to_ascii_lowercase();
+    let lower_word = word.to_ascii_lowercase();
+    let index = LineIndex::new(text);
     let mut locations = Vec::new();
     let mut cursor = 0usize;
-    while let Some(relative) = text[cursor..]
-        .to_ascii_lowercase()
-        .find(&word.to_ascii_lowercase())
-    {
+    while cursor <= lower_text.len() {
+        let Some(relative) = lower_text[cursor..].find(&lower_word) else {
+            break;
+        };
         let start = cursor + relative;
-        let end = start + word.len();
+        let end = start + lower_word.len();
         let before_ok = text[..start]
             .chars()
             .next_back()
@@ -581,7 +733,7 @@ fn reference_locations(
             .next()
             .is_none_or(|ch| !is_identifier_char(ch));
         if before_ok && after_ok {
-            let range = range_for_offsets(text, start, end);
+            let range = index.range(start, end);
             let is_declaration = declaration_ranges.contains(&range);
             if include_declaration || !is_declaration {
                 locations.push(Location {
@@ -598,26 +750,36 @@ fn reference_locations(
 struct Backend {
     client: Client,
     documents: RwLock<HashMap<Url, TextDocumentItem>>,
+    publish_gate: tokio::sync::Mutex<()>,
     capabilities: OnceLock<ClientCapabilities>,
 }
 
 impl Backend {
-    // Keep the document locked through enqueue so a close or newer
-    // snapshot cannot publish first, even for unversioned clients.
-    async fn publish(&self, doc: &TextDocumentItem) {
-        let versioned = self
-            .capabilities
+    fn supports_versioned_diagnostics(&self) -> bool {
+        self.capabilities
             .get()
             .and_then(|c| c.text_document.as_ref())
             .and_then(|t| t.publish_diagnostics.as_ref())
             .and_then(|d| d.version_support)
-            .unwrap_or(false);
+            .unwrap_or(false)
+    }
+
+    // Publish diagnostics without holding the documents RwLock across async I/O.
+    // Serialize publishes via publish_gate and re-verify the document version so
+    // stale snapshots never overwrite newer diagnostics or closed documents.
+    async fn publish_snapshot(&self, uri: Url, version: i32, text: String) {
+        let diagnostics = diagnostics_for_text(&text);
+        let versioned = self.supports_versioned_diagnostics();
+        let _gate = self.publish_gate.lock().await;
+        let still_current = {
+            let docs = self.documents.read().await;
+            docs.get(&uri).is_some_and(|doc| doc.version == version)
+        };
+        if !still_current {
+            return;
+        }
         self.client
-            .publish_diagnostics(
-                doc.uri.clone(),
-                diagnostics_for_text(&doc.text),
-                versioned.then_some(doc.version),
-            )
+            .publish_diagnostics(uri, diagnostics, versioned.then_some(version))
             .await;
     }
 
@@ -684,11 +846,44 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        let mut docs = self.documents.write().await;
         let doc = params.text_document;
+        if doc.text.len() > MAX_DOCUMENT_BYTES {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!(
+                        "Ignoring document {} exceeding {} bytes",
+                        doc.uri, MAX_DOCUMENT_BYTES
+                    ),
+                )
+                .await;
+            return;
+        }
         let uri = doc.uri.clone();
-        docs.insert(uri.clone(), doc);
-        self.publish(&docs[&uri]).await;
+        let version = doc.version;
+        let text = doc.text.clone();
+        let inserted = {
+            let mut docs = self.documents.write().await;
+            if !docs.contains_key(&uri) && docs.len() >= MAX_OPEN_DOCUMENTS {
+                false
+            } else {
+                docs.insert(uri.clone(), doc);
+                true
+            }
+        };
+        if !inserted {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!(
+                        "Ignoring document {}: max open documents ({}) reached",
+                        uri, MAX_OPEN_DOCUMENTS
+                    ),
+                )
+                .await;
+            return;
+        }
+        self.publish_snapshot(uri, version, text).await;
     }
 
     async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
@@ -697,29 +892,64 @@ impl LanguageServer for Backend {
         let Some(change) = params.content_changes.pop() else {
             return;
         };
-        let mut docs = self.documents.write().await;
-        let Some(doc) = docs.get_mut(&params.text_document.uri) else {
-            return;
-        };
-        if change.range.is_some() || params.text_document.version <= doc.version {
+        if change.range.is_some() {
             return;
         }
-        doc.version = params.text_document.version;
-        doc.text = change.text;
-        self.publish(doc).await;
+        if change.text.len() > MAX_DOCUMENT_BYTES {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!(
+                        "Ignoring document update for {} exceeding {} bytes",
+                        params.text_document.uri, MAX_DOCUMENT_BYTES
+                    ),
+                )
+                .await;
+            return;
+        }
+        let uri = params.text_document.uri;
+        let version = params.text_document.version;
+        let snapshot = {
+            let mut docs = self.documents.write().await;
+            let Some(doc) = docs.get_mut(&uri) else {
+                return;
+            };
+            if version <= doc.version {
+                return;
+            }
+            doc.version = version;
+            doc.text = change.text;
+            doc.text.clone()
+        };
+        self.publish_snapshot(uri, version, snapshot).await;
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        if let Some(doc) = self.documents.read().await.get(&params.text_document.uri) {
-            self.publish(doc).await;
+        let snapshot = {
+            let docs = self.documents.read().await;
+            docs.get(&params.text_document.uri)
+                .map(|doc| (doc.uri.clone(), doc.version, doc.text.clone()))
+        };
+        if let Some((uri, version, text)) = snapshot {
+            self.publish_snapshot(uri, version, text).await;
         }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        let mut docs = self.documents.write().await;
         let uri = params.text_document.uri;
-        if docs.remove(&uri).is_some() {
-            self.client.publish_diagnostics(uri, vec![], None).await;
+        let removed = {
+            let mut docs = self.documents.write().await;
+            docs.remove(&uri).is_some()
+        };
+        if removed {
+            let _gate = self.publish_gate.lock().await;
+            let reopened = {
+                let docs = self.documents.read().await;
+                docs.contains_key(&uri)
+            };
+            if !reopened {
+                self.client.publish_diagnostics(uri, vec![], None).await;
+            }
         }
     }
 
@@ -914,6 +1144,9 @@ impl LanguageServer for Backend {
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        if !is_valid_identifier(&params.new_name) {
+            return Ok(None);
+        }
         let docs = self.documents.read().await;
         let uri = params.text_document_position.text_document.uri;
         let Some(doc) = docs.get(&uri) else {
@@ -978,6 +1211,7 @@ async fn main() {
     let (service, socket) = LspService::new(|client| Backend {
         client,
         documents: RwLock::new(HashMap::new()),
+        publish_gate: tokio::sync::Mutex::new(()),
         capabilities: OnceLock::new(),
     });
 
@@ -1026,6 +1260,13 @@ mod tests {
     }
 
     #[test]
+    fn completion_context_clamps_huge_line_without_dos() {
+        let text = "MODEL (name orders);";
+        assert_eq!(get_completion_context(text, u32::MAX, 0), "top_level");
+        assert_eq!(get_completion_context(text, i32::MAX as u32, 0), "top_level");
+    }
+
+    #[test]
     fn word_at_position() {
         let text = "MODEL (\n    name orders,\n);";
         assert_eq!(get_word_at_position(text, 0, 2).as_deref(), Some("MODEL"));
@@ -1034,10 +1275,37 @@ mod tests {
     }
 
     #[test]
+    fn word_at_position_handles_crlf_end_of_line() {
+        let text = "MODEL (\r\n    name orders\r\n);";
+        assert_eq!(get_word_at_position(text, 1, 99).as_deref(), Some("orders"));
+    }
+
+    #[test]
     fn word_at_position_none_for_whitespace() {
         let text = "MODEL (  )";
         assert_eq!(get_word_at_position(text, 0, 8), None);
     }
+
+    #[test]
+    fn extract_definitions_ignores_comments_strings_and_underscored_prefixes() {
+        let text = "-- MODEL (name fake1);\n/* DIMENSION (name fake2); */\nMODEL (name orders, description 'METRIC (name fake3) )');\nDIMENSION (name total, sql MY_METRIC(a));";
+        let defs = extract_definitions(text);
+        let names: Vec<(&str, &str)> = defs
+            .iter()
+            .map(|d| (d.def_type.as_str(), d.name.as_str()))
+            .collect();
+        assert_eq!(names, vec![("MODEL", "orders"), ("DIMENSION", "total")]);
+    }
+
+    #[test]
+    fn rename_identifier_validation() {
+        assert!(is_valid_identifier("new_name_1"));
+        assert!(!is_valid_identifier(""));
+        assert!(!is_valid_identifier("1bad"));
+        assert!(!is_valid_identifier("bad; DROP TABLE"));
+        assert!(!is_valid_identifier("MODEL"));
+    }
+
     #[test]
     fn formatting_preserves_decoded_property_values() {
         for source in [

@@ -1,6 +1,8 @@
+use std::fmt;
 use std::io::{self, IsTerminal};
 use std::time::Duration;
 
+use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -182,11 +184,11 @@ fn ui_rects(area: Rect) -> UiRects {
     }
 }
 
-#[derive(Debug)]
 struct WorkbenchApp {
     runtime: SqlctxRuntime,
     models: Vec<ModelSummary>,
     selected_model_index: usize,
+    model_list_state: ListState,
     sql_input: String,
     /// Cursor position as a character index into `sql_input`.
     cursor: usize,
@@ -200,6 +202,26 @@ struct WorkbenchApp {
     chart_mode: ChartRenderMode,
     chart_value_column: Option<usize>,
     chart_label_column: Option<usize>,
+}
+
+impl fmt::Debug for WorkbenchApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkbenchApp")
+            .field("models_count", &self.models.len())
+            .field("selected_model_index", &self.selected_model_index)
+            .field("output_view", &self.output_view)
+            .field("focus", &self.focus)
+            .field("should_quit", &self.should_quit)
+            .field(
+                "connection",
+                &self
+                    .connection
+                    .as_deref()
+                    .map(super::redact_connection_url),
+            )
+            .field("chart_mode", &self.chart_mode)
+            .finish()
+    }
 }
 
 impl WorkbenchApp {
@@ -236,11 +258,16 @@ impl WorkbenchApp {
             .first()
             .map_or_else(|| "select 1".to_string(), starter_query_for);
         let cursor = sql_input.chars().count();
+        let mut model_list_state = ListState::default();
+        if !models.is_empty() {
+            model_list_state.select(Some(0));
+        }
 
         let mut app = Self {
             runtime,
             models,
             selected_model_index: 0,
+            model_list_state,
             sql_input,
             cursor,
             output: String::new(),
@@ -324,8 +351,11 @@ impl WorkbenchApp {
                 match crate::parse_connection_url_to_adbc(&connection) {
                     Ok(payload) => payload,
                     Err(err) => {
+                        let redacted = super::redact_connection_url(&connection);
+                        let safe_err = err.replace(&connection, &redacted);
                         self.execution_preview = None;
-                        self.output = format!("{compiled}\n\nConnection parsing failed:\n{err}");
+                        self.output =
+                            format!("{compiled}\n\nConnection parsing failed:\n{safe_err}");
                         self.output_view = OutputView::Sql;
                         self.status = "Bad connection URL — see SQL view.".to_string();
                         return;
@@ -372,8 +402,10 @@ impl WorkbenchApp {
                     );
                 }
                 Err(err) => {
+                    let redacted = super::redact_connection_url(&connection);
+                    let safe_err = err.to_string().replace(&connection, &redacted);
                     self.execution_preview = None;
-                    self.output = format!("{compiled}\n\nExecution failed:\n{err}");
+                    self.output = format!("{compiled}\n\nExecution failed:\n{safe_err}");
                     self.output_view = OutputView::Sql;
                     self.status = "Query failed — see SQL view.".to_string();
                 }
@@ -684,20 +716,39 @@ impl WorkbenchApp {
     }
 
     fn handle_mouse(&mut self, area: Rect, mouse: MouseEvent) {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return;
-        }
         let rects = ui_rects(area);
         let (col, row) = (mouse.column, mouse.row);
 
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if rect_contains(rects.models, col, row) && !self.models.is_empty() {
+                    self.selected_model_index = self.selected_model_index.saturating_sub(1);
+                    self.model_list_state.select(Some(self.selected_model_index));
+                }
+                return;
+            }
+            MouseEventKind::ScrollDown => {
+                if rect_contains(rects.models, col, row) && !self.models.is_empty() {
+                    self.selected_model_index =
+                        (self.selected_model_index + 1).min(self.models.len() - 1);
+                    self.model_list_state.select(Some(self.selected_model_index));
+                }
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return,
+        }
+
         if rect_contains(rects.models, col, row) || rect_contains(rects.details, col, row) {
             self.focus = FocusPanel::Models;
-            // Map the click to a model row (first inner row is just below the border).
+            // Map the click to a model row (first inner row is just below the border),
+            // accounting for the list's current scroll offset.
             let inner_top = rects.models.y + 1;
             if row >= inner_top && row < rects.models.y + rects.models.height.saturating_sub(1) {
-                let index = (row - inner_top) as usize;
+                let index = self.model_list_state.offset() + (row - inner_top) as usize;
                 if index < self.models.len() {
                     self.selected_model_index = index;
+                    self.model_list_state.select(Some(index));
                 }
             }
             return;
@@ -827,7 +878,7 @@ fn workbench_value_as_f64(value: &WorkbenchValue) -> Option<f64> {
         WorkbenchValue::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
         WorkbenchValue::I64(value) => Some(*value as f64),
         WorkbenchValue::U64(value) => Some(*value as f64),
-        WorkbenchValue::F64(value) => Some(*value),
+        WorkbenchValue::F64(value) => value.is_finite().then_some(*value),
         WorkbenchValue::Null | WorkbenchValue::String(_) | WorkbenchValue::Bytes(_) => None,
     }
 }
@@ -842,8 +893,7 @@ fn chart_numeric_column_indices(preview: &ExecutionPreview) -> Vec<usize> {
                 .rows
                 .iter()
                 .take(PREVIEW_ROW_LIMIT)
-                .find_map(|row| row.get(index))
-                .and_then(workbench_value_as_f64)
+                .find_map(|row| row.get(index).and_then(workbench_value_as_f64))
                 .map(|_| index)
         })
         .collect()
@@ -928,6 +978,9 @@ fn chart_data(
 /// render a proportional bar instead of collapsing to zero; the sign is conveyed
 /// by the bar's label text and colour.
 fn bar_chart_value(value: f64, max_magnitude: f64) -> u64 {
+    if !value.is_finite() || !max_magnitude.is_finite() {
+        return 0;
+    }
     let max_magnitude = max_magnitude.max(1e-9);
     ((value.abs() / max_magnitude) * 10_000.0).round() as u64
 }
@@ -1006,7 +1059,7 @@ fn footer_hint(app: &WorkbenchApp) -> String {
     parts.join("  ·  ")
 }
 
-fn draw_app(frame: &mut ratatui::Frame<'_>, app: &WorkbenchApp) {
+fn draw_app(frame: &mut ratatui::Frame<'_>, app: &mut WorkbenchApp) {
     let area = frame.area();
     let rects = ui_rects(area);
     let header_rect = Rect::new(area.x, area.y, area.width, 3.min(area.height));
@@ -1021,7 +1074,7 @@ fn draw_app(frame: &mut ratatui::Frame<'_>, app: &WorkbenchApp) {
         .connection
         .as_deref()
         .map_or("connection=none".to_string(), |value| {
-            format!("connection={value}")
+            format!("connection={}", super::redact_connection_url(value))
         });
     let selected_text = app
         .selected_model_name()
@@ -1066,11 +1119,12 @@ fn draw_app(frame: &mut ratatui::Frame<'_>, app: &WorkbenchApp) {
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
-    let mut model_state = ListState::default();
     if !app.models.is_empty() {
-        model_state.select(Some(app.selected_model_index));
+        app.model_list_state.select(Some(app.selected_model_index));
+    } else {
+        app.model_list_state.select(None);
     }
-    frame.render_stateful_widget(model_list, rects.models, &mut model_state);
+    frame.render_stateful_widget(model_list, rects.models, &mut app.model_list_state);
 
     // --- model details ----------------------------------------------------
     let details = selected_model_details(app.models.get(app.selected_model_index));
@@ -1302,6 +1356,47 @@ fn draw_app(frame: &mut ratatui::Frame<'_>, app: &WorkbenchApp) {
     frame.render_widget(footer, footer_rect);
 }
 
+fn restore_terminal_best_effort() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture, Show);
+}
+
+struct TerminalGuard {
+    restored: bool,
+}
+
+impl TerminalGuard {
+    fn new() -> Self {
+        Self { restored: false }
+    }
+
+    fn restore_explicit(&mut self) -> Option<String> {
+        if self.restored {
+            return None;
+        }
+        self.restored = true;
+        let mut restore_error = None;
+        if let Err(err) = disable_raw_mode() {
+            restore_error = Some(format!("failed to disable raw mode: {err}"));
+        }
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture, Show) {
+            restore_error = Some(format!("failed to leave alternate screen: {err}"));
+        }
+        restore_error
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if !self.restored {
+            self.restored = true;
+            restore_terminal_best_effort();
+        }
+    }
+}
+
 pub fn launch(models_path: &str, connection: Option<String>) -> CliResult<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("workbench requires an interactive terminal (TTY)".to_string());
@@ -1310,7 +1405,14 @@ pub fn launch(models_path: &str, connection: Option<String>) -> CliResult<()> {
     let runtime = super::load_runtime(models_path)?;
     let mut app = WorkbenchApp::new(runtime, connection);
 
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        restore_terminal_best_effort();
+        prev_hook(panic_info);
+    }));
+
     enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
+    let mut guard = TerminalGuard::new();
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
         .map_err(|e| format!("failed to enter alternate screen: {e}"))?;
@@ -1321,7 +1423,7 @@ pub fn launch(models_path: &str, connection: Option<String>) -> CliResult<()> {
 
     let mut loop_result: CliResult<()> = Ok(());
     while !app.should_quit {
-        if let Err(err) = terminal.draw(|frame| draw_app(frame, &app)) {
+        if let Err(err) = terminal.draw(|frame| draw_app(frame, &mut app)) {
             loop_result = Err(format!("failed to draw workbench UI: {err}"));
             break;
         }
@@ -1347,22 +1449,8 @@ pub fn launch(models_path: &str, connection: Option<String>) -> CliResult<()> {
         }
     }
 
-    let mut restore_error = None;
-    if let Err(err) = disable_raw_mode() {
-        restore_error = Some(format!("failed to disable raw mode: {err}"));
-    }
-    if let Err(err) = execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    ) {
-        restore_error = Some(format!("failed to leave alternate screen: {err}"));
-    }
-    if let Err(err) = terminal.show_cursor() {
-        restore_error = Some(format!("failed to restore cursor: {err}"));
-    }
-
-    if let Some(err) = restore_error {
+    drop(terminal);
+    if let Some(err) = guard.restore_explicit() {
         return Err(err);
     }
 
@@ -1711,7 +1799,7 @@ models:
         let backend = TestBackend::new(100, 32);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
         terminal
-            .draw(|frame| draw_app(frame, &app))
+            .draw(|frame| draw_app(frame, &mut app))
             .expect("workbench should draw");
         let rendered = terminal.backend().to_string();
         for expected in [
@@ -1739,7 +1827,7 @@ models:
         });
         app.output_view = OutputView::Table;
         terminal
-            .draw(|frame| draw_app(frame, &app))
+            .draw(|frame| draw_app(frame, &mut app))
             .expect("table view should draw");
         let rendered = terminal.backend().to_string();
         assert!(rendered.contains("country"));
@@ -1747,20 +1835,88 @@ models:
 
         app.output_view = OutputView::Chart;
         terminal
-            .draw(|frame| draw_app(frame, &app))
+            .draw(|frame| draw_app(frame, &mut app))
             .expect("bar chart should draw");
         let rendered = terminal.backend().to_string();
         assert!(rendered.contains("count by country"), "{rendered}");
 
         app.chart_mode = ChartRenderMode::Line;
         terminal
-            .draw(|frame| draw_app(frame, &app))
+            .draw(|frame| draw_app(frame, &mut app))
             .expect("line chart should draw");
 
         let backend = TestBackend::new(60, 20);
         let mut small_terminal = Terminal::new(backend).expect("small terminal should initialize");
         small_terminal
-            .draw(|frame| draw_app(frame, &app))
+            .draw(|frame| draw_app(frame, &mut app))
             .expect("small viewport should draw");
+    }
+
+    #[test]
+    fn chart_detects_numeric_column_when_row_zero_is_null_and_skips_non_finite() {
+        let preview = ExecutionPreview {
+            columns: vec!["region".into(), "revenue".into()],
+            rows: vec![
+                vec![WorkbenchValue::String("US".into()), WorkbenchValue::Null],
+                vec![
+                    WorkbenchValue::String("EU".into()),
+                    WorkbenchValue::F64(f64::NAN),
+                ],
+                vec![
+                    WorkbenchValue::String("APAC".into()),
+                    WorkbenchValue::F64(f64::INFINITY),
+                ],
+                vec![
+                    WorkbenchValue::String("LATAM".into()),
+                    WorkbenchValue::F64(42.5),
+                ],
+            ],
+        };
+        assert_eq!(chart_numeric_column_indices(&preview), vec![1]);
+        let data = chart_data(&preview, None, None).expect("should chart finite row");
+        assert_eq!(data.points, vec![("LATAM".to_string(), 42.5)]);
+        assert_eq!(bar_chart_value(f64::NAN, 10.0), 0);
+        assert_eq!(bar_chart_value(10.0, f64::INFINITY), 0);
+    }
+
+    #[test]
+    fn header_and_debug_redact_connection_credentials() {
+        let mut app = WorkbenchApp::new(
+            fixture_runtime(),
+            Some("postgresql://alice:s3cr3t@db.example.com/prod?token=tok123".into()),
+        );
+        let debug = format!("{app:?}");
+        assert!(!debug.contains("s3cr3t"));
+        assert!(!debug.contains("tok123"));
+
+        let backend = TestBackend::new(140, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| draw_app(frame, &mut app))
+            .expect("workbench should draw");
+        let rendered = terminal.backend().to_string();
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("tok123"), "{rendered}");
+    }
+
+    #[test]
+    fn mouse_click_respects_list_scroll_offset() {
+        let mut app = WorkbenchApp::new(fixture_runtime(), None);
+        // Ensure we have enough models to test offset > 0.
+        if app.models.len() >= 2 {
+            *app.model_list_state.offset_mut() = 1;
+            let area = Rect::new(0, 0, 100, 32);
+            let rects = ui_rects(area);
+            app.handle_mouse(
+                area,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rects.models.x + 2,
+                    row: rects.models.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+            assert_eq!(app.selected_model_index, 1);
+        }
     }
 }

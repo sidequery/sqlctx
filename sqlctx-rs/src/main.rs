@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
+#[cfg(feature = "adbc-exec")]
+use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 #[cfg(any(
     feature = "mcp-server",
@@ -9,6 +11,7 @@ use std::process;
     feature = "runtime-lsp"
 ))]
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "adbc-exec")]
@@ -21,6 +24,8 @@ use serde::Serialize;
 use serde_json::Map as JsonMap;
 #[cfg(feature = "adbc-exec")]
 use serde_json::Value as JsonValue;
+#[cfg(feature = "adbc-exec")]
+use sqlctx::db::ConnectionSpec;
 use sqlctx::{
     build_preaggregation_refresh_statements, extract_preaggregation_patterns,
     generate_preaggregation_definition, recommend_preaggregation_patterns,
@@ -97,14 +102,50 @@ struct CliGeneratedModel {
     metrics: Vec<CliMigratorMetric>,
 }
 
+pub(crate) fn redact_connection_url(raw: &str) -> String {
+    #[cfg(feature = "adbc-exec")]
+    {
+        ConnectionSpec::redact_url(raw)
+    }
+    #[cfg(not(feature = "adbc-exec"))]
+    {
+        if let Some(scheme_idx) = raw.find("://") {
+            let after_scheme = &raw[scheme_idx + 3..];
+            if let Some(at_idx) = after_scheme.find('@') {
+                let prefix = &raw[..scheme_idx + 3];
+                let rest = &after_scheme[at_idx + 1..];
+                let host_only = rest.split('?').next().unwrap_or(rest);
+                return format!("{prefix}<redacted>@{host_only}");
+            }
+            if let Some(q_idx) = raw.find('?') {
+                return format!("{}?<redacted>", &raw[..q_idx]);
+            }
+        }
+        raw.to_string()
+    }
+}
+
 #[cfg(feature = "adbc-exec")]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct AdbcCliConfig {
     driver: String,
     uri: Option<String>,
     entrypoint: Option<String>,
     database_options: Vec<(OptionDatabase, OptionValue)>,
     connection_options: Vec<(OptionConnection, OptionValue)>,
+}
+
+#[cfg(feature = "adbc-exec")]
+impl fmt::Debug for AdbcCliConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdbcCliConfig")
+            .field("driver", &self.driver)
+            .field("uri", &self.uri.as_deref().map(redact_connection_url))
+            .field("entrypoint", &self.entrypoint)
+            .field("database_options_count", &self.database_options.len())
+            .field("connection_options_count", &self.connection_options.len())
+            .finish()
+    }
 }
 
 fn main() {
@@ -186,33 +227,142 @@ fn print_help() {
     );
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FlagKind {
+    Bool,
+    Value,
+}
+
+fn classify_cli_flag(flag: &str) -> Option<FlagKind> {
+    match flag {
+        "--ungrouped"
+        | "--use-preaggregations"
+        | "--skip-default-time-dimensions"
+        | "--enforce-visibility"
+        | "--verbose"
+        | "--dry-run"
+        | "--execute"
+        | "--json"
+        | "--demo" => Some(FlagKind::Bool),
+        "--models"
+        | "--metric"
+        | "--dimension"
+        | "--filter"
+        | "--segment"
+        | "--order-by"
+        | "--limit"
+        | "--offset"
+        | "--preagg-database"
+        | "--preagg-schema"
+        | "--explore"
+        | "--saved-query"
+        | "--table-calculation"
+        | "--user-attrs-file"
+        | "--sql"
+        | "--sql-file"
+        | "--queries"
+        | "--queries-file"
+        | "--generate-models"
+        | "--to"
+        | "--dialects"
+        | "--output"
+        | "--connection"
+        | "--db"
+        | "--driver"
+        | "--uri"
+        | "--db-uri"
+        | "--entrypoint"
+        | "--dbopt"
+        | "--connopt"
+        | "--username"
+        | "--db-username"
+        | "--password"
+        | "--db-password"
+        | "--catalog"
+        | "--schema"
+        | "--autocommit"
+        | "--read-only"
+        | "--isolation-level"
+        | "--model"
+        | "--name"
+        | "--preagg"
+        | "--mode"
+        | "--dialect"
+        | "--refresh-every"
+        | "--from-watermark"
+        | "--lookback"
+        | "--watermark-column"
+        | "--min-query-count"
+        | "--min-benefit-score"
+        | "--top-n"
+        | "--days" => Some(FlagKind::Value),
+        _ => None,
+    }
+}
+
+fn parse_bool_flag_value(flag: &str, raw: &str) -> CliResult<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("{flag} expects a boolean value (true/false), got '{raw}'")),
+    }
+}
+
 fn parse_options(args: &[String]) -> CliResult<(ParsedOptions, Vec<String>)> {
     let mut options: ParsedOptions = HashMap::new();
     let mut positionals = Vec::new();
     let mut index = 0usize;
+    let mut after_double_dash = false;
 
     while index < args.len() {
         let arg = &args[index];
+        if after_double_dash {
+            positionals.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
         if arg.starts_with("--") {
-            if let Some((key, value)) = arg.split_once('=') {
-                options
-                    .entry(key.to_string())
-                    .or_default()
-                    .push(value.to_string());
-                index += 1;
-                continue;
-            }
-
-            let key = arg.to_string();
-            if index + 1 < args.len() && !args[index + 1].starts_with("--") {
-                options
-                    .entry(key)
-                    .or_default()
-                    .push(args[index + 1].clone());
-                index += 2;
-            } else {
-                options.entry(key).or_default().push("true".to_string());
-                index += 1;
+            let (key, inline_value) = match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg.as_str(), None),
+            };
+            let Some(kind) = classify_cli_flag(key) else {
+                return Err(format!("unknown option '{key}'"));
+            };
+            match kind {
+                FlagKind::Bool => {
+                    let enabled = match inline_value {
+                        Some(v) => parse_bool_flag_value(key, v)?,
+                        None => true,
+                    };
+                    options
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(if enabled { "true" } else { "false" }.to_string());
+                    index += 1;
+                }
+                FlagKind::Value => {
+                    if let Some(v) = inline_value {
+                        options
+                            .entry(key.to_string())
+                            .or_default()
+                            .push(v.to_string());
+                        index += 1;
+                    } else if index + 1 < args.len() {
+                        options
+                            .entry(key.to_string())
+                            .or_default()
+                            .push(args[index + 1].clone());
+                        index += 2;
+                    } else {
+                        return Err(format!("option '{key}' requires a value"));
+                    }
+                }
             }
         } else {
             positionals.push(arg.clone());
@@ -245,7 +395,10 @@ fn require_option(options: &ParsedOptions, key: &str) -> CliResult<String> {
 }
 
 fn option_flag(options: &ParsedOptions, key: &str) -> bool {
-    options.contains_key(key)
+    options
+        .get(key)
+        .and_then(|values| values.last())
+        .is_some_and(|v| v == "true")
 }
 
 fn option_usize(options: &ParsedOptions, key: &str) -> CliResult<Option<usize>> {
@@ -323,15 +476,11 @@ fn user_attributes(
 }
 
 fn uses_query_context(options: &ParsedOptions) -> bool {
-    [
-        "--explore",
-        "--saved-query",
-        "--table-calculation",
-        "--enforce-visibility",
-        "--user-attrs-file",
-    ]
-    .iter()
-    .any(|key| option_flag(options, key))
+    options.contains_key("--explore")
+        || options.contains_key("--saved-query")
+        || options.contains_key("--table-calculation")
+        || options.contains_key("--user-attrs-file")
+        || option_flag(options, "--enforce-visibility")
 }
 
 fn build_query_from_options(
@@ -548,6 +697,10 @@ fn parse_queries_from_path(path: &str) -> CliResult<Vec<String>> {
     }
 
     let mut sql_files = Vec::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Ok(canon) = fs::canonicalize(&source) {
+        visited_dirs.insert(canon);
+    }
     let mut stack = vec![source.clone()];
     while let Some(dir) = stack.pop() {
         let entries = fs::read_dir(&dir)
@@ -555,7 +708,32 @@ fn parse_queries_from_path(path: &str) -> CliResult<Vec<String>> {
         for entry in entries {
             let entry = entry.map_err(|e| format!("failed to read query directory entry: {e}"))?;
             let path = entry.path();
-            if path.is_dir() {
+            let file_type = entry.file_type().map_err(|e| {
+                format!(
+                    "failed to inspect query directory entry '{}': {e}",
+                    path.display()
+                )
+            })?;
+            if file_type.is_symlink() {
+                // Only traverse symlinks if they resolve to an unvisited real directory
+                // or a regular .sql file; break symlink cycles deterministically.
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if let Ok(canon) = fs::canonicalize(&path) {
+                        if visited_dirs.insert(canon) {
+                            stack.push(path);
+                        }
+                    }
+                    continue;
+                }
+            } else if file_type.is_dir() {
+                if let Ok(canon) = fs::canonicalize(&path) {
+                    if !visited_dirs.insert(canon) {
+                        continue;
+                    }
+                }
                 stack.push(path);
                 continue;
             }
@@ -783,6 +961,31 @@ fn render_generated_model_yaml(model_name: &str, model: &CliGeneratedModel) -> C
         .map_err(|e| format!("failed to serialize generated model '{model_name}': {e}"))
 }
 
+fn validate_generated_model_filename(model_name: &str) -> CliResult<String> {
+    if model_name.is_empty()
+        || model_name == "."
+        || model_name == ".."
+        || model_name.contains('/')
+        || model_name.contains('\\')
+        || model_name.contains('\0')
+        || !model_name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err(format!(
+            "unsafe generated model name '{model_name}': expected a single safe identifier without path separators"
+        ));
+    }
+    let filename = format!("{model_name}.yml");
+    let mut components = Path::new(&filename).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(filename),
+        _ => Err(format!(
+            "unsafe generated model filename derived from '{model_name}'"
+        )),
+    }
+}
+
 fn migrator_command(args: &[String]) -> CliResult<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
@@ -886,7 +1089,8 @@ fn migrator_command(args: &[String]) -> CliResult<()> {
         }
 
         for (model_name, model) in &models {
-            let file_path = models_output.join(format!("{model_name}.yml"));
+            let safe_file_name = validate_generated_model_filename(model_name)?;
+            let file_path = models_output.join(safe_file_name);
             let rendered = render_generated_model_yaml(model_name, model)?;
             fs::write(&file_path, rendered).map_err(|e| {
                 format!(
@@ -1274,6 +1478,54 @@ fn preagg_materialize_command(args: &[String]) -> CliResult<()> {
     }
 }
 
+fn validate_sql_identifier_part(value: &str, label: &str) -> CliResult<()> {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return Err(format!("{label} cannot be empty"));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(format!(
+            "invalid SQL identifier for {label}: '{value}' (expected letters, digits, and underscores)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_refresh_interval(value: &str) -> CliResult<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\'')
+        || trimmed.contains('"')
+        || trimmed.contains('\\')
+        || trimmed.contains(';')
+        || trimmed.contains("--")
+        || trimmed.contains("/*")
+        || trimmed.contains('\0')
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | ':'))
+    {
+        return Err(format!("invalid --refresh-every interval '{value}'"));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "adbc-exec"))]
+fn append_table_suffix(table_name: &str, suffix: &str) -> String {
+    if let Some(prefix) = table_name.strip_suffix('"') {
+        return format!("{prefix}{suffix}\"");
+    }
+    if let Some(prefix) = table_name.strip_suffix('`') {
+        return format!("{prefix}{suffix}`");
+    }
+    if let Some(prefix) = table_name.strip_suffix(']') {
+        return format!("{prefix}{suffix}]");
+    }
+    format!("{table_name}{suffix}")
+}
+
 fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
@@ -1299,15 +1551,27 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
     }
     let dialect = option_value(&options, "--dialect");
     let refresh_every = option_value(&options, "--refresh-every");
+    if let Some(interval) = refresh_every.as_deref() {
+        validate_refresh_interval(interval)?;
+    }
     if mode.as_deref() == Some("engine") && dialect.is_none() {
         return Err("engine refresh mode requires --dialect".to_string());
     }
 
     let preagg_database = option_value(&options, "--preagg-database");
+    if let Some(db) = preagg_database.as_deref() {
+        validate_sql_identifier_part(db, "--preagg-database")?;
+    }
     let preagg_schema = option_value(&options, "--preagg-schema");
+    if let Some(schema) = preagg_schema.as_deref() {
+        validate_sql_identifier_part(schema, "--preagg-schema")?;
+    }
     let from_watermark = option_value(&options, "--from-watermark");
     let lookback = option_value(&options, "--lookback");
     let forced_watermark_column = option_value(&options, "--watermark-column");
+    if let Some(col) = forced_watermark_column.as_deref() {
+        validate_sql_identifier_part(col, "--watermark-column")?;
+    }
     let execute = option_flag(&options, "--execute");
     #[cfg(feature = "adbc-exec")]
     let adbc = (execute
@@ -1334,6 +1598,8 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
                 }
             }
 
+            validate_sql_identifier_part(&model.name, "model name")?;
+            validate_sql_identifier_part(&preagg.name, "pre-aggregation name")?;
             let table_name = preagg.table_name(
                 &model.name,
                 preagg_database.as_deref(),
@@ -1368,12 +1634,18 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
                 .clone()
                 .or(default_watermark)
                 .unwrap_or_default();
+            if !watermark_column.is_empty() {
+                validate_sql_identifier_part(&watermark_column, "watermark column")?;
+            }
             let effective_refresh_every = refresh_every.clone().or_else(|| {
                 preagg
                     .refresh_key
                     .as_ref()
                     .and_then(|key| key.every.clone())
             });
+            if let Some(interval) = effective_refresh_every.as_deref() {
+                validate_refresh_interval(interval)?;
+            }
 
             let watermark = (!watermark_column.is_empty()).then_some(watermark_column.as_str());
             let generic_plan = || {
@@ -1405,7 +1677,7 @@ fn preagg_refresh_command(args: &[String]) -> CliResult<()> {
                         .as_ref()
                         .and_then(|key| key.update_window.as_deref())
                 });
-                let guard = format!("{table_name}__sqlctx_refresh_guard");
+                let guard = append_table_suffix(&table_name, "__sqlctx_refresh_guard");
                 let mut batch = vec![
                     "BEGIN TRANSACTION".to_owned(),
                     format!("CREATE TABLE {guard} AS SELECT 1"),
@@ -1863,6 +2135,53 @@ fn preagg_apply_command(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+struct DemoTempDir {
+    path: PathBuf,
+}
+
+impl DemoTempDir {
+    fn create() -> CliResult<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = process::id();
+        for _ in 0..64 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| format!("failed to compute demo timestamp: {e}"))?
+                .as_nanos();
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut dir = env::temp_dir();
+            dir.push(format!("sqlctx_workbench_demo_{pid}_{nanos}_{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create demo directory '{}': {err}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate a unique temporary demo directory".to_string())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DemoTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 pub(crate) fn workbench_command(args: &[String]) -> CliResult<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
@@ -1880,8 +2199,13 @@ pub(crate) fn workbench_command(args: &[String]) -> CliResult<()> {
     }
 
     let demo_mode = option_flag(&options, "--demo");
-    let directory = if demo_mode {
-        prepare_workbench_demo_models_dir()?
+    let demo_temp_dir = if demo_mode {
+        Some(prepare_workbench_demo_models_dir()?)
+    } else {
+        None
+    };
+    let directory = if let Some(temp_dir) = demo_temp_dir.as_ref() {
+        temp_dir.path().to_path_buf()
     } else {
         PathBuf::from(
             positionals
@@ -1910,8 +2234,8 @@ pub(crate) fn workbench_command(args: &[String]) -> CliResult<()> {
                 .join(db_path)
         };
         Some(render_duckdb_connection_url(&absolute))
-    } else if demo_mode {
-        prepare_workbench_demo_connection()?
+    } else if let Some(temp_dir) = demo_temp_dir.as_ref() {
+        prepare_workbench_demo_connection(temp_dir.path())?
     } else {
         discover_duckdb_connection_from_data_dir(&directory)?
     };
@@ -1921,7 +2245,7 @@ pub(crate) fn workbench_command(args: &[String]) -> CliResult<()> {
         details.push("demo=true".to_string());
     }
     if let Some(value) = connection.as_ref() {
-        details.push(format!("connection={value}"));
+        details.push(format!("connection={}", redact_connection_url(value)));
     }
 
     launch_workbench_tui(directory.to_string_lossy().as_ref(), connection).map_err(|err| {
@@ -1983,38 +2307,17 @@ fn discover_duckdb_connection_from_data_dir(directory: &Path) -> CliResult<Optio
     Ok(Some(render_duckdb_connection_url(&absolute)))
 }
 
-fn unique_demo_db_path() -> CliResult<PathBuf> {
-    let suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("failed to compute demo database timestamp: {e}"))?
-        .as_nanos();
-    let mut path = env::temp_dir();
-    path.push(format!("sqlctx_workbench_demo_{suffix}.db"));
-    Ok(path)
-}
-
 /// Native sqlctx models for `workbench --demo`, matching the tables seeded
 /// by `workbench_demo_seed_sql`. Stored as native YAML so the Rust loader
 /// (which reads native and Cube formats only) can use it without depending on
 /// the multi-format Python examples directory.
 const WORKBENCH_DEMO_MODELS_YAML: &str = include_str!("workbench_demo_models.yml");
 
-/// Write the embedded demo models to a unique temp directory and return it.
+/// Write the embedded demo models to a private RAII temp directory and return it.
 /// Self-contained so `--demo` works regardless of the current directory.
-fn prepare_workbench_demo_models_dir() -> CliResult<PathBuf> {
-    let suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("failed to compute demo models timestamp: {e}"))?
-        .as_nanos();
-    let mut dir = env::temp_dir();
-    dir.push(format!("sqlctx_workbench_demo_models_{suffix}"));
-    fs::create_dir_all(&dir).map_err(|e| {
-        format!(
-            "failed to create demo models directory '{}': {e}",
-            dir.display()
-        )
-    })?;
-    let models_path = dir.join("models.yml");
+fn prepare_workbench_demo_models_dir() -> CliResult<DemoTempDir> {
+    let dir = DemoTempDir::create()?;
+    let models_path = dir.path().join("models.yml");
     fs::write(&models_path, WORKBENCH_DEMO_MODELS_YAML).map_err(|e| {
         format!(
             "failed to write demo models file '{}': {e}",
@@ -2034,8 +2337,8 @@ fn render_duckdb_connection_url(path: &Path) -> String {
 }
 
 #[cfg(feature = "adbc-exec")]
-fn prepare_workbench_demo_connection() -> CliResult<Option<String>> {
-    let db_path = unique_demo_db_path()?;
+fn prepare_workbench_demo_connection(demo_dir: &Path) -> CliResult<Option<String>> {
+    let db_path = demo_dir.join("demo.db");
     let db_uri = db_path.to_string_lossy().to_string();
     let connection_url = render_duckdb_connection_url(&db_path);
 
@@ -2056,8 +2359,8 @@ fn prepare_workbench_demo_connection() -> CliResult<Option<String>> {
 }
 
 #[cfg(not(feature = "adbc-exec"))]
-fn prepare_workbench_demo_connection() -> CliResult<Option<String>> {
-    let db_path = unique_demo_db_path()?;
+fn prepare_workbench_demo_connection(demo_dir: &Path) -> CliResult<Option<String>> {
+    let db_path = demo_dir.join("demo.db");
     Ok(Some(render_duckdb_connection_url(&db_path)))
 }
 
@@ -2513,17 +2816,13 @@ fn parse_option_value(value: &str) -> OptionValue {
     }
     if let Some(rest) = value.strip_prefix("float:") {
         if let Ok(parsed) = rest.parse::<f64>() {
-            return OptionValue::Double(parsed);
+            if parsed.is_finite() {
+                return OptionValue::Double(parsed);
+            }
         }
     }
     if let Some(rest) = value.strip_prefix("str:") {
         return OptionValue::String(rest.to_string());
-    }
-    if let Ok(parsed) = value.parse::<i64>() {
-        return OptionValue::Int(parsed);
-    }
-    if let Ok(parsed) = value.parse::<f64>() {
-        return OptionValue::Double(parsed);
     }
     OptionValue::String(value.to_string())
 }
@@ -2597,97 +2896,16 @@ fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
 
 #[cfg(feature = "adbc-exec")]
 pub(crate) fn parse_connection_url_to_adbc(connection: &str) -> CliResult<AdbcConnectionUrlParts> {
-    let (scheme, remainder) = connection
-        .split_once("://")
-        .ok_or_else(|| format!("invalid connection URL '{connection}': expected scheme://..."))?;
-    let scheme = scheme.to_ascii_lowercase();
-    let (path_part, query_part) = remainder
-        .split_once('?')
-        .map_or((remainder, None), |(path, query)| (path, Some(query)));
-    let query_pairs = query_part.map(parse_query_pairs).unwrap_or_default();
-
-    match scheme.as_str() {
-        "adbc" => {
-            let (driver_raw, path_uri) = path_part
-                .split_once('/')
-                .map_or((path_part, None), |(driver, path)| (driver, Some(path)));
-            if driver_raw.trim().is_empty() {
-                return Err(
-                    "adbc:// URL must include a driver, e.g. adbc://duckdb?uri=:memory:"
-                        .to_string(),
-                );
-            }
-
-            let mut uri = path_uri
-                .map(str::to_string)
-                .filter(|value| !value.trim().is_empty());
-            let mut db_options: Vec<(OptionDatabase, OptionValue)> = Vec::new();
-            for (key, raw_value) in query_pairs {
-                if key == "uri" {
-                    if !raw_value.is_empty() {
-                        uri = Some(raw_value);
-                    }
-                    continue;
-                }
-                db_options.push((
-                    OptionDatabase::from(key.as_str()),
-                    parse_option_value(&raw_value),
-                ));
-            }
-            if driver_raw.eq_ignore_ascii_case("sqlite") && uri.is_none() {
-                uri = Some(":memory:".to_string());
-            }
-            Ok((normalize_adbc_driver_name(driver_raw), uri, db_options))
-        }
-        "duckdb" => {
-            let mut uri = if matches!(path_part, "" | "/" | ":memory:" | "/:memory:") {
-                ":memory:".to_string()
-            } else if path_part.starts_with("md:") || path_part.starts_with('/') {
-                path_part.to_string()
-            } else {
-                format!("//{path_part}")
-            };
-
-            if uri == "//" {
-                uri = ":memory:".to_string();
-            }
-
-            let db_options = query_pairs
-                .into_iter()
-                .map(|(key, raw_value)| {
-                    (
-                        OptionDatabase::from(key.as_str()),
-                        parse_option_value(&raw_value),
-                    )
-                })
-                .collect::<Vec<_>>();
-            Ok((normalize_adbc_driver_name("duckdb"), Some(uri), db_options))
-        }
-        "sqlite" => {
-            let trimmed = path_part.trim_start_matches('/');
-            let uri = if trimmed.is_empty() {
-                ":memory:".to_string()
-            } else {
-                trimmed.to_string()
-            };
-            Ok((normalize_adbc_driver_name("sqlite"), Some(uri), Vec::new()))
-        }
-        "databricks" | "spark" | "postgresql" | "postgres" | "mysql" | "snowflake" | "bigquery"
-        | "clickhouse" | "mssql" | "trino" | "redshift" => {
-            let driver = match scheme.as_str() {
-                "postgres" => "postgresql",
-                other => other,
-            };
-            Ok((
-                normalize_adbc_driver_name(driver),
-                Some(connection.to_string()),
-                Vec::new(),
-            ))
-        }
-        _ => Err(format!(
-            "unsupported connection URL scheme '{scheme}'. Use --driver/--uri for custom drivers."
-        )),
-    }
+    let spec = ConnectionSpec::from_url(connection).map_err(|err| {
+        let redacted = redact_connection_url(connection);
+        err.to_string().replace(connection, &redacted)
+    })?;
+    let db_options = spec
+        .database_options
+        .into_iter()
+        .map(|(key, value)| (OptionDatabase::from(key.as_str()), OptionValue::String(value)))
+        .collect();
+    Ok((spec.driver, spec.uri, db_options))
 }
 
 #[cfg(feature = "adbc-exec")]
@@ -2988,5 +3206,71 @@ SELECT revenue FROM orders
 
         let (_, uri, _) = parse_connection_url_to_adbc(&url).unwrap();
         assert_eq!(uri.as_deref(), Some("/tmp/sqlctx-workbench.duckdb"));
+    }
+
+    #[test]
+    fn cli_option_parser_handles_bool_flags_comment_sql_and_rejects_unknowns() {
+        let args: Vec<String> = ["--verbose", "./models", "--enforce-visibility=false"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (opts, pos) = super::parse_options(&args).unwrap();
+        assert!(super::option_flag(&opts, "--verbose"));
+        assert!(!super::option_flag(&opts, "--enforce-visibility"));
+        assert_eq!(pos, vec!["./models".to_string()]);
+
+        let sql_args: Vec<String> = ["--sql", "-- comment\nSELECT 1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (opts, pos) = super::parse_options(&sql_args).unwrap();
+        assert_eq!(
+            super::option_value(&opts, "--sql").as_deref(),
+            Some("-- comment\nSELECT 1")
+        );
+        assert!(pos.is_empty());
+
+        let unknown: Vec<String> = ["--enforce-visibilty"].iter().map(|s| s.to_string()).collect();
+        assert!(super::parse_options(&unknown).is_err());
+    }
+
+    #[test]
+    fn migrator_rejects_path_traversal_model_names() {
+        assert_eq!(
+            super::validate_generated_model_filename("orders_2026").unwrap(),
+            "orders_2026.yml"
+        );
+        for bad in ["../etc/passwd", "a/b", "a\\b", "..", ".", ""] {
+            assert!(
+                super::validate_generated_model_filename(bad).is_err(),
+                "should reject '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn preagg_identifier_validation_and_quoted_guard_suffix() {
+        assert!(super::validate_sql_identifier_part("analytics_db", "--preagg-database").is_ok());
+        assert!(
+            super::validate_sql_identifier_part("db; DROP TABLE users --", "--preagg-database")
+                .is_err()
+        );
+        assert_eq!(
+            super::append_table_suffix("\"main\".\"orders\"", "__sqlctx_refresh_guard"),
+            "\"main\".\"orders__sqlctx_refresh_guard\""
+        );
+        assert_eq!(
+            super::append_table_suffix("main.orders", "__sqlctx_refresh_guard"),
+            "main.orders__sqlctx_refresh_guard"
+        );
+    }
+
+    #[cfg(feature = "adbc-exec")]
+    #[test]
+    fn cli_connection_url_preserves_sqlite_abs_path_and_rejects_arbitrary_driver_paths() {
+        let (_, uri, _) = parse_connection_url_to_adbc("sqlite:///tmp/test.db").unwrap();
+        assert_eq!(uri.as_deref(), Some("/tmp/test.db"));
+        assert!(parse_connection_url_to_adbc("adbc:///tmp/evil.so").is_err());
+        assert!(parse_connection_url_to_adbc("adbc://duckdb?entrypoint=evil").is_err());
     }
 }
