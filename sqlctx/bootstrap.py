@@ -256,7 +256,23 @@ def bootstrap_models(connection: str, init_sql: list[str] | None = None, *, prof
     return BootstrapResult(tables=tables, model_dicts=model_dicts, notes=notes)
 
 
-_SECRET_QUERY_MARKERS = ("password", "secret", "token", "key")
+_SECRET_QUERY_MARKERS = (
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "secret",
+    "token",
+    "key",
+    "auth",
+    "jwt",
+    "sig",
+    "signature",
+    "credential",
+    "bearer",
+    "cookie",
+    "session",
+)
 CONNECTION_PASSWORD_FILE = ".secrets/db-password"
 
 

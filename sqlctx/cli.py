@@ -30,11 +30,13 @@ from sqlctx.cli_contract import (
     fail,
     page_json_output,
     progress,
+    read_secret,
     read_sql_input,
     read_text_input,
     render_rows,
     resolve_output_format,
     resolve_secret,
+    sanitize,
     write_text_output,
 )
 from sqlctx.cli_polish import (
@@ -165,11 +167,108 @@ def _dashboard_path(explicit: Path | None = None) -> Path:
         raise typer.BadParameter(str(exc), param_hint="dashboard spec") from exc
 
 
+def _register_connection_redactions(connection: str | None) -> None:
+    """Register URL passwords and secret query parameter values for CLI output redaction."""
+    if not connection:
+        return
+    from urllib.parse import parse_qsl, unquote, urlsplit
+
+    from sqlctx.bootstrap import _SECRET_QUERY_MARKERS
+
+    parts = urlsplit(connection)
+    redactions = cli_state().redactions
+    if parts.password:
+        redactions.add(parts.password)
+        decoded = unquote(parts.password)
+        if decoded:
+            redactions.add(decoded)
+    if parts.query:
+        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+            if value and any(marker in key.lower() for marker in _SECRET_QUERY_MARKERS):
+                redactions.add(value)
+
+
+def _is_loopback_host(host: str) -> bool:
+    import ipaddress
+
+    normalized = host.strip().lower().strip("[]")
+    if normalized in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _require_authenticated_non_loopback(
+    host: str,
+    *,
+    has_auth: bool,
+    allow_unauthenticated: bool,
+    server_label: str,
+) -> None:
+    if not _is_loopback_host(host) and not has_auth and not allow_unauthenticated:
+        fail(
+            f"Refusing to bind {server_label} to non-loopback host '{host}' without authentication; "
+            "configure authentication or pass --allow-unauthenticated explicitly"
+        )
+
+
+def _quote_sql_ident(name: str, dialect: str | None = None) -> str:
+    from sqlglot import exp
+
+    return exp.to_identifier(name, quoted=True).sql(dialect=dialect or "duckdb")
+
+
+def _populate_demo_tables(target_executor) -> None:
+    """Populate demo tables using bundled demo generators (never executing user demo_data.py)."""
+    import tempfile
+
+    import duckdb
+
+    demo_conn = None
+    tmpdir_ctx = None
+    try:
+        try:
+            from sqlctx.examples.multi_format_demo.demo_data import create_demo_database
+
+            demo_conn = create_demo_database()
+        except ModuleNotFoundError:
+            from sqlctx.quickstart import create_demo_database as create_quickstart_demo_database
+
+            tmpdir_ctx = tempfile.TemporaryDirectory(prefix="sqlctx-cli-demo-")
+            demo_db_path = Path(tmpdir_ctx.name) / "demo.duckdb"
+            create_quickstart_demo_database(demo_db_path)
+            demo_conn = duckdb.connect(str(demo_db_path), read_only=True)
+
+        for table in ["customers", "products", "orders"]:
+            rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
+            columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
+            create_sql = demo_conn.execute(
+                f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'"
+            ).fetchone()[0]
+            target_executor.execute(create_sql)
+            if rows:
+                placeholders = ", ".join(["?" for _ in columns])
+                target_executor.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+    finally:
+        if demo_conn is not None:
+            try:
+                demo_conn.close()
+            except Exception:
+                pass
+        if tmpdir_ctx is not None:
+            tmpdir_ctx.cleanup()
+
+
 def _resolve_connection(**kwargs):
     try:
-        return _project().resolve_connection(**kwargs)
+        resolved = _project().resolve_connection(**kwargs)
     except ProjectResolutionError as exc:
         raise typer.BadParameter(str(exc)) from exc
+    if resolved is not None:
+        _register_connection_redactions(resolved.connection)
+    return resolved
 
 
 def _normalize_engine(engine: str | None) -> str | None:
@@ -1493,7 +1592,7 @@ def mcp_serve(
                 )
             if not auth_token_file:
                 raise InvocationError("HTTP MCP requires --auth-token-file")
-            network_auth_token = auth_token_file.read_text().strip()
+            network_auth_token = read_secret(auth_token_file, label="MCP auth token")
             if not network_auth_token:
                 raise InvocationError("Auth token file must not be empty")
 
@@ -1509,44 +1608,10 @@ def mcp_serve(
 
         # If demo mode, populate with demo data
         if demo:
-            try:
-                # Try packaged import first
-                from sqlctx.examples.multi_format_demo.demo_data import create_demo_database
-            except ModuleNotFoundError:
-                # Fall back to dev environment import
-                import importlib.util
-                import sys
-
-                demo_data_path = directory / "demo_data.py"
-                if demo_data_path.exists():
-                    spec = importlib.util.spec_from_file_location("demo_data", demo_data_path)
-                    demo_data_module = importlib.util.module_from_spec(spec)
-                    sys.modules["demo_data"] = demo_data_module
-                    spec.loader.exec_module(demo_data_module)
-                    create_demo_database = demo_data_module.create_demo_database
-                else:
-                    raise ImportError(f"Could not find demo_data.py at {demo_data_path}")
-
             from sqlctx.mcp_server import get_layer
 
             layer = get_layer()
-            demo_conn = create_demo_database()
-            # Copy data from demo connection to layer's connection
-            for table in ["customers", "products", "orders"]:
-                # Get table data as regular Python objects (no pandas)
-                rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
-                columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
-
-                # Create table in target connection
-                create_sql = demo_conn.execute(
-                    f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'"
-                ).fetchone()[0]
-                layer.adapter.execute(create_sql)
-
-                # Insert data if there are rows
-                if rows:
-                    placeholders = ", ".join(["?" for _ in columns])
-                    layer.adapter.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+            _populate_demo_tables(layer.adapter)
 
         # Enable apps mode if requested
         if apps:
@@ -2263,6 +2328,39 @@ def dashboard_serve(
     db: Path = typer.Option(None, "--db", help="Path to DuckDB database file (shorthand for duckdb:/// connection)"),
     host: str = typer.Option(None, "--host", "-H", help="Host for dashboard server"),
     port: int = typer.Option(None, "--port", "-p", help="Port for dashboard server"),
+    auth_token_file: Path = typer.Option(
+        None, "--auth-token-file", help="Read the API bearer token from a file, or - for stdin"
+    ),
+    auth_token: str = typer.Option(None, "--auth-token", hidden=True),
+    cors_origin: list[str] | None = typer.Option(None, "--cors-origin", help="Allowed CORS origin (repeatable)"),
+    trust_user_header: bool = typer.Option(
+        False, "--trust-user-header", help="Trust identity headers from an authenticated, header-sanitizing proxy"
+    ),
+    require_user_attrs: bool = typer.Option(
+        False,
+        "--require-user-attrs",
+        help="Require the user-attributes header on data endpoints (reject with 400 if missing)",
+    ),
+    enforce_visibility: bool = typer.Option(
+        False,
+        "--enforce-visibility",
+        help="Reject requests for non-public dimensions/metrics",
+    ),
+    user_header: str = typer.Option(
+        "X-sqlctx-User",
+        "--user-header",
+        help="Trusted request header carrying JSON user attributes",
+    ),
+    max_result_rows: int = typer.Option(10000, "--max-result-rows", min=1),
+    max_response_bytes: int = typer.Option(16 * 1024 * 1024, "--max-response-bytes", min=1),
+    query_timeout: float = typer.Option(30.0, "--query-timeout", min=0.001),
+    max_concurrent_queries: int = typer.Option(4, "--max-concurrent-queries", min=1),
+    query_queue_timeout: float = typer.Option(30.0, "--query-queue-timeout", min=0),
+    allow_unauthenticated: bool = typer.Option(
+        False,
+        "--allow-unauthenticated",
+        help="Explicitly allow binding to a non-loopback host without authentication",
+    ),
     use_preaggregations: bool = typer.Option(
         False, "--use-preaggregations", help="Enable automatic pre-aggregation routing"
     ),
@@ -2273,6 +2371,7 @@ def dashboard_serve(
     try:
         from sqlctx.api_server import start_api_server, ui_static_dir
         from sqlctx.dashboard import DashboardDocument
+        from sqlctx.server.common import ServerLimits
 
         spec = _dashboard_path(spec)
         if output_dir is not None:
@@ -2293,6 +2392,7 @@ def dashboard_serve(
                 connection=connection,
                 db=db,
                 use_preaggregations=use_preaggregations,
+                enforce_visibility=enforce_visibility,
             )
             document = DashboardDocument.from_file(spec)
             errors = document.validate(layer, execute_sql=True)
@@ -2306,14 +2406,28 @@ def dashboard_serve(
         api_config = _loaded_config.api_server if _loaded_config else None
         resolved_host = host or (api_config.host if api_config else "127.0.0.1")
         resolved_port = port or (api_config.port if api_config else 4400)
-        auth_token = resolve_secret(
-            direct=None,
-            secret_file=credential_file_from_env("SQLCTX_API_AUTH_TOKEN_FILE"),
+        resolved_auth_token_file = auth_token_file
+        if auth_token is None and auth_token_file is None:
+            resolved_auth_token_file = credential_file_from_env("SQLCTX_API_AUTH_TOKEN_FILE")
+        resolved_auth_token = resolve_secret(
+            direct=auth_token,
+            secret_file=resolved_auth_token_file,
             configured_direct=api_config.auth_token if api_config else None,
             configured_file=api_config.auth_token_file if api_config else None,
             direct_option="--auth-token",
             file_option="--auth-token-file",
             label="API auth token",
+        )
+        _require_authenticated_non_loopback(
+            resolved_host,
+            has_auth=bool(resolved_auth_token),
+            allow_unauthenticated=allow_unauthenticated,
+            server_label="dashboard server",
+        )
+        cors_origins_resolved = (
+            list(cors_origin)
+            if cors_origin is not None
+            else (api_config.cors_origins if api_config else None)
         )
         emit_diagnostic(f"Dashboard: {document.title}")
         emit_diagnostic(f"Web UI: http://{resolved_host}:{resolved_port}/")
@@ -2323,11 +2437,18 @@ def dashboard_serve(
             port=resolved_port,
             serve_ui=True,
             dashboard=document,
-            auth_token=auth_token,
-            cors_origins=api_config.cors_origins if api_config else None,
+            auth_token=resolved_auth_token,
+            cors_origins=cors_origins_resolved,
             max_request_body_bytes=api_config.max_request_body_bytes if api_config else 1024 * 1024,
             result_cache_mb=api_config.result_cache_mb if api_config else 0,
             result_cache_ttl=api_config.result_cache_ttl if api_config else 60.0,
+            server_limits=ServerLimits(
+                max_result_rows, max_response_bytes, query_timeout, max_concurrent_queries, query_queue_timeout
+            ),
+            trust_user_header=trust_user_header,
+            require_user_attrs=require_user_attrs,
+            enforce_visibility=enforce_visibility,
+            user_header=user_header,
         )
     except typer.Exit:
         raise
@@ -2501,6 +2622,11 @@ def pg_serve(
         "--user-attrs-file",
         help="Path to a JSON file mapping usernames -> user-attribute dicts for row/access security",
     ),
+    allow_unauthenticated: bool = typer.Option(
+        False,
+        "--allow-unauthenticated",
+        help="Explicitly allow binding to a non-loopback host without authentication",
+    ),
 ):
     """
     Start a PostgreSQL-compatible server for the semantic layer.
@@ -2544,12 +2670,12 @@ def pg_serve(
                 fail("Demo models not found")
 
         directory = demo_dir
+        connection_str = "duckdb:///:memory:"
     else:
         directory = _models_path(directory)
-
-    # Build connection string from args or config
-    resolved_connection = _resolve_connection(connection=connection, database=db, models=directory)
-    connection_str = resolved_connection.connection if resolved_connection else None
+        # Build connection string from args or config
+        resolved_connection = _resolve_connection(connection=connection, database=db, models=directory)
+        connection_str = resolved_connection.connection if resolved_connection else None
 
     # Resolve host, port, username, password from args or config
     host_resolved = host or (_loaded_config.pg_server.host if _loaded_config else "127.0.0.1")
@@ -2571,6 +2697,13 @@ def pg_serve(
     if (username_resolved is None) != (password_resolved is None):
         raise InvocationError("Must provide both --username and --password-file/--password for PG server auth")
 
+    _require_authenticated_non_loopback(
+        host_resolved,
+        has_auth=bool(username_resolved and password_resolved),
+        allow_unauthenticated=allow_unauthenticated,
+        server_label="PostgreSQL server",
+    )
+
     # Create semantic layer (only pass connection if not None, otherwise use default)
     preagg_db = _loaded_config.preagg_database if _loaded_config else None
     preagg_sch = _loaded_config.preagg_schema if _loaded_config else None
@@ -2588,35 +2721,7 @@ def pg_serve(
 
     # Populate demo data if needed
     if demo:
-        try:
-            from sqlctx.examples.multi_format_demo.demo_data import create_demo_database
-        except ModuleNotFoundError:
-            import importlib.util
-            import sys
-
-            demo_data_path = directory / "demo_data.py"
-            if demo_data_path.exists():
-                spec = importlib.util.spec_from_file_location("demo_data", demo_data_path)
-                demo_data_module = importlib.util.module_from_spec(spec)
-                sys.modules["demo_data"] = demo_data_module
-                spec.loader.exec_module(demo_data_module)
-                create_demo_database = demo_data_module.create_demo_database
-            else:
-                raise ImportError(f"Could not find demo_data.py at {demo_data_path}")
-
-        demo_conn = create_demo_database()
-        for table in ["customers", "products", "orders"]:
-            rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
-            columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
-
-            create_sql = demo_conn.execute(f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'").fetchone()[
-                0
-            ]
-            layer.conn.execute(create_sql)
-
-            if rows:
-                placeholders = ", ".join(["?" for _ in columns])
-                layer.conn.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+        _populate_demo_tables(layer.conn)
 
     # Load the optional username -> user-attributes map for security enforcement.
     user_attrs_map = None
@@ -2701,6 +2806,11 @@ def api_serve(
     mcp_endpoint: bool = typer.Option(
         True, "--mcp/--no-mcp", help="Serve the MCP endpoint at /mcp when the mcp extra is installed"
     ),
+    allow_unauthenticated: bool = typer.Option(
+        False,
+        "--allow-unauthenticated",
+        help="Explicitly allow binding to a non-loopback host without authentication",
+    ),
 ):
     """
     Start an HTTP API server for the semantic layer.
@@ -2738,12 +2848,13 @@ def api_serve(
                 fail("Demo models not found")
 
         directory = demo_dir
+        connection_str = "duckdb:///:memory:"
+        init_sql = None
     else:
         directory = _models_path(directory)
-
-    resolved_connection = _resolve_connection(connection=connection, database=db, models=directory)
-    connection_str = resolved_connection.connection if resolved_connection else None
-    init_sql = resolved_connection.init_sql if resolved_connection else None
+        resolved_connection = _resolve_connection(connection=connection, database=db, models=directory)
+        connection_str = resolved_connection.connection if resolved_connection else None
+        init_sql = resolved_connection.init_sql if resolved_connection else None
 
     host_resolved = host or (_loaded_config.api_server.host if _loaded_config else "127.0.0.1")
     port_resolved = port if port is not None else (_loaded_config.api_server.port if _loaded_config else 4400)
@@ -2758,6 +2869,12 @@ def api_serve(
         direct_option="--auth-token",
         file_option="--auth-token-file",
         label="API auth token",
+    )
+    _require_authenticated_non_loopback(
+        host_resolved,
+        has_auth=bool(auth_token_resolved),
+        allow_unauthenticated=allow_unauthenticated,
+        server_label="HTTP API server",
     )
     cors_origins_resolved = (
         list(cors_origin)
@@ -2796,35 +2913,7 @@ def api_serve(
         fail("No models found")
 
     if demo:
-        try:
-            from sqlctx.examples.multi_format_demo.demo_data import create_demo_database
-        except ModuleNotFoundError:
-            import importlib.util
-            import sys
-
-            demo_data_path = directory / "demo_data.py"
-            if demo_data_path.exists():
-                spec = importlib.util.spec_from_file_location("demo_data", demo_data_path)
-                demo_data_module = importlib.util.module_from_spec(spec)
-                sys.modules["demo_data"] = demo_data_module
-                spec.loader.exec_module(demo_data_module)
-                create_demo_database = demo_data_module.create_demo_database
-            else:
-                raise ImportError(f"Could not find demo_data.py at {demo_data_path}")
-
-        demo_conn = create_demo_database()
-        for table in ["customers", "products", "orders"]:
-            rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
-            columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
-
-            create_sql = demo_conn.execute(f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'").fetchone()[
-                0
-            ]
-            layer.adapter.execute(create_sql)
-
-            if rows:
-                placeholders = ", ".join(["?" for _ in columns])
-                layer.adapter.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+        _populate_demo_tables(layer.adapter)
 
     serve_ui = ui and ui_static_dir().joinpath("index.html").exists()
 
@@ -2906,6 +2995,11 @@ def serve(
     query_timeout: float = typer.Option(30.0, "--query-timeout", min=0.001),
     max_concurrent_queries: int = typer.Option(4, "--max-concurrent-queries", min=1),
     query_queue_timeout: float = typer.Option(30.0, "--query-queue-timeout", min=0),
+    allow_unauthenticated: bool = typer.Option(
+        False,
+        "--allow-unauthenticated",
+        help="Explicitly allow binding to a non-loopback host without authentication",
+    ),
 ):
     """
     Serve the semantic layer on one port: web UI, HTTP API, and MCP.
@@ -2942,6 +3036,7 @@ def serve(
         user_header="X-sqlctx-User",
         ui=ui,
         mcp_endpoint=mcp_endpoint,
+        allow_unauthenticated=allow_unauthenticated,
     )
 
 
@@ -3082,17 +3177,18 @@ def validate(
     except Exception as e:
         if cli_state().debug:
             raise
+        safe_error = sanitize(e)
         payload = {
             "valid": False,
             "path": str(directory),
             "engine": engine,
-            "errors": [str(e)],
+            "errors": [safe_error],
             "warnings": [],
             "info": [],
         }
         if structured:
             emit_records(
-                [{"level": "error", "message": str(e)}],
+                [{"level": "error", "message": safe_error}],
                 columns=("level", "message"),
                 output_format=output_format,
                 json_value=payload,
@@ -3607,14 +3703,16 @@ def refresh(
 
             # Create schema if it doesn't exist (DuckDB only)
             if preagg_sch:
-                conn.execute(f"CREATE SCHEMA IF NOT EXISTS {preagg_sch}")
+                conn.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_sql_ident(preagg_sch, dialect='duckdb')}")
         elif mode == "engine":
             # For engine mode, use the database adapter
             temp_layer = SemanticLayer(connection=connection_str)
             conn = temp_layer.adapter.raw_connection
         else:
+            from sqlctx.bootstrap import redact_connection_url
+
             fail(
-                f"Unsupported connection type: {connection_str}. Currently only DuckDB is supported for manual "
+                f"Unsupported connection type: {redact_connection_url(connection_str)}. Currently only DuckDB is supported for manual "
                 "refresh modes (full, incremental, merge); use --mode engine for Snowflake, ClickHouse, or BigQuery"
             )
 
@@ -3639,8 +3737,10 @@ def refresh(
             elif "bigquery" in connection_str:
                 dialect = "bigquery"
             else:
+                from sqlctx.bootstrap import redact_connection_url
+
                 fail(
-                    f"Unsupported dialect for engine mode: {connection_str}. "
+                    f"Unsupported dialect for engine mode: {redact_connection_url(connection_str)}. "
                     "Engine mode supports snowflake, clickhouse, and bigquery"
                 )
         elif connection_str.startswith("duckdb://"):
@@ -3672,9 +3772,10 @@ def refresh(
                 # merge and lookback refresh replace the inclusive window.
                 lookback = preagg_obj.refresh_key and preagg_obj.refresh_key.update_window
                 comparison = ">=" if resolved_mode == "merge" or lookback else ">"
+                quoted_watermark = _quote_sql_ident(watermark_column, dialect=dialect)
                 source_sql = (
                     f"SELECT * FROM (\n{source_sql}\n) AS refresh_source "
-                    f"WHERE {watermark_column} {comparison} {{WATERMARK}}"
+                    f"WHERE {quoted_watermark} {comparison} {{WATERMARK}}"
                 )
 
             # Refresh

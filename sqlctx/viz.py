@@ -8,7 +8,12 @@ to Vega-Lite, Plotly, Observable Plot, or custom D3 code.
 from __future__ import annotations
 
 import hashlib
+import hmac
+import html
+import ipaddress
 import json
+import math
+import re
 import time
 from calendar import monthrange
 from collections.abc import Iterable, Mapping, Sequence
@@ -18,7 +23,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from sqlctx.server.common import to_json_compatible
+from sqlctx.server.common import ServerLimits, to_json_compatible
 from sqlctx.vendor_assets import inline_vendor_scripts
 
 ChartMark = Literal["auto", "bar", "line", "area", "scatter", "point"]
@@ -214,10 +219,10 @@ class DimensionEquals:
         return self.key or f"category:{self.field}"
 
     def to_expressions(self, context: _FilterContext) -> list[str]:
-        return [f"{context.dimension_ref(self.field)} = {_literal(self.value)}"]
+        return [f"{context.dimension_ref(self.field)} = {_literal(self.value, dialect=context.dialect)}"]
 
     def to_table_expressions(self, context: _FilterContext) -> list[str]:
-        return [f"{_identifier(context.dimension_alias(self.field))} = {_literal(self.value)}"]
+        return [f"{_identifier(context.dimension_alias(self.field))} = {_literal(self.value, dialect=context.dialect)}"]
 
     def to_dict(self) -> dict[str, Any]:
         return {"type": "category", "field": self.field, "value": self.value}
@@ -237,13 +242,26 @@ class TimeRange:
         return self.key
 
     def to_expressions(self, context: _FilterContext) -> list[str]:
-        return _range_filter_expressions(context.dimension_ref(self.field), self.min, self.max)
+        return _range_filter_expressions(
+            context.dimension_ref(self.field), self.min, self.max, dialect=context.dialect
+        )
 
     def to_table_expressions(self, context: _FilterContext) -> list[str]:
-        return _range_table_filter_expressions(context.dimension_alias(self.field), self.min, self.max)
+        return _range_table_filter_expressions(
+            context.dimension_alias(self.field), self.min, self.max, dialect=context.dialect
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {"type": "xRange", "field": self.field, "min": self.min, "max": self.max}
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a finite number, not bool")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return num
 
 
 @dataclass(frozen=True)
@@ -263,31 +281,39 @@ class MetricRange:
         return self.key
 
     def to_expressions(self, context: _FilterContext) -> list[str]:
+        x_min = _finite_number(self.x_min, "x_min")
+        x_max = _finite_number(self.x_max, "x_max")
         expressions = [
-            f"{context.metric_ref(self.x_field)} >= {float(self.x_min)}",
-            f"{context.metric_ref(self.x_field)} <= {float(self.x_max)}",
+            f"{context.metric_ref(self.x_field)} >= {x_min}",
+            f"{context.metric_ref(self.x_field)} <= {x_max}",
         ]
         if self.y_field is not None and self.y_min is not None and self.y_max is not None:
+            y_min = _finite_number(self.y_min, "y_min")
+            y_max = _finite_number(self.y_max, "y_max")
             expressions.extend(
                 [
-                    f"{context.metric_ref(self.y_field)} >= {float(self.y_min)}",
-                    f"{context.metric_ref(self.y_field)} <= {float(self.y_max)}",
+                    f"{context.metric_ref(self.y_field)} >= {y_min}",
+                    f"{context.metric_ref(self.y_field)} <= {y_max}",
                 ]
             )
         return expressions
 
     def to_table_expressions(self, context: _FilterContext) -> list[str]:
         x_field = _identifier(context.metric_alias(self.x_field))
+        x_min = _finite_number(self.x_min, "x_min")
+        x_max = _finite_number(self.x_max, "x_max")
         expressions = [
-            f"{x_field} >= {float(self.x_min)}",
-            f"{x_field} <= {float(self.x_max)}",
+            f"{x_field} >= {x_min}",
+            f"{x_field} <= {x_max}",
         ]
         if self.y_field is not None and self.y_min is not None and self.y_max is not None:
             y_field = _identifier(context.metric_alias(self.y_field))
+            y_min = _finite_number(self.y_min, "y_min")
+            y_max = _finite_number(self.y_max, "y_max")
             expressions.extend(
                 [
-                    f"{y_field} >= {float(self.y_min)}",
-                    f"{y_field} <= {float(self.y_max)}",
+                    f"{y_field} >= {y_min}",
+                    f"{y_field} <= {y_max}",
                 ]
             )
         return expressions
@@ -725,6 +751,11 @@ class CrossfilterSession:
                 "reason": self._freshness_policy.reason,
             }
         try:
+            from sqlctx.dashboard import _validate_source_watermark_sql
+
+            watermark_error = _validate_source_watermark_sql(self.source_watermark_sql, self.chart.layer)
+            if watermark_error is not None:
+                raise ValueError(watermark_error)
             row = self.chart.layer.adapter.execute(self.source_watermark_sql).fetchone()
             if row is None:
                 return {
@@ -775,6 +806,58 @@ class CrossfilterSession:
         }
 
 
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower().strip("[]")
+    if normalized in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin_is_allowed(
+    origin: str | None,
+    host_header: str | None,
+    allowed_origins: Sequence[str] | None,
+) -> bool:
+    if not origin:
+        return True
+    if allowed_origins:
+        if origin in allowed_origins:
+            return True
+    from urllib.parse import urlparse
+
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    if host_header and parsed.netloc.lower() == host_header.strip().lower():
+        return True
+    return False
+
+
+def _bearer_token_valid(authorization: str | None, expected_token: str | None) -> bool:
+    if not expected_token:
+        return True
+    if not authorization or not authorization.startswith("Bearer "):
+        return False
+    presented = authorization[len("Bearer ") :]
+    return hmac.compare_digest(presented, expected_token)
+
+
+def _content_type_is_json(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type == "application/json"
+
+
+def _safe_dashboard_error_message(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        return str(exc)
+    return "Dashboard query execution failed"
+
+
 @dataclass(frozen=True)
 class CrossfilterTab:
     """A named crossfilter session in a multi-tab interactive explorer."""
@@ -809,6 +892,9 @@ class CrossfilterDashboard:
         duplicate_ids = _duplicates(tab.id for tab in tabs)
         if duplicate_ids:
             raise ValueError(f"Duplicate crossfilter tab id(s): {', '.join(sorted(duplicate_ids))}")
+        if query_endpoint is not None:
+            if not isinstance(query_endpoint, str) or not query_endpoint.startswith("/") or query_endpoint.startswith("//"):
+                raise ValueError(f"query_endpoint must be a relative path starting with '/': {query_endpoint!r}")
         self.title = title
         self.tabs = list(tabs)
         for tab in self.tabs:
@@ -966,13 +1052,22 @@ class CrossfilterDashboard:
         """Build all enabled interaction aggregate tables ahead of first brush."""
         return {tab.id: tab.session.ensure_interaction_preaggregation() for tab in self.tabs}
 
-    def to_asgi_app(self):
+    def to_asgi_app(
+        self,
+        *,
+        auth_token: str | None = None,
+        allowed_origins: Sequence[str] | None = None,
+        max_request_body_bytes: int = 1024 * 1024,
+        limits: ServerLimits | None = None,
+    ):
         """Return a FastAPI app for hosted dashboard deployments.
 
         This does not warm interaction pre-aggregations. They remain lazy and
         are built by the first interaction that needs them.
         """
         import threading
+
+        import anyio
 
         try:
             from fastapi import FastAPI, Query, Request
@@ -984,16 +1079,24 @@ class CrossfilterDashboard:
 
         if not self.query_endpoint:
             raise ValueError("CrossfilterDashboard.to_asgi_app requires a query_endpoint")
+        if auth_token is not None and not auth_token:
+            raise ValueError("auth_token must not be empty")
 
         dashboard = self
         query_endpoint = self.query_endpoint
         spec_endpoint = "/crossfilter/spec"
+        effective_limits = limits or ServerLimits()
         request_lock = threading.RLock()
         app = FastAPI(title=self.title)
         app.state.dashboard = dashboard
 
         def json_response(payload: dict[str, Any], *, status_code: int = 200) -> JSONResponse:
             return JSONResponse(json.loads(json.dumps(payload, default=str)), status_code=status_code)
+
+        def _check_auth(request: Request) -> JSONResponse | None:
+            if not _bearer_token_valid(request.headers.get("authorization"), auth_token):
+                return json_response({"error": "Unauthorized"}, status_code=401)
+            return None
 
         @app.get("/")
         def index():
@@ -1003,25 +1106,74 @@ class CrossfilterDashboard:
         def readyz() -> dict[str, Any]:
             return {"status": "ok", "tabs": [tab.id for tab in dashboard.tabs]}
 
-        @app.get("/crossfilter.html")
-        def crossfilter_html():
-            return HTMLResponse(dashboard.to_lazy_html(spec_endpoint=spec_endpoint))
+        async def crossfilter_html(request):
+            auth_err = _check_auth(request)
+            if auth_err is not None:
+                return auth_err
+            rendered = await anyio.to_thread.run_sync(lambda: dashboard.to_lazy_html(spec_endpoint=spec_endpoint))
+            return HTMLResponse(rendered)
 
-        @app.get("/crossfilter.json")
-        def crossfilter_json():
-            return json_response(dashboard.to_lazy_spec(spec_endpoint=spec_endpoint))
+        crossfilter_html.__annotations__["request"] = Request
+        app.add_api_route("/crossfilter.html", crossfilter_html, methods=["GET"])
 
-        @app.get(spec_endpoint)
-        def crossfilter_spec(tab: str = Query(...)):
-            return json_response(dashboard.tab_spec(tab, include_data=False))
+        async def crossfilter_json(request):
+            auth_err = _check_auth(request)
+            if auth_err is not None:
+                return auth_err
+            spec_payload = await anyio.to_thread.run_sync(lambda: dashboard.to_lazy_spec(spec_endpoint=spec_endpoint))
+            return json_response(spec_payload)
+
+        crossfilter_json.__annotations__["request"] = Request
+        app.add_api_route("/crossfilter.json", crossfilter_json, methods=["GET"])
+
+        async def crossfilter_spec(request, tab: str = Query(...)):
+            auth_err = _check_auth(request)
+            if auth_err is not None:
+                return auth_err
+            try:
+                result = await anyio.to_thread.run_sync(lambda: dashboard.tab_spec(tab, include_data=False))
+            except Exception as exc:
+                return json_response({"error": _safe_dashboard_error_message(exc)}, status_code=400)
+            return json_response(result)
+
+        crossfilter_spec.__annotations__["request"] = Request
+        crossfilter_spec.__annotations__["tab"] = str
+        app.add_api_route(spec_endpoint, crossfilter_spec, methods=["GET"])
 
         async def crossfilter_query(request):
+            auth_err = _check_auth(request)
+            if auth_err is not None:
+                return auth_err
+            if not _content_type_is_json(request.headers.get("content-type")):
+                return json_response({"error": "Content-Type must be application/json"}, status_code=415)
+            if not _origin_is_allowed(
+                request.headers.get("origin"),
+                request.headers.get("host"),
+                allowed_origins,
+            ):
+                return json_response({"error": "Cross-origin request rejected"}, status_code=403)
+            raw_body = await request.body()
+            if len(raw_body) > max_request_body_bytes:
+                return json_response({"error": "Request body too large"}, status_code=413)
             try:
-                payload = await request.json()
-                with request_lock:
-                    response = dashboard.handle_request(payload)
+                payload = json.loads(raw_body or b"{}")
+
+                from sqlctx.server.common import request_limits
+
+                def _run():
+                    token = request_limits.set(effective_limits)
+                    try:
+                        with request_lock:
+                            return dashboard.handle_request(payload)
+                    finally:
+                        request_limits.reset(token)
+
+                with anyio.fail_after(effective_limits.timeout_seconds):
+                    response = await anyio.to_thread.run_sync(_run)
+            except TimeoutError:
+                return json_response({"error": "Query timed out"}, status_code=504)
             except Exception as exc:
-                return json_response({"error": str(exc)}, status_code=400)
+                return json_response({"error": _safe_dashboard_error_message(exc)}, status_code=400)
             return json_response(response)
 
         crossfilter_query.__annotations__["request"] = Request
@@ -1035,30 +1187,77 @@ class CrossfilterDashboard:
         *,
         host: str = "127.0.0.1",
         port: int = 8877,
+        auth_token: str | None = None,
+        allowed_origins: Sequence[str] | None = None,
+        max_request_body_bytes: int = 1024 * 1024,
+        allow_unauthenticated: bool = False,
     ) -> None:
         """Serve dashboard assets and the database-backed crossfilter endpoint."""
         import threading
         from http import HTTPStatus
-        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from urllib.parse import parse_qs, urlparse
 
         output_path = Path(output_dir)
         if not self.query_endpoint:
             raise ValueError("CrossfilterDashboard.serve requires a query_endpoint")
+        if auth_token is not None and not auth_token:
+            raise ValueError("auth_token must not be empty")
+        if not _is_loopback_host(host) and not auth_token and not allow_unauthenticated:
+            raise ValueError(
+                f"Refusing to bind CrossfilterDashboard to non-loopback host {host!r} without auth_token; "
+                "provide auth_token or set allow_unauthenticated=True explicitly"
+            )
         dashboard = self
         query_endpoint = self.query_endpoint
         spec_endpoint = "/crossfilter/spec"
-        self.write_lazy(output_path, spec_endpoint=spec_endpoint)
+        written = self.write_lazy(output_path, spec_endpoint=spec_endpoint)
+        html_asset = written["html"]
+        json_asset = written["spec"]
         request_lock = threading.Lock()
 
-        class Handler(SimpleHTTPRequestHandler):
-            def __init__(self, *handler_args, **handler_kwargs):
-                super().__init__(*handler_args, directory=str(output_path), **handler_kwargs)
+        class Handler(BaseHTTPRequestHandler):
+            def _headers_map(self):
+                return getattr(self, "headers", None) or {}
+
+            def _send_bytes(self, status: HTTPStatus | int, content_type: str, body: bytes) -> None:
+                self.send_response(status)
+                self.send_header("content-type", content_type)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _check_auth(self) -> bool:
+                headers = self._headers_map()
+                if not _bearer_token_valid(headers.get("authorization"), auth_token):
+                    self._send_bytes(
+                        HTTPStatus.UNAUTHORIZED,
+                        "application/json",
+                        json.dumps({"error": "Unauthorized"}).encode("utf-8"),
+                    )
+                    return False
+                return True
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
+                if parsed.path == "/readyz":
+                    body = json.dumps({"status": "ok", "tabs": [tab.id for tab in dashboard.tabs]}).encode("utf-8")
+                    self._send_bytes(HTTPStatus.OK, "application/json", body)
+                    return
+                if not self._check_auth():
+                    return
+                if parsed.path in ("/", "/crossfilter.html"):
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_asset.read_bytes())
+                    return
+                if parsed.path == "/crossfilter.json":
+                    self._send_bytes(HTTPStatus.OK, "application/json", json_asset.read_bytes())
+                    return
                 if parsed.path != spec_endpoint:
-                    super().do_GET()
+                    self._send_bytes(
+                        HTTPStatus.NOT_FOUND,
+                        "application/json",
+                        json.dumps({"error": "Not found"}).encode("utf-8"),
+                    )
                     return
                 try:
                     tab_id = (parse_qs(parsed.query).get("tab") or [None])[0]
@@ -1067,34 +1266,71 @@ class CrossfilterDashboard:
                     response = dashboard.tab_spec(tab_id, include_data=False)
                     body = json.dumps(response, default=str).encode("utf-8")
                 except Exception as exc:  # pragma: no cover - exercised by browser/CLI integration
-                    body = json.dumps({"error": str(exc)}).encode("utf-8")
-                    self.send_response(HTTPStatus.BAD_REQUEST)
-                else:
-                    self.send_response(HTTPStatus.OK)
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                    body = json.dumps({"error": _safe_dashboard_error_message(exc)}).encode("utf-8")
+                    self._send_bytes(HTTPStatus.BAD_REQUEST, "application/json", body)
+                    return
+                self._send_bytes(HTTPStatus.OK, "application/json", body)
 
             def do_POST(self) -> None:
                 if urlparse(self.path).path != query_endpoint:
-                    self.send_error(HTTPStatus.NOT_FOUND)
+                    self._send_bytes(
+                        HTTPStatus.NOT_FOUND,
+                        "application/json",
+                        json.dumps({"error": "Not found"}).encode("utf-8"),
+                    )
+                    return
+                if not self._check_auth():
+                    return
+                headers = self._headers_map()
+                if not _content_type_is_json(headers.get("content-type")):
+                    self._send_bytes(
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                        "application/json",
+                        json.dumps({"error": "Content-Type must be application/json"}).encode("utf-8"),
+                    )
+                    return
+                if not _origin_is_allowed(headers.get("origin"), headers.get("host"), allowed_origins):
+                    self._send_bytes(
+                        HTTPStatus.FORBIDDEN,
+                        "application/json",
+                        json.dumps({"error": "Cross-origin request rejected"}).encode("utf-8"),
+                    )
+                    return
+                raw_length = headers.get("content-length")
+                try:
+                    content_length = int(raw_length) if raw_length is not None else 0
+                except ValueError:
+                    self._send_bytes(
+                        HTTPStatus.BAD_REQUEST,
+                        "application/json",
+                        json.dumps({"error": "Invalid Content-Length"}).encode("utf-8"),
+                    )
+                    return
+                if content_length < 0:
+                    self._send_bytes(
+                        HTTPStatus.BAD_REQUEST,
+                        "application/json",
+                        json.dumps({"error": "Invalid Content-Length"}).encode("utf-8"),
+                    )
+                    return
+                if content_length > max_request_body_bytes:
+                    self._send_bytes(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        "application/json",
+                        json.dumps({"error": "Request body too large"}).encode("utf-8"),
+                    )
                     return
                 try:
-                    content_length = int(self.headers.get("content-length", "0"))
-                    payload = json.loads(self.rfile.read(content_length) or "{}")
+                    raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+                    payload = json.loads(raw_body or b"{}")
                     with request_lock:
                         response = dashboard.handle_request(payload)
                     body = json.dumps(response, default=str).encode("utf-8")
                 except Exception as exc:  # pragma: no cover - exercised by browser/CLI integration
-                    body = json.dumps({"error": str(exc)}).encode("utf-8")
-                    self.send_response(HTTPStatus.BAD_REQUEST)
-                else:
-                    self.send_response(HTTPStatus.OK)
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                    body = json.dumps({"error": _safe_dashboard_error_message(exc)}).encode("utf-8")
+                    self._send_bytes(HTTPStatus.BAD_REQUEST, "application/json", body)
+                    return
+                self._send_bytes(HTTPStatus.OK, "application/json", body)
 
         server = ThreadingHTTPServer((host, port), Handler)
         server.daemon_threads = True
@@ -1378,7 +1614,7 @@ class CrossfilterPlanner:
         self.session = session
         self.chart = session.chart
         self.spec = session._spec if session._spec is not None else session.chart.to_crossfilter_metadata()
-        self.context = _filter_context_from_spec(self.spec)
+        self.context = _filter_context_from_spec(self.spec, dialect=getattr(self.chart.layer, "dialect", None))
         self.metric_aggs = _metric_aggs(self.chart, self.spec["fields"]["metrics"])
 
     def query(self, selection: CrossfilterSelection) -> CrossfilterQueryResponse:
@@ -1778,6 +2014,7 @@ FROM {_identifier(preagg.table_name)}"""
 class _FilterContext:
     dimension_refs: dict[str, str]
     metric_refs: dict[str, str]
+    dialect: str | None = None
 
     def dimension_ref(self, field: str) -> str:
         return self._resolve_field(field, self.dimension_refs, "dimension")[1]
@@ -1802,7 +2039,7 @@ class _FilterContext:
         raise ValueError(f"Unknown crossfilter {kind} field {field!r}. Expected one of: {expected}")
 
 
-def _filter_context_from_spec(spec: Mapping[str, Any]) -> _FilterContext:
+def _filter_context_from_spec(spec: Mapping[str, Any], *, dialect: str | None = None) -> _FilterContext:
     field_plan = spec.get("field_plan") or {}
     planned_fields = field_plan.get("fields") if isinstance(field_plan, Mapping) else None
     if isinstance(planned_fields, list) and planned_fields:
@@ -1821,13 +2058,14 @@ def _filter_context_from_spec(spec: Mapping[str, Any]) -> _FilterContext:
             elif kind == "metric":
                 metric_refs[str(alias)] = str(ref)
         if dimension_refs or metric_refs:
-            return _FilterContext(dimension_refs=dimension_refs, metric_refs=metric_refs)
+            return _FilterContext(dimension_refs=dimension_refs, metric_refs=metric_refs, dialect=dialect)
 
     fields = spec.get("fields") or {}
     query = spec.get("query") or {}
     return _FilterContext(
         dimension_refs=dict(zip(fields.get("dimensions") or [], query.get("dimensions") or [])),
         metric_refs=dict(zip(fields.get("metrics") or [], query.get("metrics") or [])),
+        dialect=dialect,
     )
 
 
@@ -2250,11 +2488,22 @@ class ChartBuilder:
     def to_html(self, renderer: str = "vega-lite") -> str:
         normalized = _normalize_renderer(renderer)
         spec = self.to_renderer(normalized)
-        safe_json = json.dumps(spec, default=str).replace("<", "\\u003c")
+        safe_json = (
+            json.dumps(spec, default=str)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+        )
         title = self.title or _default_title(self.metrics, self.dimensions)
 
         if normalized == "vega-lite":
             selection_name = self.selection.name if self.selection else ""
+            safe_selection_name = (
+                json.dumps(selection_name)
+                .replace("<", "\\u003c")
+                .replace(">", "\\u003e")
+                .replace("&", "\\u0026")
+            )
             return _html_shell(
                 title,
                 f"""
@@ -2275,7 +2524,7 @@ class ChartBuilder:
   window.__SQLCTX_VIEW__ = result.view;
   if ({json.dumps(bool(self.selection))}) {{
       try {{
-        result.view.addSignalListener({json.dumps(selection_name)}, (_name, value) => {{
+        result.view.addSignalListener({safe_selection_name}, (_name, value) => {{
           window.__SQLCTX_LAST_EVENT__ = {{ type: 'brush', value }};
           document.documentElement.dataset.sqlctxEvent = 'brush';
           status.textContent = value && Object.keys(value).length
@@ -2860,42 +3109,89 @@ def _metric_aggs_from_spec(spec: dict[str, Any]) -> Mapping[str, Any]:
     return metric_aggs if isinstance(metric_aggs, Mapping) else {}
 
 
-def _literal(value: Any) -> str:
+_BACKSLASH_ESCAPE_DIALECTS = frozenset(
+    {"mysql", "clickhouse", "snowflake", "bigquery", "spark", "databricks", "hive", "doris", "starrocks"}
+)
+_ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _literal(value: Any, *, dialect: str | None = None) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"Non-finite numeric filter literal: {value!r}")
         return str(value)
-    return "'" + str(value).replace("'", "''") + "'"
+    text = str(value)
+    if (dialect or "").lower() in _BACKSLASH_ESCAPE_DIALECTS:
+        text = text.replace("\\", "\\\\")
+    return "'" + text.replace("'", "''") + "'"
 
 
-def _range_filter_expressions(field_ref: str, min_value: Any, max_value: Any) -> list[str]:
+def _range_filter_expressions(
+    field_ref: str, min_value: Any, max_value: Any, *, dialect: str | None = None
+) -> list[str]:
     if "__" not in field_ref:
-        return [f"{field_ref} >= {_literal(min_value)}", f"{field_ref} <= {_literal(max_value)}"]
+        return [
+            f"{field_ref} >= {_literal(min_value, dialect=dialect)}",
+            f"{field_ref} <= {_literal(max_value, dialect=dialect)}",
+        ]
     base_ref, grain = field_ref.rsplit("__", 1)
     if grain in {"second", "minute", "hour", "day", "week", "month", "quarter", "year"}:
         try:
             lower = _parse_temporal_value(min_value)
             upper = _add_time_grain(_parse_temporal_value(max_value), grain)
         except ValueError:
-            return [f"{field_ref} >= {_literal(min_value)}", f"{field_ref} <= {_literal(max_value)}"]
+            return [
+                f"{field_ref} >= {_literal(min_value, dialect=dialect)}",
+                f"{field_ref} <= {_literal(max_value, dialect=dialect)}",
+            ]
         return [f"{base_ref} >= {_temporal_literal(lower)}", f"{base_ref} < {_temporal_literal(upper)}"]
-    return [f"{field_ref} >= {_literal(min_value)}", f"{field_ref} <= {_literal(max_value)}"]
+    return [
+        f"{field_ref} >= {_literal(min_value, dialect=dialect)}",
+        f"{field_ref} <= {_literal(max_value, dialect=dialect)}",
+    ]
 
 
-def _range_table_filter_expressions(field_alias: str, min_value: Any, max_value: Any) -> list[str]:
+def _range_table_filter_expressions(
+    field_alias: str, min_value: Any, max_value: Any, *, dialect: str | None = None
+) -> list[str]:
     field = _identifier(field_alias)
-    if _looks_like_iso_date(min_value) and _looks_like_iso_date(max_value):
+    if _is_pure_iso_date(min_value) and _is_pure_iso_date(max_value):
         return [
-            f"{field} >= DATE {_literal(str(min_value)[:10])}",
-            f"{field} <= DATE {_literal(str(max_value)[:10])}",
+            f"{field} >= DATE {_literal(str(min_value).strip(), dialect=dialect)}",
+            f"{field} <= DATE {_literal(str(max_value).strip(), dialect=dialect)}",
         ]
-    return [f"{field} >= {_literal(min_value)}", f"{field} <= {_literal(max_value)}"]
-
-
-def _looks_like_iso_date(value: Any) -> bool:
     try:
-        date.fromisoformat(str(value)[:10])
+        lower = _parse_temporal_value(min_value)
+        upper = _parse_temporal_value(max_value)
+    except ValueError:
+        return [
+            f"{field} >= {_literal(min_value, dialect=dialect)}",
+            f"{field} <= {_literal(max_value, dialect=dialect)}",
+        ]
+    return [f"{field} >= {_temporal_literal(lower)}", f"{field} <= {_temporal_literal(upper)}"]
+
+
+def _is_pure_iso_date(value: Any) -> bool:
+    if isinstance(value, datetime):
+        return False
+    if isinstance(value, date):
+        return True
+    text = str(value).strip()
+    if not _ISO_DATE_ONLY_RE.match(text):
+        return False
+    try:
+        date.fromisoformat(text)
     except ValueError:
         return False
     return True
+
+
+def _looks_like_iso_date(value: Any) -> bool:
+    return _is_pure_iso_date(value)
 
 
 def _parse_temporal_value(value: Any) -> date | datetime:
@@ -4972,14 +5268,14 @@ __VENDOR_SCRIPTS__
   }
 })();
 </script>
-""".replace("__SPEC_JSON__", safe_json).replace(
+""".replace(
         "__VENDOR_SCRIPTS__",
         inline_vendor_scripts("d3", "vega", "vega_lite", "vega_embed", "plotly", "observable_plot"),
-    )
+    ).replace("__SPEC_JSON__", safe_json)
 
 
 def _html_shell(title: str, body: str) -> str:
-    safe_title = title.replace("<", "&lt;").replace(">", "&gt;")
+    safe_title = html.escape(title, quote=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
