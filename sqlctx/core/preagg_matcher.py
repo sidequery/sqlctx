@@ -26,6 +26,14 @@ GRANULARITY_HIERARCHY = {
 }
 
 
+# Week start day by dialect (Python datetime.weekday(): 0 = Monday, 6 = Sunday).
+# Dialects whose week start depends on session settings (e.g. Snowflake WEEK_START)
+# are omitted so week-grain filter alignment fails closed unless week_start is explicit.
+_MONDAY_WEEK_DIALECTS = frozenset({"duckdb", "postgres", "postgresql", "databricks", "spark"})
+_SUNDAY_WEEK_DIALECTS = frozenset({"bigquery", "clickhouse", "tsql"})
+_QUERYABLE_PREAGG_TYPES = frozenset({"rollup", "lambda"})
+
+
 class PreAggregationMatcher:
     """Matches queries to pre-aggregations for automatic optimization.
 
@@ -36,13 +44,51 @@ class PreAggregationMatcher:
     4. Select the smallest/most specific matching pre-aggregation
     """
 
-    def __init__(self, model: Model):
+    _WEEKDAY_NAMES = {
+        "monday": 0,
+        "tuesday": 1,
+        "wednesday": 2,
+        "thursday": 3,
+        "friday": 4,
+        "saturday": 5,
+        "sunday": 6,
+    }
+
+    def __init__(self, model: Model, dialect: str = "duckdb", week_start: int | str | None = None):
         """Initialize matcher with a model.
 
         Args:
             model: The model containing pre-aggregations
+            dialect: Target SQL dialect for dialect-specific alignment rules (e.g. week start)
+            week_start: Optional explicit week start weekday (0=Monday .. 6=Sunday, or weekday name)
         """
         self.model = model
+        self.dialect = (dialect or "duckdb").strip().lower()
+        if isinstance(week_start, str):
+            self.week_start = self._WEEKDAY_NAMES.get(week_start.strip().lower())
+        else:
+            self.week_start = week_start
+
+    @staticmethod
+    def _has_materialized_time_dimension(preagg: PreAggregation) -> bool:
+        """A time_dimension is only materialized as a rollup column when granularity is set."""
+        return bool(preagg.time_dimension and preagg.granularity)
+
+    @staticmethod
+    def _has_unbounded_partial_build_range(preagg: PreAggregation) -> bool:
+        """Return True when declared build_range_start/end restricts rollup coverage.
+
+        A ``type='lambda'`` pre-aggregation with ``union_with_source_data=True`` uses
+        ``build_range_end`` as the batch/fresh split boundary (not a dropped tail), so
+        only ``build_range_start`` restricts its coverage.
+        """
+        if preagg.build_range_start is not None:
+            return True
+        if preagg.build_range_end is not None:
+            is_live_lambda = preagg.type == "lambda" and bool(getattr(preagg, "union_with_source_data", False))
+            if not is_live_lambda:
+                return True
+        return False
 
     def find_matching_preagg(
         self,
@@ -64,14 +110,6 @@ class PreAggregationMatcher:
 
         Returns:
             Best matching PreAggregation, or None if no match found
-
-        Example:
-            >>> matcher = PreAggregationMatcher(orders_model)
-            >>> preagg = matcher.find_matching_preagg(
-            ...     metrics=['revenue', 'count'],
-            ...     dimensions=['status', 'region'],
-            ...     time_granularity='day'
-            ... )
         """
         metrics = metrics or []
         dimensions = dimensions or []
@@ -82,7 +120,7 @@ class PreAggregationMatcher:
         for preagg in self.model.pre_aggregations:
             candidate_granularities = (
                 time_granularities.get(preagg.time_dimension, [None])
-                if time_granularities is not None
+                if time_granularities is not None and self._has_materialized_time_dimension(preagg)
                 else [time_granularity]
             )
             if all(
@@ -128,13 +166,19 @@ class PreAggregationMatcher:
         Returns:
             True if pre-aggregation can satisfy the query
         """
-        query_granularity = self._effective_granularity(preagg, query_dimensions, query_granularity)
-        if preagg.time_dimension in query_dimensions and preagg.granularity and not query_granularity:
+        # Only single-model rollup and lambda pre-aggregations can satisfy queries.
+        # original_sql and rollup_join are never directly queryable as single-model rollups.
+        if preagg.type not in _QUERYABLE_PREAGG_TYPES:
             return False
 
-        # original_sql pre-aggregations stage a base query, not an aggregation
-        # rollup, so they never directly satisfy a metric query.
-        if preagg.type == "original_sql":
+        # Partial-window rollups (build_range_start/build_range_end without live lambda union)
+        # cannot safely serve unbounded queries.
+        if self._has_unbounded_partial_build_range(preagg):
+            return False
+
+        has_time = self._has_materialized_time_dimension(preagg)
+        query_granularity = self._effective_granularity(preagg, query_dimensions, query_granularity)
+        if has_time and preagg.time_dimension in query_dimensions and not query_granularity:
             return False
 
         # 1. Check dimension subset
@@ -142,8 +186,8 @@ class PreAggregationMatcher:
         preagg_dims = set(preagg.dimensions or [])
         query_dims = set(query_dimensions)
 
-        # Remove time dimension from query dims if present (handled separately)
-        if preagg.time_dimension:
+        # Remove time dimension from query dims only when it is actually materialized
+        if has_time:
             query_dims.discard(preagg.time_dimension)
 
         if not query_dims.issubset(preagg_dims):
@@ -156,7 +200,14 @@ class PreAggregationMatcher:
             if not metric:
                 return False
 
-            if metric.agg in FINALIZED_AGGREGATIONS:
+            if getattr(metric, "non_additive_dimension", None):
+                return False
+
+            if (
+                metric.type in (None, "simple")
+                and not getattr(metric, "sql_is_complete", False)
+                and metric.agg in FINALIZED_AGGREGATIONS
+            ):
                 if metric.name not in (preagg.measures or []):
                     return False
                 if not self._is_exact_grain(preagg, query_dimensions, query_granularity, time_granularities):
@@ -169,7 +220,7 @@ class PreAggregationMatcher:
         # 3. Check time granularity compatibility
         # Query granularity must be >= pre-agg granularity
         # (can roll up from day→month, but not month→day)
-        if query_granularity and preagg.granularity:
+        if query_granularity and has_time:
             if not self._is_granularity_compatible(query_granularity, preagg.granularity):
                 return False
 
@@ -177,6 +228,8 @@ class PreAggregationMatcher:
         # All filter columns must be available in the pre-agg
         if filters:
             filter_columns = self._extract_filter_columns(filters)
+            if filter_columns is None:
+                return False
             available_columns = self._available_filter_columns(preagg)
 
             for col in filter_columns:
@@ -187,15 +240,24 @@ class PreAggregationMatcher:
 
         return True
 
+    def _expected_week_start(self) -> int | None:
+        if self.week_start is not None:
+            return self.week_start
+        if self.dialect in _MONDAY_WEEK_DIALECTS:
+            return 0
+        if self.dialect in _SUNDAY_WEEK_DIALECTS:
+            return 6
+        return None
+
     def _time_filters_preserve_buckets(self, preagg: PreAggregation, filters: list[str]) -> bool:
         """Only route time predicates whose truth value is constant within a bucket.
 
         Inclusive lower/exclusive upper literal bounds aligned to the rollup grain
         are safe. Other expressions conservatively use the source query.
         """
-        if not preagg.time_dimension or not preagg.granularity:
+        if not self._has_materialized_time_dimension(preagg):
             return True
-        if native_authoring():
+        if native_authoring() and self._expected_week_start() == 0:
             from sqlctx_rs import rollup_bucket_filter
 
             try:
@@ -238,7 +300,10 @@ class PreAggregationMatcher:
             if grain == "day":
                 return True
             if grain == "week":
-                return timestamp.weekday() == 0
+                expected_day = self._expected_week_start()
+                if expected_day is None:
+                    return False
+                return timestamp.weekday() == expected_day
             if timestamp.day != 1:
                 return False
             return (
@@ -269,56 +334,59 @@ class PreAggregationMatcher:
                 return False
         return True
 
-    def _extract_filter_columns(self, filters: list[str]) -> set[str]:
+    def _extract_filter_columns(self, filters: list[str]) -> set[str] | None:
         """Extract column names referenced in filter expressions.
+
+        Returns ``None`` (fail closed) if any filter contains a subquery
+        (``SELECT``/``Subquery``/``Union``) or fails SQL parsing.
 
         Args:
             filters: List of filter expressions (e.g., ["status = 'completed'", "created_at >= '2024-01-01'"])
 
         Returns:
-            Set of column names (without model prefix)
+            Set of column names (without model prefix), or None if unsafe/unparseable
         """
-        import re
-
-        columns = set()
+        columns: set[str] = set()
         native = native_authoring()
         if native:
             from sqlctx_rs import rollup_filter_columns
 
         for filter_expr in filters:
+            if not isinstance(filter_expr, str) or not filter_expr.strip():
+                return None
             try:
                 if native:
+                    # Also reject subqueries conservatively when native path is active.
+                    import re
+
+                    if re.search(r"\bselect\b", filter_expr, re.IGNORECASE):
+                        return None
                     columns.update(rollup_filter_columns(filter_expr))
                     continue
 
                 import sqlglot
                 from sqlglot import exp
 
-                parsed = sqlglot.parse_one(filter_expr)
-                parsed_columns = set()
+                parsed = sqlglot.parse_one(filter_expr, read=self.dialect or "duckdb")
+                # Reject any filter containing a subquery (e.g. EXISTS (SELECT ...),
+                # col IN (SELECT ...), scalar subquery) because correlated outer
+                # references or non-materialized tables cannot be safely evaluated
+                # against a rollup table.
+                if parsed.find(exp.Select) or parsed.find(exp.Subquery) or parsed.find(exp.Query):
+                    return None
                 for column in parsed.find_all(exp.Column):
-                    if column.find_ancestor(exp.Select):
-                        continue
-                    parsed_columns.add(column.name)
-                if parsed_columns:
-                    columns.update(parsed_columns)
-                    continue
+                    columns.add(column.name)
             except Exception:
-                pass
-
-            # Fallback for malformed or dialect-specific predicates.
-            matches = re.findall(r"(?:(\w+)\.)?(\w+)\s*(?:=|<>|!=|<=|>=|<|>|IN|BETWEEN|LIKE|IS)\b", filter_expr, re.I)
-            for _table_name, column_name in matches:
-                columns.add(column_name)
+                # Fail closed on parse error rather than falling back to lossy regexes.
+                return None
 
         return columns
 
     def _available_filter_columns(self, preagg: PreAggregation) -> set[str]:
         available_columns = set(preagg.dimensions or [])
-        if preagg.time_dimension:
+        if self._has_materialized_time_dimension(preagg):
             available_columns.add(preagg.time_dimension)
-            if preagg.granularity:
-                available_columns.add(f"{preagg.time_dimension}__{preagg.granularity}")
+            available_columns.add(f"{preagg.time_dimension}__{preagg.granularity}")
         return available_columns
 
     def _is_measure_derivable(self, query_metric: Metric, preagg: PreAggregation) -> bool:
@@ -333,6 +401,10 @@ class PreAggregationMatcher:
         """
         preagg_measures = preagg.measures or []
 
+        # Semi-additive metrics require snapshot windowing that rollups do not preserve.
+        if getattr(query_metric, "non_additive_dimension", None):
+            return False
+
         # Complete-expression measures (e.g. number_agg / PERCENTILE) carry a full aggregate
         # in sql that cannot be re-derived from a rollup's stored columns, so they are never
         # rollup-derivable (the materializer likewise does not store them).
@@ -346,6 +418,11 @@ class PreAggregationMatcher:
         ):
             return self._complex_metric_derivable(query_metric, preagg)
 
+        # Non-simple metric types (cumulative, time_comparison, conversion, retention, cohort)
+        # cannot be served as plain materialized rollup measures.
+        if query_metric.type not in (None, "simple"):
+            return False
+
         # Check if metric is in the pre-agg measures list
         if query_metric.name not in preagg_measures:
             return False
@@ -354,7 +431,7 @@ class PreAggregationMatcher:
         agg_type = query_metric.agg
 
         if not agg_type:
-            return True
+            return False
 
         # Simple aggregations
         if agg_type in ["sum", "count", "min", "max"]:
@@ -378,15 +455,31 @@ class PreAggregationMatcher:
         return False
 
     def _complex_metric_derivable(self, query_metric: Metric, preagg: PreAggregation) -> bool:
+        if query_metric.filters:
+            return False
+        if getattr(query_metric, "non_additive_dimension", None):
+            return False
+
         preagg_measures = set(preagg.measures or [])
         dependencies = query_metric.get_dependencies(model_context=self.model.name)
         if not dependencies:
-            return query_metric.name in preagg_measures
+            return False
 
         for dependency in dependencies:
-            dep_name = dependency.split(".", 1)[1] if "." in dependency else dependency
+            if "." in dependency:
+                dep_model, dep_name = dependency.split(".", 1)
+                if dep_model != self.model.name:
+                    return False
+            else:
+                dep_name = dependency
             dep_metric = self.model.get_metric(dep_name)
             if not dep_metric:
+                return False
+            if dep_metric.type not in (None, "simple"):
+                return False
+            if getattr(dep_metric, "non_additive_dimension", None):
+                return False
+            if getattr(dep_metric, "sql_is_complete", False):
                 return False
             if dep_metric.agg not in {"sum", "count"}:
                 return False
@@ -504,7 +597,11 @@ class PreAggregationMatcher:
     def _effective_granularity(
         self, preagg: PreAggregation, query_dimensions: list[str], query_granularity: str | None
     ) -> str | None:
-        if query_granularity is None and preagg.time_dimension in query_dimensions:
+        if (
+            query_granularity is None
+            and self._has_materialized_time_dimension(preagg)
+            and preagg.time_dimension in query_dimensions
+        ):
             dimension = self.model.get_dimension(preagg.time_dimension)
             if dimension:
                 return dimension.granularity
@@ -517,23 +614,24 @@ class PreAggregationMatcher:
         query_granularity: str | None,
         time_granularities: dict[str, list[str | None]] | None = None,
     ) -> bool:
+        has_time = self._has_materialized_time_dimension(preagg)
         # Secondary time dimensions are materialized without truncation. Grouping
         # them at a requested/default grain can combine multiple finalized states.
         for name in query_dimensions:
             dimension = self.model.get_dimension(name)
-            if name != preagg.time_dimension and dimension and dimension.type == "time":
+            if (not has_time or name != preagg.time_dimension) and dimension and dimension.type == "time":
                 grains = (time_granularities or {}).get(name, [None])
                 if any(grain or dimension.granularity for grain in grains):
                     return False
         preagg_dims = set(preagg.dimensions or [])
         query_dims = set(query_dimensions)
-        if preagg.time_dimension:
+        if has_time:
             query_dims.discard(preagg.time_dimension)
         if query_dims != preagg_dims:
             return False
-        if preagg.time_dimension or query_granularity:
+        if has_time or query_granularity:
             return (
-                bool(preagg.time_dimension)
+                has_time
                 and preagg.time_dimension in query_dimensions
                 and query_granularity == preagg.granularity
             )
@@ -596,14 +694,15 @@ class PreAggregationMatcher:
         Returns:
             Score (higher is better)
         """
+        has_time = self._has_materialized_time_dimension(preagg)
         query_granularity = self._effective_granularity(preagg, query_dimensions, query_granularity)
         score = 0
 
         preagg_dims = set(preagg.dimensions or [])
         query_dims = set(query_dimensions)
 
-        # Remove time dimension from scoring
-        if preagg.time_dimension:
+        # Remove time dimension from scoring only when materialized
+        if has_time:
             query_dims.discard(preagg.time_dimension)
 
         # Prefer exact dimension match
@@ -615,7 +714,7 @@ class PreAggregationMatcher:
         score -= extra_dims * 10
 
         # Prefer exact granularity match
-        if query_granularity and preagg.granularity:
+        if query_granularity and has_time:
             if query_granularity == preagg.granularity:
                 score += 100
             else:
@@ -623,7 +722,7 @@ class PreAggregationMatcher:
                 query_level = GRANULARITY_HIERARCHY.get(query_granularity, 0)
                 preagg_level = GRANULARITY_HIERARCHY.get(preagg.granularity, 0)
                 score -= abs(query_level - preagg_level) * 5
-        elif not query_granularity and preagg.granularity:
+        elif not query_granularity and has_time:
             # A total query can be answered from a time rollup, but an
             # otherwise-equivalent total rollup is smaller and should win.
             score -= 20
@@ -645,22 +744,43 @@ class PreAggregationMatcher:
         instead of a boolean.
         """
         query_granularity = self._effective_granularity(preagg, query_dimensions, query_granularity)
-        # original_sql pre-aggregations are staged base tables, not queryable rollups.
-        if preagg.type == "original_sql":
+        # Only single-model rollup and lambda pre-aggregations are directly queryable.
+        if preagg.type not in _QUERYABLE_PREAGG_TYPES:
+            detail = (
+                "original_sql is a staged base table, not a queryable rollup"
+                if preagg.type == "original_sql"
+                else f"type '{preagg.type}' is not a queryable single-model rollup"
+            )
             return PreaggCandidate(
                 name=preagg.name,
                 matched=False,
                 score=None,
                 selected=False,
-                checks=[PreaggCheck("type", False, "original_sql is a staged base table, not a queryable rollup")],
+                checks=[PreaggCheck("type", False, detail)],
+            )
+
+        if self._has_unbounded_partial_build_range(preagg):
+            return PreaggCandidate(
+                name=preagg.name,
+                matched=False,
+                score=None,
+                selected=False,
+                checks=[
+                    PreaggCheck(
+                        "build_range",
+                        False,
+                        "partial build_range_start/build_range_end cannot safely serve unbounded queries",
+                    )
+                ],
             )
 
         checks: list[PreaggCheck] = []
+        has_time = self._has_materialized_time_dimension(preagg)
 
         # 1. Dimension subset check
         preagg_dims = set(preagg.dimensions or [])
         query_dims = set(query_dimensions)
-        if preagg.time_dimension:
+        if has_time:
             query_dims.discard(preagg.time_dimension)
 
         dims_ok = query_dims.issubset(preagg_dims)
@@ -693,14 +813,22 @@ class PreAggregationMatcher:
             if not metric:
                 measure_details.append(f"{metric_name} (not found)")
                 measures_ok = False
-            elif metric.agg in FINALIZED_AGGREGATIONS and metric.name in (preagg.measures or []):
+            elif getattr(metric, "non_additive_dimension", None):
+                measure_details.append(f"{metric_name} (non_additive_dimension)")
+                measures_ok = False
+            elif (
+                metric.type in (None, "simple")
+                and not getattr(metric, "sql_is_complete", False)
+                and metric.agg in FINALIZED_AGGREGATIONS
+                and metric.name in (preagg.measures or [])
+            ):
                 if self._is_exact_grain(preagg, query_dimensions, query_granularity, time_granularities):
                     measure_details.append(f"{metric_name} ({metric.agg} exact grain)")
                 else:
                     measure_details.append(f"{metric_name} ({metric.agg}_not_rollup_safe)")
                     measures_ok = False
             elif not self._is_measure_derivable(metric, preagg):
-                agg = metric.agg or "complex"
+                agg = metric.agg or metric.type or "complex"
                 if agg in FINALIZED_AGGREGATIONS:
                     measure_details.append(f"{metric_name} ({agg}_not_rollup_safe)")
                 elif agg == "avg":
@@ -719,16 +847,16 @@ class PreAggregationMatcher:
                 PreaggCheck(
                     "measures",
                     measures_ok,
-                    f"{', '.join(measure_details)}{'' if measures_ok else ''}",
+                    f"{', '.join(measure_details)}",
                 )
             )
         else:
             checks.append(PreaggCheck("measures", True, "no metrics required"))
 
         # 3. Granularity compatibility check
-        if preagg.time_dimension in query_dimensions and preagg.granularity and not query_granularity:
+        if has_time and preagg.time_dimension in query_dimensions and not query_granularity:
             checks.append(PreaggCheck("granularity", False, "raw timestamps cannot be reconstructed from buckets"))
-        elif query_granularity and preagg.granularity:
+        elif query_granularity and has_time:
             gran_ok = self._is_granularity_compatible(query_granularity, preagg.granularity)
             if gran_ok:
                 if query_granularity == preagg.granularity:
@@ -745,29 +873,34 @@ class PreAggregationMatcher:
         filters = filters or []
         if filters:
             filter_columns = self._extract_filter_columns(filters)
-            available_columns = self._available_filter_columns(preagg)
-
-            missing_cols = {col for col in filter_columns if col not in available_columns}
-            filters_ok = len(missing_cols) == 0
-            buckets_ok = self._time_filters_preserve_buckets(preagg, filters)
-            if filters_ok and not buckets_ok:
-                checks.append(PreaggCheck("filters", False, "time predicate may split materialized buckets"))
-            elif filters_ok:
+            if filter_columns is None:
                 checks.append(
-                    PreaggCheck(
-                        "filters",
-                        True,
-                        f"filter columns {{{', '.join(sorted(filter_columns))}}} all available",
-                    )
+                    PreaggCheck("filters", False, "filter contains subquery or unparseable expression")
                 )
             else:
-                checks.append(
-                    PreaggCheck(
-                        "filters",
-                        False,
-                        f"filter columns {{{', '.join(sorted(missing_cols))}}} not in preagg",
+                available_columns = self._available_filter_columns(preagg)
+
+                missing_cols = {col for col in filter_columns if col not in available_columns}
+                filters_ok = len(missing_cols) == 0
+                buckets_ok = self._time_filters_preserve_buckets(preagg, filters)
+                if filters_ok and not buckets_ok:
+                    checks.append(PreaggCheck("filters", False, "time predicate may split materialized buckets"))
+                elif filters_ok:
+                    checks.append(
+                        PreaggCheck(
+                            "filters",
+                            True,
+                            f"filter columns {{{', '.join(sorted(filter_columns))}}} all available",
+                        )
                     )
-                )
+                else:
+                    checks.append(
+                        PreaggCheck(
+                            "filters",
+                            False,
+                            f"filter columns {{{', '.join(sorted(missing_cols))}}} not in preagg",
+                        )
+                    )
         else:
             checks.append(PreaggCheck("filters", True, "none"))
 
@@ -803,7 +936,7 @@ class PreAggregationMatcher:
         for preagg in self.model.pre_aggregations:
             candidate_granularities = (
                 time_granularities.get(preagg.time_dimension, [None])
-                if time_granularities is not None
+                if time_granularities is not None and self._has_materialized_time_dimension(preagg)
                 else [time_granularity]
             )
             grain_candidates = [

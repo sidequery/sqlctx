@@ -34,13 +34,42 @@ class DuckDBTarget:
         )
 
 
+def _projects_untransformed_column(query: Any, column: str) -> bool:
+    """Return True iff ``column`` is projected untransformed in the outer SELECT list."""
+    from sqlglot import exp
+
+    col_lower = column.lower()
+    saw_star = False
+    matched_explicit = False
+    for projection in query.expressions:
+        if isinstance(projection, exp.Star):
+            saw_star = True
+            continue
+        if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
+            saw_star = True
+            continue
+        if isinstance(projection, exp.Alias):
+            alias_name = (projection.alias or "").lower()
+            inner = projection.this.unnest()
+            if alias_name == col_lower:
+                matched_explicit = True
+                if not (isinstance(inner, exp.Column) and inner.name.lower() == col_lower):
+                    return False
+        else:
+            inner = projection.unnest()
+            if isinstance(inner, exp.Column) and inner.name.lower() == col_lower:
+                matched_explicit = True
+    return matched_explicit or saw_star
+
+
 def strict_watermark_predicate(source_sql: str, column: str) -> bool:
-    """Recognize an exclusive start in a direct, single-boundary template."""
-    if native_authoring():
-        from sqlctx_rs import rollup_strict_watermark
+    """Recognize an exclusive start in a direct, single-boundary template.
 
-        return rollup_strict_watermark(source_sql, column)
-
+    Requires BOTH a mandatory outer ``WHERE column > {WATERMARK}`` conjunct AND
+    an untransformed projection of ``column`` in the outer ``SELECT`` list so
+    truncated-bucket templates (e.g. ``DATE_TRUNC('day', ts) AS ts``) never drop
+    same-bucket rows during incremental replacement.
+    """
     import sqlglot
     from sqlglot import exp
 
@@ -56,6 +85,12 @@ def strict_watermark_predicate(source_sql: str, column: str) -> bool:
         return False
     if not isinstance(query, exp.Select) or not (where := query.args.get("where")):
         return False
+    if not _projects_untransformed_column(query, column):
+        return False
+    if native_authoring():
+        from sqlctx_rs import rollup_strict_watermark
+
+        return rollup_strict_watermark(source_sql, column)
     # Only a mandatory outer conjunct constrains all emitted rows. Inner
     # subqueries, OR alternatives and projected comparisons need not do so.
     predicate = where.this.unnest()
@@ -76,15 +111,15 @@ def strict_watermark_predicate(source_sql: str, column: str) -> bool:
 
 
 def _resolve_target(db: Any, table_name: str) -> DuckDBTarget:
-    if native_authoring():
-        from sqlctx_rs import duckdb_table_parts
+    from sqlctx.core.pre_aggregation import _parse_table_identifier_parts
 
-        target_catalog, target_schema, name = duckdb_table_parts(table_name)
+    parts = _parse_table_identifier_parts(table_name)
+    if len(parts) == 3:
+        target_catalog, target_schema, name = parts[0][0], parts[1][0], parts[2][0]
+    elif len(parts) == 2:
+        target_catalog, target_schema, name = "", parts[0][0], parts[1][0]
     else:
-        from sqlglot import exp
-
-        target = exp.to_table(table_name, dialect="duckdb")
-        target_catalog, target_schema, name = target.catalog, target.db, target.name
+        target_catalog, target_schema, name = "", "", parts[0][0]
     catalog, schema = db.execute("SELECT current_database(), current_schema()").fetchone()
     if target_catalog:
         catalog, schema = target_catalog, target_schema
@@ -108,23 +143,75 @@ def _resolve_target(db: Any, table_name: str) -> DuckDBTarget:
     return DuckDBTarget(catalog, schema, name)
 
 
+def _dbapi_owns_transaction(db: Any) -> bool:
+    """Return True if ``db`` is idle (not currently inside a caller-owned transaction)."""
+    if hasattr(db, "in_transaction"):
+        return not bool(db.in_transaction)
+    info = getattr(db, "info", None)
+    if info is not None and hasattr(info, "transaction_status"):
+        # psycopg3 TransactionStatus.IDLE == 0
+        return int(info.transaction_status) == 0
+    if hasattr(db, "status") and isinstance(db.status, int):
+        # psycopg2 STATUS_READY == 1
+        return db.status == 1
+    return True
+
+
 @contextmanager
 def refresh_transaction(connection: Any, table_name: str) -> Iterator[DuckDBTarget | None]:
-    """Join a caller's DuckDB transaction or own one for the whole refresh.
+    """Join a caller's transaction or own one for the whole refresh.
 
-    The caller must roll back a transaction it owns if refresh fails. Other
-    drivers retain their existing transaction policy.
+    On DuckDB, uses a guard-table catalog touch so concurrent appends conflict
+    cleanly. On other DB-API connections (e.g. PostgreSQL, SQLite), wraps the
+    refresh in a transaction when the caller is not already inside one.
     """
     import duckdb
 
     from sqlctx.db.duckdb import DuckDBAdapter, _SessionCursor
 
-    db = connection.raw_connection if isinstance(connection, DuckDBAdapter) else connection
+    db = connection.raw_connection if isinstance(connection, DuckDBAdapter) else getattr(connection, "raw_connection", connection)
     if isinstance(db, _SessionCursor):
         # Run the lazy initialization on this handle before resolving names.
         db = db.execute("SELECT 1")
     if not isinstance(db, duckdb.DuckDBPyConnection):
-        yield None
+        has_tx_api = callable(getattr(db, "commit", None)) and callable(getattr(db, "rollback", None))
+        if not has_tx_api:
+            yield None
+            return
+        if getattr(db, "autocommit", False):
+            began = False
+            try:
+                connection.execute("BEGIN")
+                began = True
+            except Exception:
+                began = False
+            if not began:
+                yield None
+                return
+            try:
+                yield None
+            except BaseException:
+                try:
+                    connection.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            else:
+                connection.execute("COMMIT")
+            return
+        owns_tx = _dbapi_owns_transaction(db)
+        try:
+            yield None
+        except BaseException:
+            if owns_tx:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            raise
+        else:
+            if owns_tx:
+                db.commit()
         return
 
     # DuckDB has no Python in_transaction flag. A nested BEGIN would abort

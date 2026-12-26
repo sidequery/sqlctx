@@ -1,8 +1,9 @@
 """Pre-aggregation definitions for query optimization."""
 
+import re
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -14,6 +15,166 @@ from sqlctx.runtime import native_authoring
 # Snowflake/BigQuery/ClickHouse manage data layout via clustering/sort keys
 # instead, so index DDL is skipped for them.
 _INDEX_DDL_DIALECTS = {"duckdb", "postgres"}
+_BACKSLASH_ESCAPE_DIALECTS = frozenset({"bigquery", "snowflake", "clickhouse", "databricks", "spark", "mysql", "hive"})
+_BACKTICK_IDENT_DIALECTS = frozenset({"bigquery", "clickhouse", "databricks", "spark", "mysql"})
+_SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INTERVAL_RE = re.compile(
+    r"^\s*\d+(?:\.\d+)?\s+(?:second|minute|hour|day|week|month|quarter|year)s?"
+    r"(?:\s+\d+(?:\.\d+)?\s+(?:second|minute|hour|day|week|month|quarter|year)s?)*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_table_identifier_parts(table_name: str) -> list[tuple[str, bool]]:
+    """Strictly parse 1-3 dot-separated SQL identifier parts, rejecting SQL injection."""
+    if not isinstance(table_name, str) or not table_name.strip() or "\x00" in table_name:
+        raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+    text = table_name.strip()
+    n = len(text)
+    i = 0
+    parts: list[tuple[str, bool]] = []
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "`"):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                if text[i] == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        buf.append(quote)
+                        i += 2
+                        continue
+                    closed = True
+                    i += 1
+                    break
+                buf.append(text[i])
+                i += 1
+            if not closed or not buf:
+                raise ValueError(f"Invalid quoted SQL identifier: {table_name!r}")
+            parts.append(("".join(buf), True))
+        else:
+            start = i
+            while i < n and text[i] != ".":
+                i += 1
+            raw_part = text[start:i]
+            if not _SIMPLE_IDENT_RE.fullmatch(raw_part):
+                raise ValueError(f"Invalid SQL identifier segment {raw_part!r} in {table_name!r}")
+            parts.append((raw_part, False))
+        if i < n:
+            if text[i] != "." or i + 1 >= n:
+                raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+            i += 1
+    if not (1 <= len(parts) <= 3):
+        raise ValueError(f"SQL table identifier must have 1 to 3 parts: {table_name!r}")
+    return parts
+
+
+def _quote_ident(name: str, dialect: str | None = None, *, always_quote: bool = True) -> str:
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError(f"Invalid SQL identifier: {name!r}")
+    if not always_quote and _SIMPLE_IDENT_RE.fullmatch(name):
+        return name
+    d = (dialect or "").strip().lower()
+    if d in _BACKTICK_IDENT_DIALECTS:
+        if d == "bigquery":
+            escaped = name.replace("\\", "\\\\").replace("`", "\\`")
+        else:
+            escaped = name.replace("`", "``")
+        return f"`{escaped}`"
+    escaped = name.replace('"', '""')
+    return f'"{escaped}"'
+
+
+def _quote_table_name(table_name: str, dialect: str | None = None, *, suffix: str = "") -> str:
+    parts = _parse_table_identifier_parts(table_name)
+    rendered: list[str] = []
+    for idx, (part_name, was_quoted) in enumerate(parts):
+        if idx == len(parts) - 1 and suffix:
+            part_name = f"{part_name}{suffix}"
+        rendered.append(
+            _quote_ident(part_name, dialect, always_quote=was_quoted or not _SIMPLE_IDENT_RE.fullmatch(part_name))
+        )
+    return ".".join(rendered)
+
+
+def _quote_column_name(column: str, dialect: str | None = None) -> str:
+    parts = _parse_table_identifier_parts(column)
+    if len(parts) != 1:
+        raise ValueError(f"Invalid SQL column identifier: {column!r}")
+    return _quote_ident(parts[0][0], dialect, always_quote=True)
+
+
+def _sql_string_literal(value: Any, dialect: str | None = None) -> str:
+    """Escape a value as a SQL single-quoted string literal unconditionally."""
+    text = str(value)
+    d = (dialect or "").strip().lower()
+    if d in _BACKSLASH_ESCAPE_DIALECTS:
+        text = text.replace("\\", "\\\\")
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _validate_interval(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _INTERVAL_RE.fullmatch(value):
+        raise ValueError(f"Invalid {label} interval: {value!r}")
+    return " ".join(value.split())
+
+
+def _validate_timestamp_literal(value: Any, label: str) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Invalid {label} timestamp: {value!r}")
+    stripped = value.strip()
+    try:
+        datetime.fromisoformat(stripped)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label} timestamp: {value!r}") from exc
+    return stripped
+
+
+def _table_exists_non_duckdb(connection: Any, table_name: str, quoted_table: str, dialect: str | None) -> bool:
+    """Check relation existence on non-DuckDB backends without aborting active transactions."""
+    d = (dialect or getattr(connection, "dialect", None) or "").strip().lower()
+    parts = _parse_table_identifier_parts(table_name)
+    if d in ("postgres", "postgresql"):
+        tbl_name = parts[-1][0]
+        schema_name = parts[-2][0] if len(parts) >= 2 else None
+        schema_sql = _sql_string_literal(schema_name, d) if schema_name else "current_schema()"
+        tbl_sql = _sql_string_literal(tbl_name, d)
+        row = connection.execute(
+            "SELECT 1 FROM information_schema.tables "
+            f"WHERE lower(table_schema) = lower({schema_sql}) AND lower(table_name) = lower({tbl_sql}) LIMIT 1"
+        ).fetchone()
+        return row is not None
+
+    savepoint = "sqlctx_exists_probe"
+    used_savepoint = False
+    try:
+        connection.execute(f"SAVEPOINT {savepoint}")
+        used_savepoint = True
+    except Exception:
+        used_savepoint = False
+
+    try:
+        connection.execute(f"SELECT 1 FROM {quoted_table} LIMIT 1")
+        if used_savepoint:
+            try:
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except Exception:
+                pass
+        return True
+    except Exception:
+        if used_savepoint:
+            try:
+                connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except Exception:
+                pass
+        return False
 
 
 class RefreshKey(BaseModel):
@@ -286,19 +447,22 @@ class PreAggregation(BaseModel):
                     # filtered semantic metric.
                     agg_type = {"variance_pop": "VAR_POP"}.get(measure.agg, measure.agg.upper())
                     filter_sql = " AND ".join(
-                        self._bind_source_expression(model, condition) for condition in (measure.filters or [])
+                        f"({self._bind_source_expression(model, condition)})"
+                        for condition in (measure.filters or [])
+                        if condition and condition.strip()
                     )
                     measure_input = self._bind_source_expression(model, measure.sql_expr)
+                    is_count_star = agg_type == "COUNT" and (not measure.sql or measure.sql.strip() == "*")
                     if filter_sql:
-                        if agg_type == "COUNT" and not measure.sql:
+                        if is_count_star:
                             measure_input = f"CASE WHEN {filter_sql} THEN 1 ELSE NULL END"
                         else:
                             measure_input = f"CASE WHEN {filter_sql} THEN {measure_input} ELSE NULL END"
 
-                    if agg_type == "COUNT" and not measure.sql and not filter_sql:
+                    if is_count_star and not filter_sql:
                         # COUNT(*) case
                         select_exprs.append(f"COUNT(*) as {measure_name}_raw")
-                    elif agg_type == "COUNT" and not measure.sql:
+                    elif is_count_star:
                         select_exprs.append(f"COUNT({measure_input}) as {measure_name}_raw")
                     elif agg_type == "AVG":
                         # Store AVG as additive sum state. A compatible count
@@ -382,7 +546,7 @@ FROM {from_clause}{where_clause}"""
         """
         view_name = self.get_table_name(model.name, database=database, schema=schema)
         with refresh_transaction(connection, view_name) as target:
-            return self._build_partitions(
+            published = self._build_partitions(
                 connection,
                 model,
                 view_name,
@@ -394,6 +558,10 @@ FROM {from_clause}{where_clause}"""
                 build_range_end=build_range_end,
                 full_rebuild=full_rebuild,
             )
+        from sqlctx.core.semantic_layer import notify_connection_mutated
+
+        notify_connection_mutated(connection)
+        return published
 
     def _build_partitions(
         self,
@@ -409,8 +577,6 @@ FROM {from_clause}{where_clause}"""
         build_range_end: Any | None,
         full_rebuild: bool,
     ) -> list[str]:
-        import re
-
         if not self.partition_granularity:
             raise ValueError(f"Pre-aggregation '{self.name}' has no partition_granularity to build")
         if not (self.time_dimension and self.granularity):
@@ -430,37 +596,54 @@ FROM {from_clause}{where_clause}"""
         elif lookback is None and self.refresh_key and self.refresh_key.update_window:
             lookback = self.refresh_key.update_window
 
+        start_literal = (
+            _sql_string_literal(_validate_timestamp_literal(build_range_start, "build_range_start"))
+            if build_range_start is not None
+            else None
+        )
+        end_literal = (
+            _sql_string_literal(_validate_timestamp_literal(build_range_end, "build_range_end"))
+            if build_range_end is not None
+            else None
+        )
+        lookback_literal = (
+            _sql_string_literal(_validate_interval(lookback, "lookback")) if lookback is not None else None
+        )
+
         # Compare and name complete buckets in the connection's local timestamp
         # domain. This also gives TIMESTAMPTZ buckets stable suffixes without
         # timezone-offset digits and keeps lookback comparisons type-compatible.
         bucket_expr = f"CAST(DATE_TRUNC('{pg}', {time_expr}) AS TIMESTAMP)"
         range_preds = [
-            self._bind_source_expression(model, predicate).strip()
+            f"({self._bind_source_expression(model, predicate).strip()})"
             for predicate in getattr(model, "invariant_filters", [])
             if predicate.strip()
         ]
-        if build_range_start is not None:
-            range_preds.append(f"{bucket_expr} >= DATE_TRUNC('{pg}', TIMESTAMP '{build_range_start}')")
-        if build_range_end is not None:
-            range_preds.append(f"{bucket_expr} < TIMESTAMP '{build_range_end}'")
+        if start_literal is not None:
+            range_preds.append(f"({bucket_expr} >= DATE_TRUNC('{pg}', TIMESTAMP {start_literal}))")
+        if end_literal is not None:
+            range_preds.append(f"({bucket_expr} < TIMESTAMP {end_literal})")
         range_where = (" WHERE " + " AND ".join(range_preds)) if range_preds else ""
 
-        # Discover the buckets present in the source data.
+        # Discover the buckets present in the source data (including NULL timestamps).
         bucket_rows = connection.execute(
             f"SELECT DISTINCT {bucket_expr} AS bucket FROM {from_clause}{range_where} ORDER BY 1"
         ).fetchall()
         buckets = [row[0] for row in bucket_rows if row[0] is not None]
+        has_null_bucket = any(row[0] is None for row in bucket_rows)
 
         # With a lookback, only rebuild buckets at/after the cutoff (immutable history).
         cutoff = None
-        if lookback is not None:
+        if lookback_literal is not None:
             cutoff_row = connection.execute(
-                f"SELECT DATE_TRUNC('{pg}', CAST(CURRENT_TIMESTAMP AS TIMESTAMP) - INTERVAL '{lookback}')"
+                f"SELECT DATE_TRUNC('{pg}', CAST(CURRENT_TIMESTAMP AS TIMESTAMP) - INTERVAL {lookback_literal})"
             ).fetchone()
             cutoff = cutoff_row[0] if cutoff_row else None
 
+        quoted_view_name = target.sql() if target else _quote_table_name(view_name)
+
         def partition_name(key: str) -> str:
-            return target.sql(f"_p{key}") if target else f"{view_name}_p{key}"
+            return target.sql(f"_p{key}") if target else _quote_table_name(view_name, suffix=f"_p{key}")
 
         built: list[str] = []
         published_names = []
@@ -469,12 +652,23 @@ FROM {from_clause}{where_clause}"""
                 continue
             key = re.sub(r"[^0-9]", "", str(bucket)) or "0"
             part_name = partition_name(key)
-            partition_filter = f"{bucket_expr} = TIMESTAMP '{bucket}'"
+            bucket_literal = _sql_string_literal(bucket)
+            partition_filter = f"{bucket_expr} = TIMESTAMP {bucket_literal}"
             source_sql = self.generate_materialization_sql(model, partition_filter=partition_filter)
             connection.execute(f"DROP TABLE IF EXISTS {part_name}")
             connection.execute(f"CREATE TABLE {part_name} AS {source_sql}")
             built.append(part_name)
             published_names.append(f"{view_name}_p{key}")
+
+        # Materialize NULL-timestamp rows into a dedicated _pnull partition so they
+        # are never silently dropped when partitioning by a nullable time dimension.
+        if has_null_bucket:
+            part_name = partition_name("null")
+            source_sql = self.generate_materialization_sql(model, partition_filter=f"{time_expr} IS NULL")
+            connection.execute(f"DROP TABLE IF EXISTS {part_name}")
+            connection.execute(f"CREATE TABLE {part_name} AS {source_sql}")
+            built.append(part_name)
+            published_names.append(f"{view_name}_pnull")
 
         # Limit discovery to this catalog and schema. An unrelated table such
         # as <name>_preview must never enter the union or be dropped as stale.
@@ -482,15 +676,15 @@ FROM {from_clause}{where_clause}"""
             database, schema = target.catalog, target.schema
         elif schema and "." in schema:
             database, schema = schema.rsplit(".", 1)
-        catalog_sql = "'" + database.replace("'", "''") + "'" if database else "current_database()"
-        schema_sql = "'" + schema.replace("'", "''") + "'" if schema else "current_schema()"
+        catalog_sql = _sql_string_literal(database) if database else "current_database()"
+        schema_sql = _sql_string_literal(schema) if schema else "current_schema()"
         relations = connection.execute(
             "SELECT table_name, table_type FROM information_schema.tables "
             f"WHERE lower(table_catalog) = lower({catalog_sql}) AND lower(table_schema) = lower({schema_sql})"
         ).fetchall()
-        unqualified = view_name.rsplit(".", 1)[-1].lower()
+        unqualified = (target.name if target else _parse_table_identifier_parts(view_name)[-1][0]).lower()
         prefix = f"{unqualified}_p"
-        existing = {}
+        existing: dict[str, datetime | None] = {}
         prior_type = None
         for name, kind in relations:
             if name.lower() == unqualified:
@@ -498,6 +692,9 @@ FROM {from_clause}{where_clause}"""
             if kind != "BASE TABLE" or not name.lower().startswith(prefix):
                 continue
             key = name[len(prefix) :]
+            if key.lower() == "null":
+                existing[partition_name("null")] = None
+                continue
             # Legacy suffixes may include a timezone offset after the local timestamp.
             if not re.fullmatch(r"[0-9]{8}|[0-9]{14}|[0-9]{18}|[0-9]{20}", key):
                 continue
@@ -519,13 +716,22 @@ FROM {from_clause}{where_clause}"""
             stale = set()
             for table in existing.keys() - set(built):
                 bucket = existing[table]
+                if bucket is None:
+                    # _pnull is not bounded by timestamp cutoffs; drop it if unbounded
+                    # discovery showed no NULL rows remain in source.
+                    if start_literal is None and end_literal is None:
+                        connection.execute(f"DROP TABLE IF EXISTS {table}")
+                        stale.add(table)
+                    continue
+                bucket_literal = _sql_string_literal(bucket)
                 bounds = []
                 if cutoff is not None:
-                    bounds.append(f"TIMESTAMP '{bucket}' >= TIMESTAMP '{cutoff}'")
-                if build_range_start is not None:
-                    bounds.append(f"TIMESTAMP '{bucket}' >= DATE_TRUNC('{pg}', TIMESTAMP '{build_range_start}')")
-                if build_range_end is not None:
-                    bounds.append(f"TIMESTAMP '{bucket}' < TIMESTAMP '{build_range_end}'")
+                    cutoff_literal = _sql_string_literal(cutoff)
+                    bounds.append(f"TIMESTAMP {bucket_literal} >= TIMESTAMP {cutoff_literal}")
+                if start_literal is not None:
+                    bounds.append(f"TIMESTAMP {bucket_literal} >= DATE_TRUNC('{pg}', TIMESTAMP {start_literal})")
+                if end_literal is not None:
+                    bounds.append(f"TIMESTAMP {bucket_literal} < TIMESTAMP {end_literal}")
                 in_window = not bounds or connection.execute("SELECT " + " AND ".join(bounds)).fetchone()[0]
                 if in_window:
                     connection.execute(f"DROP TABLE IF EXISTS {table}")
@@ -534,13 +740,12 @@ FROM {from_clause}{where_clause}"""
 
         # Even an empty rebuild must retire the old view or non-partitioned
         # table. Drop its actual type so a failed DDL statement aborts publication.
-        destination = target.sql() if target else view_name
         if prior_type is not None:
             relation = "VIEW" if prior_type == "VIEW" else "TABLE"
-            connection.execute(f"DROP {relation} {destination}")
+            connection.execute(f"DROP {relation} {quoted_view_name}")
         if partition_tables:
             union_sql = "\nUNION ALL\n".join(f"SELECT * FROM {table}" for table in partition_tables)
-            connection.execute(f"CREATE VIEW {destination} AS {union_sql}")
+            connection.execute(f"CREATE VIEW {quoted_view_name} AS {union_sql}")
 
         return published_names
 
@@ -747,17 +952,18 @@ FROM {from_clause}{where_clause}"""
             # Include bootstrap detection, watermark reads and index creation
             # in the same transaction as the replacement.
             with refresh_transaction(connection, table_name) as target:
-                if target:
-                    table_name = target.sql()
+                effective_table = target.sql() if target else table_name
                 if mode == "full":
-                    rows_inserted, rows_updated, new_watermark = self._refresh_full(connection, source_sql, table_name)
+                    rows_inserted, rows_updated, new_watermark = self._refresh_full(
+                        connection, source_sql, effective_table, dialect=dialect
+                    )
                 elif not watermark_column:
                     raise ValueError(f"watermark_column required for {mode} refresh")
                 else:
                     rows_inserted, rows_updated, new_watermark = self._refresh_window(
                         connection,
                         source_sql,
-                        table_name,
+                        effective_table,
                         watermark_column,
                         lookback,
                         from_watermark,
@@ -766,10 +972,15 @@ FROM {from_clause}{where_clause}"""
                         target=target,
                         bootstrap_source_sql=bootstrap_source_sql,
                         align_watermark_to_grain=align_watermark_to_grain,
+                        dialect=dialect,
                     )
-                self._create_indexes(connection, table_name, dialect)
+                self._create_indexes(connection, effective_table, dialect)
         else:
             raise ValueError(f"Invalid refresh mode: {mode}")
+
+        from sqlctx.core.semantic_layer import notify_connection_mutated
+
+        notify_connection_mutated(connection)
 
         duration_seconds = time.time() - start_time
 
@@ -791,53 +1002,74 @@ FROM {from_clause}{where_clause}"""
         validated to prevent SQL injection. Uses IF NOT EXISTS so repeated
         incremental/merge refreshes do not error.
         """
-        import re
-
         if not self.indexes or dialect not in _INDEX_DDL_DIALECTS:
             return
 
-        table_base = table_name.split(".")[-1].strip('"')
+        parts = _parse_table_identifier_parts(table_name)
+        table_base = parts[-1][0]
+        quoted_table = _quote_table_name(table_name, dialect)
         for index in self.indexes:
-            if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", index.name):
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", index.name):
                 raise ValueError(f"Invalid index name for DDL generation: {index.name}")
+            if not index.columns:
+                raise ValueError(f"Index '{index.name}' must specify at least one column")
             for column in index.columns:
-                if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", column):
+                if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", column):
                     raise ValueError(f"Invalid index column for DDL generation: {column}")
-            index_name = f"{table_base}_{index.name}"
-            columns = ", ".join(index.columns)
-            connection.execute(f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({columns})")
+            index_name = _quote_ident(f"{table_base}_{index.name}", dialect, always_quote=True)
+            columns = ", ".join(_quote_ident(col, dialect, always_quote=True) for col in index.columns)
+            connection.execute(f"CREATE INDEX IF NOT EXISTS {index_name} ON {quoted_table} ({columns})")
 
-    def _get_current_watermark(self, connection: Any, table_name: str, watermark_column: str) -> Any | None:
+    def _get_current_watermark(
+        self,
+        connection: Any,
+        table_name: str,
+        watermark_column: str,
+        *,
+        dialect: str | None = None,
+    ) -> Any | None:
         """Get current watermark from table (STATELESS - no metadata table).
 
         Args:
             connection: Database connection
             table_name: Table to get watermark from
             watermark_column: Column to use as watermark
+            dialect: Optional SQL dialect for identifier quoting
 
         Returns:
             Current max watermark value or None for an empty or all-NULL column.
         """
-        result = connection.execute(f"SELECT MAX({watermark_column}) FROM {table_name}").fetchone()
+        quoted_table = _quote_table_name(table_name, dialect)
+        quoted_wm = _quote_column_name(watermark_column, dialect)
+        result = connection.execute(f"SELECT MAX({quoted_wm}) FROM {quoted_table}").fetchone()
         return result[0] if result else None
 
-    def _refresh_full(self, connection: Any, source_sql: str, table_name: str) -> tuple[int, int, Any | None]:
+    def _refresh_full(
+        self,
+        connection: Any,
+        source_sql: str,
+        table_name: str,
+        *,
+        dialect: str | None = None,
+    ) -> tuple[int, int, Any | None]:
         """Execute full refresh (truncate and reload).
 
         Args:
             connection: Database connection
             source_sql: SQL query to populate table
             table_name: Target table name
+            dialect: Optional SQL dialect for identifier quoting
 
         Returns:
             (rows_inserted, rows_updated, new_watermark)
         """
+        quoted_table = _quote_table_name(table_name, dialect)
         # Drop and recreate table
-        connection.execute(f"DROP TABLE IF EXISTS {table_name}")
-        connection.execute(f"CREATE TABLE {table_name} AS {source_sql}")
+        connection.execute(f"DROP TABLE IF EXISTS {quoted_table}")
+        connection.execute(f"CREATE TABLE {quoted_table} AS {source_sql}")
 
         # Count rows inserted
-        result = connection.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+        result = connection.execute(f"SELECT COUNT(*) FROM {quoted_table}").fetchone()
         rows_inserted = result[0] if result else 0
 
         return (rows_inserted, 0, None)
@@ -856,46 +1088,43 @@ FROM {from_clause}{where_clause}"""
         target: DuckDBTarget | None,
         bootstrap_source_sql: str | None,
         align_watermark_to_grain: bool,
+        dialect: str | None = None,
     ) -> tuple[int, int, Any | None]:
         """Append new buckets or replace the same window on both sides of a refresh."""
         from uuid import uuid4
 
         from sqlctx.core.refresh_transaction import strict_watermark_predicate
 
+        quoted_table = target.sql() if target else _quote_table_name(table_name, dialect)
+        quoted_wm = _quote_column_name(watermark_column, dialect)
+
         if target:
             exists = target.exists(connection)
         else:
-            # Other drivers do not share DuckDB's catalog interface.
-            try:
-                connection.execute(f"SELECT 1 FROM {table_name} LIMIT 1")
-                exists = True
-            except Exception:
-                exists = False
+            exists = _table_exists_non_duckdb(connection, table_name, quoted_table, dialect)
 
         # Only an absent relation or an empty watermark is a bootstrap. In
         # particular, a misspelled column must not trigger DROP TABLE.
         current = from_watermark
         if current is None and exists:
-            current = self._get_current_watermark(connection, table_name, watermark_column)
+            current = self._get_current_watermark(connection, table_name, watermark_column, dialect=dialect)
 
         def literal(value: Any) -> str:
-            text = str(value)
-            if text.startswith("'") and text.endswith("'"):
-                return text
-            return "'" + text.replace("'", "''") + "'"
+            return _sql_string_literal(value, dialect)
 
-        upper = f"{watermark_column} <= {literal(to_watermark)}" if to_watermark is not None else ""
+        upper = f"{quoted_wm} <= {literal(to_watermark)}" if to_watermark is not None else ""
         if current is None and bootstrap_source_sql is not None:
             if upper:
                 bootstrap_source_sql = f"SELECT * FROM (\n{bootstrap_source_sql}\n) AS initial WHERE {upper}"
-            rows, _, _ = self._refresh_full(connection, bootstrap_source_sql, table_name)
-            return rows, 0, self._get_current_watermark(connection, table_name, watermark_column)
+            rows, _, _ = self._refresh_full(connection, bootstrap_source_sql, table_name, dialect=dialect)
+            return rows, 0, self._get_current_watermark(connection, table_name, watermark_column, dialect=dialect)
 
         boundary = literal(current) if current is not None else ("'-infinity'" if target else "'1970-01-01'")
         if lookback:
-            boundary = f"(CAST({boundary} AS TIMESTAMP) - INTERVAL {literal(lookback)})"
+            validated_lookback = _validate_interval(lookback, "lookback")
+            boundary = f"(CAST({boundary} AS TIMESTAMP) - INTERVAL {literal(validated_lookback)})"
             if align_watermark_to_grain and self.granularity:
-                boundary = f"DATE_TRUNC('{self.granularity}', {boundary})"
+                boundary = f"DATE_TRUNC({literal(self.granularity)}, {boundary})"
         query = source_sql.replace("{WATERMARK}", boundary)
         replace = merge or bool(lookback)
 
@@ -903,9 +1132,11 @@ FROM {from_clause}{where_clause}"""
         # deliberate backfills). For automatic append, protect the committed
         # boundary even if the input template says >= or has no predicate.
         filters = []
-        if (current is not None or not target) and (replace or (target and from_watermark is None)):
-            strict = not replace or (target and strict_watermark_predicate(source_sql, watermark_column))
-            filters.append(f"{watermark_column} {'>' if strict else '>='} {boundary}")
+        if (replace and (current is not None or not target)) or (
+            not replace and from_watermark is None and current is not None
+        ):
+            strict = not replace or strict_watermark_predicate(source_sql, watermark_column)
+            filters.append(f"{quoted_wm} {'>' if strict else '>='} {boundary}")
         if upper:
             filters.append(upper)
         where = " WHERE " + " AND ".join(filters) if filters else ""
@@ -913,37 +1144,35 @@ FROM {from_clause}{where_clause}"""
         if not exists:
             if upper:
                 query = f"SELECT * FROM (\n{query}\n) AS initial WHERE {upper}"
-            connection.execute(f"CREATE TABLE {table_name} AS {query}")
+            connection.execute(f"CREATE TABLE {quoted_table} AS {query}")
         elif target:
             # Match by position and convert to target types before filtering.
             # A template may return expressions without output aliases. Staging
             # also lets a replacement read the previous target before deletion.
             stage = f"sqlctx_refresh_{uuid4().hex}"
-            connection.execute(f"CREATE TEMP TABLE {stage} AS SELECT * FROM {table_name} LIMIT 0")
+            connection.execute(f"CREATE TEMP TABLE {stage} AS SELECT * FROM {quoted_table} LIMIT 0")
             connection.execute(f"INSERT INTO temp.main.{stage} {query}")
-            if replace or current is None:
-                connection.execute(f"DELETE FROM {table_name}{where}")
-            connection.execute(f"INSERT INTO {table_name} SELECT * FROM temp.main.{stage}{where}")
+            if replace:
+                connection.execute(f"DELETE FROM {quoted_table}{where}")
+            connection.execute(f"INSERT INTO {quoted_table} SELECT * FROM temp.main.{stage}{where}")
             connection.execute(f"DROP TABLE temp.main.{stage}")
         elif merge:
             # Keep the target namespace for adapters without session temp tables.
-            stage = f"{table_name}_merge_{uuid4().hex}"
+            stage = _quote_table_name(table_name, dialect, suffix=f"_merge_{uuid4().hex}")
             connection.execute(f"CREATE TABLE {stage} AS {query}")
             try:
-                connection.execute(f"DELETE FROM {table_name}{where}")
-                connection.execute(
-                    f"INSERT INTO {table_name} SELECT * FROM {stage}" + (f" WHERE {upper}" if upper else "")
-                )
+                connection.execute(f"DELETE FROM {quoted_table}{where}")
+                connection.execute(f"INSERT INTO {quoted_table} SELECT * FROM {stage}{where}")
             finally:
                 connection.execute(f"DROP TABLE {stage}")
         else:
             if lookback:
-                connection.execute(f"DELETE FROM {table_name}{where}")
-            if upper:
-                query = f"SELECT * FROM (\n{query}\n) AS incoming WHERE {upper}"
-            connection.execute(f"INSERT INTO {table_name} {query}")
+                connection.execute(f"DELETE FROM {quoted_table}{where}")
+            if filters:
+                query = f"SELECT * FROM (\n{query}\n) AS incoming{where}"
+            connection.execute(f"INSERT INTO {quoted_table} {query}")
 
-        new_watermark = self._get_current_watermark(connection, table_name, watermark_column)
+        new_watermark = self._get_current_watermark(connection, table_name, watermark_column, dialect=dialect)
         return -1, -1 if merge and exists else 0, new_watermark
 
     def _validate_sql_for_engine(self, source_sql: str, dialect: str) -> tuple[bool, str | None]:
@@ -1024,18 +1253,24 @@ FROM {from_clause}{where_clause}"""
         if not is_valid:
             raise ValueError(f"SQL not compatible with {dialect} materialized views: {error_msg}")
 
+        quoted_table = _quote_table_name(table_name, dialect)
+
         # Generate database-specific DDL
         if dialect == "snowflake":
             # Snowflake DYNAMIC TABLE
             # Get refresh interval from config
             refresh_interval = "1 HOUR"  # Default
             if self.refresh_key and self.refresh_key.every:
-                # Convert "1 hour" to "1 HOUR"
-                refresh_interval = self.refresh_key.every.replace(" ", " ").upper()
+                every_stripped = self.refresh_key.every.strip()
+                if every_stripped.upper() == "DOWNSTREAM":
+                    refresh_interval = "DOWNSTREAM"
+                else:
+                    refresh_interval = _validate_interval(every_stripped, "refresh_key.every").upper()
 
+            target_lag_sql = _sql_string_literal(refresh_interval, "snowflake")
             ddl = f"""
-CREATE OR REPLACE DYNAMIC TABLE {table_name}
-TARGET_LAG = '{refresh_interval}'
+CREATE OR REPLACE DYNAMIC TABLE {quoted_table}
+TARGET_LAG = {target_lag_sql}
 WAREHOUSE = 'COMPUTE_WH'
 AS
 {source_sql}
@@ -1043,11 +1278,11 @@ AS
 
         elif dialect == "clickhouse":
             # ClickHouse MATERIALIZED VIEW
-            # Extract target table from view name
-            target_table = f"{table_name}_data"
+            # Extract target table from view name (keep suffix inside quotes if quoted)
+            target_table = _quote_table_name(table_name, dialect, suffix="_data")
 
             ddl = f"""
-CREATE MATERIALIZED VIEW IF NOT EXISTS {table_name}
+CREATE MATERIALIZED VIEW IF NOT EXISTS {quoted_table}
 TO {target_table}
 AS
 {source_sql}
@@ -1060,11 +1295,11 @@ AS
             refresh_interval_minutes = 60  # Default 1 hour
 
             if self.refresh_key and self.refresh_key.every:
-                # Parse interval
-                parts = self.refresh_key.every.split()
+                validated_every = _validate_interval(self.refresh_key.every, "refresh_key.every")
+                parts = validated_every.split()
                 if len(parts) == 2:
                     value, unit = parts
-                    numeric_value = int(value)
+                    numeric_value = int(float(value))
                     if "minute" in unit.lower():
                         refresh_interval_minutes = numeric_value
                     elif "hour" in unit.lower():
@@ -1073,7 +1308,7 @@ AS
                         refresh_interval_minutes = numeric_value * 60 * 24
 
             ddl = f"""
-CREATE MATERIALIZED VIEW IF NOT EXISTS {table_name}
+CREATE MATERIALIZED VIEW IF NOT EXISTS {quoted_table}
 OPTIONS(
   enable_refresh = {enable_refresh},
   refresh_interval_minutes = {refresh_interval_minutes}

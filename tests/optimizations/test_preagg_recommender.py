@@ -172,7 +172,14 @@ def test_recommendation_name_generation():
     )
 
     name2 = recommender._generate_name(pattern2)
-    assert name2 == "orders_status_2metrics"
+    assert name2.startswith("orders_status_2metrics_")
+    pattern2b = QueryPattern(
+        model="orders",
+        metrics=frozenset(["orders.revenue", "orders.avg_amount"]),
+        dimensions=frozenset(["orders.status"]),
+        granularities=frozenset(),
+    )
+    assert recommender._generate_name(pattern2b) != name2
 
     # Distinct >2-dimension sets of the same shape must not collide
     pattern3 = QueryPattern(

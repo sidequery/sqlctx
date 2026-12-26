@@ -527,8 +527,7 @@ def test_preagg_filter_column_extraction_ignores_subquery_columns():
         filters=["status IN (SELECT status FROM allowed_statuses)"],
     )
 
-    assert preagg is not None
-    assert preagg.name == "by_status"
+    assert preagg is None
 
 
 def test_preagg_granularity_conversion(layer):
@@ -1013,7 +1012,7 @@ def test_refresh_external_watermark():
         table_name="orders_preagg_daily",
         mode="incremental",
         watermark_column="order_date",
-        from_watermark=f"'{watermark_store['daily_orders']}'",
+        from_watermark=watermark_store["daily_orders"],
     )
 
     count2 = conn.execute("SELECT COUNT(*) FROM orders_preagg_daily").fetchone()[0]
@@ -1148,8 +1147,8 @@ def test_total_rollup_materializes_filtered_metrics_without_empty_group_by():
     sql = preagg.generate_materialization_sql(model)
 
     assert "GROUP BY" not in sql
-    assert "SUM(CASE WHEN status = 'completed' THEN amount ELSE NULL END)" in sql
-    assert "COUNT(CASE WHEN status = 'completed' THEN 1 ELSE NULL END)" in sql
+    assert "SUM(CASE WHEN (status = 'completed') THEN amount ELSE NULL END)" in sql
+    assert "COUNT(CASE WHEN (status = 'completed') THEN 1 ELSE NULL END)" in sql
     assert conn.execute(sql).fetchall() == [(125, 2)]
 
 

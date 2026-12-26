@@ -242,6 +242,14 @@ class PreAggregationRecommender:
 
         return min(1.0, benefit_score)
 
+    _GRANULARITY_ORDER = ("second", "minute", "hour", "day", "week", "month", "quarter", "year")
+
+    def _granularity_rank(self, granularity: str) -> int:
+        try:
+            return self._GRANULARITY_ORDER.index(granularity)
+        except ValueError:
+            return 99
+
     def _generate_name(self, pattern: QueryPattern) -> str:
         """Generate a suggested pre-aggregation name.
 
@@ -251,6 +259,8 @@ class PreAggregationRecommender:
         Returns:
             Suggested name string
         """
+        import hashlib
+
         parts = []
 
         # Prefix with the model so names stay unique across models even after
@@ -261,12 +271,7 @@ class PreAggregationRecommender:
         # Add granularity if present
         if pattern.granularities:
             # Use the finest granularity for naming
-            grans = sorted(
-                pattern.granularities,
-                key=lambda g: ["hour", "day", "week", "month", "quarter", "year"].index(g)
-                if g in ["hour", "day", "week", "month", "quarter", "year"]
-                else 99,
-            )
+            grans = sorted(pattern.granularities, key=lambda g: (self._granularity_rank(g), g))
             if grans:
                 parts.append(grans[0])
 
@@ -278,16 +283,16 @@ class PreAggregationRecommender:
             else:
                 # Collapsing to a bare count would collide for distinct dimension
                 # sets of the same size; add a stable digest of the full set.
-                import hashlib
-
                 digest = hashlib.md5("_".join(dims).encode()).hexdigest()[:6]
                 parts.append(f"{len(dims)}dims_{digest}")
 
         # Add metric indicator
-        if len(pattern.metrics) == 1:
-            parts.append(list(pattern.metrics)[0].split(".")[-1])
+        metrics_sorted = sorted(pattern.metrics)
+        if len(metrics_sorted) == 1:
+            parts.append(metrics_sorted[0].split(".")[-1])
         else:
-            parts.append(f"{len(pattern.metrics)}metrics")
+            digest = hashlib.md5("_".join(metrics_sorted).encode()).hexdigest()[:6]
+            parts.append(f"{len(metrics_sorted)}metrics_{digest}")
 
         # Combine into name
         if parts:
@@ -306,10 +311,9 @@ class PreAggregationRecommender:
         """
         pattern = recommendation.pattern
 
-        # Extract model name from metrics/dimensions
-        # Strip model prefix from metrics and dimensions
-        measures = [m.split(".")[-1] for m in pattern.metrics]
-        dimensions = [d.split(".")[-1] for d in pattern.dimensions]
+        # Extract model name from metrics/dimensions in deterministic order
+        measures = [m.split(".")[-1] for m in sorted(pattern.metrics)]
+        dimensions = [d.split(".")[-1] for d in sorted(pattern.dimensions)]
 
         # Determine time dimension and granularity
         time_dimension = None
@@ -331,12 +335,7 @@ class PreAggregationRecommender:
 
             # Use finest granularity
             if time_dimension:
-                grans = sorted(
-                    pattern.granularities,
-                    key=lambda g: ["hour", "day", "week", "month", "quarter", "year"].index(g)
-                    if g in ["hour", "day", "week", "month", "quarter", "year"]
-                    else 99,
-                )
+                grans = sorted(pattern.granularities, key=lambda g: (self._granularity_rank(g), g))
                 if grans:
                     granularity = grans[0]
 

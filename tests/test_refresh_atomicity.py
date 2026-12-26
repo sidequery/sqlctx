@@ -1,5 +1,7 @@
 """DuckDB traces corresponding to formal/PreAggregationRefresh.tla."""
 
+from datetime import date
+
 import duckdb
 import pytest
 
@@ -106,7 +108,7 @@ def test_merge_respects_exclusive_start_and_inclusive_end(database):
 def test_explicit_append_can_backfill_earlier_than_committed_maximum(database):
     source = "select date '2025-12-31', 5 where date '2025-12-31' >= {WATERMARK}"
     PreAggregation(name="daily").refresh(
-        database, source, "daily", mode="incremental", watermark_column="dt", from_watermark="'2025-12-31'"
+        database, source, "daily", mode="incremental", watermark_column="dt", from_watermark="2025-12-31"
     )
     assert amounts(database) == [(5,), (10,), (20,)]
 
@@ -127,11 +129,20 @@ def test_upper_bound_filters_bootstrap_and_subsequent_window(database):
     assert amounts(database) == [(10,)]
 
 
-def test_null_only_initial_image_does_not_accumulate_on_retry(database):
+def test_null_only_initial_image_preserves_rows_in_append_and_replaces_in_merge(database):
+    database.execute("delete from daily")
+    database.execute("insert into daily values (null, 5)")
+    PreAggregation(name="daily").refresh(
+        database, "select date '2026-01-01', 10", "daily", mode="incremental", watermark_column="dt"
+    )
+    assert sorted(database.execute("select dt, amount from daily").fetchall(), key=lambda r: (r[0] is not None, r[1])) == [
+        (None, 5),
+        (date(2026, 1, 1), 10),
+    ]
     database.execute("delete from daily")
     for _ in range(2):
         PreAggregation(name="daily").refresh(
-            database, "select null::date, 10", "daily", mode="incremental", watermark_column="dt"
+            database, "select null::date, 10", "daily", mode="merge", watermark_column="dt"
         )
     assert amounts(database) == [(10,)]
 

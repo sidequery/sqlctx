@@ -136,7 +136,7 @@ def apply_recommendations_to_yaml(
         location = model_locations[0]
         targets[model_name] = location
         model_definition = documents[location.path]["models"][location.index]
-        existing = model_definition.get("pre_aggregations", [])
+        existing = model_definition.get("pre_aggregations") or []
         payload = _recommendation_payload(recommender, recommendation)
 
         matches = [definition for definition in existing if definition.get("name") == payload["name"]]
@@ -273,9 +273,11 @@ class _YamlWrite:
     rendered: bytes
     staged: Path
     fallback: Path | None = None
+    published: bool = False
 
     def publish(self) -> None:
         _check_source(self.path, self.original)
+        self.published = True
         if _file_exchange.exchange_paths(self.staged, self.path):
             # Retain the displaced inode until the batch commits. This also
             # catches an editor saving between the check and the exchange.
@@ -286,19 +288,29 @@ class _YamlWrite:
         else:
             # Portable fallback for filesystems without rename exchange.
             self.fallback = _stage_yaml(self.path, self.original, self.original)
-            _check_source(self.path, self.original)
+            try:
+                _check_source(self.path, self.original)
+            except BaseException:
+                self.published = False
+                raise
             os.replace(self.staged, self.path)
 
     def rollback(self) -> None:
         # The exception may have arrived either side of the rename. Never
         # undo another writer's edit to an already published path.
+        if not self.published:
+            return
         if not _matches_source(self.path, self.rendered):
+            if _matches_source(self.path, self.original) or _matches_source(self.staged, self.rendered):
+                self.published = False
             return
         if self.fallback is not None:
             if not self.staged.exists():
                 os.replace(self.fallback, self.path)
+            self.published = False
             return
         if _matches_source(self.staged, self.rendered):
+            self.published = False
             return  # The initial exchange never happened.
         displaced = self.staged.lstat()
         if not _file_exchange.exchange_paths(self.staged, self.path):
@@ -308,6 +320,9 @@ class _YamlWrite:
         if not _matches_source(self.staged, self.rendered) and os.path.samestat(displaced, self.path.lstat()):
             if not _file_exchange.exchange_paths(self.staged, self.path):
                 raise OSError(f"Could not restore concurrent edit at {self.staged}")
+            return
+        if _matches_source(self.staged, self.rendered):
+            self.published = False
 
     def cleanup(self) -> None:
         if self.fallback is not None:
@@ -344,7 +359,7 @@ def _includes_additions(before: bytes, after: bytes, current: bytes) -> bool:
     def definitions(content: bytes) -> dict[tuple[str, str], dict]:
         result = {}
         for model in _yaml_safe_load(content)["models"]:
-            for definition in model.get("pre_aggregations", []):
+            for definition in model.get("pre_aggregations") or []:
                 key = (model["name"], definition["name"])
                 if key in result:
                     raise PreAggregationTargetError("Ambiguous pre-aggregations in interrupted apply")
@@ -432,7 +447,13 @@ def _publish_yaml(
                 except (OSError, PreAggregationTargetError) as failed:
                     restored = False
                     error.add_note(str(failed))
-            if started and restored and all(_matches_source(write.path, write.original) for write in pending):
+            # Match RecommendationApply.tla: clear the pending journal once
+            # rollback succeeds and no file retains this batch's rendered output.
+            if (
+                started
+                and restored
+                and not any(write.published or _matches_source(write.path, write.rendered) for write in pending)
+            ):
                 journal.unlink()
             raise
         if started or previous:
