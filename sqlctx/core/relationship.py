@@ -72,20 +72,14 @@ class Relationship(BaseModel):
     @property
     def sql_expr(self) -> str | None:
         """Get the first explicitly declared foreign-key column, if any."""
-        if self.foreign_key:
-            if isinstance(self.foreign_key, list):
-                return self.foreign_key[0] if self.foreign_key else None
-            return self.foreign_key
-        return None
+        cols = self.foreign_key_columns
+        return cols[0] if cols else None
 
     @property
     def related_key(self) -> str | None:
         """Get the first explicitly declared related key, if any."""
-        if self.primary_key:
-            if isinstance(self.primary_key, list):
-                return self.primary_key[0] if self.primary_key else None
-            return self.primary_key
-        return None
+        cols = self.primary_key_columns
+        return cols[0] if cols else None
 
     @property
     def foreign_key_columns(self) -> list[str]:
@@ -95,8 +89,9 @@ class Relationship(BaseModel):
         if self.foreign_key is None:
             return []
         if isinstance(self.foreign_key, str):
-            return [self.foreign_key]
-        return self.foreign_key
+            stripped = self.foreign_key.strip()
+            return [stripped] if stripped else []
+        return [col.strip() for col in self.foreign_key if isinstance(col, str) and col.strip()]
 
     @property
     def primary_key_columns(self) -> list[str]:
@@ -106,8 +101,9 @@ class Relationship(BaseModel):
         if self.primary_key is None:
             return []
         if isinstance(self.primary_key, str):
-            return [self.primary_key]
-        return self.primary_key
+            stripped = self.primary_key.strip()
+            return [stripped] if stripped else []
+        return [col.strip() for col in self.primary_key if isinstance(col, str) and col.strip()]
 
     def junction_keys(self) -> tuple[str | None, str | None]:
         """Get junction keys for many_to_many relationships."""
@@ -125,16 +121,20 @@ class Relationship(BaseModel):
             return [], []
 
         if self.through_foreign_key_columns:
-            source_keys = self.through_foreign_key_columns
-        elif self.through_foreign_key:
-            source_keys = [self.through_foreign_key]
+            source_keys = [
+                col.strip() for col in self.through_foreign_key_columns if isinstance(col, str) and col.strip()
+            ]
+        elif self.through_foreign_key and self.through_foreign_key.strip():
+            source_keys = [self.through_foreign_key.strip()]
         else:
-            source_keys = self.foreign_key_columns if self.foreign_key else []
+            source_keys = self.foreign_key_columns
 
         if self.related_foreign_key_columns:
-            target_keys = self.related_foreign_key_columns
-        elif self.related_foreign_key:
-            target_keys = [self.related_foreign_key]
+            target_keys = [
+                col.strip() for col in self.related_foreign_key_columns if isinstance(col, str) and col.strip()
+            ]
+        elif self.related_foreign_key and self.related_foreign_key.strip():
+            target_keys = [self.related_foreign_key.strip()]
         else:
             target_keys = []
 

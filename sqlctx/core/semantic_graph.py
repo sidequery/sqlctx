@@ -1,6 +1,7 @@
 """Semantic graph for managing models and relationships."""
 
 import re
+import threading
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
@@ -14,12 +15,11 @@ from sqlctx.core.table_calculation import TableCalculation
 
 
 def _relationship_local_key_columns(model: Model, relationship: Relationship) -> list[str]:
-    primary_key = getattr(relationship, "primary_key", None)
-    if primary_key:
+    if relationship.primary_key_columns:
         return relationship.primary_key_columns
     tmdl_from_column = getattr(relationship, "_tmdl_from_column", None)
     if isinstance(tmdl_from_column, str) and tmdl_from_column.strip():
-        return [tmdl_from_column]
+        return [tmdl_from_column.strip()]
     return model.primary_key_columns
 
 
@@ -39,26 +39,54 @@ def _custom_join_condition(sql: str | None) -> str | None:
 
 
 def _normalized_join_condition(sql: str | None) -> str | None:
-    """Canonicalize simple equality conjunctions for path de-duplication.
+    """Canonicalize simple equality conjunctions via SQLGlot AST for path de-duplication.
 
     Reciprocal relationship declarations generate the same custom join once as
-    ``from.x = to.x`` and once as ``to.x = from.x``. Equality and AND are
-    commutative, so normalize those shapes while leaving opaque predicates
-    distinct. This prevents a declared reciprocal edge from looking like a
-    second semantic path without hiding genuinely different join predicates.
+    ``from.x = to.x`` and once as ``to.x = from.x``. Equality and top-level AND
+    are commutative, so normalize those shapes at the AST level while preserving
+    string literals, BETWEEN ... AND ..., and OR precedence intact.
     """
     if sql is None:
         return None
-    conjuncts = re.split(r"\s+AND\s+", sql.strip(), flags=re.IGNORECASE)
-    normalized: list[str] = []
-    for conjunct in conjuncts:
-        comparison = re.fullmatch(r"\s*(.+?)\s*=\s*(.+?)\s*", conjunct)
-        if comparison and not any(operator in conjunct for operator in ("!=", "<=", ">=", "<>")):
-            sides = sorted(re.sub(r"\s+", "", side) for side in comparison.groups())
-            normalized.append("=".join(sides))
-        else:
-            normalized.append(re.sub(r"\s+", " ", conjunct.strip()))
-    return " AND ".join(sorted(normalized))
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        from sqlctx.sql.fragment import replace_outside_sql_protected
+
+        from_marker = "__sqlctx_join_from__"
+        to_marker = "__sqlctx_join_to__"
+        while from_marker in sql:
+            from_marker += "_"
+        while to_marker in sql:
+            to_marker += "_"
+
+        masked = replace_outside_sql_protected(sql, "{from}", from_marker)
+        masked = replace_outside_sql_protected(masked, "{to}", to_marker)
+        parsed = sqlglot.parse_one(masked, read="duckdb")
+
+        def flatten_and(node: exp.Expression) -> list[exp.Expression]:
+            inner = node.unnest()
+            if isinstance(inner, exp.And):
+                return flatten_and(inner.this) + flatten_and(inner.expression)
+            return [inner]
+
+        def canonicalize_conjunct(node: exp.Expression) -> str:
+            inner = node.unnest()
+            if isinstance(inner, exp.EQ):
+                left_sql = inner.this.unnest().sql(dialect="duckdb")
+                right_sql = inner.expression.unnest().sql(dialect="duckdb")
+                sides = sorted((left_sql, right_sql))
+                return f"{sides[0]} = {sides[1]}"
+            return inner.sql(dialect="duckdb")
+
+        conjuncts = sorted(canonicalize_conjunct(c) for c in flatten_and(parsed))
+        normalized = " AND ".join(conjuncts)
+        normalized = replace_outside_sql_protected(normalized, from_marker, "{from}")
+        normalized = replace_outside_sql_protected(normalized, to_marker, "{to}")
+        return normalized
+    except Exception:
+        return re.sub(r"\s+", " ", sql.strip())
 
 
 @dataclass
@@ -118,18 +146,40 @@ class SemanticGraph:
         self.saved_queries: dict[str, SavedQuery] = {}
         self.import_warnings: list[dict[str, object]] = []
         self.metadata: dict[str, Any] = {}
+        self._lock = threading.RLock()
         self._version = 0
         self._adjacency_dirty = True
         self._adjacency: dict[str, list[tuple[str, list[str], list[str], str, str | None, str | None]]] = {}
         self._role_models: dict[str, str] = {}
         self._role_owners: dict[str, str] = {}
         self._relationship_instances: dict[tuple[str, str], str] = {}
+        self._deferred_role_errors: dict[str, str] = {}
         self._relationship_path_cache: dict[tuple[str, str, frozenset[str] | None], tuple[JoinPath, ...] | str] = {}
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+        if not hasattr(self, "_deferred_role_errors"):
+            self._deferred_role_errors = {}
+
+    @property
+    def _graph_lock(self) -> threading.RLock:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
+
     def _mark_dirty(self) -> None:
-        self._version += 1
-        self._adjacency_dirty = True
-        self._relationship_path_cache.clear()
+        with self._graph_lock:
+            self._version += 1
+            self._adjacency_dirty = True
+            self._relationship_path_cache.clear()
 
     def add_model(self, model: Model) -> None:
         """Add a model to the graph.
@@ -268,6 +318,7 @@ class SemanticGraph:
             raise ValueError(f"Measure {measure.name} already exists")
 
         self.metrics[measure.name] = measure
+        self._mark_dirty()
 
     def get_model(self, name: str) -> Model:
         """Get model by name.
@@ -281,12 +332,16 @@ class SemanticGraph:
         Raises:
             KeyError: If model not found
         """
-        if name not in self.models and getattr(self, "_adjacency_dirty", True):
-            self.build_adjacency()
-        canonical_name = self._role_models.get(name, name)
-        if canonical_name not in self.models:
-            raise KeyError(f"Model {name} not found")
-        return self.models[canonical_name]
+        with self._graph_lock:
+            if name not in self.models and getattr(self, "_adjacency_dirty", True):
+                self.build_adjacency()
+            deferred = getattr(self, "_deferred_role_errors", {})
+            if name in deferred:
+                raise ValueError(deferred[name])
+            canonical_name = self._role_models.get(name, name)
+            if canonical_name not in self.models:
+                raise KeyError(f"Model {name} not found")
+            return self.models[canonical_name]
 
     def get_metric(self, name: str) -> Metric:
         """Get measure by name.
@@ -332,118 +387,177 @@ class SemanticGraph:
     def build_adjacency(self) -> None:
         """Build adjacency list for join path discovery.
 
-        Creates edges between models using join relationships.
-
-        This is automatically called when models are added, but can be called
-        manually if relationships are modified after models are registered.
+        Creates edges between models using join relationships. Rebuilds into
+        fresh local dictionaries and swaps them atomically under ``_graph_lock``
+        with ``_adjacency_dirty = False`` cleared last so concurrent readers
+        never observe an empty or half-built graph.
         """
-        if not hasattr(self, "_adjacency"):
-            self._adjacency = {}
-        self._adjacency.clear()
-        self._role_models.clear()
-        self._role_owners.clear()
-        self._relationship_instances.clear()
-        self._relationship_path_cache.clear()
-        self._adjacency_dirty = False
+        with self._graph_lock:
+            new_adjacency: dict[str, list[tuple[str, list[str], list[str], str, str | None, str | None]]] = {}
+            new_role_models: dict[str, str] = {}
+            new_role_owners: dict[str, str] = {}
+            new_relationship_instances: dict[tuple[str, str], str] = {}
+            new_deferred_role_errors: dict[str, str] = {}
 
-        def add_edge(
-            from_model: str,
-            to_model: str,
-            from_keys: list[str],
-            to_keys: list[str],
-            relationship_type: str,
-            custom_condition: str | None = None,
-            edge_id: str | None = None,
-        ) -> None:
-            # Invalid/unknown key pairs are not graph edges. Structural validation reports the
-            # actionable cause; omitting the edge prevents compilation from producing ``JOIN ON``
-            # predicates with fabricated or empty columns when validation is bypassed.
-            if relationship_type != "cross" and custom_condition is None:
-                if not from_keys or not to_keys or len(from_keys) != len(to_keys):
-                    return
-            if from_model not in self._adjacency:
-                self._adjacency[from_model] = []
-            self._adjacency[from_model].append(
-                (to_model, from_keys, to_keys, relationship_type, custom_condition, edge_id)
-            )
-
-        def invert_relationship(relationship_type: str) -> str:
-            if relationship_type == "many_to_one":
-                return "one_to_many"
-            if relationship_type == "one_to_many":
-                return "many_to_one"
-            return relationship_type
-
-        role_counts: dict[str, int] = {}
-        for candidate_model in self.models.values():
-            for candidate_relationship in candidate_model.relationships:
-                if (
-                    candidate_relationship.active
-                    and candidate_relationship.target_model
-                    and candidate_relationship.related_model in self.models
-                ):
-                    role_counts[candidate_relationship.name] = role_counts.get(candidate_relationship.name, 0) + 1
-
-        if role_counts:
-            reserved_models = sorted(name for name in self.models if "$" in name)
-            if reserved_models:
-                raise ValueError(
-                    "Model names cannot contain '$' when relationship roles are used; '$' is reserved for "
-                    f"scoped role paths: {', '.join(reserved_models)}"
+            def add_edge(
+                from_model: str,
+                to_model: str,
+                from_keys: list[str],
+                to_keys: list[str],
+                relationship_type: str,
+                custom_condition: str | None = None,
+                edge_id: str | None = None,
+            ) -> None:
+                # Invalid/unknown key pairs are not graph edges. Structural validation reports the
+                # actionable cause; omitting the edge prevents compilation from producing ``JOIN ON``
+                # predicates with fabricated or empty columns when validation is bypassed.
+                if relationship_type != "cross" and custom_condition is None:
+                    if not from_keys or not to_keys or len(from_keys) != len(to_keys):
+                        return
+                if from_model not in new_adjacency:
+                    new_adjacency[from_model] = []
+                new_adjacency[from_model].append(
+                    (to_model, from_keys, to_keys, relationship_type, custom_condition, edge_id)
                 )
 
-        def register_role_instance(instance: str, target: str, owner: str) -> None:
-            if instance in self.models:
-                raise ValueError(f"Relationship role instance '{instance}' collides with canonical model '{instance}'")
-            existing_target = self._role_models.get(instance)
-            existing_owner = self._role_owners.get(instance)
-            if existing_target is not None and (existing_target != target or existing_owner != owner):
-                raise ValueError(
-                    f"Relationship role instance '{instance}' is declared by both '{existing_owner}' and '{owner}'"
-                )
-            self._role_models[instance] = target
-            self._role_owners[instance] = owner
+            def invert_relationship(relationship_type: str) -> str:
+                if relationship_type == "many_to_one":
+                    return "one_to_many"
+                if relationship_type == "one_to_many":
+                    return "many_to_one"
+                return relationship_type
 
-        # Build adjacency from join relationships
-        for model_name, model in self.models.items():
-            for relationship in model.relationships:
-                if not relationship.active:
-                    continue
+            role_counts: dict[str, int] = {}
+            for candidate_model in self.models.values():
+                for candidate_relationship in candidate_model.relationships:
+                    if (
+                        candidate_relationship.active
+                        and candidate_relationship.target_model
+                        and candidate_relationship.related_model in self.models
+                    ):
+                        role_counts[candidate_relationship.name] = role_counts.get(candidate_relationship.name, 0) + 1
 
-                related_model = relationship.related_model
-                edge_id = relationship.edge_id
-                reversible = (relationship.metadata or {}).get("reversible") is not False
-                if related_model not in self.models:
-                    continue  # Skip if related model doesn't exist yet
+            if role_counts:
+                reserved_models = sorted(name for name in self.models if "$" in name)
+                if reserved_models:
+                    raise ValueError(
+                        "Model names cannot contain '$' when relationship roles are used; '$' is reserved for "
+                        f"scoped role paths: {', '.join(reserved_models)}"
+                    )
 
-                # A role alias is a distinct query/SQL instance of its canonical target.
-                # Keep the legacy node identity unchanged when no target_model is declared.
-                related_instance = related_model
-                if relationship.target_model:
-                    related_instance = relationship.name
-                if relationship.target_model and role_counts.get(relationship.name, 0) > 1:
-                    # Same role under different parents is addressable by its scoped identity.
-                    related_instance = f"{model_name}${relationship.name}"
-                if relationship.target_model:
-                    register_role_instance(related_instance, related_model, model_name)
-                    if (model_name, relationship.name) in self._relationship_instances:
-                        raise ValueError(
-                            f"Model '{model_name}' declares relationship role '{relationship.name}' more than once"
-                        )
-                self._relationship_instances[(model_name, relationship.name)] = related_instance
+            def register_role_instance(instance: str, target: str, owner: str) -> None:
+                if instance in self.models:
+                    raise ValueError(
+                        f"Relationship role instance '{instance}' collides with canonical model '{instance}'"
+                    )
+                existing_target = new_role_models.get(instance)
+                existing_owner = new_role_owners.get(instance)
+                if existing_target is not None and (existing_target != target or existing_owner != owner):
+                    raise ValueError(
+                        f"Relationship role instance '{instance}' is declared by both '{existing_owner}' and '{owner}'"
+                    )
+                new_role_models[instance] = target
+                new_role_owners[instance] = owner
 
-                if relationship.type == "cross":
-                    add_edge(model_name, related_instance, [], [], "cross", edge_id=edge_id)
-                    if reversible:
-                        add_edge(related_instance, model_name, [], [], "cross", edge_id=edge_id)
-                    continue
+            # Build adjacency from join relationships
+            for model_name, model in self.models.items():
+                for relationship in model.relationships:
+                    if not relationship.active:
+                        continue
 
-                if relationship.type == "many_to_many":
-                    junction_model = relationship.through
-                    if not junction_model or junction_model not in self.models:
-                        if not relationship.foreign_key:
+                    related_model = relationship.related_model
+                    edge_id = relationship.edge_id
+                    reversible = (relationship.metadata or {}).get("reversible") is not False
+                    if related_model not in self.models:
+                        continue  # Skip if related model doesn't exist yet
+
+                    # A role alias is a distinct query/SQL instance of its canonical target.
+                    # Keep the legacy node identity unchanged when no target_model is declared.
+                    related_instance = related_model
+                    if relationship.target_model:
+                        related_instance = relationship.name
+                    if relationship.target_model and role_counts.get(relationship.name, 0) > 1:
+                        # Same role under different parents is addressable by its scoped identity.
+                        related_instance = f"{model_name}${relationship.name}"
+                    if relationship.target_model:
+                        register_role_instance(related_instance, related_model, model_name)
+                        if (model_name, relationship.name) in new_relationship_instances:
+                            raise ValueError(
+                                f"Model '{model_name}' declares relationship role '{relationship.name}' more than once"
+                            )
+                    new_relationship_instances[(model_name, relationship.name)] = related_instance
+
+                    if relationship.type == "cross":
+                        add_edge(model_name, related_instance, [], [], "cross", edge_id=edge_id)
+                        if reversible:
+                            add_edge(related_instance, model_name, [], [], "cross", edge_id=edge_id)
+                        continue
+
+                    if relationship.type == "many_to_many":
+                        junction_model = relationship.through
+                        if junction_model:
+                            # Never fabricate a direct edge when an explicit junction model is
+                            # unresolved; skip until the junction model is registered.
+                            if junction_model not in self.models:
+                                continue
+
+                            junction_self_fks, junction_related_fks = relationship.junction_key_columns()
+                            if not junction_self_fks or not junction_related_fks:
+                                continue
+
+                            base_pk = model.primary_key_columns
+                            related_pk = (
+                                relationship.primary_key_columns
+                                if relationship.primary_key_columns
+                                else self.models[related_model].primary_key_columns
+                            )
+                            # Validate both halves of the junction before adding either edge so
+                            # a broken half never leaves an orphan half-junction edge in the graph.
+                            if (
+                                not base_pk
+                                or len(base_pk) != len(junction_self_fks)
+                                or not related_pk
+                                or len(related_pk) != len(junction_related_fks)
+                            ):
+                                continue
+
+                            add_edge(
+                                model_name, junction_model, base_pk, junction_self_fks, "one_to_many", edge_id=edge_id
+                            )
+                            if reversible:
+                                add_edge(
+                                    junction_model,
+                                    model_name,
+                                    junction_self_fks,
+                                    base_pk,
+                                    "many_to_one",
+                                    edge_id=edge_id,
+                                )
+
+                            add_edge(
+                                junction_model,
+                                related_instance,
+                                junction_related_fks,
+                                related_pk,
+                                "many_to_one",
+                                edge_id=edge_id,
+                            )
+                            if reversible:
+                                add_edge(
+                                    related_instance,
+                                    junction_model,
+                                    related_pk,
+                                    junction_related_fks,
+                                    "one_to_many",
+                                    edge_id=edge_id,
+                                )
                             continue
-                        if relationship.primary_key:
+
+                        # Direct many_to_many (no junction model declared).
+                        custom_condition = _custom_join_condition(relationship.sql)
+                        if not relationship.foreign_key_columns and custom_condition is None:
+                            continue
+                        if relationship.primary_key_columns:
                             # An explicit target key is recorded: a direct TMDL many-to-many carries
                             # the source fromColumn as foreign_key and the target toColumn as
                             # primary_key, and either may be an alternate (non-primary) key. Each side
@@ -456,7 +570,6 @@ class SemanticGraph:
                             # and the local side joins on this model's primary key.
                             local_keys = model.primary_key_columns
                             remote_keys = relationship.foreign_key_columns
-                        custom_condition = _custom_join_condition(relationship.sql)
                         add_edge(
                             model_name,
                             related_instance,
@@ -478,189 +591,176 @@ class SemanticGraph:
                             )
                         continue
 
-                    junction_self_fks, junction_related_fks = relationship.junction_key_columns()
-                    if not junction_self_fks or not junction_related_fks:
-                        continue
-
-                    base_pk = model.primary_key_columns
-                    related_pk = (
-                        relationship.primary_key_columns
-                        if relationship.primary_key
-                        else self.models[related_model].primary_key_columns
-                    )
-
-                    add_edge(model_name, junction_model, base_pk, junction_self_fks, "one_to_many", edge_id=edge_id)
-                    if reversible:
-                        add_edge(junction_model, model_name, junction_self_fks, base_pk, "many_to_one", edge_id=edge_id)
-
-                    add_edge(
-                        junction_model,
-                        related_instance,
-                        junction_related_fks,
-                        related_pk,
-                        "many_to_one",
-                        edge_id=edge_id,
-                    )
-                    if reversible:
-                        add_edge(
-                            related_instance,
-                            junction_model,
-                            related_pk,
-                            junction_related_fks,
-                            "one_to_many",
-                            edge_id=edge_id,
-                        )
-                    continue
-
-                # Get the join key names
-                if relationship.type == "many_to_one":
-                    # This model has foreign key pointing to related model
-                    # Example: orders many_to_one customers (orders.customer_id -> customers.id)
-                    local_keys = relationship.foreign_key_columns  # [customer_id] (in orders)
-                    remote_keys = (
-                        relationship.primary_key_columns
-                        if relationship.primary_key
-                        else self.models[related_model].primary_key_columns
-                    )  # Use related model's primary key
-                else:
-                    # one_to_one or one_to_many: related model has foreign key pointing here
-                    # Example: customers one_to_many orders (customers.id <- orders.customer_id)
-                    local_keys = _relationship_local_key_columns(model, relationship)
-                    remote_keys = relationship.foreign_key_columns  # [customer_id] (in orders)
-
-                custom_condition = _custom_join_condition(relationship.sql)
-                add_edge(
-                    model_name,
-                    related_instance,
-                    local_keys,
-                    remote_keys,
-                    relationship.type,
-                    custom_condition,
-                    edge_id,
-                )
-                if reversible:
-                    add_edge(
-                        related_instance,
-                        model_name,
-                        remote_keys,
-                        local_keys,
-                        invert_relationship(relationship.type),
-                        _reverse_custom_join_condition(custom_condition),
-                        edge_id,
-                    )
-
-        # Role instances inherit the canonical target's explicitly role-aliased
-        # outgoing relationships. Scope nested roles by their parent instance so
-        # two identical role names below different parents remain distinct.
-        pending = [(instance, target, 1) for instance, target in self._role_models.items()]
-        expanded: set[str] = set()
-        while pending:
-            source_instance, source_model_name, depth = pending.pop(0)
-            if source_instance in expanded:
-                continue
-            expanded.add(source_instance)
-            if depth >= len(self.models):
-                continue
-            source_model = self.models[source_model_name]
-            for relationship in source_model.relationships:
-                if not relationship.active:
-                    continue
-                reversible = (relationship.metadata or {}).get("reversible") is not False
-                related_model = relationship.related_model
-                if related_model not in self.models:
-                    continue
-                nested_instance = f"{source_instance}${relationship.name}"
-                register_role_instance(nested_instance, related_model, source_instance)
-                self._relationship_instances[(source_instance, relationship.name)] = nested_instance
-                if relationship.type == "cross":
-                    add_edge(source_instance, nested_instance, [], [], "cross", edge_id=relationship.edge_id)
-                    if reversible:
-                        add_edge(nested_instance, source_instance, [], [], "cross", edge_id=relationship.edge_id)
-                elif relationship.type in {"many_to_one", "one_to_one", "one_to_many"}:
+                    # Get the join key names
                     if relationship.type == "many_to_one":
-                        local_keys = relationship.foreign_key_columns
+                        # This model has foreign key pointing to related model
+                        # Example: orders many_to_one customers (orders.customer_id -> customers.id)
+                        local_keys = relationship.foreign_key_columns  # [customer_id] (in orders)
                         remote_keys = (
                             relationship.primary_key_columns
-                            if relationship.primary_key
+                            if relationship.primary_key_columns
                             else self.models[related_model].primary_key_columns
-                        )
+                        )  # Use related model's primary key
                     else:
-                        local_keys = _relationship_local_key_columns(source_model, relationship)
-                        remote_keys = relationship.foreign_key_columns
+                        # one_to_one or one_to_many: related model has foreign key pointing here
+                        # Example: customers one_to_many orders (customers.id <- orders.customer_id)
+                        local_keys = _relationship_local_key_columns(model, relationship)
+                        remote_keys = relationship.foreign_key_columns  # [customer_id] (in orders)
+
                     custom_condition = _custom_join_condition(relationship.sql)
                     add_edge(
-                        source_instance,
-                        nested_instance,
+                        model_name,
+                        related_instance,
                         local_keys,
                         remote_keys,
                         relationship.type,
                         custom_condition,
-                        relationship.edge_id,
+                        edge_id,
                     )
                     if reversible:
                         add_edge(
-                            nested_instance,
-                            source_instance,
+                            related_instance,
+                            model_name,
                             remote_keys,
                             local_keys,
                             invert_relationship(relationship.type),
                             _reverse_custom_join_condition(custom_condition),
-                            relationship.edge_id,
+                            edge_id,
                         )
-                elif relationship.type == "many_to_many":
-                    if relationship.through:
-                        raise ValueError(
-                            f"Nested role path '{nested_instance}' uses a many_to_many relationship through "
-                            f"'{relationship.through}', which is not supported for role instances"
-                        )
-                    if not relationship.foreign_key:
-                        raise ValueError(
-                            f"Nested role path '{nested_instance}' has no keys for its many_to_many relationship"
-                        )
-                    if relationship.primary_key:
-                        local_keys = relationship.foreign_key_columns
-                        remote_keys = relationship.primary_key_columns
-                    else:
-                        local_keys = source_model.primary_key_columns
-                        remote_keys = relationship.foreign_key_columns
-                    custom_condition = _custom_join_condition(relationship.sql)
-                    add_edge(
-                        source_instance,
-                        nested_instance,
-                        local_keys,
-                        remote_keys,
-                        "one_to_many",
-                        custom_condition,
-                        relationship.edge_id,
-                    )
-                    if reversible:
+
+            # Role instances inherit the canonical target's outgoing relationships.
+            # Track per-path visited canonical models to prevent cyclic/exponential blowup,
+            # and defer unsupported nested many_to_many(through=...) errors until queried.
+            pending: deque[tuple[str, str, frozenset[str]]] = deque(
+                (instance, target, frozenset({new_role_owners[instance], target}))
+                for instance, target in new_role_models.items()
+            )
+            expanded: set[str] = set()
+            while pending:
+                source_instance, source_model_name, visited_models = pending.popleft()
+                if source_instance in expanded:
+                    continue
+                expanded.add(source_instance)
+                source_model = self.models[source_model_name]
+                for relationship in source_model.relationships:
+                    if not relationship.active:
+                        continue
+                    reversible = (relationship.metadata or {}).get("reversible") is not False
+                    related_model = relationship.related_model
+                    if related_model not in self.models:
+                        continue
+                    if related_model in visited_models:
+                        continue
+                    nested_instance = f"{source_instance}${relationship.name}"
+                    if relationship.type == "many_to_many":
+                        if relationship.through:
+                            new_deferred_role_errors[nested_instance] = (
+                                f"Nested role path '{nested_instance}' uses a many_to_many relationship through "
+                                f"'{relationship.through}', which is not supported for role instances"
+                            )
+                            continue
+                        custom_condition = _custom_join_condition(relationship.sql)
+                        if not relationship.foreign_key_columns and custom_condition is None:
+                            new_deferred_role_errors[nested_instance] = (
+                                f"Nested role path '{nested_instance}' has no keys for its many_to_many relationship"
+                            )
+                            continue
+                        register_role_instance(nested_instance, related_model, source_instance)
+                        new_relationship_instances[(source_instance, relationship.name)] = nested_instance
+                        if relationship.primary_key_columns:
+                            local_keys = relationship.foreign_key_columns or source_model.primary_key_columns
+                            remote_keys = relationship.primary_key_columns
+                        else:
+                            local_keys = source_model.primary_key_columns
+                            remote_keys = relationship.foreign_key_columns
                         add_edge(
-                            nested_instance,
                             source_instance,
-                            remote_keys,
+                            nested_instance,
                             local_keys,
-                            "many_to_one",
-                            _reverse_custom_join_condition(custom_condition),
+                            remote_keys,
+                            "one_to_many",
+                            custom_condition,
                             relationship.edge_id,
                         )
-                pending.append((nested_instance, related_model, depth + 1))
+                        if reversible:
+                            add_edge(
+                                nested_instance,
+                                source_instance,
+                                remote_keys,
+                                local_keys,
+                                "one_to_many",
+                                _reverse_custom_join_condition(custom_condition),
+                                relationship.edge_id,
+                            )
+                        pending.append((nested_instance, related_model, visited_models | {related_model}))
+                        continue
+
+                    register_role_instance(nested_instance, related_model, source_instance)
+                    new_relationship_instances[(source_instance, relationship.name)] = nested_instance
+                    if relationship.type == "cross":
+                        add_edge(source_instance, nested_instance, [], [], "cross", edge_id=relationship.edge_id)
+                        if reversible:
+                            add_edge(nested_instance, source_instance, [], [], "cross", edge_id=relationship.edge_id)
+                    elif relationship.type in {"many_to_one", "one_to_one", "one_to_many"}:
+                        if relationship.type == "many_to_one":
+                            local_keys = relationship.foreign_key_columns
+                            remote_keys = (
+                                relationship.primary_key_columns
+                                if relationship.primary_key_columns
+                                else self.models[related_model].primary_key_columns
+                            )
+                        else:
+                            local_keys = _relationship_local_key_columns(source_model, relationship)
+                            remote_keys = relationship.foreign_key_columns
+                        custom_condition = _custom_join_condition(relationship.sql)
+                        add_edge(
+                            source_instance,
+                            nested_instance,
+                            local_keys,
+                            remote_keys,
+                            relationship.type,
+                            custom_condition,
+                            relationship.edge_id,
+                        )
+                        if reversible:
+                            add_edge(
+                                nested_instance,
+                                source_instance,
+                                remote_keys,
+                                local_keys,
+                                invert_relationship(relationship.type),
+                                _reverse_custom_join_condition(custom_condition),
+                                relationship.edge_id,
+                            )
+                    pending.append((nested_instance, related_model, visited_models | {related_model}))
+
+            # Atomically publish rebuilt structures and clear dirty flag LAST.
+            self._adjacency = new_adjacency
+            self._role_models = new_role_models
+            self._role_owners = new_role_owners
+            self._relationship_instances = new_relationship_instances
+            self._deferred_role_errors = new_deferred_role_errors
+            self._relationship_path_cache = {}
+            self._adjacency_dirty = False
 
     def relationship_target_instance(self, source_instance: str, relationship: Relationship) -> str:
         """Return the query/SQL instance reached by a relationship from a source instance."""
-        if getattr(self, "_adjacency_dirty", True):
-            self.build_adjacency()
-        return self._relationship_instances.get((source_instance, relationship.name), relationship.related_model)
+        with self._graph_lock:
+            if getattr(self, "_adjacency_dirty", True):
+                self.build_adjacency()
+            return self._relationship_instances.get((source_instance, relationship.name), relationship.related_model)
 
     def instance_has_keyed_relationship(self, instance: str, query_instances: set[str]) -> bool:
         """Return whether an instance has a non-cross graph edge used by this query."""
-        if getattr(self, "_adjacency_dirty", True):
-            self.build_adjacency()
-        return any(
-            target in query_instances and relationship_type != "cross"
-            for target, _from_keys, _to_keys, relationship_type, _condition, _edge_id in self._adjacency.get(
-                instance, []
+        with self._graph_lock:
+            if getattr(self, "_adjacency_dirty", True):
+                self.build_adjacency()
+            return any(
+                target in query_instances and relationship_type != "cross"
+                for target, _from_keys, _to_keys, relationship_type, _condition, _edge_id in self._adjacency.get(
+                    instance, []
+                )
             )
-        )
 
     def directed_join_anchor(self, models: list[str]) -> str | None:
         """Return a selected root for a directed query, or None for ordinary graphs."""
@@ -670,14 +770,16 @@ class SemanticGraph:
             for relationship in model.relationships
         ):
             return None
-        if self._adjacency_dirty:
-            self.build_adjacency()
+        with self._graph_lock:
+            if self._adjacency_dirty:
+                self.build_adjacency()
+            adjacency = self._adjacency
         required = set(models)
         for candidate in models:
             reachable = {candidate}
             pending = [candidate]
             while pending:
-                for edge in self._adjacency.get(pending.pop(), []):
+                for edge in adjacency.get(pending.pop(), []):
                     target = edge[0]
                     if target not in reachable:
                         reachable.add(target)
@@ -710,29 +812,68 @@ class SemanticGraph:
         if from_model == to_model:
             return []
 
-        if getattr(self, "_adjacency_dirty", True):
-            self.build_adjacency()
-            self._adjacency_dirty = False
-
-        if from_model not in self.models and from_model not in self._role_models:
-            raise KeyError(f"Model {from_model} not found")
-        if to_model not in self.models and to_model not in self._role_models:
-            raise KeyError(f"Model {to_model} not found")
-
         context = frozenset(query_models) if query_models else None
         cache_key = (from_model, to_model, context)
-        cached = self._relationship_path_cache.get(cache_key)
-        if isinstance(cached, str):
-            if cached.startswith("Ambiguous join paths"):
-                raise AmbiguousJoinPathError(cached)
-            raise ValueError(cached)
-        if cached is not None:
-            return list(cached)
 
+        with self._graph_lock:
+            if getattr(self, "_adjacency_dirty", True):
+                self.build_adjacency()
+
+            deferred = getattr(self, "_deferred_role_errors", {})
+            if from_model in deferred:
+                raise ValueError(deferred[from_model])
+            if to_model in deferred:
+                raise ValueError(deferred[to_model])
+
+            if from_model not in self.models and from_model not in self._role_models:
+                raise KeyError(f"Model {from_model} not found")
+            if to_model not in self.models and to_model not in self._role_models:
+                raise KeyError(f"Model {to_model} not found")
+
+            cached = self._relationship_path_cache.get(cache_key)
+            if isinstance(cached, str):
+                if cached.startswith("Ambiguous join paths"):
+                    raise AmbiguousJoinPathError(cached)
+                raise ValueError(cached)
+            if cached is not None:
+                return list(cached)
+
+            adjacency = self._adjacency
+            role_models = self._role_models
+            version = self._version
+
+        def _store_cache(value: tuple[JoinPath, ...] | str) -> None:
+            with self._graph_lock:
+                if self._version == version and not self._adjacency_dirty:
+                    self._relationship_path_cache[cache_key] = value
+
+        # First run O(V + E) BFS to compute global minimum hop distances from from_model.
+        # Unreachable targets short-circuit immediately without simple-path blowup, and
+        # any shortest path to to_model must visit every intermediate node at its exact
+        # best_dist depth.
+        best_dist: dict[str, int] = {from_model: 0}
+        dist_queue: deque[str] = deque([from_model])
+        while dist_queue:
+            node = dist_queue.popleft()
+            if to_model in best_dist and best_dist[node] >= best_dist[to_model]:
+                continue
+            next_dist = best_dist[node] + 1
+            for edge in adjacency.get(node, []):
+                nxt = edge[0]
+                if nxt not in best_dist:
+                    best_dist[nxt] = next_dist
+                    if nxt != to_model:
+                        dist_queue.append(nxt)
+
+        if to_model not in best_dist:
+            message = f"No join path found between {from_model} and {to_model}"
+            _store_cache(message)
+            raise ValueError(message)
+
+        shortest_length = best_dist[to_model]
         queue: deque[tuple[str, tuple[JoinPath, ...], frozenset[str]]] = deque(
             [(from_model, tuple(), frozenset({from_model}))]
         )
-        shortest_length: int | None = None
         candidates: dict[tuple[object, ...], tuple[JoinPath, ...]] = {}
 
         def edge_sort_key(edge):
@@ -762,13 +903,16 @@ class SemanticGraph:
 
         while queue:
             current, path, visited = queue.popleft()
-            if shortest_length is not None and len(path) >= shortest_length:
+            if len(path) >= shortest_length:
                 continue
 
+            next_len = len(path) + 1
             for next_model, from_keys, to_keys, relationship_type, custom_condition, edge_id in sorted(
-                self._adjacency.get(current, []), key=edge_sort_key
+                adjacency.get(current, []), key=edge_sort_key
             ):
                 if next_model in visited:
+                    continue
+                if best_dist.get(next_model) != next_len:
                     continue
                 new_path = path + (
                     JoinPath(
@@ -778,21 +922,20 @@ class SemanticGraph:
                         to_columns=to_keys,
                         relationship=relationship_type,
                         custom_condition=custom_condition,
-                        from_target_model=self._role_models.get(current, current),
-                        to_target_model=self._role_models.get(next_model, next_model),
+                        from_target_model=role_models.get(current, current),
+                        to_target_model=role_models.get(next_model, next_model),
                         edge_id=edge_id,
                     ),
                 )
 
                 if next_model == to_model:
-                    shortest_length = len(new_path)
                     candidates[path_signature(new_path)] = new_path
-                elif shortest_length is None or len(new_path) < shortest_length:
+                elif next_len < shortest_length:
                     queue.append((next_model, new_path, visited | {next_model}))
 
         if not candidates:
             message = f"No join path found between {from_model} and {to_model}"
-            self._relationship_path_cache[cache_key] = message
+            _store_cache(message)
             raise ValueError(message)
 
         ordered_candidates = [candidates[key] for key in sorted(candidates, key=repr)]
@@ -805,7 +948,7 @@ class SemanticGraph:
             preferred = [path for path in ordered_candidates if out_of_query_hops(path) == best_score]
             if len(preferred) == 1:
                 selected = preferred[0]
-                self._relationship_path_cache[cache_key] = selected
+                _store_cache(selected)
                 return list(selected)
             ordered_candidates = preferred
 
@@ -824,11 +967,11 @@ class SemanticGraph:
                 + "; ".join(routes)
                 + ". Define a unique relationship route before querying these models."
             )
-            self._relationship_path_cache[cache_key] = message
+            _store_cache(message)
             raise AmbiguousJoinPathError(message)
 
         selected = ordered_candidates[0]
-        self._relationship_path_cache[cache_key] = selected
+        _store_cache(selected)
         return list(selected)
 
     def find_all_models_for_query(self, dimensions: list[str], measures: list[str]) -> set[str]:

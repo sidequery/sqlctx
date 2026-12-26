@@ -14,7 +14,7 @@ from sqlctx.core.semantic_graph import SemanticGraph
         ("total * 2", "events", {"events.total"}),
         ("total * 2", None, {"total"}),
         ("other.total * 2", "events", {"other.total"}),
-        ("missing.total * 2", "events", {"total"}),
+        ("missing.total * 2", "events", {"missing.total"}),
     ],
 )
 def test_derived_dependency_context_precedes_global_shadow_only_for_bare_names(sql, context, expected):

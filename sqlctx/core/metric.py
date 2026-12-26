@@ -153,6 +153,7 @@ class Metric(GovernedObject):
                         exp.Median: "median",
                     }
                     for agg_class_name, agg_name in {
+                        "ApproxDistinct": "approx_count_distinct",
                         "Stddev": "stddev",
                         "StddevPop": "stddev_pop",
                         "Variance": "variance",
@@ -208,6 +209,8 @@ class Metric(GovernedObject):
                             "variance_pop": "variance_pop",
                             "var_pop": "variance_pop",
                             "count": "count",
+                            "approx_count_distinct": "approx_count_distinct",
+                            "approx_distinct": "approx_count_distinct",
                         }
                         if func_name in func_map:
                             agg_func = func_map[func_name]
@@ -298,7 +301,13 @@ class Metric(GovernedObject):
             for i, im in enumerate(self.inner_metrics):
                 if not isinstance(im, dict) or not im.get("name"):
                     raise ValueError(f"cohort metric inner_metrics[{i}] must be a dict with at least a 'name' key")
-                im_agg = im.get("agg", "count").upper()
+                raw_agg = im.get("agg")
+                if raw_agg is None:
+                    im_agg = "COUNT"
+                elif isinstance(raw_agg, str):
+                    im_agg = (raw_agg.strip() or "count").upper()
+                else:
+                    raise ValueError(f"cohort metric inner_metrics[{i}] ('{im['name']}') 'agg' must be a string")
                 if im_agg != "COUNT" and not im.get("sql"):
                     raise ValueError(
                         f"cohort metric inner_metrics[{i}] ('{im['name']}') "
