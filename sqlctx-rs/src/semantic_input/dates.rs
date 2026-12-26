@@ -16,7 +16,7 @@ pub(super) fn normalize_transpiled(
     source: DialectType,
     target: DialectType,
 ) -> Result<String> {
-    if source != DialectType::Snowflake
+    if source == DialectType::DuckDB
         || target != DialectType::DuckDB
         || !sql
             .as_bytes()
@@ -35,7 +35,7 @@ pub(super) fn normalize_transpiled(
             if let Some(unit) = generated_unit(&function.args[0]) {
                 function.args.swap(1, 2);
                 function.name = "DATE_DIFF".into();
-                if unit == "week" {
+                if source == DialectType::Snowflake && unit == "week" {
                     // Snowflake's default WEEK_START=0 (also 1) counts Monday
                     // boundaries. DuckDB counts complete seven-day spans unless
                     // both ends are truncated to their calendar weeks first.
@@ -195,5 +195,23 @@ mod tests {
             normalize_transpiled(&once, DialectType::Snowflake, DialectType::DuckDB).unwrap(),
             once
         );
+    }
+
+    #[test]
+    fn tsql_redshift_and_bigquery_datediff_normalized_to_duckdb() {
+        let generated = "SELECT DATEDIFF(DAY, end_date, start_date)";
+        for source in [
+            DialectType::TSQL,
+            DialectType::Redshift,
+            DialectType::BigQuery,
+        ] {
+            let normalized =
+                normalize_transpiled(generated, source, DialectType::DuckDB).unwrap();
+            let expression = projection(&normalized);
+            let arguments = date_function(&expression, "DATE_DIFF", "day");
+            assert_eq!(arguments.len(), 2);
+            date_column(&arguments[0], "start_date");
+            date_column(&arguments[1], "end_date");
+        }
     }
 }

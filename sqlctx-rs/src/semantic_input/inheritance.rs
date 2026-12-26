@@ -89,13 +89,82 @@ fn resolve_model(
     Ok(model)
 }
 
+fn visibility_rank(value: Option<&str>) -> u8 {
+    match value {
+        Some("private") => 2,
+        Some("internal") => 1,
+        _ => 0,
+    }
+}
+
+fn strip_mustache(expr: &str) -> &str {
+    let trimmed = expr.trim();
+    if trimmed.starts_with("{{") && trimmed.ends_with("}}") {
+        trimmed[2..trimmed.len() - 2].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn merge_security_json(parent: Option<Value>, child: Option<Value>, name: &str) -> Result<Option<Value>> {
+    let parent = parent.filter(|v| !v.is_null());
+    let child = child.filter(|v| !v.is_null());
+    match (parent, child) {
+        (None, None) => Ok(None),
+        (Some(p), None) => Ok(Some(p)),
+        (None, Some(c)) => Ok(Some(c)),
+        (Some(p), Some(c)) => {
+            let path = format!("models.{name}.security");
+            let p_policy: crate::core::SecurityPolicy =
+                serde_json::from_value(p).map_err(|error| invalid(&path, error))?;
+            let c_policy: crate::core::SecurityPolicy =
+                serde_json::from_value(c).map_err(|error| invalid(&path, error))?;
+            let merged = merge_security_policies(&p_policy, &c_policy);
+            serde_json::to_value(merged)
+                .map(Some)
+                .map_err(|error| invalid(&path, error))
+        }
+    }
+}
+
+pub(crate) fn merge_security_policies(
+    parent: &crate::core::SecurityPolicy,
+    child: &crate::core::SecurityPolicy,
+) -> crate::core::SecurityPolicy {
+    use crate::core::AccessRule;
+    let access = match (&parent.access, &child.access) {
+        (AccessRule::Bool(false), _) | (_, AccessRule::Bool(false)) => AccessRule::Bool(false),
+        (AccessRule::Bool(true), other) | (other, AccessRule::Bool(true)) => other.clone(),
+        (AccessRule::Expression(p), AccessRule::Expression(c)) => {
+            let p_expr = strip_mustache(p);
+            let c_expr = strip_mustache(c);
+            if p_expr == c_expr {
+                AccessRule::Expression(p.clone())
+            } else {
+                AccessRule::Expression(format!("(({p_expr}) and ({c_expr}))"))
+            }
+        }
+    };
+    let mut seen = HashSet::new();
+    let row_filters = parent
+        .row_filters
+        .iter()
+        .chain(&child.row_filters)
+        .filter(|filter| seen.insert((*filter).clone()))
+        .cloned()
+        .collect();
+    crate::core::SecurityPolicy {
+        access,
+        row_filters,
+    }
+}
+
 fn merge(
     mut child: Map<String, Value>,
     mut parent: Map<String, Value>,
     name: &str,
 ) -> Result<Map<String, Value>> {
-    // Match Python merge_model: named collections override by name; invariant
-    // filters always accumulate, and the parent's security remains authoritative.
+    // Named collections override by name; invariant and required filters accumulate.
     for field in [
         "dimensions",
         "metrics",
@@ -112,6 +181,7 @@ fn merge(
         for value in [parent.remove(field), child.remove(field)]
             .into_iter()
             .flatten()
+            .filter(|value| !value.is_null())
         {
             let entries = value
                 .as_array()
@@ -137,6 +207,28 @@ fn merge(
             }
         }
         parent.insert(field.to_owned(), Value::Array(items));
+    }
+    // Combine parent and child security conjunctively so child cannot weaken
+    // parent policies and extending an unrestricted parent preserves child RLS.
+    let parent_security = parent.remove("security");
+    let child_security = child.remove("security");
+    if let Some(merged_security) = merge_security_json(parent_security, child_security, name)? {
+        parent.insert("security".into(), merged_security);
+    }
+    // Propagate the stricter of parent and child visibility.
+    let parent_vis = parent.remove("visibility");
+    let child_vis = child.remove("visibility");
+    let merged_vis = match (
+        parent_vis.as_ref().and_then(Value::as_str),
+        child_vis.as_ref().and_then(Value::as_str),
+    ) {
+        (p, c) if visibility_rank(c) > visibility_rank(p) => child_vis,
+        (Some(_), _) => parent_vis,
+        (None, Some(_)) => child_vis,
+        _ => parent_vis.or(child_vis),
+    };
+    if let Some(vis) = merged_vis.filter(|v| !v.is_null()) {
+        parent.insert("visibility".into(), vis);
     }
     // A replacement source supersedes all parent source kinds. A lone
     // explicit null still clears only its corresponding inherited field.
@@ -164,17 +256,23 @@ fn merge(
         "auto_dimensions",
         "schema_exposure",
         "meta",
+        "dax",
+        "expression_language",
     ] {
         if let Some(value) = child.remove(field) {
-            parent.insert(field.to_owned(), value);
+            if !value.is_null() || matches!(field, "table" | "sql" | "source_uri" | "primary_key") {
+                parent.insert(field.to_owned(), value);
+            }
         }
     }
-    // Python retains these fields from the parent, including inherited policy.
-    // Preserve unexpected child fields so the normal decoder still rejects them.
+    // Preserve governance/descriptive fields from child when non-null, and
+    // preserve unexpected child fields so the normal decoder still rejects them.
     for (field, value) in child {
-        if !matches!(field.as_str(), "security" | "dax" | "expression_language")
-            && !DESCRIPTIVE_FIELDS.contains(&field.as_str())
-        {
+        if DESCRIPTIVE_FIELDS.contains(&field.as_str()) {
+            if !value.is_null() {
+                parent.insert(field, value);
+            }
+        } else {
             parent.insert(field, value);
         }
     }
@@ -245,5 +343,61 @@ mod tests {
         .is_err());
         let child = json!({"name":"child","extends":"a","table":"child_table"});
         assert!(resolve(&[models[0].clone(), child], true).is_err());
+    }
+
+    #[test]
+    fn child_security_visibility_and_governance_are_preserved_and_combined() {
+        let models = vec![
+            json!({
+                "name": "base",
+                "table": "sales",
+                "visibility": "public",
+                "dimensions": [{"name": "id"}]
+            }),
+            json!({
+                "name": "restricted_child",
+                "extends": "base",
+                "visibility": "private",
+                "security": {
+                    "access": "user.role == 'analyst'",
+                    "row_filters": ["tenant_id = {{ user.tenant }}"]
+                },
+                "expression_language": "dax",
+                "owner": "data-eng",
+                "dimensions": null
+            }),
+            json!({
+                "name": "grandchild",
+                "extends": "restricted_child",
+                "visibility": "public",
+                "security": {
+                    "access": "user.region == 'US'",
+                    "row_filters": ["region = 'US'"]
+                }
+            }),
+        ];
+        let output = resolve(&models, false).unwrap();
+        let child = &output[1];
+        assert_eq!(child["visibility"], "private");
+        assert_eq!(child["security"]["access"], "user.role == 'analyst'");
+        assert_eq!(
+            child["security"]["row_filters"],
+            json!(["tenant_id = {{ user.tenant }}"])
+        );
+        assert_eq!(child["expression_language"], "dax");
+        assert_eq!(child["owner"], "data-eng");
+        assert_eq!(child["dimensions"], json!([{"name": "id"}]));
+
+        let grandchild = &output[2];
+        // Child cannot weaken parent visibility or policy.
+        assert_eq!(grandchild["visibility"], "private");
+        assert_eq!(
+            grandchild["security"]["access"],
+            "(user.role == 'analyst') and (user.region == 'US')"
+        );
+        assert_eq!(
+            grandchild["security"]["row_filters"],
+            json!(["tenant_id = {{ user.tenant }}", "region = 'US'"])
+        );
     }
 }

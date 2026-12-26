@@ -23,8 +23,8 @@ pub(crate) mod catalogs;
 mod dates;
 pub(crate) mod dialects;
 mod fragments;
-mod inheritance;
-mod literals;
+pub(crate) mod inheritance;
+pub(crate) mod literals;
 pub(crate) mod policies;
 pub(crate) mod required_filters;
 
@@ -102,7 +102,7 @@ pub(crate) fn with_semantic_stack<T: Send>(
         // spawning and joining an OS thread for each synchronous bridge call.
         #[cfg(feature = "python")]
         {
-            stacker::grow(16 * 1024 * 1024, || {
+            stacker::maybe_grow(2 * 1024 * 1024, 16 * 1024 * 1024, || {
                 SEMANTIC_WORKER.set(true);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
                 SEMANTIC_WORKER.set(false);

@@ -5,9 +5,7 @@
 //! while a string attribute cannot escape into SQL syntax.
 
 use minijinja::{value::ValueKind, Environment, Error, ErrorKind, UndefinedBehavior};
-use once_cell::sync::Lazy;
-use polyglot_sql::{DialectType, Expression};
-use regex::{Captures, Regex};
+use polyglot_sql::DialectType;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -113,6 +111,12 @@ impl SecurityPolicy {
     }
 }
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const POLICY_TEMPLATE_FUEL: u64 = 100_000;
+
 pub fn evaluate_access(
     access: &AccessRule,
     user_attributes: Option<&Map<String, Value>>,
@@ -127,6 +131,7 @@ pub fn evaluate_access(
 
     let mut environment = Environment::new();
     environment.set_undefined_behavior(UndefinedBehavior::Strict);
+    environment.set_fuel(Some(POLICY_TEMPLATE_FUEL));
     let empty_attributes = Map::new();
     let attributes = user_attributes.unwrap_or(&empty_attributes);
     let evaluate = || -> Result<bool, Error> {
@@ -148,40 +153,45 @@ pub fn evaluate_access(
     })
 }
 
-// Remove author quotes immediately surrounding an output placeholder. The
-// formatter supplies the complete SQL literal, including quotes when needed.
-// Separate alternatives replace Python's same-quote backreference, which the
-// Rust regex engine intentionally does not support.
-static HUGGING_QUOTES: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"'\s*(\{\{.*?\}\})\s*'|"\s*(\{\{.*?\}\})\s*""#)
-        .expect("valid quoted policy placeholder pattern")
-});
+struct CapturedPolicyOutput {
+    marker: String,
+    sql: String,
+    text: String,
+}
 
 fn render_row_filter_in_dialect(
     template: &str,
     user_attributes: &Map<String, Value>,
     dialect: DialectType,
 ) -> Result<String, PolicyError> {
-    let normalized = HUGGING_QUOTES.replace_all(template, |captures: &Captures<'_>| {
-        captures
-            .get(1)
-            .or_else(|| captures.get(2))
-            .expect("quoted placeholder alternative has a capture")
-            .as_str()
-            .to_owned()
-    });
+    static MARKER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = MARKER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut prefix = format!("__sqlctx_policy_{seq}_");
+    let attr_text = serde_json::to_string(user_attributes).unwrap_or_default();
+    while template.contains(&prefix) || attr_text.contains(&prefix) {
+        prefix.push('_');
+    }
+
+    let outputs = Arc::new(Mutex::new(Vec::<CapturedPolicyOutput>::new()));
+    let formatter_outputs = outputs.clone();
+    let formatter_prefix = prefix.clone();
+
     let mut environment = Environment::new();
     environment.set_undefined_behavior(UndefinedBehavior::Strict);
+    environment.set_fuel(Some(POLICY_TEMPLATE_FUEL));
     environment.set_formatter(move |output, _state, value| {
-        match value.kind() {
+        let (sql, text) = match value.kind() {
             ValueKind::Undefined => {
                 return Err(Error::new(
                     ErrorKind::UndefinedError,
                     "row filter references an undefined user attribute",
                 ));
             }
-            ValueKind::None => output.write_str("NULL")?,
-            ValueKind::Bool => output.write_str(if value.is_true() { "TRUE" } else { "FALSE" })?,
+            ValueKind::None => ("NULL".to_owned(), "NULL".to_owned()),
+            ValueKind::Bool => {
+                let s = if value.is_true() { "TRUE" } else { "FALSE" }.to_owned();
+                (s.clone(), s)
+            }
             ValueKind::Number => {
                 let numeric = f64::try_from(value.clone())?;
                 if !numeric.is_finite() {
@@ -190,19 +200,13 @@ fn render_row_filter_in_dialect(
                         "row filter requires a finite numeric attribute",
                     ));
                 }
-                write!(output, "{value}")?;
+                let s = value.to_string();
+                (s.clone(), s)
             }
             ValueKind::String => {
                 let text = value.as_str().expect("string kind has a string value");
-                // Values must be quoted for the parser that consumes the
-                // rendered template, including dialect-specific backslashes.
-                let literal = Expression::string(text);
-                let sql =
-                    crate::semantic_input::dialects::emit(literal, DialectType::DuckDB, dialect)
-                        .map_err(|error| {
-                            Error::new(ErrorKind::InvalidOperation, error.to_string())
-                        })?;
-                output.write_str(&sql)?;
+                let sql = crate::semantic_input::dialects::string_literal(text, dialect);
+                (sql, text.to_owned())
             }
             kind => {
                 return Err(Error::new(
@@ -210,18 +214,176 @@ fn render_row_filter_in_dialect(
                     format!("unsupported user-attribute type for a row filter: {kind}"),
                 ));
             }
-        }
+        };
+        let mut captured = formatter_outputs.lock().map_err(|_| {
+            Error::new(ErrorKind::InvalidOperation, "policy rendering state poisoned")
+        })?;
+        let marker = format!("{formatter_prefix}val_{}_end", captured.len());
+        captured.push(CapturedPolicyOutput {
+            marker: marker.clone(),
+            sql,
+            text,
+        });
+        output.write_str(&marker)?;
         Ok(())
     });
-    let render = || -> Result<String, Error> {
-        environment
-            .template_from_str(&normalized)?
-            .render(serde_json::json!({"user": user_attributes}))
-    };
-    render().map_err(|error| PolicyError::RowFilter {
+
+    let rendered = environment
+        .template_from_str(template)
+        .and_then(|compiled| compiled.render(serde_json::json!({"user": user_attributes})))
+        .map_err(|error| PolicyError::RowFilter {
+            template: template.to_owned(),
+            detail: error.to_string(),
+        })?;
+
+    let captured = outputs.lock().map_err(|_| PolicyError::RowFilter {
         template: template.to_owned(),
-        detail: error.to_string(),
+        detail: "policy rendering state poisoned".to_owned(),
+    })?;
+    if captured.is_empty() {
+        return Ok(rendered);
+    }
+
+    replace_policy_markers(&rendered, &captured, dialect).map_err(|detail| PolicyError::RowFilter {
+        template: template.to_owned(),
+        detail,
     })
+}
+
+fn replace_policy_markers(
+    sql: &str,
+    outputs: &[CapturedPolicyOutput],
+    dialect: DialectType,
+) -> Result<String, String> {
+    use polyglot_sql::expressions::Literal;
+    use polyglot_sql::tokens::TokenType;
+
+    let tokens = crate::semantic_input::dialects::tokenize(sql, dialect)
+        .map_err(|error| format!("Invalid SQL quoting in row filter template: {error}"))?;
+    let offsets: Vec<usize> = sql
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain([sql.len()])
+        .collect();
+    let token_spans: Vec<(usize, usize)> = tokens
+        .iter()
+        .map(|token| {
+            let start = *offsets
+                .get(token.span.start)
+                .ok_or("Invalid SQL token span")?;
+            let end = *offsets.get(token.span.end).ok_or("Invalid SQL token span")?;
+            Ok((start, end))
+        })
+        .collect::<Result<Vec<_>, &'static str>>()?;
+
+    let mut replacements: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    let mut literals: BTreeMap<(usize, usize), String> = BTreeMap::new();
+
+    for output in outputs {
+        let mut occurrences = sql.match_indices(&output.marker);
+        let Some((position, _)) = occurrences.next() else {
+            return Err("Row filter output requires a SQL value context".into());
+        };
+        if occurrences.next().is_some() {
+            return Err("Ambiguous row filter output marker".into());
+        }
+        let idx = token_spans
+            .binary_search_by(|&(start, end)| {
+                if position < start {
+                    std::cmp::Ordering::Greater
+                } else if position >= end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .map_err(|_| "Row filter output requires a SQL value context".to_owned())?;
+        let token = &tokens[idx];
+        let (start, end) = token_spans[idx];
+
+        if matches!(
+            token.token_type,
+            TokenType::String
+                | TokenType::DollarString
+                | TokenType::ByteString
+                | TokenType::EscapeString
+        ) {
+            let raw = sql.get(start..end).ok_or("Invalid SQL token span")?;
+            if matches!(
+                token.token_type,
+                TokenType::ByteString | TokenType::EscapeString
+            ) || crate::semantic_input::dialects::uses_backslash_string_escape(dialect)
+                || dialect == DialectType::Athena
+            {
+                let prefix = &sql[start..position];
+                if !(prefix.len() - prefix.trim_end_matches('\\').len()).is_multiple_of(2) {
+                    return Err(
+                        "Row filter output cannot follow an unpaired SQL escape character".into(),
+                    );
+                }
+            }
+            let value = match literals.entry((start, end)) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if token.token_type == TokenType::EscapeString {
+                        entry.insert(
+                            crate::semantic_input::literals::decode_postgres(raw)
+                                .map_err(|error| error.to_string())?,
+                        )
+                    } else if token.token_type == TokenType::DollarString {
+                        entry.insert(polyglot_sql::tokens::parse_dollar_string_token(raw).1)
+                    } else {
+                        let normalized = crate::semantic_input::dialects::fragment(
+                            raw,
+                            dialect,
+                            crate::semantic_input::dialects::Fragment::Scalar,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let expression = crate::core::parse_semantic_expression(&normalized)
+                            .map_err(|error| error.to_string())?;
+                        let text = match crate::core::literal(&expression) {
+                            Some(Literal::String(text)) => text.clone(),
+                            Some(Literal::DollarString(text)) => {
+                                polyglot_sql::tokens::parse_dollar_string_token(text).1
+                            }
+                            _ => {
+                                return Err(
+                                    "Row filter output requires an ordinary SQL string literal"
+                                        .into(),
+                                )
+                            }
+                        };
+                        entry.insert(text)
+                    }
+                }
+            };
+            *value = value.replace(&output.marker, &output.text);
+        } else if token.token_type == TokenType::Identifier
+            && sql
+                .get(start..end)
+                .is_some_and(|raw| raw.starts_with('"') && raw.ends_with('"'))
+            && token.text.trim() == output.marker
+        {
+            // Backwards compatibility for legacy standalone "{{ user.attr }}" templates.
+            replacements.insert((start, end), output.sql.clone());
+        } else if token.token_type == TokenType::Var && token.text == output.marker {
+            replacements.insert((start, end), output.sql.clone());
+        } else {
+            return Err("Row filter output requires a SQL value context".into());
+        }
+    }
+
+    for (span, value) in literals {
+        replacements.insert(
+            span,
+            crate::semantic_input::dialects::string_literal(&value, dialect),
+        );
+    }
+    let mut rendered = sql.to_owned();
+    for ((start, end), replacement) in replacements.into_iter().rev() {
+        rendered.replace_range(start..end, &replacement);
+    }
+    Ok(rendered)
 }
 
 #[cfg(test)]
@@ -395,5 +557,61 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<SecurityPolicy>(value).is_err());
         }
+    }
+
+    #[test]
+    fn partial_literal_and_multiline_placeholders_prevent_rls_sqli() {
+        let user = attributes(json!({
+            "prefix": " OR 1=1 OR org_path != ",
+            "team": "alpha' OR 1=1 --",
+            "x": "US' OR 1=1 --"
+        }));
+        assert_eq!(
+            render_row_filter("org_path LIKE '{{ user.prefix }}%'", &user).unwrap(),
+            "org_path LIKE ' OR 1=1 OR org_path != %'"
+        );
+        assert_eq!(
+            render_row_filter("tag = '{{ user.team }}_prod'", &user).unwrap(),
+            "tag = 'alpha'' OR 1=1 --_prod'"
+        );
+        assert_eq!(
+            render_row_filter("region = '{{\n user.x \n}}'", &user).unwrap(),
+            "region = 'US'' OR 1=1 --'"
+        );
+        // Partial double-quoted identifier breakout must fail closed.
+        assert!(render_row_filter("col = \"pre_{{ user.x }}\"", &user).is_err());
+    }
+
+    #[test]
+    fn redshift_doris_starrocks_escape_row_filter_strings_safely() {
+        let user = attributes(json!({"val": r"\' OR 1=1 --"}));
+        let redshift =
+            render_row_filter_in_dialect("tenant = {{ user.val }}", &user, DialectType::Redshift)
+                .unwrap();
+        assert_eq!(redshift, r"tenant = '\'' OR 1=1 --'");
+        for dialect in [DialectType::Doris, DialectType::StarRocks] {
+            let rendered =
+                render_row_filter_in_dialect("tenant = {{ user.val }}", &user, dialect).unwrap();
+            assert_eq!(rendered, r"tenant = '\\'' OR 1=1 --'");
+        }
+    }
+
+    #[test]
+    fn minijinja_fuel_prevents_cpu_exhaustion_in_policies() {
+        let user = attributes(json!({}));
+        let evil = "{% for i in range(1000) %}{% for j in range(1000) %}x{% endfor %}{% endfor %}";
+        assert!(matches!(
+            render_row_filter(evil, &user),
+            Err(PolicyError::RowFilter { .. })
+        ));
+        assert!(matches!(
+            evaluate_access(
+                &AccessRule::Expression(
+                    "range(1000)|list|length > 0 and range(100000)|list|length > 0".into()
+                ),
+                Some(&user)
+            ),
+            Err(PolicyError::AccessExpression { .. })
+        ));
     }
 }

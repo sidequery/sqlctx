@@ -89,10 +89,12 @@ pub(crate) fn decode_with_dialect(
             _ => None,
         };
         let invariant_filters = match model.get("invariant_filters") {
-            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
-                SqlctxError::Validation(format!("Model '{name}' invariant filters: {error}"))
-            })?,
-            None => Vec::new(),
+            Some(value) if !value.is_null() => {
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    SqlctxError::Validation(format!("Model '{name}' invariant filters: {error}"))
+                })?
+            }
+            _ => Vec::new(),
         };
         policies.insert(
             name.to_owned(),
@@ -237,6 +239,41 @@ pub(super) fn resolve_population<'a>(
     Ok(population)
 }
 
+fn expand_model_placeholder_for_policy(
+    template: &str,
+    instance: &str,
+    source_dialect: DialectType,
+) -> Result<String> {
+    if !template.contains("{model}") {
+        return Ok(template.to_owned());
+    }
+    let quoted_instance = super::dialects::configured(source_dialect)
+        .generate(&Expression::Identifier(Identifier::quoted(instance)))
+        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+    // Protect Jinja tags while tokenizing SQL so `{model}` is expanded before
+    // Jinja renders user attributes (preventing `{model}` attribute impersonation).
+    let jinja_re = regex::Regex::new(r"\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|\{#[\s\S]*?#\}").unwrap();
+    let mut prefix = "__sqlctx_policy_jinja_".to_owned();
+    while template.contains(&prefix) {
+        prefix.push('_');
+    }
+    let mut tags = Vec::new();
+    let masked = jinja_re.replace_all(template, |captures: &regex::Captures<'_>| {
+        let token = format!("{prefix}{}__", tags.len());
+        tags.push((token.clone(), captures[0].to_owned()));
+        token
+    });
+    let mut expanded = crate::core::replace_model_placeholder_in_dialect(
+        &masked,
+        Some(&quoted_instance),
+        source_dialect,
+    )?;
+    for (token, original) in tags {
+        expanded = expanded.replace(&token, &original);
+    }
+    Ok(expanded)
+}
+
 pub(super) fn prepare_with_dialects(
     graph: &SemanticGraph,
     policies: &HashMap<String, ModelPolicies>,
@@ -259,13 +296,22 @@ pub(super) fn prepare_with_dialects(
         let Some(policy) = policies.get(&model.name) else {
             continue;
         };
+        let source_dialect = policy.source_dialect.unwrap_or(DialectType::DuckDB);
         if let Some(security) = &policy.security {
-            let rendered = security
-                .render_for_model_with_dialect(
-                    instance,
-                    user_attributes,
-                    policy.source_dialect.unwrap_or(DialectType::DuckDB),
-                )
+            // Expand `{model}` before Jinja rendering so caller attributes
+            // containing `{model}` cannot be substituted into the model name.
+            let expanded_security = SecurityPolicy {
+                access: security.access.clone(),
+                row_filters: security
+                    .row_filters
+                    .iter()
+                    .map(|template| {
+                        expand_model_placeholder_for_policy(template, instance, source_dialect)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            let rendered = expanded_security
+                .render_for_model_with_dialect(instance, user_attributes, source_dialect)
                 .map_err(|error| SqlctxError::Security(error.to_string()))?;
             if !rendered.is_empty() {
                 let qualified = rendered
@@ -273,8 +319,8 @@ pub(super) fn prepare_with_dialects(
                     .map(|filter| {
                         source_predicate(
                             &super::dialects::fragment(
-                                &filter.replace("{model}", instance),
-                                policy.source_dialect.unwrap_or(DialectType::DuckDB),
+                                filter,
+                                source_dialect,
                                 super::dialects::Fragment::Predicate,
                             )?,
                             instance,
@@ -291,10 +337,12 @@ pub(super) fn prepare_with_dialects(
                 .invariant_filters
                 .iter()
                 .map(|filter| {
+                    let expanded =
+                        expand_model_placeholder_for_policy(filter, instance, source_dialect)?;
                     source_predicate(
                         &super::dialects::fragment(
-                            &filter.replace("{model}", instance),
-                            policy.source_dialect.unwrap_or(DialectType::DuckDB),
+                            &expanded,
+                            source_dialect,
                             super::dialects::Fragment::Predicate,
                         )?,
                         instance,
@@ -309,6 +357,20 @@ pub(super) fn prepare_with_dialects(
         }
     }
     Ok((prepared, population.models))
+}
+
+fn canonical_qualifier<'a>(graph: &SemanticGraph, name: &'a str) -> &'a str {
+    if graph.get_model(name).is_some() {
+        name
+    } else if let Some(stripped) = name.strip_suffix("_cte") {
+        if graph.get_model(stripped).is_some() {
+            stripped
+        } else {
+            name
+        }
+    } else {
+        name
+    }
 }
 
 pub(super) struct Population<'a> {
@@ -329,6 +391,7 @@ impl<'a> Population<'a> {
     }
 
     pub(super) fn add_model(&mut self, model: &str) {
+        let model = canonical_qualifier(self.graph, model);
         if self.graph.get_model(model).is_some() {
             self.models.insert(model.to_owned());
             if let Some(root) = self.graph.role_root_owner(model) {
@@ -369,6 +432,7 @@ impl<'a> Population<'a> {
             return Ok(Some((owner, metric.clone())));
         }
         if let Some((model, name)) = reference.split_once('.') {
+            let model = canonical_qualifier(self.graph, model);
             return Ok(self.graph.get_model(model).and_then(|definition| {
                 definition
                     .get_metric(name)
@@ -424,6 +488,25 @@ impl<'a> Population<'a> {
                     self.metric(reference, owner.as_deref())?;
                 }
             }
+            MetricType::Cumulative => {
+                if let Some(reference) = metric.base_metric.as_deref() {
+                    self.metric(reference, owner.as_deref())?;
+                }
+                if let Some(sql) = metric.window_expression.as_deref().filter(|sql| *sql != "*") {
+                    self.expression(sql, owner.as_deref())?;
+                }
+                if let Some(sql) = metric.sql.as_deref().filter(|sql| *sql != "*") {
+                    if metric.agg.is_some() || metric.sql_is_complete {
+                        for column in contextual_columns(sql, owner.as_deref())? {
+                            if let Some(model) = column.table.as_ref() {
+                                self.add_model(&model.name);
+                            }
+                        }
+                    } else {
+                        self.expression(sql, owner.as_deref())?;
+                    }
+                }
+            }
             _ => {
                 if let Some(sql) = metric.sql.as_deref().filter(|sql| *sql != "*") {
                     if metric.agg.is_some() || metric.sql_is_complete {
@@ -446,6 +529,7 @@ impl<'a> Population<'a> {
 
     pub(super) fn field(&mut self, reference: &str) -> Result<()> {
         if let Some((model, name)) = reference.split_once('.') {
+            let model = canonical_qualifier(self.graph, model);
             self.add_model(model);
             let name = base_field(name);
             if let Some(sql) = self
@@ -467,10 +551,14 @@ impl<'a> Population<'a> {
         Ok(())
     }
 
-    fn column(&mut self, column: &Column, context: Option<&str>) -> Result<()> {
-        let reference = column.table.as_ref().map_or_else(
+    pub(super) fn column(&mut self, column: &Column, context: Option<&str>) -> Result<()> {
+        let table_name = column
+            .table
+            .as_ref()
+            .map(|table| canonical_qualifier(self.graph, &table.name));
+        let reference = table_name.map_or_else(
             || column.name.name.clone(),
-            |table| format!("{}.{}", table.name, column.name.name),
+            |table| format!("{table}.{}", column.name.name),
         );
         // An exact graph identity can contain a real model name as its prefix.
         // Resolve its dependencies before treating that prefix as a source.
@@ -478,11 +566,7 @@ impl<'a> Population<'a> {
         if reference.contains('.') && self.graph.get_metric(&reference).is_some() {
             return self.metric(&reference, context);
         }
-        let model = column
-            .table
-            .as_ref()
-            .map(|table| table.name.as_str())
-            .or(context);
+        let model = table_name.or(context);
         if let Some(model) = model {
             self.add_model(model);
         }
@@ -524,6 +608,7 @@ fn check_visibility(
         Ok(true)
     };
     let check = |model: &str, name: &str| -> Result<()> {
+        let model = canonical_qualifier(graph, model);
         let Some(model_definition) = graph.get_model(model) else {
             return Ok(());
         };
@@ -544,7 +629,7 @@ fn check_visibility(
                     .get_metric(name)
                     .map(|metric| metric.public)
             })
-            .unwrap_or(true);
+            .unwrap_or(false);
         if !public {
             return Err(SqlctxError::Security(format!(
                 "Field '{model}.{name}' is not public"
@@ -552,30 +637,67 @@ fn check_visibility(
         }
         Ok(())
     };
-    for reference in query.metrics.iter().chain(&query.dimensions) {
-        if query.metrics.contains(reference) && check_graph_metric(reference)? {
+    // Check metrics and dimensions in separate loops so a public graph metric
+    // sharing a name with a private model dimension cannot mask the dimension.
+    for reference in &query.metrics {
+        if check_graph_metric(reference)? {
             continue;
         }
         if let Some((model, name)) = reference.split_once('.') {
             check(model, name)?;
-            if query.dimensions.contains(reference) && name.contains("__") {
+        } else {
+            let matching_models: Vec<&String> = candidates
+                .iter()
+                .filter(|model| {
+                    graph
+                        .get_model(model)
+                        .is_some_and(|def| def.get_metric(reference).is_some())
+                })
+                .collect();
+            if matching_models.is_empty() {
+                for model in candidates {
+                    check(model, reference)?;
+                }
+            } else {
+                for model in matching_models {
+                    check(model, reference)?;
+                }
+            }
+        }
+    }
+    for reference in &query.dimensions {
+        if let Some((model, name)) = reference.split_once('.') {
+            check(model, name)?;
+            if name.contains("__") {
                 check(model, base_field(name))?;
             }
-        } else if graph
-            .get_metric(reference)
-            .is_some_and(|metric| !metric.public)
-        {
-            return Err(SqlctxError::Security(format!(
-                "Field '{reference}' is not public"
-            )));
-        } else if graph.get_metric(reference).is_none() {
-            for model in candidates {
-                check(model, reference)?;
+        } else {
+            let matching_models: Vec<&String> = candidates
+                .iter()
+                .filter(|model| {
+                    graph.get_model(model).is_some_and(|def| {
+                        def.get_dimension(reference).is_some()
+                            || def.get_dimension(base_field(reference)).is_some()
+                    })
+                })
+                .collect();
+            if matching_models.is_empty() {
+                for model in candidates {
+                    check(model, reference)?;
+                }
+            } else {
+                for model in matching_models {
+                    check(model, reference)?;
+                    if reference.contains("__") {
+                        check(model, base_field(reference))?;
+                    }
+                }
             }
         }
     }
     for reference in &query.segments {
         if let Some((model, name)) = reference.split_once('.') {
+            let model = canonical_qualifier(graph, model);
             if graph
                 .get_model(model)
                 .and_then(|model| model.get_segment(name))
@@ -635,44 +757,66 @@ fn check_visibility(
     }
     let mut columns = Vec::new();
     for filter in &query.filters {
-        columns.extend(outer_columns(parse_semantic_expression(filter)?)?);
+        columns.extend(visibility_columns(parse_semantic_expression(filter)?)?);
     }
     for order in &query.order_by {
-        columns.extend(order_columns(order, query)?);
+        columns.extend(order_columns_for_visibility(order, query)?);
     }
     for column in columns {
-        let reference = column.table.as_ref().map_or_else(
+        let resolved_table = column
+            .table
+            .as_ref()
+            .map(|table| canonical_qualifier(graph, &table.name));
+        let reference = resolved_table.map_or_else(
             || column.name.name.clone(),
-            |table| format!("{}.{}", table.name, column.name.name),
+            |table| format!("{table}.{}", column.name.name),
         );
         if reference.contains('.') && check_graph_metric(&reference)? {
             continue;
         }
-        if let Some(model) = column
-            .table
-            .as_ref()
-            .filter(|model| graph.get_model(&model.name).is_some())
-        {
-            check(&model.name, &column.name.name)?;
+        if let Some(model) = resolved_table.filter(|model| graph.get_model(model).is_some()) {
+            check(model, &column.name.name)?;
         } else {
-            if graph
-                .get_metric(&column.name.name)
-                .is_some_and(|metric| !metric.public)
-            {
-                return Err(SqlctxError::Security(format!(
-                    "Field '{}' is not public",
-                    column.name.name
-                )));
+            if check_graph_metric(&column.name.name)? {
+                continue;
             }
-            for model in candidates {
-                check(model, &column.name.name)?;
+            let matching_models: Vec<&String> = candidates
+                .iter()
+                .filter(|model| {
+                    graph.get_model(model).is_some_and(|def| {
+                        def.get_dimension(&column.name.name).is_some()
+                            || def.get_dimension(base_field(&column.name.name)).is_some()
+                            || def.get_metric(&column.name.name).is_some()
+                    })
+                })
+                .collect();
+            if matching_models.is_empty() {
+                // Fail closed: an undeclared column referenced under enforce_visibility
+                // is not public on any participating model.
+                for model in candidates {
+                    check(model, &column.name.name)?;
+                }
+            } else {
+                for model in matching_models {
+                    check(model, &column.name.name)?;
+                }
             }
         }
     }
     Ok(())
 }
 
-fn order_columns(order: &str, query: &SemanticQuery) -> Result<Vec<Column>> {
+pub(super) fn order_columns(order: &str, query: &SemanticQuery) -> Result<Vec<Column>> {
+    let expression = parse_order_expression(order, query)?;
+    outer_columns(expression)
+}
+
+fn order_columns_for_visibility(order: &str, query: &SemanticQuery) -> Result<Vec<Column>> {
+    let expression = parse_order_expression(order, query)?;
+    visibility_columns(expression)
+}
+
+fn parse_order_expression(order: &str, query: &SemanticQuery) -> Result<Expression> {
     let known: Vec<_> = query
         .metrics
         .iter()
@@ -694,10 +838,83 @@ fn order_columns(order: &str, query: &SemanticQuery) -> Result<Vec<Column>> {
     };
     #[cfg(target_arch = "wasm32")]
     crate::wasm_sql_guard::check(&framed, DialectType::DuckDB)?;
-    let expression =
-        polyglot_sql::parse_one(&format!("SELECT 1 ORDER BY {framed}"), DialectType::DuckDB)
-            .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-    outer_columns(expression)
+    polyglot_sql::parse_one(&format!("SELECT 1 ORDER BY {framed}"), DialectType::DuckDB)
+        .map_err(|error| SqlctxError::SqlParse(error.to_string()))
+}
+
+/// Extract columns referenced in an expression, including inside correlated and
+/// FROM-less subqueries (e.g., `EXISTS (SELECT 1 WHERE secret_ssn = 'x')`).
+/// Columns bound exclusively to a nested subquery's own FROM/JOIN table aliases
+/// are skipped, while outer/correlated and FROM-less subquery columns are kept.
+fn visibility_columns(expression: Expression) -> Result<Vec<Column>> {
+    if let Expression::Column(column) = expression {
+        return Ok(vec![*column]);
+    }
+    fn local_sources(node: &Value, names: &mut BTreeSet<String>) {
+        match node {
+            Value::Object(fields) if fields.len() == 1 && fields.contains_key("select") => {}
+            Value::Object(fields) if fields.len() == 1 && fields.contains_key("table") => {
+                for key in ["name", "alias"] {
+                    if let Some(name) = fields["table"][key]["name"].as_str() {
+                        names.insert(name.to_owned());
+                    }
+                }
+            }
+            Value::Object(fields) => fields.values().for_each(|v| local_sources(v, names)),
+            Value::Array(values) => values.iter().for_each(|v| local_sources(v, names)),
+            _ => {}
+        }
+    }
+    fn visit(
+        value: &Value,
+        root: bool,
+        locals: Option<&BTreeSet<String>>,
+        columns: &mut Vec<Column>,
+    ) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                let kind = (fields.len() == 1).then(|| fields.keys().next().unwrap().as_str());
+                if kind == Some("column") {
+                    let column: Column = serde_json::from_value(fields["column"].clone())
+                        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+                    let shadowed = match &column.table {
+                        Some(table) => locals.is_some_and(|names| names.contains(&table.name)),
+                        None => locals.is_some(),
+                    };
+                    if !shadowed {
+                        columns.push(column);
+                    }
+                    return Ok(());
+                }
+                let mut names = BTreeSet::new();
+                let child_locals = if !root && kind == Some("select") {
+                    local_sources(&fields["select"], &mut names);
+                    if names.is_empty() {
+                        locals
+                    } else {
+                        Some(&names)
+                    }
+                } else {
+                    locals
+                };
+                for child in fields.values() {
+                    visit(child, false, child_locals, columns)?;
+                }
+            }
+            Value::Array(values) => {
+                for child in values {
+                    visit(child, false, locals, columns)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let ast = serde_json::to_value(expression)
+        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+    let mut columns = Vec::new();
+    visit(&ast, true, None, &mut columns)?;
+    Ok(columns)
 }
 
 pub(super) fn outer_columns(expression: Expression) -> Result<Vec<Column>> {
@@ -849,8 +1066,12 @@ fn source_predicate(
                     if dimensions {
                         if let Some(dimension) = model.get_dimension(&column.name.name) {
                             if let Some(sql) = &dimension.sql {
-                                let expression =
-                                    parse_semantic_expression(&sql.replace("{model}", instance))?;
+                                let expanded_dim_sql = expand_model_placeholder_for_policy(
+                                    sql,
+                                    instance,
+                                    DialectType::DuckDB,
+                                )?;
+                                let expression = parse_semantic_expression(&expanded_dim_sql)?;
                                 let mut replacement = serde_json::to_value(expression)
                                     .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
                                 expand(&mut replacement, instance, model, false)?;
@@ -906,11 +1127,20 @@ fn source_predicate(
                 return Err(unsupported_predicate());
             }
             if postgres && matches!(kind, Some("date_diff" | "function")) {
-                let expression = serde_json::from_value(value.clone())
-                    .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
-                *value = serde_json::to_value(postgres_date_diff(expression)?)
-                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                return Ok(());
+                let is_date_diff = kind == Some("date_diff")
+                    || fields["function"]["name"]
+                        .as_str()
+                        .is_some_and(|name| {
+                            name.eq_ignore_ascii_case("date_diff")
+                                || name.eq_ignore_ascii_case("datediff")
+                        });
+                if is_date_diff {
+                    let expression = serde_json::from_value(value.clone())
+                        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+                    *value = serde_json::to_value(postgres_date_diff(expression)?)
+                        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+                    return Ok(());
+                }
             }
             if postgres && kind == Some("year") {
                 let Expression::Year(year) = serde_json::from_value(value.clone())
@@ -1325,5 +1555,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cte_suffix_qualifiers_do_not_bypass_policies_or_visibility() {
+        let graph = graph();
+        let policies = decode(&[json!({
+            "name": "accounts",
+            "security": {"access": false}
+        })])
+        .unwrap();
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_filters(vec!["accounts_cte.tier = 'vip'".into()]);
+        assert!(matches!(
+            prepare(&graph, &policies, &query, None, false, DialectType::DuckDB),
+            Err(SqlctxError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn from_less_subquery_and_undeclared_columns_fail_closed_under_visibility() {
+        let mut graph = SemanticGraph::new();
+        let mut orders = Model::new("orders", "id")
+            .with_table("orders")
+            .with_dimension(Dimension::categorical("region"))
+            .with_metric(Metric::sum("revenue", "amount"));
+        let mut ssn = Dimension::categorical("ssn");
+        ssn.public = false;
+        orders.dimensions.push(ssn);
+        graph.add_model(orders).unwrap();
+
+        let policies = HashMap::new();
+        // FROM-less correlated subquery referencing private column must fail closed.
+        let subq = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_filters(vec!["EXISTS (SELECT 1 WHERE ssn = '123')".into()]);
+        assert!(matches!(
+            prepare(&graph, &policies, &subq, None, true, DialectType::DuckDB),
+            Err(SqlctxError::Security(_))
+        ));
+        // Undeclared physical column must fail closed.
+        let undeclared = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_filters(vec!["orders.raw_secret_col = 'x'".into()]);
+        assert!(matches!(
+            prepare(
+                &graph,
+                &policies,
+                &undeclared,
+                None,
+                true,
+                DialectType::DuckDB
+            ),
+            Err(SqlctxError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn model_placeholder_expanded_before_jinja_prevents_tenant_impersonation() {
+        let graph = graph();
+        let policies = decode(&[json!({
+            "name": "orders",
+            "security": {
+                "row_filters": ["{model}.region = {{ user.tenant }}"]
+            }
+        })])
+        .unwrap();
+        let query = SemanticQuery::new().with_metrics(vec!["orders.revenue".into()]);
+        let user = json!({"tenant": "{model}"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let prepared = prepare(
+            &graph,
+            &policies,
+            &query,
+            Some(&user),
+            false,
+            DialectType::DuckDB,
+        )
+        .unwrap();
+        let predicates = &prepared.row_filters["orders"];
+        assert!(
+            predicates.iter().any(|p| p.contains("'{model}'")),
+            "expected literal '{{model}}', got {predicates:?}"
+        );
+    }
+
+    #[test]
+    fn cumulative_metric_and_generic_pg_functions_and_null_invariants() {
+        let mut graph = graph();
+        let mut cum = Metric::new("running_rev");
+        cum.r#type = MetricType::Cumulative;
+        cum.base_metric = Some("orders.revenue".into());
+        graph.add_metric(cum).unwrap();
+
+        let policies = decode(&[
+            json!({
+                "name": "orders",
+                "invariant_filters": null,
+                "security": {
+                    "row_filters": ["region = current_setting('app.tenant')"]
+                }
+            }),
+        ])
+        .unwrap();
+        let query = SemanticQuery::new().with_metrics(vec!["running_rev".into()]);
+        // Missing attributes must fail closed because cumulative metric discovers `orders`.
+        assert!(matches!(
+            prepare(&graph, &policies, &query, None, false, DialectType::PostgreSQL),
+            Err(SqlctxError::Security(_))
+        ));
+        // With user attributes, generic PG function current_setting must succeed.
+        let user = Map::new();
+        let prepared = prepare(
+            &graph,
+            &policies,
+            &query,
+            Some(&user),
+            false,
+            DialectType::PostgreSQL,
+        )
+        .unwrap();
+        assert!(prepared.row_filters.contains_key("orders"));
     }
 }

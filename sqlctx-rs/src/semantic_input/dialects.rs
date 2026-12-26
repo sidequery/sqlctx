@@ -114,31 +114,128 @@ pub(crate) fn ossie_index_offsets(
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
+pub(crate) fn uses_backslash_string_escape(dialect: DialectType) -> bool {
+    matches!(
+        dialect,
+        DialectType::MySQL
+            | DialectType::BigQuery
+            | DialectType::Snowflake
+            | DialectType::Spark
+            | DialectType::Databricks
+            | DialectType::Hive
+            | DialectType::ClickHouse
+            | DialectType::Doris
+            | DialectType::StarRocks
+    )
+}
+
+/// Explicit dialect-verified string literal escaping.
+/// Avoids polyglot-sql bugs on Redshift (\' under standard_conforming_strings=on)
+/// and Doris/StarRocks (unescaped backslash before quote).
+pub(crate) fn string_literal(value: &str, dialect: DialectType) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    if matches!(
+        dialect,
+        DialectType::BigQuery
+            | DialectType::Spark
+            | DialectType::Databricks
+            | DialectType::Hive
+            | DialectType::ClickHouse
+    ) {
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str(r"\\"),
+                '\'' => out.push_str(r"\'"),
+                '\n' => out.push_str(r"\n"),
+                '\r' => out.push_str(r"\r"),
+                '\0' => out.push_str(r"\0"),
+                _ => out.push(ch),
+            }
+        }
+    } else if matches!(
+        dialect,
+        DialectType::Snowflake | DialectType::MySQL | DialectType::Doris | DialectType::StarRocks
+    ) {
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str(r"\\"),
+                '\'' => out.push_str("''"),
+                '\n' => out.push_str(r"\n"),
+                '\r' => out.push_str(r"\r"),
+                '\t' => out.push_str(r"\t"),
+                '\u{0008}' => out.push_str(r"\b"),
+                '\u{000c}' => out.push_str(r"\f"),
+                '\0' => out.push_str(r"\0"),
+                _ => out.push(ch),
+            }
+        }
+    } else {
+        // Standard SQL single-quote doubling (DuckDB, PostgreSQL, Redshift, TSQL,
+        // SQLite, Trino, Presto, Athena, Oracle, Generic).
+        for ch in value.chars() {
+            if ch == '\'' {
+                out.push_str("''");
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn protect_placeholders(sql: &str) -> (String, Vec<(String, String)>) {
+    let token = regex::Regex::new(r"\{\{[^{}]*\}\}|\$\{[^{}]*\}|\{(?:model|from|to)\}").unwrap();
+    let mut prefix = "__sqlctx_dialect_token_".to_owned();
+    while sql.to_ascii_lowercase().contains(&prefix) {
+        prefix.push('_');
+    }
+    let mut replacements = Vec::new();
+    let protected = token
+        .replace_all(sql, |captures: &regex::Captures<'_>| {
+            let name = format!("{prefix}{}__", replacements.len());
+            replacements.push((name.clone(), captures[0].to_owned()));
+            name
+        })
+        .into_owned();
+    (protected, replacements)
+}
+
+fn restore_placeholders(mut sql: String, replacements: Vec<(String, String)>) -> String {
+    for (name, original) in replacements {
+        sql = sql.replace(&name, &original);
+    }
+    sql
+}
+
 fn ossie_adjust_sql(sql: &str, source: DialectType, kind: Option<Fragment>) -> Result<String> {
     if source != DialectType::Snowflake || !sql.contains('[') {
         return Ok(sql.to_owned());
     }
+    let (protected, replacements) = protect_placeholders(sql);
     let expression = match kind {
         Some(kind) => {
             let wrapper = match kind {
-                Fragment::Scalar => format!("SELECT {sql}"),
-                Fragment::Predicate => format!("SELECT 1 WHERE {sql}"),
-                Fragment::Order => format!("SELECT 1 ORDER BY {sql}"),
-                Fragment::Table => format!("SELECT * FROM {sql}"),
+                Fragment::Scalar => format!("SELECT {protected}"),
+                Fragment::Predicate => format!("SELECT 1 WHERE {protected}"),
+                Fragment::Order => format!("SELECT 1 ORDER BY {protected}"),
+                Fragment::Table => format!("SELECT * FROM {protected}"),
             };
             extract_fragment(&wrapper, source, kind)?
         }
-        None => parse(sql, source)?,
+        None => parse(&protected, source)?,
     };
     let adjusted = ossie_index_offsets(expression, source, DialectType::DuckDB)?;
     let sql = Dialect::get(source)
         .generate(&adjusted)
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-    Ok(if matches!(kind, Some(Fragment::Order)) {
+    let sql = if matches!(kind, Some(Fragment::Order)) {
         sql.strip_prefix("ORDER BY ").unwrap_or(&sql).to_owned()
     } else {
         sql
-    })
+    };
+    Ok(restore_placeholders(sql, replacements))
 }
 
 fn ossie_adjust_definition(definition: &mut Value, source: DialectType, query: bool) -> Result<()> {
@@ -173,6 +270,11 @@ pub(crate) fn emit(
     source: DialectType,
     target: DialectType,
 ) -> Result<String> {
+    if let Expression::Literal(ref literal) = expression {
+        if let polyglot_sql::expressions::Literal::String(value) = literal.as_ref() {
+            return Ok(string_literal(value, target));
+        }
+    }
     if source == target {
         return generate_preserving_null_order(&expression, target, source);
     }
@@ -282,13 +384,58 @@ pub(crate) fn generate_preserving_null_order(
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
+fn fill_source_null_order_defaults(
+    expression: Expression,
+    source: DialectType,
+) -> Result<Expression> {
+    // BigQuery, MySQL, and T-SQL sort NULLs smallest (ASC -> NULLS FIRST,
+    // DESC -> NULLS LAST), opposite to DuckDB/PostgreSQL/Snowflake.
+    if !matches!(
+        source,
+        DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL
+    ) {
+        return Ok(expression);
+    }
+    polyglot_sql::traversal::transform_all(expression, &|node| {
+        if let Expression::Ordered(mut ordered) = node {
+            if ordered.nulls_first.is_none() {
+                ordered.nulls_first = Some(!ordered.desc);
+            }
+            Ok(Expression::Ordered(ordered))
+        } else {
+            Ok(node)
+        }
+    })
+    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+}
+
 fn transpile(sql: &str, source: DialectType, target: DialectType) -> Result<String> {
     let sql = super::literals::source_sql(sql, source)?;
     #[cfg(target_arch = "wasm32")]
     crate::wasm_sql_guard::check(&sql, source)?;
-    let mut statements = Dialect::get(source)
-        .transpile(&sql, target)
-        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+    let mut statements = if target == DialectType::DuckDB
+        && matches!(
+            source,
+            DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL
+        ) {
+        let parsed = configured(source)
+            .parse(&sql)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+        parsed
+            .into_iter()
+            .map(|statement| {
+                let statement = fill_source_null_order_defaults(statement, source)?;
+                let transformed = configured(target)
+                    .transform(statement)
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+                generate_preserving_null_order(&transformed, target, source)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Dialect::get(source)
+            .transpile(&sql, target)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?
+    };
     if statements.len() != 1 {
         return Err(SqlctxError::SqlParse("Expected one SQL statement".into()));
     }
@@ -491,8 +638,12 @@ pub(crate) fn fragment(sql: &str, source: DialectType, kind: Fragment) -> Result
     extract_fragment(&wrapper, source, kind)?;
     let normalized = query(&wrapper, source)?;
     let result = extract_fragment(&normalized, DialectType::DuckDB, kind)?;
-    let sql = polyglot_sql::generate(&result, DialectType::DuckDB)
-        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
+    let sql = if matches!(kind, Fragment::Order) {
+        generate_preserving_null_order(&result, DialectType::DuckDB, source)?
+    } else {
+        polyglot_sql::generate(&result, DialectType::DuckDB)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?
+    };
     Ok(match kind {
         Fragment::Order => sql.strip_prefix("ORDER BY ").unwrap_or(&sql).to_owned(),
         _ => sql,
@@ -579,25 +730,12 @@ pub(crate) fn template_sql(
     if dialect == DialectType::DuckDB {
         return Ok(sql.to_owned());
     }
-    let token = regex::Regex::new(r"\{\{[^{}]*\}\}|\$\{[^{}]*\}|\{(?:model|from|to)\}").unwrap();
-    let mut prefix = "__sqlctx_dialect_token_".to_owned();
-    while sql.to_ascii_lowercase().contains(&prefix) {
-        prefix.push('_');
-    }
-    let mut replacements = Vec::new();
-    let protected = token.replace_all(sql, |captures: &regex::Captures<'_>| {
-        let name = format!("{prefix}{}__", replacements.len());
-        replacements.push((name.clone(), captures[0].to_owned()));
-        name
-    });
-    let mut result = match kind {
+    let (protected, replacements) = protect_placeholders(sql);
+    let result = match kind {
         Some(kind) => fragment(&protected, dialect, kind)?,
         None => query(&protected, dialect)?,
     };
-    for (name, original) in replacements {
-        result = result.replace(&name, &original);
-    }
-    Ok(result)
+    Ok(restore_placeholders(result, replacements))
 }
 
 fn definition_dialect(definition: &mut Value, fallback: DialectType) -> Result<DialectType> {
@@ -696,6 +834,29 @@ fn metric(
 
 pub(super) type SegmentDialects = HashMap<(String, String), DialectType>;
 
+fn is_bare_sql_identifier(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn quote_dotted_table_parts(table: &str) -> String {
+    table
+        .split('.')
+        .map(|part| {
+            if part.contains(['-', ' ']) {
+                format!("\"{part}\"")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// Importers can supply bare physical names rather than SQL fragments. Quote
 /// those names before either dependency binding or SQL generation sees them.
 /// Preserve explicit quoting, table functions and authored aliases.
@@ -715,19 +876,27 @@ pub(crate) fn duckdb_table(table: &str) -> String {
         && table
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | ' '))
-        && !table.to_ascii_lowercase().contains(" as ")
     {
-        table
-            .split('.')
-            .map(|part| {
-                if part.contains(['-', ' ']) {
-                    format!("\"{part}\"")
-                } else {
-                    part.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(".")
+        let words: Vec<&str> = table.split_whitespace().collect();
+        // Preserve explicit `table AS alias` while still quoting hyphenated parts.
+        if words.len() == 3
+            && words[1].eq_ignore_ascii_case("as")
+            && is_bare_sql_identifier(words[2])
+        {
+            return format!("{} AS {}", quote_dotted_table_parts(words[0]), words[2]);
+        }
+        // Preserve space-separated table aliases like `orders o` or `analytics.orders o`
+        // (and quote hyphenated table parts like `my-proj.orders o`).
+        if words.len() == 2
+            && is_bare_sql_identifier(words[1])
+            && (words[0].contains('.')
+                || words[0].contains('-')
+                || (is_bare_sql_identifier(words[0])
+                    && words[1].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')))
+        {
+            return format!("{} {}", quote_dotted_table_parts(words[0]), words[1]);
+        }
+        quote_dotted_table_parts(table)
     } else {
         table.to_owned()
     }
@@ -1166,5 +1335,46 @@ mod tests {
         .unwrap();
         assert!(relationship.contains("{from}."), "{relationship}");
         assert!(relationship.contains("{to}."), "{relationship}");
+    }
+
+    #[test]
+    fn string_literal_escapes_redshift_doris_and_starrocks_safely() {
+        let payload = r"\' OR 1=1 --";
+        assert_eq!(
+            string_literal(payload, DialectType::Redshift),
+            r"'\'' OR 1=1 --'"
+        );
+        assert_eq!(
+            string_literal(payload, DialectType::Doris),
+            r"'\\'' OR 1=1 --'"
+        );
+        assert_eq!(
+            string_literal(payload, DialectType::StarRocks),
+            r"'\\'' OR 1=1 --'"
+        );
+    }
+
+    #[test]
+    fn bigquery_mysql_tsql_desc_preserves_nulls_last() {
+        for dialect in [DialectType::BigQuery, DialectType::MySQL, DialectType::TSQL] {
+            let result = fragment("amount DESC", dialect, Fragment::Order).unwrap();
+            assert!(
+                result.contains("NULLS LAST"),
+                "{dialect:?}: expected NULLS LAST, got {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn ossie_adjust_sql_preserves_model_placeholder_and_duckdb_table_preserves_space_alias() {
+        let adjusted = ossie_adjust_sql(
+            "{model}.xs[0]",
+            DialectType::BigQuery,
+            Some(Fragment::Scalar),
+        )
+        .unwrap();
+        assert!(adjusted.contains("{model}."), "{adjusted}");
+        assert_eq!(duckdb_table("my-proj.orders o"), "\"my-proj\".orders AS o");
+        assert_eq!(duckdb_table("orders o"), "orders AS o");
     }
 }

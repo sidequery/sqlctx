@@ -65,7 +65,7 @@ pub(super) fn source_sql(sql: &str, source: DialectType) -> Result<Cow<'_, str>>
 // Polyglot retains the backslash in E'...' tokens. Decode before emitting
 // ordinary strings so both the intermediate parser and PostgreSQL see the
 // same value. Octal/hex escapes are bytes, Unicode escapes are code points.
-fn decode_postgres(raw: &str) -> Result<String> {
+pub(crate) fn decode_postgres(raw: &str) -> Result<String> {
     let invalid = || SqlctxError::SqlParse("Invalid PostgreSQL string escape".into());
     let content = raw.get(2..raw.len() - 1).ok_or_else(invalid)?;
     let mut chars = content.chars().peekable();
@@ -99,10 +99,15 @@ fn decode_postgres(raw: &str) -> Result<String> {
                     let mut code = read_hex_escape(&mut chars, if prefix == 'u' { 4 } else { 8 })
                         .map_err(|_| invalid())?;
                     if (0xd800..=0xdbff).contains(&code) {
-                        if chars.next() != Some('\\') || chars.next() != Some('u') {
+                        if chars.next() != Some('\\') {
                             return Err(invalid());
                         }
-                        let low = read_hex_escape(&mut chars, 4).map_err(|_| invalid())?;
+                        let low_digits = match chars.next() {
+                            Some('u') => 4,
+                            Some('U') => 8,
+                            _ => return Err(invalid()),
+                        };
+                        let low = read_hex_escape(&mut chars, low_digits).map_err(|_| invalid())?;
                         if !(0xdc00..=0xdfff).contains(&low) {
                             return Err(invalid());
                         }
@@ -162,7 +167,7 @@ fn decode_single_quoted(raw: &str) -> Result<String> {
             'r' => '\r',
             't' => '\t',
             '0'..='7' => {
-                // A lone \\0 is NUL; a three-digit octal escape is ASCII.
+                // A lone \\0 is NUL; a three-digit octal escape is ASCII (000..=177).
                 if escaped == '0' && !characters.peek().is_some_and(|c| matches!(c, '0'..='7')) {
                     '\0'
                 } else {
@@ -174,13 +179,19 @@ fn decode_single_quoted(raw: &str) -> Result<String> {
                             .ok_or_else(invalid_escape)?;
                         code = code * 8 + digit;
                     }
+                    if code > 0x7f {
+                        return Err(invalid_escape());
+                    }
                     char::from_u32(code).ok_or_else(invalid_escape)?
                 }
             }
             'x' | 'u' => {
                 let digits = if escaped == 'x' { 2 } else { 4 };
                 let mut code = read_hex_escape(&mut characters, digits)?;
-                if (0xd800..=0xdbff).contains(&code) {
+                if escaped == 'x' && code > 0x7f {
+                    return Err(invalid_escape());
+                }
+                if escaped == 'u' && (0xd800..=0xdbff).contains(&code) {
                     // Snowflake represents supplementary characters with two
                     // adjacent four-digit UTF-16 escapes (SSC-EWI-BQ0008).
                     if characters.next() != Some('\\') || characters.next() != Some('u') {
@@ -376,6 +387,29 @@ mod tests {
                 literal(r"root\"),
                 literal(r"leaf\")
             )))
+        );
+    }
+
+    #[test]
+    fn snowflake_rejects_non_ascii_octal_and_hex_escapes() {
+        for sql in [r"SELECT '\200'", r"SELECT '\377'", r"SELECT '\x80'", r"SELECT '\xFF'"] {
+            assert!(source_sql(sql, DialectType::Snowflake).is_err(), "{sql}");
+        }
+        for (sql, expected) in [(r"SELECT '\177'", "\x7f"), (r"SELECT '\x7f'", "\x7f")] {
+            let prepared = source_sql(sql, DialectType::Snowflake).unwrap();
+            assert_eq!(first_literal(&prepared, DialectType::Snowflake), expected);
+        }
+    }
+
+    #[test]
+    fn postgres_escape_string_decodes_surrogate_pairs() {
+        assert_eq!(
+            decode_postgres(r"E'\uD83D\U0000DE00'").unwrap(),
+            "\u{1f600}"
+        );
+        assert_eq!(
+            decode_postgres(r"E'\U0000D83D\U0000DE00'").unwrap(),
+            "\u{1f600}"
         );
     }
 }

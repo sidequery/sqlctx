@@ -164,60 +164,26 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
         .clone()
         .or_else(|| parent.default_grain.clone());
 
-    // Merge dimensions by name (child overrides parent)
-    let mut dimensions_map: HashMap<String, _> = parent
-        .dimensions
-        .iter()
-        .map(|d| (d.name.clone(), d.clone()))
-        .collect();
-    for dim in &child.dimensions {
-        dimensions_map.insert(dim.name.clone(), dim.clone());
+    fn merge_named<T: Clone>(parent: &[T], child: &[T], name_of: impl Fn(&T) -> &str) -> Vec<T> {
+        let mut items = Vec::with_capacity(parent.len() + child.len());
+        let mut positions = HashMap::new();
+        for item in parent.iter().chain(child.iter()) {
+            let name = name_of(item);
+            if let Some(&pos) = positions.get(name) {
+                items[pos] = item.clone();
+            } else {
+                positions.insert(name.to_owned(), items.len());
+                items.push(item.clone());
+            }
+        }
+        items
     }
-    let dimensions: Vec<_> = dimensions_map.into_values().collect();
 
-    // Merge metrics by name
-    let mut metrics_map: HashMap<String, _> = parent
-        .metrics
-        .iter()
-        .map(|m| (m.name.clone(), m.clone()))
-        .collect();
-    for metric in &child.metrics {
-        metrics_map.insert(metric.name.clone(), metric.clone());
-    }
-    let metrics: Vec<_> = metrics_map.into_values().collect();
-
-    // Merge relationships by name
-    let mut relationships_map: HashMap<String, _> = parent
-        .relationships
-        .iter()
-        .map(|r| (r.name.clone(), r.clone()))
-        .collect();
-    for rel in &child.relationships {
-        relationships_map.insert(rel.name.clone(), rel.clone());
-    }
-    let relationships: Vec<_> = relationships_map.into_values().collect();
-
-    // Merge segments by name
-    let mut segments_map: HashMap<String, _> = parent
-        .segments
-        .iter()
-        .map(|s| (s.name.clone(), s.clone()))
-        .collect();
-    for seg in &child.segments {
-        segments_map.insert(seg.name.clone(), seg.clone());
-    }
-    let segments: Vec<_> = segments_map.into_values().collect();
-
-    // Merge pre-aggregations by name
-    let mut pre_aggs_map: HashMap<String, _> = parent
-        .pre_aggregations
-        .iter()
-        .map(|p| (p.name.clone(), p.clone()))
-        .collect();
-    for pre_agg in &child.pre_aggregations {
-        pre_aggs_map.insert(pre_agg.name.clone(), pre_agg.clone());
-    }
-    let pre_aggregations: Vec<_> = pre_aggs_map.into_values().collect();
+    let dimensions = merge_named(&parent.dimensions, &child.dimensions, |d| &d.name);
+    let metrics = merge_named(&parent.metrics, &child.metrics, |m| &m.name);
+    let relationships = merge_named(&parent.relationships, &child.relationships, |r| &r.name);
+    let segments = merge_named(&parent.segments, &child.segments, |s| &s.name);
+    let pre_aggregations = merge_named(&parent.pre_aggregations, &child.pre_aggregations, |p| &p.name);
     let inherited_fields = |parent: &[String], child: &[String]| {
         let mut seen = HashSet::new();
         parent
@@ -226,6 +192,25 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
             .filter(|name| seen.insert(*name))
             .cloned()
             .collect()
+    };
+
+    let visibility_rank = |value: Option<&str>| match value {
+        Some("private") => 2u8,
+        Some("internal") => 1u8,
+        _ => 0u8,
+    };
+    let visibility = if visibility_rank(child.visibility.as_deref())
+        > visibility_rank(parent.visibility.as_deref())
+    {
+        child.visibility.clone()
+    } else {
+        parent.visibility.clone().or_else(|| child.visibility.clone())
+    };
+    let security = match (&parent.security, &child.security) {
+        (None, None) => None,
+        (Some(p), None) => Some(p.clone()),
+        (None, Some(c)) => Some(c.clone()),
+        (Some(p), Some(c)) => Some(crate::semantic_input::inheritance::merge_security_policies(p, c)),
     };
 
     Model {
@@ -246,8 +231,8 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
             &parent.required_filters_or_groups,
             &child.required_filters_or_groups,
         ),
-        visibility: parent.visibility.clone(),
-        security: parent.security.clone(),
+        visibility,
+        security,
         invariant_filters: inherited_fields(&parent.invariant_filters, &child.invariant_filters),
         pre_aggregations,
         default_time_dimension,
@@ -417,5 +402,41 @@ mod tests {
         let result = resolve_model_inheritance(models, &extends_map);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Circular"));
+    }
+
+    #[test]
+    fn test_merge_preserves_child_security_visibility_and_deterministic_order() {
+        use crate::core::policy::{AccessRule, SecurityPolicy};
+
+        let mut base = Model::new("base", "id")
+            .with_table("orders")
+            .with_dimension(Dimension::categorical("alpha"))
+            .with_dimension(Dimension::categorical("beta"));
+        base.visibility = Some("internal".to_string());
+        base.security = Some(SecurityPolicy {
+            access: AccessRule::Expression("user.org == 'acme'".into()),
+            row_filters: vec!["org_id = 1".into()],
+        });
+
+        let mut child = Model::new("child", "id")
+            .with_dimension(Dimension::categorical("beta").with_sql("beta_v2"))
+            .with_dimension(Dimension::categorical("gamma"));
+        child.visibility = Some("public".to_string());
+        child.security = Some(SecurityPolicy {
+            access: AccessRule::Expression("user.tier == 'pro'".into()),
+            row_filters: vec!["tier = 'pro'".into()],
+        });
+
+        let merged = merge_model(&base, &child);
+        assert_eq!(merged.visibility.as_deref(), Some("internal"));
+        let sec = merged.security.as_ref().expect("merged security");
+        assert_eq!(
+            sec.access,
+            AccessRule::Expression("(user.org == 'acme') and (user.tier == 'pro')".into())
+        );
+        assert_eq!(sec.row_filters, vec!["org_id = 1", "tier = 'pro'"]);
+        let dim_names: Vec<&str> = merged.dimensions.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(dim_names, vec!["alpha", "beta", "gamma"]);
+        assert_eq!(merged.dimensions[1].sql.as_deref(), Some("beta_v2"));
     }
 }

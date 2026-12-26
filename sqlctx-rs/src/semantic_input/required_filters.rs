@@ -204,13 +204,15 @@ pub(crate) fn validate(
         }
     }
     for filter in query.filters.iter().chain(&segment_filters) {
-        scope
-            .filtered
-            .extend(outer_columns(parse_semantic_expression(filter)?)?);
+        let cols = outer_columns(parse_semantic_expression(filter)?)?;
+        for column in &cols {
+            population.column(column, None)?;
+        }
+        scope.filtered.extend(cols);
     }
-    for column in &scope.filtered {
-        if let Some(owner) = scope.owner(graph, column) {
-            population.add_model(owner);
+    for order in &query.order_by {
+        for column in super::policies::order_columns(order, query)? {
+            population.column(&column, None)?;
         }
     }
     scope.enforce(
@@ -218,6 +220,29 @@ pub(crate) fn validate(
         population.models,
         query.consumption_base_model.as_deref(),
     )
+}
+
+fn contains_aggregate(expression: &Expression) -> bool {
+    use polyglot_sql::traversal::ExpressionWalk;
+    expression.dfs().any(|node| {
+        matches!(
+            node,
+            Expression::AggregateFunction(_)
+                | Expression::Sum(_)
+                | Expression::Avg(_)
+                | Expression::Count(_)
+                | Expression::Min(_)
+                | Expression::Max(_)
+                | Expression::Stddev(_)
+                | Expression::StddevPop(_)
+                | Expression::StddevSamp(_)
+                | Expression::Variance(_)
+                | Expression::Median(_)
+                | Expression::Quantile(_)
+                | Expression::ApproxDistinct(_)
+                | Expression::ApproxQuantile(_)
+        )
+    })
 }
 
 /// Called once per semantic SELECT by the rewriter's scope walker. CTEs,
@@ -249,13 +274,19 @@ pub(crate) fn validate_select(graph: &SemanticGraph, select: &Select) -> Result<
         } else if let Some(owner) = owner {
             population.add_model(owner);
             population.metric(&reference, None)?;
+            population.field(&reference)?;
         } else {
             for model in scope.aliases.values() {
-                if graph
-                    .get_model(model)
-                    .is_some_and(|definition| definition.get_metric(field).is_some())
-                {
-                    population.metric(field, Some(model))?;
+                if let Some(definition) = graph.get_model(model) {
+                    if definition.get_metric(field).is_some() {
+                        population.metric(field, Some(model))?;
+                    }
+                    if definition
+                        .get_dimension(field_name(definition, field))
+                        .is_some()
+                    {
+                        population.field(&format!("{model}.{field}"))?;
+                    }
                 }
             }
         }
@@ -270,22 +301,115 @@ pub(crate) fn validate_select(graph: &SemanticGraph, select: &Select) -> Result<
                     .parse::<usize>()
                     .ok()
                     .and_then(|ordinal| ordinal.checked_sub(1))
-                    .and_then(|index| select.expressions.get(index)),
+                    .and_then(|index| select.expressions.get(index))
+                    .map(|item| match item {
+                        Expression::Alias(alias) => &alias.this,
+                        other => other,
+                    }),
                 _ => None,
             },
             Expression::Column(column) if column.table.is_none() => {
-                select.expressions.iter().find_map(|item| match item {
-                    Expression::Alias(alias) if alias.alias.name == column.name.name => {
-                        Some(&alias.this)
-                    }
-                    _ => None,
-                })
+                // Match binding.rs precedence: a source dimension takes precedence
+                // over a SELECT alias of the same name.
+                let is_source_dimension = scope.aliases.values().any(|model| {
+                    graph.get_model(model).is_some_and(|definition| {
+                        definition
+                            .get_dimension(field_name(definition, &column.name.name))
+                            .is_some()
+                    })
+                });
+                if is_source_dimension {
+                    None
+                } else {
+                    select.expressions.iter().find_map(|item| match item {
+                        Expression::Alias(alias) if alias.alias.name == column.name.name => {
+                            Some(&alias.this)
+                        }
+                        _ => None,
+                    })
+                }
             }
             _ => None,
         };
-        scope
-            .grouped
-            .extend(outer_columns(expression.unwrap_or(group).clone())?);
+        let resolved = expression.unwrap_or(group);
+        if !contains_aggregate(resolved) {
+            scope.grouped.extend(outer_columns(resolved.clone())?);
+        }
     }
     scope.enforce(graph, population.models, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Dimension, Metric, Model, Relationship, RelationshipType};
+    use crate::SemanticQuery;
+
+    fn graph_with_required_filter() -> SemanticGraph {
+        let mut graph = SemanticGraph::new();
+        let mut accounts = Model::new("accounts", "id")
+            .with_table("accounts")
+            .with_dimension(Dimension::categorical("tier"))
+            .with_metric(Metric::sum("balance", "amount"));
+        accounts.required_filters = vec!["tier".into()];
+
+        let mut orders = Model::new("orders", "id")
+            .with_table("orders")
+            .with_dimension(Dimension::categorical("status"))
+            .with_dimension(Dimension::categorical("account_tier").with_sql("accounts.tier"))
+            .with_metric(Metric::sum("revenue", "amount"))
+            .with_relationship(Relationship::new("accounts").with_keys("account_id", "id"));
+        orders.required_filters_or_groups = vec!["status".into()];
+        orders.relationships[0].r#type = RelationshipType::ManyToOne;
+
+        graph.add_model(accounts).unwrap();
+        graph.add_model(orders).unwrap();
+        graph
+    }
+
+    #[test]
+    fn order_by_and_filter_metric_dependencies_trigger_required_filters() {
+        let graph = graph_with_required_filter();
+        // order_by references accounts.balance without filtering accounts.tier
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_filters(vec!["orders.status = 'paid'".into()])
+            .with_order_by(vec!["accounts.balance DESC".into()]);
+        assert!(validate(&graph, &query, Vec::new()).is_err());
+
+        // filter references accounts.balance without filtering accounts.tier
+        let filter_query = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_filters(vec![
+                "orders.status = 'paid'".into(),
+                "accounts.balance > 10".into(),
+            ]);
+        assert!(validate(&graph, &filter_query, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn validate_select_checks_cross_model_dim_and_group_by_alias_precedence() {
+        let graph = graph_with_required_filter();
+        // Cross-model dimension SQL pulls in accounts (requiring accounts.tier)
+        let select_cross = crate::semantic_input::dialects::parse(
+            "SELECT orders.account_tier FROM orders WHERE orders.status = 'paid' GROUP BY orders.account_tier",
+            polyglot_sql::DialectType::DuckDB,
+        )
+        .unwrap();
+        let polyglot_sql::Expression::Select(select_cross) = select_cross else {
+            panic!("expected select");
+        };
+        assert!(validate_select(&graph, &select_cross).is_err());
+
+        // Aggregate aliased as `status` must NOT satisfy required_filters_or_groups via GROUP BY 1
+        let select_agg = crate::semantic_input::dialects::parse(
+            "SELECT COUNT(id) AS status FROM orders GROUP BY 1",
+            polyglot_sql::DialectType::DuckDB,
+        )
+        .unwrap();
+        let polyglot_sql::Expression::Select(select_agg) = select_agg else {
+            panic!("expected select");
+        };
+        assert!(validate_select(&graph, &select_agg).is_err());
+    }
 }
