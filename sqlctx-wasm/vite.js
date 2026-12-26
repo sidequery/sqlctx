@@ -14,19 +14,39 @@
 //   import { schema } from "./sqlctx.generated";        // full autocomplete, always fresh
 //   import { createClient } from "sqlctx-wasm/client";
 
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { extractSqlLiterals, generateClientSchema, generateSqlTypes } from "./codegen.js";
 
-function listTsSources(sources, exclude) {
+const IGNORED_DIRS = new Set(["node_modules", ".git"]);
+
+function listTsSources(sources, exclude, root) {
   const files = [];
+  const visitedDirs = new Set();
   const visit = (entry) => {
-    const path = resolve(entry);
+    const path = resolve(root, entry);
     if (!existsSync(path)) return;
-    if (statSync(path).isDirectory()) {
-      for (const child of readdirSync(path)) visit(join(path, child));
+    let stat;
+    try {
+      stat = statSync(path);
+    } catch {
+      return;
+    }
+    if (stat.isDirectory()) {
+      let realDir;
+      try {
+        realDir = realpathSync(path);
+      } catch {
+        return;
+      }
+      if (visitedDirs.has(realDir)) return;
+      visitedDirs.add(realDir);
+      for (const child of readdirSync(path)) {
+        if (IGNORED_DIRS.has(child)) continue;
+        visit(join(path, child));
+      }
     } else if ((path.endsWith(".ts") || path.endsWith(".tsx")) && !path.endsWith(".d.ts") && !exclude.has(path)) {
       files.push(path);
     }
@@ -35,66 +55,126 @@ function listTsSources(sources, exclude) {
   return files;
 }
 
+function isWithinPath(candidate, target) {
+  if (candidate === target) return true;
+  const rel = relative(target, candidate);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
 /**
  * @param {object} options
  * @param {string} options.models  Path to the semantic-layer YAML (watched).
  * @param {string} [options.output="src/sqlctx.client.generated.ts"]  Where to write the schema module.
  * @param {boolean} [options.includeYaml=true]  Embed `SCHEMA_YAML` (for the wasm transport).
  * @param {{ sources: string[], output: string, call?: string }} [options.sql]  Optional sqlx query-type codegen.
- * @param {string|URL} [options.wasmUrl]  Override the wasm binary location.
+ * @param {string|URL|Uint8Array|ArrayBuffer} [options.wasmUrl]  Override the wasm binary location or bytes.
  * @returns {import("vite").Plugin}
  */
 export function sqlctx(options = {}) {
   const { models, output = "src/sqlctx.client.generated.ts", includeYaml = true, sql, wasmUrl } = options;
   if (!models) throw new Error("vite-plugin-sqlctx: `models` (path to the semantic-layer YAML) is required");
 
-  const outputs = new Set([resolve(output)]);
-  if (sql) outputs.add(resolve(sql.output));
+  let root = process.cwd();
   let wasmBytes;
+  let inFlight = null;
+  let pendingRun = false;
+
+  const resolveFromRoot = (target) => resolve(root, target);
+  const currentOutputs = () => {
+    const set = new Set([resolveFromRoot(output)]);
+    if (sql) set.add(resolveFromRoot(sql.output));
+    return set;
+  };
 
   function loadWasm() {
     if (!wasmBytes) {
-      wasmBytes = readFileSync(wasmUrl ?? fileURLToPath(new URL("./wasm/sqlctx_bg.wasm", import.meta.url)));
+      if (wasmUrl instanceof Uint8Array) {
+        wasmBytes = wasmUrl;
+      } else if (wasmUrl instanceof ArrayBuffer) {
+        wasmBytes = new Uint8Array(wasmUrl);
+      } else if (wasmUrl instanceof URL) {
+        wasmBytes = readFileSync(wasmUrl.protocol === "file:" ? fileURLToPath(wasmUrl) : wasmUrl);
+      } else if (typeof wasmUrl === "string") {
+        wasmBytes = readFileSync(resolveFromRoot(wasmUrl));
+      } else {
+        wasmBytes = readFileSync(fileURLToPath(new URL("./wasm/sqlctx_bg.wasm", import.meta.url)));
+      }
     }
     return wasmBytes;
   }
 
   function writeIfChanged(path, content) {
+    mkdirSync(dirname(path), { recursive: true });
     if (!existsSync(path) || readFileSync(path, "utf8") !== content) writeFileSync(path, content);
   }
 
-  async function generate() {
-    const modelsYaml = readFileSync(models, "utf8");
+  async function generateOnce() {
+    const modelsPath = resolveFromRoot(models);
+    const modelsYaml = readFileSync(modelsPath, "utf8");
     const bytes = loadWasm();
-    writeIfChanged(resolve(output), await generateClientSchema(modelsYaml, { includeYaml, wasmUrl: bytes }));
+    const outputs = currentOutputs();
+    writeIfChanged(resolveFromRoot(output), await generateClientSchema(modelsYaml, { includeYaml, wasmUrl: bytes }));
     if (sql) {
-      const sources = listTsSources(sql.sources, outputs).map((file) => readFileSync(file, "utf8"));
+      const sources = listTsSources(sql.sources, outputs, root).map((file) => readFileSync(file, "utf8"));
       const literals = extractSqlLiterals(sources, { call: sql.call });
-      writeIfChanged(resolve(sql.output), await generateSqlTypes(modelsYaml, literals, { wasmUrl: bytes }));
+      writeIfChanged(resolveFromRoot(sql.output), await generateSqlTypes(modelsYaml, literals, { wasmUrl: bytes }));
+    }
+  }
+
+  async function generate() {
+    if (inFlight) {
+      pendingRun = true;
+      return inFlight;
+    }
+    inFlight = (async () => {
+      do {
+        pendingRun = false;
+        await generateOnce();
+      } while (pendingRun);
+    })();
+    try {
+      await inFlight;
+    } finally {
+      inFlight = null;
     }
   }
 
   return {
     name: "vite-plugin-sqlctx",
+    configResolved(resolvedConfig) {
+      if (resolvedConfig?.root) root = resolvedConfig.root;
+    },
     async buildStart() {
       await generate();
     },
     configureServer(server) {
-      server.watcher.add(resolve(models));
+      if (server.config?.root) root = server.config.root;
+      const modelsPath = resolveFromRoot(models);
+      const sourcePaths = (sql?.sources ?? []).map((entry) => resolveFromRoot(entry));
+      server.watcher.add(modelsPath);
+      for (const sourcePath of sourcePaths) {
+        server.watcher.add(sourcePath);
+      }
       const onChange = async (file) => {
         const changed = resolve(file);
-        if (outputs.has(changed)) return; // never react to our own generated files
-        const isModel = changed === resolve(models);
-        const isSqlSource = Boolean(sql) && (changed.endsWith(".ts") || changed.endsWith(".tsx"));
+        if (currentOutputs().has(changed)) return; // never react to our own generated files
+        const isModel = changed === modelsPath;
+        const isSqlSource =
+          Boolean(sql) &&
+          (changed.endsWith(".ts") || changed.endsWith(".tsx")) &&
+          !changed.endsWith(".d.ts") &&
+          sourcePaths.some((sourcePath) => isWithinPath(changed, sourcePath));
         if (!isModel && !isSqlSource) return;
         try {
           await generate();
         } catch (error) {
-          server.config.logger.error(`[sqlctx] codegen failed: ${error.message}`);
+          const message = error instanceof Error ? error.message : String(error);
+          server.config.logger.error(`[sqlctx] codegen failed: ${message}`);
         }
       };
       server.watcher.on("change", onChange);
       server.watcher.on("add", onChange);
+      server.watcher.on("unlink", onChange);
     },
   };
 }

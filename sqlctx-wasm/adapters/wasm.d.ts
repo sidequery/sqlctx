@@ -1,5 +1,5 @@
 import type { QueryPayload } from "../client";
-import type { ParamType } from "./params";
+import type { InterpolateParamsOptions, ParamType } from "./params";
 
 export interface WasmTransportOptions {
   /** sqlctx YAML model definitions (the generated `SCHEMA_YAML`). */
@@ -8,6 +8,8 @@ export interface WasmTransportOptions {
   execute: (sql: string) => Promise<Record<string, unknown>[]>;
   /** Override the wasm binary location. */
   wasmUrl?: string | URL;
+  /** Optional target SQL dialect for string literal escaping in `runSql`. */
+  dialect?: string;
 }
 
 export interface WasmTransport {
@@ -26,6 +28,7 @@ export function createWasmTransport(options: WasmTransportOptions): Promise<Wasm
 
 export function interpolateParams(
   sql: string,
-  params: Record<string, unknown>,
+  params?: Record<string, unknown>,
   paramTypes?: Record<string, ParamType>,
+  options?: InterpolateParamsOptions,
 ): string;

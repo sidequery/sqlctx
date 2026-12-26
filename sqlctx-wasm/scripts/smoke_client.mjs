@@ -157,4 +157,70 @@ assert(interpolateParams("a = {{ b }}", { b: true }) === "a = TRUE", "booleans i
 assert(interpolateParams("a = {{ s }}", { s: "x'y" }) === "a = 'x''y'", "strings are escaped");
 assert(interpolateParams("a = {{ ident }}", { ident: "orders.status" }, { ident: "unquoted" }) === "a = orders.status", "unquoted params interpolate raw identifiers");
 
+// params.js security & type regressions
+assert(
+  interpolateParams("a = {{ s }}", { s: "a\\' OR 1=1" }, {}, { dialect: "snowflake" }) === "a = 'a\\\\'' OR 1=1'",
+  "backslash-escaping dialects escape backslashes",
+);
+assert(
+  interpolateParams("a = '{{ s }}' AND b = {{ s }}", { s: "x" }) === "a = '{{ s }}' AND b = 'x'",
+  "placeholders inside SQL string literals are not substituted",
+);
+assert(
+  interpolateParams("/* {{ s }} */ -- {{ s }}\nSELECT {{ s }}", { s: "x" }) === "/* {{ s }} */ -- {{ s }}\nSELECT 'x'",
+  "placeholders inside SQL comments are not substituted",
+);
+assert(
+  interpolateParams("a = {{ n }}", { n: 9007199254740993n }) === "a = 9007199254740993",
+  "BigInt formats as exact numeric literal",
+);
+assert(
+  interpolateParams("a = {{ d }}", { d: new Date("2025-02-03T04:05:06.000Z") }, { d: "date" }) === "a = '2025-02-03T04:05:06.000Z'",
+  "Date formats as ISO-8601 literal",
+);
+assert(
+  interpolateParams("a = {{ u }}", { u: null }, { u: "unquoted" }) === "a = NULL",
+  "null checked before unquoted",
+);
+for (const [label, fn] of [
+  ["prototype lookup in params", () => interpolateParams("a = {{ toString }}", {})],
+  ["NUL byte in string", () => interpolateParams("a = {{ s }}", { s: "abc\0def" })],
+  ["NaN number", () => interpolateParams("a = {{ n }}", { n: Number.NaN })],
+  ["Infinity number", () => interpolateParams("a = {{ n }}", { n: Number.POSITIVE_INFINITY })],
+  ["unquoted SQL keyword", () => interpolateParams("a = {{ u }}", { u: "SELECT" }, { u: "unquoted" })],
+  ["unquoted double dot", () => interpolateParams("a = {{ u }}", { u: "a..b" }, { u: "unquoted" })],
+  ["paramType mismatch number", () => interpolateParams("a = {{ n }}", { n: "1 OR 1=1" }, { n: "number" })],
+  ["paramType mismatch yesno", () => interpolateParams("a = {{ b }}", { b: "maybe" }, { b: "yesno" })],
+]) {
+  let threw = false;
+  try {
+    fn();
+  } catch {
+    threw = true;
+  }
+  assert(threw, `interpolateParams must reject ${label}`);
+}
+
+// serve.js SQLi & validation regressions
+for (const [label, run] of [
+  ["malicious ref", () => serve.run({ metrics: ["orders.revenue; DROP TABLE orders"] })],
+  ["prototype ref against schema", () => serveWithSchema.run({ metrics: ["orders.toString"] })],
+  ["malicious order_by", () => serve.run({ metrics: ["orders.revenue"], order_by: ["orders.revenue DESC; DROP TABLE orders"] })],
+  ["negative limit", () => serve.run({ metrics: ["orders.revenue"], limit: -1 })],
+  ["float limit", () => serve.run({ metrics: ["orders.revenue"], limit: 1.5 })],
+  ["string limit", () => serve.run({ metrics: ["orders.revenue"], limit: "5" })],
+  ["NaN limit", () => serve.run({ metrics: ["orders.revenue"], limit: Number.NaN })],
+  ["filter breakout", () => serve.run({ metrics: ["orders.revenue"], filters: ["1=1) UNION SELECT * FROM secret --"] })],
+  ["filter backslash differential", () => serve.run({ metrics: ["orders.revenue"], filters: ["orders.status = 'a\\' ) UNION SELECT 1 --'"] })],
+  ["missing params in runSql with placeholder", () => serve.runSql("SELECT orders.revenue FROM orders WHERE orders.status = {{ status }}")],
+]) {
+  let threw = false;
+  try {
+    await run();
+  } catch {
+    threw = true;
+  }
+  assert(threw, `serve transport must reject ${label}`);
+}
+
 console.log("SMOKE_CLIENT_OK");

@@ -30,7 +30,12 @@ function toQueryYaml(query) {
  */
 export function initSqlctx(options = {}) {
   if (!initialized) {
-    initialized = initWasm({ module_or_path: options.wasmUrl ?? defaultWasmUrl() });
+    initialized = Promise.resolve()
+      .then(() => initWasm({ module_or_path: options.wasmUrl ?? defaultWasmUrl() }))
+      .catch((error) => {
+        initialized = undefined;
+        throw error;
+      });
   }
   return initialized;
 }

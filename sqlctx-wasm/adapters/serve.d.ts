@@ -1,12 +1,14 @@
 import type { QueryPayload } from "../client";
 import type { SchemaShape } from "../client";
-import type { ParamType } from "./params";
+import type { InterpolateParamsOptions, ParamType } from "./params";
 
 export interface ServeTransportOptions {
   /** Sends SQL to a running `sqlctx serve` instance and resolves to rows. */
   query: (sql: string) => Promise<Record<string, unknown>[]>;
   /** Generated typed-client schema, used to distinguish top-level dotted metrics from model refs. */
   schema?: SchemaShape;
+  /** Optional target SQL dialect for string literal escaping in `runSql`. */
+  dialect?: string;
 }
 
 export interface ServeTransport {
@@ -29,6 +31,7 @@ export function createServeTransport(options: ServeTransportOptions): ServeTrans
 
 export function interpolateParams(
   sql: string,
-  params: Record<string, unknown>,
+  params?: Record<string, unknown>,
   paramTypes?: Record<string, ParamType>,
+  options?: InterpolateParamsOptions,
 ): string;

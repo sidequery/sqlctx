@@ -109,52 +109,204 @@ export async function generateClientSchema(models, { includeYaml = true, wasmUrl
 
 const PARAM_TS = { string: "string", number: "number", date: "string", yesno: "boolean", unquoted: "string" };
 const PARAM_STUB = { string: "'x'", number: "0", date: "'2000-01-01'", yesno: "TRUE", unquoted: "1" };
-const PARAM_RE = /\{\{\s*(\w+)\s*\}\}/g;
 const CALL_LITERAL_RE = /(`[^`]*`|"[^"]*"|'[^']*')/;
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "in",
+  "instanceof",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "yield",
+  "new",
+  "else",
+  "do",
+]);
 
-// Blank out `//` and `/* */` comments while leaving string/template literals intact, so a
-// commented-out `// query("...")` is not scanned and `//` inside a quoted SQL string (e.g.
-// `'http://%'`) is not mistaken for a comment. A scanner, not a regex, for that reason.
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Blank out `//` and `/* */` comments while leaving string, template (with nested `${...}`),
+// and regex literals intact.
 function stripTsComments(text) {
   let out = "";
-  let quote = null;
+  const templateBraceDepths = [];
+  let braceDepth = 0;
+  let expectRegex = true;
+
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (quote !== null) {
+    const next = text[i + 1];
+
+    // Closing `}` that resumes a template literal after `${...}`
+    if (ch === "}" && templateBraceDepths.length > 0 && templateBraceDepths[templateBraceDepths.length - 1] === braceDepth) {
+      templateBraceDepths.pop();
+      braceDepth -= 1;
       out += ch;
-      if (ch === "\\" && i + 1 < text.length) {
-        out += text[i + 1];
+      // Continue scanning the rest of the template literal
+      i += 1;
+      while (i < text.length) {
+        const tch = text[i];
+        out += tch;
+        if (tch === "\\" && i + 1 < text.length) {
+          out += text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (tch === "$" && text[i + 1] === "{") {
+          out += "{";
+          braceDepth += 1;
+          templateBraceDepths.push(braceDepth);
+          expectRegex = true;
+          i += 1;
+          break;
+        }
+        if (tch === "`") {
+          expectRegex = false;
+          break;
+        }
         i += 1;
-      } else if (ch === quote) {
-        quote = null;
       }
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
+
+    // Single or double quoted string literal
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
       out += ch;
+      i += 1;
+      while (i < text.length) {
+        const sch = text[i];
+        out += sch;
+        if (sch === "\\" && i + 1 < text.length) {
+          out += text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (sch === quote) break;
+        i += 1;
+      }
+      expectRegex = false;
       continue;
     }
-    if (ch === "/" && text[i + 1] === "/") {
-      const newline = text.indexOf("\n", i);
+
+    // Template literal (may contain `${ ... }`)
+    if (ch === "`") {
+      out += ch;
+      i += 1;
+      while (i < text.length) {
+        const tch = text[i];
+        out += tch;
+        if (tch === "\\" && i + 1 < text.length) {
+          out += text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (tch === "$" && text[i + 1] === "{") {
+          out += "{";
+          braceDepth += 1;
+          templateBraceDepths.push(braceDepth);
+          expectRegex = true;
+          i += 1;
+          break;
+        }
+        if (tch === "`") {
+          expectRegex = false;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      const newline = text.indexOf("\n", i + 2);
       if (newline === -1) break;
-      i = newline - 1; // loop's i += 1 lands on the newline, which we keep
+      i = newline - 1;
       continue;
     }
-    if (ch === "/" && text[i + 1] === "*") {
+
+    // Block comment
+    if (ch === "/" && next === "*") {
       const end = text.indexOf("*/", i + 2);
       i = end === -1 ? text.length : end + 1;
       out += " ";
       continue;
     }
+
+    // Regex literal
+    if (ch === "/" && expectRegex) {
+      out += ch;
+      let inClass = false;
+      i += 1;
+      while (i < text.length) {
+        const rch = text[i];
+        out += rch;
+        if (rch === "\\" && i + 1 < text.length) {
+          out += text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (rch === "[") inClass = true;
+        else if (rch === "]") inClass = false;
+        else if (rch === "/" && !inClass) break;
+        else if (rch === "\n") break;
+        i += 1;
+      }
+      expectRegex = false;
+      continue;
+    }
+
+    if (ch === "{") {
+      braceDepth += 1;
+      expectRegex = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      expectRegex = true;
+      out += ch;
+      continue;
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < text.length && /[A-Za-z0-9_$]/.test(text[j])) j += 1;
+      const ident = text.slice(i, j);
+      out += ident;
+      expectRegex = REGEX_PRECEDING_KEYWORDS.has(ident);
+      i = j - 1;
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      out += ch;
+      expectRegex = false;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      out += ch;
+      continue;
+    }
+
     out += ch;
+    expectRegex = !(")]}".includes(ch));
   }
   return out;
 }
 
 /** Extract `<call>(...)` semantic-SQL literals from TypeScript source (strips comments, skips ${} / escapes). */
 export function extractSqlLiterals(sources, { call = "query" } = {}) {
-  const pattern = new RegExp(`\\b${call}\\s*\\(\\s*` + CALL_LITERAL_RE.source, "gs");
+  const escapedCall = escapeRegExp(call);
+  const pattern = new RegExp(`(?<![A-Za-z0-9_$])${escapedCall}\\s*\\(\\s*` + CALL_LITERAL_RE.source, "gs");
   const literals = [];
   for (const rawText of sources) {
     const text = stripTsComments(rawText);
@@ -186,8 +338,132 @@ function indexGraph(graph) {
   return { metrics, dimensions, models, paramType };
 }
 
+function matchDollarQuoteTag(sql, index) {
+  if (sql[index] !== "$") return null;
+  const end = sql.indexOf("$", index + 1);
+  if (end === -1) return null;
+  const tag = sql.slice(index, end + 1);
+  return /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$$/.test(tag) ? tag : null;
+}
+
+// Advance past a quoted SQL literal/identifier starting at `index`. Returns end index or -1.
+function skipSqlQuoted(sql, index) {
+  const ch = sql[index];
+  if (ch === "'" || ch === '"' || ch === "`") {
+    let j = index + 1;
+    while (j < sql.length) {
+      if (sql[j] === ch) {
+        if (sql[j + 1] === ch) {
+          j += 2;
+          continue;
+        }
+        return j + 1;
+      }
+      j += 1;
+    }
+    return sql.length;
+  }
+  if (ch === "$") {
+    const tag = matchDollarQuoteTag(sql, index);
+    if (tag) {
+      const close = sql.indexOf(tag, index + tag.length);
+      return close === -1 ? sql.length : close + tag.length;
+    }
+  }
+  return -1;
+}
+
 function stripComments(sql) {
-  return sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const quotedEnd = skipSqlQuoted(sql, i);
+    if (quotedEnd !== -1) {
+      out += sql.slice(i, quotedEnd);
+      i = quotedEnd;
+      continue;
+    }
+    if (sql[i] === "-" && sql[i + 1] === "-") {
+      const newline = sql.indexOf("\n", i + 2);
+      out += " ";
+      i = newline === -1 ? sql.length : newline;
+      continue;
+    }
+    if (sql[i] === "/" && sql[i + 1] === "*") {
+      let j = i + 2;
+      let depth = 1;
+      while (j < sql.length && depth > 0) {
+        if (sql[j] === "/" && sql[j + 1] === "*") {
+          depth += 1;
+          j += 2;
+        } else if (sql[j] === "*" && sql[j + 1] === "/") {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      out += " ";
+      i = j;
+      continue;
+    }
+    out += sql[i];
+    i += 1;
+  }
+  return out;
+}
+
+// Replace string literals and comments with spaces of the same length so keyword regexes
+// never match text inside quotes.
+function maskSqlLiteralsAndComments(sql) {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    if (sql[i] === "'" || sql[i] === "$") {
+      const quotedEnd = skipSqlQuoted(sql, i);
+      if (quotedEnd !== -1) {
+        out += " ".repeat(quotedEnd - i);
+        i = quotedEnd;
+        continue;
+      }
+    }
+    if (sql[i] === '"' || sql[i] === "`") {
+      const quotedEnd = skipSqlQuoted(sql, i);
+      if (quotedEnd !== -1) {
+        out += sql.slice(i, quotedEnd);
+        i = quotedEnd;
+        continue;
+      }
+    }
+    if (sql[i] === "-" && sql[i + 1] === "-") {
+      const newline = sql.indexOf("\n", i + 2);
+      const end = newline === -1 ? sql.length : newline;
+      out += " ".repeat(end - i);
+      i = end;
+      continue;
+    }
+    if (sql[i] === "/" && sql[i + 1] === "*") {
+      let j = i + 2;
+      let depth = 1;
+      while (j < sql.length && depth > 0) {
+        if (sql[j] === "/" && sql[j + 1] === "*") {
+          depth += 1;
+          j += 2;
+        } else if (sql[j] === "*" && sql[j + 1] === "/") {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      out += " ".repeat(j - i);
+      i = j;
+      continue;
+    }
+    out += sql[i];
+    i += 1;
+  }
+  return out;
 }
 
 // True when keyword `kw` sits at index `i` with SQL word boundaries (not inside an identifier).
@@ -198,40 +474,56 @@ function keywordAt(lower, src, i, kw) {
   return /[\s(),]/.test(before) && /[\s(]/.test(after);
 }
 
-// The outer statement, starting at its top-level SELECT, skipping a leading CTE
-// (`WITH x AS (SELECT ...) SELECT ...`). Projection + FROM/alias inference run on this so a CTE
-// body's SELECT/FROM is never mistaken for the statement's output query.
-function outerStatement(sql) {
-  const clean = stripComments(sql);
+// Locate the outer SELECT and its FROM keyword offsets in comment-stripped SQL (quote-aware).
+function findOuterSelectRange(clean) {
   const lower = clean.toLowerCase();
   let depth = 0;
+  let selectStart = -1;
   for (let i = 0; i < clean.length; i += 1) {
+    const quotedEnd = skipSqlQuoted(clean, i);
+    if (quotedEnd !== -1) {
+      i = quotedEnd - 1;
+      continue;
+    }
     const ch = clean[i];
     if (ch === "(") depth += 1;
     else if (ch === ")") depth -= 1;
-    else if (depth === 0 && keywordAt(lower, clean, i, "select")) return clean.slice(i);
+    else if (depth === 0 && selectStart === -1 && keywordAt(lower, clean, i, "select")) {
+      selectStart = i;
+      i += 5;
+    } else if (depth === 0 && selectStart !== -1 && keywordAt(lower, clean, i, "from")) {
+      return { selectStart, fromStart: i };
+    }
   }
-  throw new Error(`not a SELECT: ${sql}`);
+  if (selectStart === -1) throw new Error(`not a SELECT: ${clean}`);
+  throw new Error(`SELECT without FROM is not supported: ${clean.slice(selectStart)}`);
+}
+
+// The outer statement, starting at its top-level SELECT, skipping a leading CTE.
+function outerStatement(sql) {
+  const clean = stripComments(sql);
+  const { selectStart } = findOuterSelectRange(clean);
+  return clean.slice(selectStart);
 }
 
 // Projection list of a statement that begins with its (outer) SELECT.
 function selectList(statement) {
-  const lower = statement.toLowerCase();
-  let depth = 0;
-  for (let i = 6; i < statement.length; i += 1) {
-    const ch = statement[i];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") depth -= 1;
-    else if (depth === 0 && keywordAt(lower, statement, i, "from")) return statement.slice(6, i);
-  }
-  throw new Error(`SELECT without FROM is not supported: ${statement}`);
+  const { selectStart, fromStart } = findOuterSelectRange(statement);
+  return statement.slice(selectStart + 6, fromStart);
 }
 
 function splitProjections(list) {
   const parts = [];
   let depth = 0;
   let current = "";
-  for (const ch of list) {
+  for (let i = 0; i < list.length; i += 1) {
+    const quotedEnd = skipSqlQuoted(list, i);
+    if (quotedEnd !== -1) {
+      current += list.slice(i, quotedEnd);
+      i = quotedEnd - 1;
+      continue;
+    }
+    const ch = list[i];
     if (ch === "(") depth += 1;
     else if (ch === ")") depth -= 1;
     if (ch === "," && depth === 0) {
@@ -253,7 +545,7 @@ function parseFromAliases(sql) {
   const aliases = new Map();
   let defaultModel = null;
   const pattern = /\b(?:from|join)\s+([A-Za-z_]\w*)(?:\s+(?:as\s+)?([A-Za-z_]\w*))?/gi;
-  for (const match of stripComments(sql).matchAll(pattern)) {
+  for (const match of maskSqlLiteralsAndComments(sql).matchAll(pattern)) {
     const [, model, alias] = match;
     if (defaultModel === null) defaultModel = model;
     aliases.set(model, model);
@@ -302,9 +594,11 @@ function parseProjections(sql, index) {
     if (star) return expandStar(star[1], from, index, sql);
     // Explicit `expr AS alias` — alias may be a quoted identifier (`"total sales"`) for spaces /
     // reserved words, which becomes a string-literal key in the generated row type.
-    const asMatch = /\s+as\s+(?:"([^"]*)"|`([^`]*)`|([A-Za-z_]\w*))\s*$/i.exec(projection);
+    const asMatch = /\s+as\s+(?:"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|([A-Za-z_]\w*))\s*$/i.exec(projection);
     let rawRef = (asMatch ? projection.slice(0, asMatch.index) : projection).trim();
-    let alias = asMatch ? (asMatch[1] ?? asMatch[2] ?? asMatch[3]) : null;
+    let alias = asMatch
+      ? (asMatch[1]?.replace(/""/g, '"') ?? asMatch[2]?.replace(/``/g, "`") ?? asMatch[3])
+      : null;
     let resolved = resolveRef(rawRef, from, index);
     // Implicit trailing alias `expr alias` (no AS), e.g. `orders.revenue sales`. Only split when
     // the leading part resolves on its own, so a single ref is never mistaken for ref+alias. The
@@ -323,33 +617,122 @@ function parseProjections(sql, index) {
   });
 }
 
+// Extract unique `{{ param }}` names outside SQL string literals and comments.
+function extractParamNames(sql) {
+  const names = [];
+  let i = 0;
+  while (i < sql.length) {
+    const quotedEnd = skipSqlQuoted(sql, i);
+    if (quotedEnd !== -1) {
+      i = quotedEnd;
+      continue;
+    }
+    if (sql[i] === "-" && sql[i + 1] === "-") {
+      const newline = sql.indexOf("\n", i + 2);
+      i = newline === -1 ? sql.length : newline + 1;
+      continue;
+    }
+    if (sql[i] === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? sql.length : end + 2;
+      continue;
+    }
+    if (sql[i] === "{" && sql[i + 1] === "{") {
+      const match = /^\{\{\s*(\w+)\s*\}\}/.exec(sql.slice(i));
+      if (match) {
+        if (!names.includes(match[1])) names.push(match[1]);
+        i += match[0].length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return names;
+}
+
 function stubParams(sql, index) {
-  return sql.replace(/\{\{\s*(\w+)\s*\}\}/g, (_match, name) => PARAM_STUB[index.paramType.get(name)] || "'x'");
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const quotedEnd = skipSqlQuoted(sql, i);
+    if (quotedEnd !== -1) {
+      out += sql.slice(i, quotedEnd);
+      i = quotedEnd;
+      continue;
+    }
+    if (sql[i] === "-" && sql[i + 1] === "-") {
+      const newline = sql.indexOf("\n", i + 2);
+      const end = newline === -1 ? sql.length : newline + 1;
+      out += sql.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (sql[i] === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      const close = end === -1 ? sql.length : end + 2;
+      out += sql.slice(i, close);
+      i = close;
+      continue;
+    }
+    if (sql[i] === "{" && sql[i + 1] === "{") {
+      const match = /^\{\{\s*(\w+)\s*\}\}/.exec(sql.slice(i));
+      if (match) {
+        out += PARAM_STUB[index.paramType.get(match[1])] || "'x'";
+        i += match[0].length;
+        continue;
+      }
+    }
+    out += sql[i];
+    i += 1;
+  }
+  return out;
 }
 
-// Drop a leading DISTINCT/ALL modifier from the SELECT used for analysis. It does not change the
-// result column types, but the wasm rewriter rejects it and it would otherwise reach resolveRef as
-// part of the first projection. The original SQL (with the modifier) stays the generated type key.
+// Drop a leading DISTINCT/ALL modifier from the outer SELECT used for analysis (quote-aware).
 function stripSelectModifiers(sql) {
-  return sql.replace(/(\bselect\s+)(?:distinct|all)\b\s*/i, "$1");
+  const clean = stripComments(sql);
+  let range;
+  try {
+    range = findOuterSelectRange(clean);
+  } catch {
+    return sql;
+  }
+  const afterSelect = clean.slice(range.selectStart + 6);
+  const modifier = /^(\s+)(?:distinct|all)\b\s*/i.exec(afterSelect);
+  if (!modifier) return clean;
+  return clean.slice(0, range.selectStart + 6) + modifier[1] + afterSelect.slice(modifier[0].length);
 }
 
-// Remove `AS "quoted"` / `` AS `quoted` `` identifier aliases for the rewrite check — the wasm
-// rewriter rejects quoted aliases. They do not affect validity or column types (codegen parses the
-// alias itself from the original SQL).
+// Remove `AS "quoted"` / `` AS `quoted` `` identifier aliases from the outer SELECT list only
+// (quote-aware) for the rewrite check.
 function stripQuotedAliases(sql) {
-  return sql.replace(/\s+as\s+(?:"[^"]*"|`[^`]*`)/gi, "");
+  let range;
+  try {
+    range = findOuterSelectRange(sql);
+  } catch {
+    return sql;
+  }
+  const list = sql.slice(range.selectStart + 6, range.fromStart);
+  const cleanedParts = splitProjections(list).map((part) =>
+    part.replace(/\s+as\s+(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`)\s*$/i, ""),
+  );
+  return `${sql.slice(0, range.selectStart + 6)} ${cleanedParts.join(", ")} ${sql.slice(range.fromStart)}`;
 }
 
-// True when the outer SELECT projects a star (`*` / `model.*`). The wasm rewriter rejects star
-// queries, so codegen skips the full-query rewrite check and expands the star from validated model
-// fields (parseProjections) instead — matching the Python `gen sql` path, which expands `*` too.
 function isStarQuery(sql) {
   try {
     return splitProjections(selectList(outerStatement(sql))).some((part) => /^(?:[A-Za-z_]\w*\s*\.\s*)?\*$/.test(part.trim()));
   } catch {
     return false;
   }
+}
+
+// Replace the outer SELECT projection list with concrete expanded refs so star queries can also
+// be validated end-to-end by the engine's rewriter.
+function expandStarSqlForValidation(sql, projections) {
+  const range = findOuterSelectRange(sql);
+  const expandedList = projections.map((p) => p.ref).join(", ");
+  return `${sql.slice(0, range.selectStart + 6)} ${expandedList} ${sql.slice(range.fromStart)}`;
 }
 
 function tsObject(pairs) {
@@ -376,12 +759,13 @@ export async function generateSqlTypes(models, queries, { wasmUrl } = {}) {
     // Analyze a copy with SELECT modifiers (DISTINCT/ALL) removed — they do not affect column
     // types but the wasm rewriter rejects them; the original `sql` stays the generated type key.
     const analyzed = stripSelectModifiers(sql);
-    // Best-effort full-query validation: run the whole query through the engine (rejects
-    // malformed SQL), then validate + type the projection below. Param placeholders are
-    // stubbed so the SQL parses. (The wasm rewriter is more lenient on subtle syntax than
-    // the Python `gen sql` path, which parses with sqlglot.)
-    if (!isStarQuery(analyzed)) runtime.rewrite(models, stubParams(stripQuotedAliases(analyzed), index));
     const projections = parseProjections(analyzed, index);
+    // Validate the full query through the engine (including star queries, using their expanded
+    // projection refs) so malformed WHERE/ORDER BY/FROM clauses are always rejected.
+    const validationSql = isStarQuery(analyzed)
+      ? expandStarSqlForValidation(analyzed, projections)
+      : stripQuotedAliases(analyzed);
+    runtime.rewrite(models, stubParams(validationSql, index));
     const metrics = projections.filter((projection) => projection.kind === "metric");
     const dimensions = projections.filter((projection) => projection.kind === "dimension");
     const queryRefs = { metrics: metrics.map((p) => p.ref), dimensions: dimensions.map((p) => p.ref) };
@@ -404,13 +788,13 @@ export async function generateSqlTypes(models, queries, { wasmUrl } = {}) {
       }
       return [column.name, pgToTs(column.data_type)];
     });
-    const params = [...new Set([...sql.matchAll(PARAM_RE)].map((match) => match[1]))];
+    const params = extractParamNames(sql);
     const paramPairs = params.map((name) => [name, PARAM_TS[index.paramType.get(name)] || "string"]);
     return `  ${JSON.stringify(sql)}: {\n    row: ${tsObject(rowPairs)};\n    params: ${tsObject(paramPairs)};\n  };`;
   });
 
   const paramTypeEntries = queries.map((sql) => {
-    const params = [...new Set([...sql.matchAll(PARAM_RE)].map((match) => match[1]))];
+    const params = extractParamNames(sql);
     const paramTypes = Object.fromEntries(params.map((name) => [name, index.paramType.get(name) || "string"]));
     return `  ${JSON.stringify(sql)}: ${JSON.stringify(paramTypes)},`;
   });
