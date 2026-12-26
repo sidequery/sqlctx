@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,6 +13,81 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, SqlctxError::Validation};
 
 const JOURNAL: &str = ".sqlctx-apply.pending";
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid is always safe to call and has no preconditions.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+const O_NOFOLLOW_FLAG: i32 = {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+};
+
+fn open_read_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if O_NOFOLLOW_FLAG != 0 {
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+    }
+    opts.open(path)
+}
+
+fn read_bytes_nofollow(path: &Path) -> Result<Vec<u8>> {
+    let mut file = open_read_nofollow(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Validation(format!("Not a regular file: {}", path.display())));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_string_nofollow(path: &Path) -> Result<String> {
+    let bytes = read_bytes_nofollow(path)?;
+    String::from_utf8(bytes)
+        .map_err(|e| Validation(format!("Invalid UTF-8 in {}: {e}", path.display())))
+}
 
 pub(super) fn is_yaml(path: &Path) -> bool {
     path.extension()
@@ -103,7 +178,7 @@ struct Journal {
     files: Vec<Change>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Change {
     path: String,
     original: String,
@@ -113,24 +188,66 @@ struct Change {
 fn pending(paths: &BTreeSet<PathBuf>, root: Option<&Path>) -> Result<BTreeMap<PathBuf, Change>> {
     let mut changes = BTreeMap::new();
     let mut visited = BTreeSet::new();
+    #[cfg(unix)]
+    let euid = current_euid();
     for path in paths {
         for dir in path.ancestors().skip(1) {
+            if let Some(boundary) = root {
+                if !dir.starts_with(boundary) {
+                    break;
+                }
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    match fs::metadata(dir) {
+                        Ok(dir_meta) => {
+                            let foreign = dir_meta.uid() != euid;
+                            let world_writable = (dir_meta.mode() & 0o002) != 0;
+                            if foreign && (world_writable || dir.parent().is_none()) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
             if !visited.insert(dir) {
                 break;
             }
             let journal = dir.join(JOURNAL);
-            match journal.symlink_metadata() {
+            let mut file = match open_read_nofollow(&journal) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-                Ok(meta) if !meta.is_file() => {
-                    return Err(Validation(format!(
-                        "Invalid pending journal {}",
-                        journal.display()
-                    )))
+                Err(e) => {
+                    // On Unix, O_NOFOLLOW returns ELOOP on symlinks.
+                    #[cfg(unix)]
+                    if e.raw_os_error() == Some(40) || e.raw_os_error() == Some(62) {
+                        return Err(Validation(format!(
+                            "Invalid pending journal {}",
+                            journal.display()
+                        )));
+                    }
+                    return Err(e.into());
                 }
-                Ok(_) => {}
+                Ok(file) => file,
+            };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(Validation(format!(
+                    "Invalid pending journal {}",
+                    journal.display()
+                )));
             }
-            let data: Journal = serde_json::from_slice(&fs::read(&journal)?).map_err(|e| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != euid {
+                    continue;
+                }
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let data: Journal = serde_json::from_slice(&bytes).map_err(|e| {
                 Validation(format!(
                     "Invalid pending journal {}: {e}",
                     journal.display()
@@ -175,7 +292,7 @@ fn pending(paths: &BTreeSet<PathBuf>, root: Option<&Path>) -> Result<BTreeMap<Pa
 }
 
 fn read_document(path: &Path, pending: Option<&Change>) -> Result<String> {
-    let text = fs::read_to_string(path)?;
+    let text = read_string_nofollow(path)?;
     let Some(change) = pending else {
         return Ok(text);
     };
@@ -344,15 +461,71 @@ impl YamlBatch {
             })
             .map_err(|e| Validation(e.to_string()))?;
             replace(&marker, &bytes, None)?;
+        } else if !self.pending.is_empty() {
+            // Update the pending journal before writing if retry regenerated
+            // bytes differ (e.g. after an unrelated edit), preventing reader
+            // lockout on a crash mid-retry.
+            let needs_journal_update = self.pending.iter().any(|(file, change)| {
+                updates
+                    .get(file)
+                    .is_some_and(|proposed| proposed != &change.rendered)
+            });
+            if needs_journal_update {
+                let current_marker = read_string_nofollow(&marker)?;
+                let updated_files: Vec<Change> = self
+                    .pending
+                    .iter()
+                    .map(|(file, change)| Change {
+                        path: change.path.clone(),
+                        original: change.original.clone(),
+                        rendered: updates
+                            .get(file)
+                            .cloned()
+                            .unwrap_or_else(|| change.rendered.clone()),
+                    })
+                    .collect();
+                let bytes = serde_json::to_vec(&Journal {
+                    version: 1,
+                    files: updated_files,
+                })
+                .map_err(|e| Validation(e.to_string()))?;
+                replace(&marker, &bytes, Some(&current_marker))?;
+            }
         }
-        // Any failure leaves the old generation visible to readers and the
-        // original journal available for a cooperating writer to resume.
-        for (file, rendered) in &updates {
-            replace(file, rendered.as_bytes(), Some(&self.files[file]))?;
+
+        // Track completed writes so a mid-batch failure rolls back previously
+        // written files (TLA+ RecommendationApply::Rollback).
+        let mut written: Vec<(&PathBuf, &String, &String)> = Vec::new();
+        let publish_result: Result<()> = (|| {
+            for (file, rendered) in &updates {
+                let expected = &self.files[file];
+                replace(file, rendered.as_bytes(), Some(expected))?;
+                written.push((file, expected, rendered));
+            }
+            for file in updates.keys().chain(self.pending.keys()) {
+                check_file(file, updates.get(file).unwrap_or(&self.files[file]))?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = publish_result {
+            if self.pending.is_empty() {
+                for (file, original, rendered) in written.iter().rev() {
+                    let _ = replace(file, original.as_bytes(), Some(rendered));
+                }
+                if multi_file {
+                    let any_still_rendered = updates.iter().any(|(file, rendered)| {
+                        read_string_nofollow(file).is_ok_and(|disk| disk == *rendered)
+                    });
+                    if !any_still_rendered {
+                        let _ = fs::remove_file(&marker);
+                        let _ = sync_dir(&self.root);
+                    }
+                }
+            }
+            return Err(err);
         }
-        for file in updates.keys().chain(self.pending.keys()) {
-            check_file(file, updates.get(file).unwrap_or(&self.files[file]))?;
-        }
+
         if multi_file {
             fs::remove_file(marker)?;
             sync_dir(&self.root)?;
@@ -406,7 +579,7 @@ fn includes_additions(change: &Change, proposed: &str) -> Result<bool> {
 fn check_file(file: &Path, expected: &str) -> Result<()> {
     if !file.symlink_metadata()?.is_file()
         || file.canonicalize()? != file
-        || fs::read_to_string(file)? != expected
+        || read_string_nofollow(file)? != expected
     {
         return Err(Validation(format!(
             "Model file changed, review and retry: {}",
@@ -422,6 +595,133 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn path_to_cstring(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+}
+
+/// Atomically exchange `a` and `b` where supported by the OS and filesystem.
+/// Returns `Ok(true)` if exchanged, `Ok(false)` if unsupported on this platform/FS.
+fn try_atomic_exchange(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        const AT_FDCWD: i32 = -100;
+        const RENAME_EXCHANGE: u32 = 2;
+        extern "C" {
+            fn renameat2(
+                olddirfd: i32,
+                oldpath: *const std::ffi::c_char,
+                newdirfd: i32,
+                newpath: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        let ca = path_to_cstring(a)?;
+        let cb = path_to_cstring(b)?;
+        // SAFETY: ca and cb are valid NUL-terminated C strings.
+        let rc = unsafe { renameat2(AT_FDCWD, ca.as_ptr(), AT_FDCWD, cb.as_ptr(), RENAME_EXCHANGE) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(22 | 38 | 95)) {
+            // EINVAL, ENOSYS, EOPNOTSUPP
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const RENAME_SWAP: u32 = 0x0000_0002;
+        extern "C" {
+            fn renamex_np(
+                from: *const std::ffi::c_char,
+                to: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        let ca = path_to_cstring(a)?;
+        let cb = path_to_cstring(b)?;
+        // SAFETY: ca and cb are valid NUL-terminated C strings.
+        let rc = unsafe { renamex_np(ca.as_ptr(), cb.as_ptr(), RENAME_SWAP) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(22 | 45 | 78)) {
+            // EINVAL, ENOTSUP, ENOSYS
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (a, b);
+        Ok(false)
+    }
+}
+
+/// Atomically move `stage` to `file` only if `file` does not exist.
+/// Returns `Ok(true)` if moved, `Ok(false)` if unsupported on this platform/FS.
+fn try_rename_noreplace(stage: &Path, file: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        extern "C" {
+            fn renameat2(
+                olddirfd: i32,
+                oldpath: *const std::ffi::c_char,
+                newdirfd: i32,
+                newpath: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        let cs = path_to_cstring(stage)?;
+        let cf = path_to_cstring(file)?;
+        // SAFETY: cs and cf are valid NUL-terminated C strings.
+        let rc = unsafe { renameat2(AT_FDCWD, cs.as_ptr(), AT_FDCWD, cf.as_ptr(), RENAME_NOREPLACE) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(22 | 38 | 95)) {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const RENAME_EXCL: u32 = 0x0000_0004;
+        extern "C" {
+            fn renamex_np(
+                from: *const std::ffi::c_char,
+                to: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        let cs = path_to_cstring(stage)?;
+        let cf = path_to_cstring(file)?;
+        // SAFETY: cs and cf are valid NUL-terminated C strings.
+        let rc = unsafe { renamex_np(cs.as_ptr(), cf.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(22 | 45 | 78)) {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (stage, file);
+        Ok(false)
+    }
 }
 
 fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
@@ -450,18 +750,58 @@ fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
     let result = (|| -> Result<()> {
         handle.write_all(bytes)?;
         if original.is_some() {
-            handle.set_permissions(file.metadata()?.permissions())?;
+            let existing = open_read_nofollow(file)?;
+            handle.set_permissions(existing.metadata()?.permissions())?;
         }
         handle.sync_all()?;
         drop(handle);
         if let Some(expected) = original {
-            check_file(file, expected)?;
-            fs::rename(&stage, file)?;
-        } else {
+            if try_atomic_exchange(&stage, file)? {
+                // `stage` now points to the previous inode of `file`.
+                let previous = read_string_nofollow(&stage);
+                if previous.as_deref().ok() != Some(expected) {
+                    // Concurrent external edit landed; swap back atomically so
+                    // the user's edit survives (TLA+ EditSurvives).
+                    let _ = try_atomic_exchange(&stage, file);
+                    let _ = fs::remove_file(&stage);
+                    return Err(Validation(format!(
+                        "Model file changed, review and retry: {}",
+                        file.display()
+                    )));
+                }
+                fs::remove_file(&stage)?;
+            } else {
+                check_file(file, expected)?;
+                fs::rename(&stage, file)?;
+            }
+        } else if !try_rename_noreplace(&stage, file)? {
             // Install the completed journal without replacing a marker
-            // that appeared after planning.
-            fs::hard_link(&stage, file)?;
-            fs::remove_file(&stage)?;
+            // that appeared after planning. Fall back to create_new when
+            // hard links are unsupported (e.g. FUSE/VirtioFS/FAT).
+            match fs::hard_link(&stage, file) {
+                Ok(()) => {
+                    fs::remove_file(&stage)?;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut direct = opts.open(file)?;
+                    direct.write_all(bytes)?;
+                    direct.sync_all()?;
+                    let _ = fs::remove_file(&stage);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(())
     })();
@@ -471,4 +811,73 @@ fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
     result?;
     sync_dir(parent)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sqlctx-yaml-tx-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn atomic_exchange_preserves_concurrent_edit_and_rollback_clears_journal() {
+        let dir = temp_dir("rollback");
+        let f1 = dir.join("a.yml");
+        let f2 = dir.join("b.yml");
+        fs::write(&f1, "models:\n  - name: a\n").unwrap();
+        fs::write(&f2, "models:\n  - name: b\n").unwrap();
+
+        let batch = YamlBatch::open(&dir, false).unwrap();
+        let c1 = f1.canonicalize().unwrap();
+        let c2 = f2.canonicalize().unwrap();
+
+        // Simulate concurrent user edit on file 2 before publish.
+        fs::write(&f2, "models:\n  - name: b_user_edit\n").unwrap();
+
+        let mut updates = BTreeMap::new();
+        updates.insert(c1.clone(), "models:\n  - name: a_new\n".to_string());
+        updates.insert(c2.clone(), "models:\n  - name: b_new\n".to_string());
+
+        let err = batch.publish(updates).unwrap_err();
+        assert!(err.to_string().contains("Model file changed"), "{err}");
+
+        // File 1 must be rolled back, File 2 user edit must survive, and
+        // pending journal must be unlinked so readers are never wedged.
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "models:\n  - name: a\n");
+        assert_eq!(
+            fs::read_to_string(&f2).unwrap(),
+            "models:\n  - name: b_user_edit\n"
+        );
+        assert!(!dir.join(JOURNAL).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_pending_walk_ignores_journal_outside_root() {
+        let outer = temp_dir("outer");
+        let inner = outer.join("project");
+        fs::create_dir_all(&inner).unwrap();
+        let f = inner.join("a.yml");
+        fs::write(&f, "models:\n  - name: a\n").unwrap();
+        // Malformed journal placed in parent directory outside project root.
+        fs::write(outer.join(JOURNAL), "not valid json").unwrap();
+
+        // YamlBatch::open bounded at `inner` must not fail on `outer/.sqlctx-apply.pending`.
+        let batch = YamlBatch::open(&inner, false).unwrap();
+        assert_eq!(batch.files().len(), 1);
+
+        let _ = fs::remove_dir_all(&outer);
+    }
 }

@@ -77,22 +77,18 @@ fn split_top_level(text: &str, delimiter: char) -> Vec<String> {
     let mut items = Vec::new();
     let mut depth: i32 = 0;
     let mut in_quote: Option<char> = None;
-    let mut escape = false;
     let mut buf = String::new();
+    let mut chars = text.chars().peekable();
 
-    for c in text.chars() {
+    while let Some(c) = chars.next() {
         if let Some(q) = in_quote {
             buf.push(c);
-            if escape {
-                escape = false;
-                continue;
-            }
-            if c == '\\' {
-                escape = true;
-                continue;
-            }
             if c == q {
-                in_quote = None;
+                if chars.peek() == Some(&q) {
+                    buf.push(chars.next().unwrap());
+                } else {
+                    in_quote = None;
+                }
             }
             continue;
         }
@@ -132,11 +128,16 @@ fn split_top_level(text: &str, delimiter: char) -> Vec<String> {
 fn split_key_value(text: &str) -> (String, String) {
     let mut depth: i32 = 0;
     let mut in_quote: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
 
-    for (idx, c) in text.char_indices() {
+    while let Some((idx, c)) = chars.next() {
         if let Some(q) = in_quote {
             if c == q {
-                in_quote = None;
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    in_quote = None;
+                }
             }
             continue;
         }
@@ -192,6 +193,8 @@ fn parse_scalar_literal(value: &str) -> serde_json::Value {
             let mut inner = value[1..value.len() - 1].to_string();
             if first == '\'' {
                 inner = inner.replace("''", "'");
+            } else {
+                inner = inner.replace("\"\"", "\"");
             }
             return serde_json::Value::String(inner);
         }
@@ -220,17 +223,26 @@ fn parse_scalar_literal(value: &str) -> serde_json::Value {
     serde_json::Value::String(value.to_string())
 }
 
+const MAX_LITERAL_DEPTH: usize = 64;
+
 fn parse_literal(value: &str) -> serde_json::Value {
+    parse_literal_depth(value, 0)
+}
+
+fn parse_literal_depth(value: &str, depth: usize) -> serde_json::Value {
     let raw = value.trim();
     if raw.is_empty() {
         return serde_json::Value::String(String::new());
+    }
+    if depth >= MAX_LITERAL_DEPTH {
+        return serde_json::Value::String(raw.to_string());
     }
 
     if raw.starts_with('[') && raw.ends_with(']') {
         let inner = raw[1..raw.len() - 1].trim();
         let items = split_top_level(inner, ',')
             .into_iter()
-            .map(|item| parse_literal(&item))
+            .map(|item| parse_literal_depth(&item, depth + 1))
             .collect::<Vec<_>>();
         return serde_json::Value::Array(items);
     }
@@ -254,7 +266,7 @@ fn parse_literal(value: &str) -> serde_json::Value {
             if raw_value.is_empty() {
                 object.insert(key_str, serde_json::Value::Bool(true));
             } else {
-                object.insert(key_str, parse_literal(&raw_value));
+                object.insert(key_str, parse_literal_depth(&raw_value, depth + 1));
             }
         }
         return serde_json::Value::Object(object);
@@ -394,26 +406,43 @@ fn simple_value(input: &str) -> IResult<&str, String> {
     let mut depth_bracket: i32 = 0;
     let mut depth_brace: i32 = 0;
     let mut in_quote: Option<char> = None;
-    let mut escape = false;
+    let mut chars = input.char_indices().peekable();
 
-    for (idx, c) in input.char_indices() {
+    while let Some((idx, c)) = chars.next() {
         if let Some(q) = in_quote {
-            if escape {
-                escape = false;
-                continue;
-            }
-            if c == '\\' {
-                escape = true;
-                continue;
-            }
             if c == q {
-                in_quote = None;
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    in_quote = None;
+                }
             }
             continue;
         }
 
         if c == '\'' || c == '"' {
             in_quote = Some(c);
+            continue;
+        }
+
+        if c == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, ch) in chars.by_ref() {
+                if ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if c == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            while let Some((_, ch)) = chars.next() {
+                if ch == '*' && chars.peek().is_some_and(|(_, next)| *next == '/') {
+                    chars.next();
+                    break;
+                }
+            }
             continue;
         }
 
@@ -438,6 +467,57 @@ fn simple_value(input: &str) -> IResult<&str, String> {
     }
 
     Ok(("", input.trim().to_string()))
+}
+
+/// Scan a SQL expression up to the next top-level semicolon outside quotes and comments.
+fn take_until_semicolon(input: &str) -> IResult<&str, &str> {
+    let mut in_quote: Option<char> = None;
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((idx, c)) = chars.next() {
+        if let Some(q) = in_quote {
+            if c == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    in_quote = None;
+                }
+            }
+            continue;
+        }
+
+        if c == '\'' || c == '"' {
+            in_quote = Some(c);
+            continue;
+        }
+
+        if c == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, ch) in chars.by_ref() {
+                if ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if c == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            while let Some((_, ch)) = chars.next() {
+                if ch == '*' && chars.peek().is_some_and(|(_, next)| *next == '/') {
+                    chars.next();
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if c == ';' {
+            return Ok((&input[idx..], &input[..idx]));
+        }
+    }
+
+    Ok(("", input))
 }
 
 /// Parse a property value (quoted string, expression with parens, or simple value)
@@ -516,8 +596,8 @@ fn simple_metric(input: &str) -> IResult<&str, Statement> {
     let (input, _) = tag_no_case("AS")(input)?;
     let (input, _) = multispace1(input)?;
 
-    // Get the expression (everything until semicolon or end)
-    let (input, expr) = take_while(|c| c != ';')(input)?;
+    // Get the expression (everything until top-level semicolon or end)
+    let (input, expr) = take_until_semicolon(input)?;
     let (input, _) = opt(char(';'))(input)?;
 
     // Parse the expression using sqlparser to extract aggregation
@@ -539,7 +619,7 @@ fn simple_dimension(input: &str) -> IResult<&str, Statement> {
     let (input, _) = multispace1(input)?;
 
     // Get the expression
-    let (input, expr) = take_while(|c| c != ';')(input)?;
+    let (input, expr) = take_until_semicolon(input)?;
     let (input, _) = opt(char(';'))(input)?;
 
     let mut props = HashMap::new();
@@ -563,7 +643,7 @@ fn simple_segment(input: &str) -> IResult<&str, Statement> {
     let (input, _) = tag_no_case("AS")(input)?;
     let (input, _) = multispace1(input)?;
 
-    let (input, expr) = take_while(|c| c != ';')(input)?;
+    let (input, expr) = take_until_semicolon(input)?;
     let (input, _) = opt(char(';'))(input)?;
 
     let mut props = HashMap::new();
@@ -617,7 +697,32 @@ fn parse_balanced_parens(input: &str) -> Option<(&str, &str)> {
 
         if in_double_quote {
             if ch == '"' {
-                in_double_quote = false;
+                if matches!(chars.peek(), Some((_, '"'))) {
+                    chars.next();
+                } else {
+                    in_double_quote = false;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && matches!(chars.peek(), Some((_, '-'))) {
+            chars.next();
+            for (_, next_ch) in chars.by_ref() {
+                if next_ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if ch == '/' && matches!(chars.peek(), Some((_, '*'))) {
+            chars.next();
+            while let Some((_, next_ch)) = chars.next() {
+                if next_ch == '*' && matches!(chars.peek(), Some((_, '/'))) {
+                    chars.next();
+                    break;
+                }
             }
             continue;
         }
@@ -735,12 +840,20 @@ fn statement(input: &str) -> IResult<&str, Statement> {
     ))(input)
 }
 
-/// Skip comment line
+/// Skip line (`-- ...`) or block (`/* ... */`) comments.
 fn comment(input: &str) -> IResult<&str, ()> {
-    let (input, _) = tag("--")(input)?;
-    let (input, _) = take_while(|c| c != '\n')(input)?;
-    let (input, _) = opt(char('\n'))(input)?;
-    Ok((input, ()))
+    if let Ok((rest, _)) = tag::<&str, &str, NomError<&str>>("--")(input) {
+        let (rest, _) = take_while(|c| c != '\n')(rest)?;
+        let (rest, _) = opt(char('\n'))(rest)?;
+        return Ok((rest, ()));
+    }
+    if let Ok((rest, _)) = tag::<&str, &str, NomError<&str>>("/*")(input) {
+        if let Some(end) = rest.find("*/") {
+            return Ok((&rest[end + 2..], ()));
+        }
+        return Ok(("", ()));
+    }
+    Err(nom::Err::Error(NomError::new(input, ErrorKind::Tag)))
 }
 
 /// Parse file with statements and comments
@@ -912,9 +1025,28 @@ fn matching_paren(line: &str, open: usize) -> Option<usize> {
 }
 
 fn strip_line_comment(line: &str) -> &str {
-    line.split_once("--")
-        .map(|(before, _)| before)
-        .unwrap_or(line)
+    let mut in_quote: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    in_quote = None;
+                }
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            in_quote = Some(ch);
+            continue;
+        }
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            return &line[..idx];
+        }
+    }
+    line
 }
 
 fn split_annotation(line: &str) -> (&str, Option<&str>) {
@@ -2859,6 +2991,29 @@ model orders from orders (
         assert_eq!(
             blocks[2].properties.get("sql"),
             Some(&"status = 'completed'".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_literal_depth_cap_and_sql_quotes_and_comments() {
+        // Deeply nested brackets must not overflow the stack.
+        let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        let _ = parse_literal(&deep);
+
+        // Semicolon inside string literal and block comments must be handled cleanly.
+        let sql = r#"
+            /* leading block comment */
+            MODEL (name orders, table orders);
+            SEGMENT has_semi AS label = 'a;b' AND path = 'C:\';
+        "#;
+        let model = parse_sql_model(sql).unwrap();
+        let seg = model.segments.iter().find(|s| s.name == "has_semi").unwrap();
+        assert_eq!(seg.sql, "label = 'a;b' AND path = 'C:\\'");
+
+        // Quote-aware strip_line_comment keeps `--` inside string literals.
+        assert_eq!(
+            strip_line_comment("status = 'a--b' -- trailing comment").trim(),
+            "status = 'a--b'"
         );
     }
 }

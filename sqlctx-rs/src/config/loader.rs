@@ -36,6 +36,8 @@ struct ParsedConfig {
     graph_metrics: Vec<Metric>,
     /// Graph-level metadata payload (OSI import state).
     graph_metadata: Option<serde_json::Value>,
+    /// Dataset ownership mapping for Ossie dataset-scoped metrics.
+    metric_scopes: HashMap<String, String>,
     /// When true, relationships are declared explicitly; skip FK inference.
     explicit_relationships: bool,
 }
@@ -128,6 +130,7 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
         saved_queries,
         graph_metrics,
         graph_metadata,
+        metric_scopes,
         ..
     } = parsed;
     let model_order: Vec<String> = models.iter().map(|model| model.name.clone()).collect();
@@ -162,6 +165,9 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
         }
     }
     register_graph_metrics(&mut graph, &graph_metrics)?;
+    if !metric_scopes.is_empty() {
+        graph.set_metric_scopes(metric_scopes)?;
+    }
     for parameter in top_level_parameters {
         graph.add_parameter(parameter)?;
     }
@@ -199,17 +205,43 @@ pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetad
 }
 
 fn parse_sql_frontmatter_and_body(content: &str) -> Result<(Option<serde_yaml::Mapping>, String)> {
-    if !content.trim().starts_with("---") {
+    // Only recognize frontmatter when the first non-empty line is an exact `---`
+    // fence line and a subsequent exact `---` line closes it. This avoids
+    // misclassifying `--- SQL comments` or splitting on inline `---` inside YAML values.
+    let mut lines = content.split_inclusive('\n').peekable();
+    let mut offset = 0usize;
+    while let Some(&line) = lines.peek() {
+        if line.trim().is_empty() {
+            offset += line.len();
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let Some(first_line) = lines.next() else {
+        return Ok((None, content.to_string()));
+    };
+    if first_line.trim() != "---" {
         return Ok((None, content.to_string()));
     }
-
-    let parts: Vec<&str> = content.splitn(3, "---").collect();
-    if parts.len() < 3 {
-        return Ok((None, content.to_string()));
+    let frontmatter_start = offset + first_line.len();
+    let mut cursor = frontmatter_start;
+    let mut closing_start = None;
+    let mut body_start = None;
+    for line in lines {
+        if line.trim() == "---" {
+            closing_start = Some(cursor);
+            body_start = Some(cursor + line.len());
+            break;
+        }
+        cursor += line.len();
     }
+    let (Some(closing_start), Some(body_start)) = (closing_start, body_start) else {
+        return Ok((None, content.to_string()));
+    };
 
-    let frontmatter_text = parts[1].trim();
-    let sql_body = parts[2].trim().to_string();
+    let frontmatter_text = content[frontmatter_start..closing_start].trim();
+    let sql_body = content[body_start..].trim().to_string();
     if frontmatter_text.is_empty() {
         return Ok((None, sql_body));
     }
@@ -581,6 +613,7 @@ fn load_sources_with_metadata(
     // are excluded from foreign-key relationship inference.
     let mut explicit_rel_models: HashSet<String> = HashSet::new();
     let mut merged_graph_metadata: Option<serde_json::Value> = None;
+    let mut all_metric_scopes: HashMap<String, String> = HashMap::new();
 
     for (path, content) in sources {
         let ext = Path::new(&path)
@@ -610,6 +643,7 @@ fn load_sources_with_metadata(
                     saved_queries,
                     graph_metrics,
                     graph_metadata,
+                    metric_scopes,
                     explicit_relationships,
                 } = parsed;
 
@@ -640,6 +674,7 @@ fn load_sources_with_metadata(
                 all_explores.extend(explores);
                 all_saved_queries.extend(saved_queries);
                 all_graph_metrics.extend(graph_metrics);
+                all_metric_scopes.extend(metric_scopes);
                 merge_graph_metadata(&mut merged_graph_metadata, graph_metadata);
             }
             Some("sql") => {
@@ -721,6 +756,9 @@ fn load_sources_with_metadata(
         }
     }
     register_graph_metrics(&mut graph, &all_graph_metrics)?;
+    if !all_metric_scopes.is_empty() {
+        graph.set_metric_scopes(all_metric_scopes)?;
+    }
     for parameter in all_top_level_parameters {
         graph.add_parameter(parameter)?;
     }
@@ -796,8 +834,9 @@ fn detect_format(content: &str) -> Result<ConfigFormat> {
             ));
         }
     };
+    let version = root.get("version").and_then(serde_yaml::Value::as_str);
     Ok(
-        if root.get("version").and_then(serde_yaml::Value::as_str) == Some("0.3.0.dev0") {
+        if version == Some("0.3.0.dev0") {
             ConfigFormat::Ossie
         } else if root.contains_key("cubes")
             || root
@@ -812,8 +851,14 @@ fn detect_format(content: &str) -> Result<ConfigFormat> {
                 })
         {
             ConfigFormat::Cube
-        } else if root.contains_key("semantic_model") || root.contains_key("ontology_mappings") {
+        } else if root.contains_key("ontology_mappings") {
             ConfigFormat::Osi
+        } else if root.contains_key("semantic_model") {
+            if matches!(version, Some("0.1.1" | "0.2.0.dev0")) {
+                ConfigFormat::Ossie
+            } else {
+                ConfigFormat::Osi
+            }
         } else if root.contains_key("datasets") {
             ConfigFormat::Ossie
         } else {
@@ -853,19 +898,31 @@ fn apply_embedded_sql_definitions(
         top_level_metrics.extend(metrics);
     }
 
-    if let Some(sql_segments) = yaml_mapping_get_str(root_mapping, "sql_segments") {
-        parse_sql_definitions(sql_segments).map_err(|e| {
-            SqlctxError::Validation(format!(
-                "Failed to parse top-level sql_segments definitions: {e}"
-            ))
-        })?;
-    }
-
     let model_lookup: HashMap<String, usize> = models
         .iter()
         .enumerate()
         .map(|(index, model)| (model.name.clone(), index))
         .collect();
+
+    if let Some(sql_segments) = yaml_mapping_get_str(root_mapping, "sql_segments") {
+        let (_, segments) = parse_sql_definitions(sql_segments).map_err(|e| {
+            SqlctxError::Validation(format!(
+                "Failed to parse top-level sql_segments definitions: {e}"
+            ))
+        })?;
+        for mut segment in segments {
+            if let Some((model_name, seg_name)) = segment.name.split_once('.') {
+                if let Some(&model_index) = model_lookup.get(model_name) {
+                    segment.name = seg_name.to_string();
+                    models[model_index].segments.push(segment);
+                    continue;
+                }
+            }
+            if models.len() == 1 {
+                models[0].segments.push(segment);
+            }
+        }
+    }
 
     let Some(model_entries) = root_mapping
         .get(serde_yaml::Value::String("models".to_string()))
@@ -908,21 +965,23 @@ fn apply_embedded_sql_definitions(
 }
 
 fn substitute_env_vars(content: &str) -> String {
-    let brace_pattern = Regex::new(r"\$\{([^}]+)\}").expect("valid regex");
-    let substituted = brace_pattern.replace_all(content, |caps: &regex::Captures<'_>| {
-        let var_expr = &caps[1];
-        if let Some((var_name, default_value)) = var_expr.split_once(":-") {
-            std::env::var(var_name).unwrap_or_else(|_| default_value.to_string())
-        } else {
-            std::env::var(var_expr).unwrap_or_else(|_| caps[0].to_string())
-        }
-    });
-
-    let simple_pattern = Regex::new(r"\$([A-Z_][A-Z0-9_]*)").expect("valid regex");
-    simple_pattern
-        .replace_all(&substituted, |caps: &regex::Captures<'_>| {
-            let var_name = &caps[1];
-            std::env::var(var_name).unwrap_or_else(|_| caps[0].to_string())
+    // Single-pass combined regex prevents pass-2 re-expansion of `$VAR` tokens
+    // contained inside an environment variable's value from pass 1.
+    let combined = Regex::new(r"\$\{([^}]+)\}|\$([A-Z_][A-Z0-9_]*)").expect("valid regex");
+    combined
+        .replace_all(content, |caps: &regex::Captures<'_>| {
+            if let Some(braced) = caps.get(1) {
+                let var_expr = braced.as_str();
+                if let Some((var_name, default_value)) = var_expr.split_once(":-") {
+                    std::env::var(var_name).unwrap_or_else(|_| default_value.to_string())
+                } else {
+                    std::env::var(var_expr).unwrap_or_else(|_| caps[0].to_string())
+                }
+            } else if let Some(simple) = caps.get(2) {
+                std::env::var(simple.as_str()).unwrap_or_else(|_| caps[0].to_string())
+            } else {
+                caps[0].to_string()
+            }
         })
         .into_owned()
 }
@@ -979,9 +1038,22 @@ fn parse_literal_content_with_extends(content: &str, format: ConfigFormat) -> Re
                 None,
             )?;
             scope.clone().into_graph()?;
+            let metric_scopes = scope
+                .metrics
+                .iter()
+                .filter_map(|metric| {
+                    let owner = metric
+                        .metadata
+                        .as_ref()?
+                        .get("ossie_dataset_owner")?
+                        .as_str()?;
+                    Some((metric.name.clone(), owner.to_string()))
+                })
+                .collect();
             Ok(ParsedConfig {
                 models: scope.models,
                 graph_metrics: scope.metrics,
+                metric_scopes,
                 explicit_relationships: true,
                 ..Default::default()
             })
@@ -1425,10 +1497,21 @@ fn infer_relationships(models: &mut HashMap<String, Model>, skip: &HashSet<Strin
     }
 }
 
-/// Simple recursive directory walker
+/// Simple recursive directory walker that refuses external file symlinks.
 pub(super) fn walkdir(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let canonical_root = fs::canonicalize(dir)
+        .map_err(|e| SqlctxError::Validation(format!("Failed to canonicalize directory: {e}")))?;
     let mut files = Vec::new();
+    walkdir_within(dir, &canonical_root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
 
+fn walkdir_within(
+    dir: &Path,
+    canonical_root: &Path,
+    files: &mut Vec<std::path::PathBuf>,
+) -> Result<()> {
     let entries = fs::read_dir(dir)
         .map_err(|e| SqlctxError::Validation(format!("Failed to read directory: {e}")))?;
 
@@ -1446,14 +1529,29 @@ pub(super) fn walkdir(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
             {
                 continue;
             }
-            files.extend(walkdir(&path)?);
-        } else if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+            walkdir_within(&path, canonical_root, files)?;
+        } else if kind.is_file() {
             files.push(path);
+        } else if kind.is_symlink() {
+            let canonical_target = fs::canonicalize(&path).map_err(|e| {
+                SqlctxError::Validation(format!(
+                    "Refusing unresolved symlink {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if !canonical_target.starts_with(canonical_root) {
+                return Err(SqlctxError::Validation(format!(
+                    "Refusing external symlink {}",
+                    path.display()
+                )));
+            }
+            if canonical_target.is_file() {
+                files.push(path);
+            }
         }
     }
 
-    files.sort();
-    Ok(files)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2517,5 +2615,80 @@ models:
         assert_eq!(path.steps.len(), 2);
         assert_eq!(path.steps[0].to_model, "order_items");
         assert_eq!(path.steps[1].to_model, "products");
+    }
+
+    #[test]
+    fn test_single_pass_env_substitution_does_not_reexpand() {
+        std::env::set_var("SQLCTX_TEST_PASS1", "$SQLCTX_TEST_SECRET");
+        std::env::set_var("SQLCTX_TEST_SECRET", "leaked_secret");
+        let rendered = substitute_env_vars("val: ${SQLCTX_TEST_PASS1}");
+        assert_eq!(rendered, "val: $SQLCTX_TEST_SECRET");
+        std::env::remove_var("SQLCTX_TEST_PASS1");
+        std::env::remove_var("SQLCTX_TEST_SECRET");
+    }
+
+    #[test]
+    fn test_line_anchored_frontmatter_and_top_level_sql_segments() {
+        // Inline `---` inside description must not truncate frontmatter.
+        let sql_with_inline = "---\nmodel: orders\ndescription: \"a --- b\"\n---\nSELECT 1";
+        let (fm, body) = parse_sql_frontmatter_and_body(sql_with_inline).unwrap();
+        let fm = fm.expect("frontmatter");
+        assert_eq!(
+            fm.get(serde_yaml::Value::String("description".into()))
+                .and_then(serde_yaml::Value::as_str),
+            Some("a --- b")
+        );
+        assert_eq!(body, "SELECT 1");
+
+        // Triple-dash SQL comment must NOT be treated as YAML frontmatter.
+        let sql_comment = "--- header comment\nSELECT 1";
+        let (fm, body) = parse_sql_frontmatter_and_body(sql_comment).unwrap();
+        assert!(fm.is_none());
+        assert_eq!(body, sql_comment);
+
+        // Top-level sql_segments must attach to models instead of being discarded.
+        let yaml = r#"
+models:
+  - name: orders
+    table: orders
+    primary_key: id
+sql_segments: |
+  SEGMENT orders.paid AS status = 'paid';
+"#;
+        let loaded = load_literal_yaml_with_metadata(yaml).unwrap();
+        let orders = loaded.graph.get_model("orders").unwrap();
+        assert!(
+            orders.segments.iter().any(|s| s.name == "paid"),
+            "expected top-level sql_segments to attach to orders"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_walkdir_rejects_external_file_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "sqlctx-symlink-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("project");
+        let outside = base.join("secret.yml");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, "secret: true\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("leak.yml")).unwrap();
+
+        let err = walkdir(&root).unwrap_err();
+        assert!(err.to_string().contains("external symlink"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_versioned_ossie_semantic_model_routes_to_ossie_forward_adapter() {
+        let yaml = "version: '0.1.1'\nsemantic_model:\n  - name: shop\n    datasets: []\n";
+        assert_eq!(detect_format(yaml).unwrap(), ConfigFormat::Ossie);
     }
 }

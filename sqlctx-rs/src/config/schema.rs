@@ -1193,7 +1193,8 @@ fn parse_inline_metric_aggregation(sql_expr: &str) -> Option<(Aggregation, Optio
 
     let mut depth = 0i32;
     let mut close_paren = None;
-    for (idx, ch) in trimmed.char_indices().skip(open_paren) {
+    for (rel_idx, ch) in trimmed[open_paren..].char_indices() {
+        let idx = open_paren + rel_idx;
         match ch {
             '(' => depth += 1,
             ')' => {
