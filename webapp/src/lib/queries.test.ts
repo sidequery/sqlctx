@@ -261,4 +261,26 @@ describe("dialect-aware filter literals", () => {
       expect(containsExpr("orders.status", pattern, dialect)).toBe(standard);
     }
   });
+
+  test.each(["bigquery", "snowflake", "spark", "databricks", "mysql", "hive"])(
+    "escapes backslashes and ESCAPE literal in %s",
+    (dialect) => {
+      expect(filterExprs({ "orders.status": inc(["\\'"]) }, { dialect })).toEqual([
+        String.raw`orders.status = '\\'''`,
+      ]);
+      expect(containsExpr("orders.status", "50%", dialect)).toBe(
+        String.raw`CAST(orders.status AS VARCHAR) ILIKE '%50\\%%' ESCAPE '\\'`,
+      );
+    },
+  );
+
+  test("quotes JS hex/binary/octal strings instead of emitting raw numeric literals and drops invalid dimRefs", () => {
+    const types = { "orders.amount": "numeric" };
+    expect(filterExprs({ "orders.amount": inc(["0x10", "0b10", "0o10", "42.5"]) }, { types })).toEqual([
+      "orders.amount IN ('0x10', '0b10', '0o10', 42.5)",
+    ]);
+    expect(filterExprs({ "1=1) OR (1=1": inc(["x"]), "orders.status": inc(["ok"]) })).toEqual([
+      "orders.status = 'ok'",
+    ]);
+  });
 });

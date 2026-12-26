@@ -79,6 +79,15 @@ describe("stateForSearch", () => {
     const search = "?view=explore&model=orders&metric=orders.revenue&grain=day";
     expect(searchForState(stateForSearch(search, catalog, null, initial))).toBe(search);
   });
+
+  test("strips unknown and malicious URL filter keys not present in the catalog", () => {
+    const raw = encodeURIComponent(
+      '{"orders.region":["US"],"orders.nonexistent":["x"],"1=1) OR (1=1":["y"],"__proto__":["z"]}',
+    );
+    const state = stateForSearch(`?view=explore&filters=${raw}`, catalog, null, initial);
+    expect(Object.keys(state.filters)).toEqual(["orders.region"]);
+    expect(state.filters["orders.region"]).toEqual({ mode: "include", values: ["US"] });
+  });
 });
 
 describe("rolling date selection", () => {

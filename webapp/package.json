@@ -1,6 +1,7 @@
 {
   "name": "sqlctx-webapp",
   "private": true,
+  "license": "AGPL-3.0-only",
   "version": "0.1.0",
   "type": "module",
   "description": "Embeddable analytics UI for the sqlctx semantic layer (works against the Python or Rust backend over the shared HTTP contract).",

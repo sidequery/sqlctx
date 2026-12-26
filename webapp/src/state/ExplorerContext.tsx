@@ -39,7 +39,8 @@ export function stateForSearch(
   dashboard: DashboardSpec | null | undefined,
   initial: ExplorerState,
 ): ExplorerState {
-  const decoded = decodeState(search, initial);
+  const allowedDims = new Set(catalog.models.flatMap((model) => model.dimensions.map((dim) => dim.ref)));
+  const decoded = decodeState(search, initial, allowedDims);
   const configured = dashboardTabConfig(catalog, dashboard, decoded.dashboardTab);
   if (!configured) return decoded;
   return applyDashboardConfig(decoded, configured, search);
@@ -79,14 +80,25 @@ export function ExplorerProvider({
     },
   );
 
+  // Track searches emitted via `onSearchChange` so delayed host-router echoes (e.g. A -> B -> C
+  // where B arrives after C was already committed) do not revert state and oscillate.
+  const emittedSearchesRef = useRef<string[]>([]);
+
   // A host router that keeps this provider mounted can change `initialSearch` after mount (deep
   // links, Back/Forward). Re-hydrate from it — unless it is our own `onSearchChange` echo arriving
-  // back through the host's URL, which already mirrors the current state.
+  // back through the host's URL, which already mirrors the current state or an earlier in-flight emit.
   const appliedSearchRef = useRef(initialSearch);
   useEffect(() => {
     if (initialSearch === undefined || initialSearch === appliedSearchRef.current) return;
     appliedSearchRef.current = initialSearch;
-    if (withoutQuestionMark(initialSearch) === withoutQuestionMark(searchForState(state))) return;
+    const incoming = withoutQuestionMark(initialSearch);
+    const emittedIndex = emittedSearchesRef.current.indexOf(incoming);
+    if (emittedIndex !== -1) {
+      emittedSearchesRef.current.splice(0, emittedIndex + 1);
+      return;
+    }
+    emittedSearchesRef.current = [];
+    if (incoming === withoutQuestionMark(searchForState(state))) return;
     dispatch({ type: "hydrate", state: stateForSearch(initialSearch, catalog, dashboard, initial) });
   }, [initialSearch, state, catalog, dashboard, initial]);
 
@@ -100,6 +112,12 @@ export function ExplorerProvider({
     const notify = onSearchChangeRef.current;
     // A host that owns the URL gets the query string and writes it however its router requires.
     if (notify) {
+      const normalized = withoutQuestionMark(search);
+      const history = emittedSearchesRef.current;
+      if (history[history.length - 1] !== normalized) {
+        history.push(normalized);
+        if (history.length > 32) history.shift();
+      }
       notify(search);
       return;
     }

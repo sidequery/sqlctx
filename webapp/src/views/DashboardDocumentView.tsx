@@ -497,7 +497,7 @@ export function DashboardDocumentView({
         <button
           key={dimension}
           type="button"
-          aria-label={`Remove filter ${labelize(dimension)} ${value}`}
+          aria-label={`Remove filter ${labelize(dimension)} ${displayDimValue(value)}`}
           onClick={() => setState((current) => {
             const next = { ...current.filters };
             const filterSources = { ...current.filterSources };
@@ -507,7 +507,7 @@ export function DashboardDocumentView({
           })}
           className="border border-line bg-surface px-2 py-1 text-2xs text-muted hover:border-danger"
         >
-          {labelize(dimension)} = {value} ×
+          {labelize(dimension)} = {displayDimValue(value)} ×
         </button>
       ))}
       {Object.entries(state.ranges).map(([dimension, range]) => (
@@ -533,7 +533,7 @@ export function DashboardDocumentView({
         <button
           key={`chart-filter-${source}-${dimension}`}
           type="button"
-          aria-label={`Remove filter ${labelize(dimension)} ${value} from ${source}`}
+          aria-label={`Remove filter ${labelize(dimension)} ${displayDimValue(value)} from ${source}`}
           onClick={() => setState((current) => {
             const chartFilters = { ...(current.chartFilters ?? {}) };
             const values = { ...(chartFilters[source] ?? {}) };
@@ -544,7 +544,7 @@ export function DashboardDocumentView({
           })}
           className="border border-line bg-surface px-2 py-1 text-2xs text-muted hover:border-danger"
         >
-          {labelize(dimension)} = {value} · {source} ×
+          {labelize(dimension)} = {displayDimValue(value)} · {source} ×
         </button>
       ))}
       {chartRangeEntries.map(({ source, dimension, range }) => (

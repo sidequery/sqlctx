@@ -187,3 +187,11 @@ test("joined leaderboard opt-ins round-trip and malformed lists are ignored", ()
   expect(decodeState('jdims=%5B42%5D', base).joinedDims).toEqual([]);
   expect(decodeState(`jdims=${encodeURIComponent(JSON.stringify(["assignment.arm", "assignment.arm"]))}`, base).joinedDims).toEqual(["assignment.arm"]);
 });
+
+test("drops bare empty array filters, __proto__ keys, SQLi keys, and dims outside allowedDims", () => {
+  const raw = '{"__proto__":["evil"],"1=1) OR (1=1":["x"],"orders.empty":[],"orders.status":["ok"],"orders.unknown":["y"]}';
+  const next = decodeState(`filters=${encodeURIComponent(raw)}`, base, new Set(["orders.status"]));
+  expect(Object.getPrototypeOf(next.filters)).toBeNull();
+  expect(Object.keys(next.filters)).toEqual(["orders.status"]);
+  expect(next.filters["orders.status"]).toEqual({ mode: "include", values: ["ok"] });
+});

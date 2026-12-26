@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { queryAlias, type CatalogMetric } from "../data/types";
 import { DataTable, type Column } from "../components/DataTable";
 import { QueryDebugPanel } from "../components/QueryDebugPanel";
@@ -27,8 +27,12 @@ export function PivotView() {
   const sanitizedMetrics = state.pivotMetrics.filter(validMetric);
   const fallbackMetric = validMetric(state.selectedMetric) ? state.selectedMetric : model?.metrics[0]?.ref;
   const pivotMetrics = sanitizedMetrics.length ? sanitizedMetrics : fallbackMetric ? [fallbackMetric] : [];
+  const queryFields = [...pivotDims, ...pivotMetrics];
 
   const [sort, setSort] = useState<{ ref: string; dir: "asc" | "desc" } | null>(null);
+  useEffect(() => {
+    setSort(null);
+  }, [state.model]);
 
   const types = useMemo(() => dimTypes(dims), [dims]);
   const baseFilters = useMemo(
@@ -36,7 +40,8 @@ export function PivotView() {
     [state.filters, timeRef, state.dateRange, types, catalog.dialect],
   );
 
-  const effectiveSort = sort ?? (pivotMetrics[0] ? { ref: pivotMetrics[0], dir: "desc" as const } : null);
+  const validSort = sort && queryFields.includes(sort.ref) ? sort : null;
+  const effectiveSort = validSort ?? (pivotMetrics[0] ? { ref: pivotMetrics[0], dir: "desc" as const } : null);
   const orderBy = effectiveSort ? [`${effectiveSort.ref} ${effectiveSort.dir.toUpperCase()}`] : undefined;
   const query = pivotMetrics.length || pivotDims.length ? pivotGroup(pivotMetrics, pivotDims, baseFilters, orderBy, 500) : null;
   // Stamp the selected timezone so any time-bucketed pivot dimension truncates in-zone server-side
@@ -44,7 +49,6 @@ export function PivotView() {
   const tzQuery = query ? { ...query, timezone: state.timezone } : null;
   const { result, loading, error } = useQueryResult(backend, tzQuery);
 
-  const queryFields = [...pivotDims, ...pivotMetrics];
   const metricByRef = useMemo(() => new Map(allMetrics.map((m) => [m.ref, m])), [allMetrics]);
   const refByAlias = useMemo(() => {
     const map = new Map<string, string>();
