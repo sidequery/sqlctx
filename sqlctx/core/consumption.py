@@ -28,18 +28,35 @@ def expression_field_references(
     references: set[str] = set()
     semantic_tables = {base_model, *graph_models}
     for expression in expressions:
-        parsed = parse_one(expression)
+        wrapper_select: exp.Select | None = None
+        if order:
+            statement = parse_one(f"SELECT 1 ORDER BY {expression}")
+            wrapper_select = statement if isinstance(statement, exp.Select) else None
+            parsed = statement.args["order"]
+        else:
+            parsed = parse_one(expression)
         for column in parsed.find_all(exp.Column):
             select = column.find_ancestor(exp.Select)
-            if select is not None and column.table not in semantic_tables:
-                if not column.table:
-                    continue
+            if select is not None and select is not wrapper_select and column.table not in semantic_tables:
                 local_tables: set[str] = set()
-                for table in select.find_all(exp.Table):
-                    if table.find_ancestor(exp.Select) is select:
-                        local_tables.add(table.name)
-                        local_tables.add(table.alias_or_name)
-                if column.table in local_tables:
+                has_local_from = False
+                current_select: exp.Select | None = select
+                while current_select is not None and current_select is not wrapper_select:
+                    if current_select.args.get("from_") or current_select.args.get("joins"):
+                        has_local_from = True
+                        for table in current_select.find_all(exp.Table):
+                            if table.find_ancestor(exp.Select) is current_select:
+                                local_tables.add(table.name)
+                                local_tables.add(table.alias_or_name)
+                    parent_select = current_select.find_ancestor(exp.Select)
+                    current_select = parent_select if parent_select is not wrapper_select else None
+                if not column.table:
+                    # Only skip unqualified columns when an enclosing subquery actually
+                    # introduces local FROM/JOIN relations; FROM-less correlated subqueries
+                    # like `EXISTS (SELECT 1 WHERE secret = 'x')` still read the outer scope.
+                    if has_local_from:
+                        continue
+                elif column.table in local_tables:
                     continue
             if column.table:
                 references.add(f"{column.table}.{column.name}")
@@ -106,11 +123,14 @@ def qualify_order_by_fields(
         def qualify_column(node: exp.Expression) -> exp.Expression:
             if not isinstance(node, exp.Column) or node.table or node.name in graph_metrics:
                 return node
+            ancestor = node.find_ancestor(exp.Select, exp.Subquery)
+            if ancestor is not None and ancestor is not statement:
+                return node
             result = node.copy()
             result.set("table", exp.to_identifier(base_model))
             return result
 
-        qualified.extend(item.transform(qualify_column).sql() for item in ordered)
+        qualified.extend(item.copy().transform(qualify_column).sql() for item in ordered)
     return qualified
 
 
