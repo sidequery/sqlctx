@@ -1,4 +1,4 @@
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim-bookworm AS builder
 
 # Install build deps for riffq (Rust/maturin) and other native extensions
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,13 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # riffq publishes no Linux wheels for CPython 3.12 or arm64, so it builds from
 # source and needs a Rust toolchain.
-COPY --from=rust:1-slim /usr/local/rustup /usr/local/rustup
-COPY --from=rust:1-slim /usr/local/cargo /usr/local/cargo
+COPY --from=rust:1-slim-bookworm /usr/local/rustup /usr/local/rustup
+COPY --from=rust:1-slim-bookworm /usr/local/cargo /usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.12.14 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
@@ -35,7 +35,7 @@ RUN --mount=type=cache,target=/tmp/riffq-target \
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY sqlctx-rs/ sqlctx-rs/
-RUN cd sqlctx-rs && uv tool run --from 'maturin>=1.7,<2' maturin build --locked --release --compatibility linux \
+RUN cd sqlctx-rs && uv tool run --from 'maturin==1.17.1' maturin build --locked --release --compatibility linux \
     --out /tmp/wheels \
     && uv pip install --system --no-cache --no-deps /tmp/wheels/sqlctx_rs-*.whl
 
@@ -50,27 +50,34 @@ RUN mkdir -p /app/models
 RUN cp -R /app/examples/multi_format_demo/. /app/models/
 RUN python /app/scripts/build_demo_duckdb.py
 
-# --- Runtime stage (no build tools) ---
-FROM python:3.12-slim
+# --- Runtime stage (no build tools, non-root user) ---
+FROM python:3.12-slim-bookworm
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-
-# Copy installed packages from builder
+# Copy installed packages from builder (omit uv and build toolchain in runtime)
 COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=builder /usr/local/bin/sqlctx /usr/local/bin/sqlctx
 RUN python -I -c "import sqlctx_rs; assert callable(sqlctx_rs.compile_with_semantic_input)"
 
+RUN groupadd --gid 10001 --system sqlctx \
+    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin sqlctx
+
 WORKDIR /app
 
 COPY docker-entrypoint.sh /docker-entrypoint.sh
-RUN chmod +x /docker-entrypoint.sh
+RUN chmod 755 /docker-entrypoint.sh \
+    && mkdir -p /app/models
 
-RUN mkdir -p /app/models
-COPY --from=builder /app/models/ /app/models/
+COPY --from=builder --chown=10001:10001 /app/models/ /app/models/
+RUN chown -R 10001:10001 /app
+
 WORKDIR /app/models
+USER 10001:10001
 
 EXPOSE 5433
 EXPOSE 4400
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import os, socket, urllib.request; m = os.environ.get('SQLCTX_MODE', 'serve'); urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"SQLCTX_API_PORT\", \"4400\")}/readyz', timeout=3) if m == 'api' else (socket.create_connection(('127.0.0.1', int(os.environ.get('SQLCTX_PORT', '5433'))), timeout=3).close() if m in ('serve', 'both') else None)"
 
 ENTRYPOINT ["/docker-entrypoint.sh"]
 # Mode is controlled by SQLCTX_MODE env var (serve, mcp, api, both)
