@@ -390,8 +390,12 @@ static bool IsTemporaryCreateViewStatement(const std::string &sql) {
         pos = SkipWhitespaceAndComments(sql, pos);
     }
 
-    return ConsumeKeyword(sql, pos, "TEMPORARY") ||
-           ConsumeKeyword(sql, pos, "TEMP");
+    if (!ConsumeKeyword(sql, pos, "TEMPORARY") &&
+        !ConsumeKeyword(sql, pos, "TEMP")) {
+        return false;
+    }
+    pos = SkipWhitespaceAndComments(sql, pos);
+    return ConsumeKeyword(sql, pos, "VIEW");
 }
 
 static bool StartsWithDropViewStatement(const std::string &sql) {
@@ -1414,20 +1418,105 @@ static string BindExpandedBatchSelectAliases(const string &sql) {
 }
 #endif
 
+struct ScopedSnapshotGuard {
+    std::vector<MeasureViewSnapshot> &snapshots;
+    bool active = true;
+    explicit ScopedSnapshotGuard(std::vector<MeasureViewSnapshot> &snapshots_p) : snapshots(snapshots_p) {}
+    ScopedSnapshotGuard(const ScopedSnapshotGuard &) = delete;
+    ScopedSnapshotGuard &operator=(const ScopedSnapshotGuard &) = delete;
+    void CommitAndFree() {
+        if (active) {
+            FreeMeasureViewSnapshots(snapshots);
+            active = false;
+        }
+    }
+    ~ScopedSnapshotGuard() {
+        if (active) {
+            RestoreMeasureViewSnapshots(snapshots);
+        }
+    }
+};
+
+struct ScopedSingleSnapshot {
+    MeasureViewSnapshot snapshot;
+    bool owns = false;
+    ScopedSingleSnapshot() = default;
+    ScopedSingleSnapshot(const ScopedSingleSnapshot &) = delete;
+    ScopedSingleSnapshot &operator=(const ScopedSingleSnapshot &) = delete;
+    void Reset(MeasureViewSnapshot next) {
+        Free();
+        snapshot = std::move(next);
+        owns = true;
+    }
+    void Free() {
+        if (owns) {
+            yardstick_free_measure_view_snapshot(snapshot.snapshot);
+            snapshot.snapshot = nullptr;
+            owns = false;
+        }
+    }
+    MeasureViewSnapshot Release() {
+        owns = false;
+        return std::move(snapshot);
+    }
+    ~ScopedSingleSnapshot() { Free(); }
+};
+
+struct ScopedCreateViewResult {
+    YardstickCreateViewResult value;
+    bool active = true;
+    explicit ScopedCreateViewResult(YardstickCreateViewResult value_p) : value(value_p) {}
+    ScopedCreateViewResult(const ScopedCreateViewResult &) = delete;
+    ScopedCreateViewResult &operator=(const ScopedCreateViewResult &) = delete;
+    ~ScopedCreateViewResult() {
+        if (active) {
+            yardstick_free_create_view_result(value);
+        }
+    }
+};
+
+struct ScopedAggregateResult {
+    YardstickAggregateResult value;
+    bool active = true;
+    explicit ScopedAggregateResult(YardstickAggregateResult value_p) : value(value_p) {}
+    ScopedAggregateResult(const ScopedAggregateResult &) = delete;
+    ScopedAggregateResult &operator=(const ScopedAggregateResult &) = delete;
+    void Reset() {
+        if (active) {
+            yardstick_free_aggregate_result(value);
+            value = {};
+            active = false;
+        }
+    }
+    ~ScopedAggregateResult() { Reset(); }
+};
+
+struct ScopedShadowedRestore {
+    std::vector<MeasureViewSnapshot> &temporary_snapshots;
+    std::vector<std::string> &restored_views;
+    ScopedShadowedRestore(std::vector<MeasureViewSnapshot> &temp_p, std::vector<std::string> &restored_p)
+        : temporary_snapshots(temp_p), restored_views(restored_p) {}
+    ScopedShadowedRestore(const ScopedShadowedRestore &) = delete;
+    ScopedShadowedRestore &operator=(const ScopedShadowedRestore &) = delete;
+    ~ScopedShadowedRestore() {
+        if (!restored_views.empty()) {
+            RestoreTemporaryMetadata(temporary_snapshots, restored_views);
+        }
+    }
+};
+
 static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
         const std::string &query,
         std::vector<MeasureViewSnapshot> &permanent_snapshots) {
     MeasureRewriteResult rewrite_result;
     std::vector<std::string> rewritten_statements;
     std::vector<MeasureViewSnapshot> temporary_snapshots;
+    ScopedSnapshotGuard temporary_guard(temporary_snapshots);
     std::vector<std::string> pending_temporary_views;
     std::vector<std::string> used_temporary_views;
     std::vector<DropViewInfo> deferred_drop_views;
     bool catalog_statement_seen = false;
     bool executable_since_catalog_mutation = false;
-    auto cleanup_temporary_measure_views = [&temporary_snapshots]() {
-        RestoreMeasureViewSnapshots(temporary_snapshots);
-    };
     auto apply_deferred_drop_views = [&](const std::string &skip_view_name = "") {
         for (auto &drop_view : deferred_drop_views) {
             if (!skip_view_name.empty() &&
@@ -1466,13 +1555,11 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
         bool starts_with_drop_view = StartsWithDropViewStatement(statement_body);
         if (starts_with_drop_view && catalog_statement_seen && executable_since_catalog_mutation) {
             rewrite_result.error = "AS MEASURE batches cannot apply catalog changes after executable statements";
-            cleanup_temporary_measure_views();
             return rewrite_result;
         }
         if (ExtractDropViewInfoFromSql(statement_body, drop_view)) {
             if (catalog_statement_seen && executable_since_catalog_mutation) {
                 rewrite_result.error = "AS MEASURE batches cannot apply catalog changes after executable statements";
-                cleanup_temporary_measure_views();
                 return rewrite_result;
             }
             catalog_statement_seen = true;
@@ -1493,7 +1580,9 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
         bool statement_has_measure = yardstick_has_as_measure(statement_body.c_str());
         std::string native_view_name;
 #if SQLCTX_GRAMMAR_EXTENSION
-        if (auto *native = FindNativeYardstickMeasures(statement_body.c_str())) {
+        std::unique_ptr<YardstickCreateViewInfo, decltype(&yardstick_free_create_view_info)> native(
+            FindNativeYardstickMeasures(statement_body.c_str()), yardstick_free_create_view_info);
+        if (native) {
             statement_has_measure = native->is_measure_view;
             if (native->view_name) {
                 native_view_name = native->view_name;
@@ -1501,9 +1590,7 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
             if (native->error) {
                 rewrite_result.error = native->error;
             }
-            yardstick_free_create_view_info(native);
             if (!rewrite_result.error.empty()) {
-                cleanup_temporary_measure_views();
                 return rewrite_result;
             }
         }
@@ -1511,7 +1598,6 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
         if (statement_has_measure && StartsWithCreateViewStatement(statement_body)) {
             if (catalog_statement_seen && executable_since_catalog_mutation) {
                 rewrite_result.error = "AS MEASURE batches cannot apply catalog changes after executable statements";
-                cleanup_temporary_measure_views();
                 return rewrite_result;
             }
             catalog_statement_seen = true;
@@ -1520,37 +1606,30 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
             bool is_temporary_measure_view = IsTemporaryCreateViewStatement(statement_body);
             std::string view_name = native_view_name;
             if (view_name.empty()) {
-                char *extracted_view_name = yardstick_extract_view_name(rewritten_statement.c_str());
+                std::unique_ptr<char, decltype(&yardstick_free)> extracted_view_name(
+                    yardstick_extract_view_name(rewritten_statement.c_str()), yardstick_free);
                 if (extracted_view_name) {
-                    view_name = extracted_view_name;
-                    yardstick_free(extracted_view_name);
+                    view_name = extracted_view_name.get();
                 }
             }
-            MeasureViewSnapshot snapshot;
-            bool has_snapshot = false;
+            ScopedSingleSnapshot scoped_snapshot;
             if (!view_name.empty()) {
-                snapshot = SnapshotMeasureView(view_name);
-                has_snapshot = true;
+                scoped_snapshot.Reset(SnapshotMeasureView(view_name));
             }
             bool preapplied_deferred_drop = false;
             if (is_temporary_measure_view && !view_name.empty() &&
                 has_deferred_drop_view(view_name)) {
                 apply_deferred_drop_views();
-                if (has_snapshot) {
-                    yardstick_free_measure_view_snapshot(snapshot.snapshot);
-                    snapshot = SnapshotMeasureView(view_name);
+                if (scoped_snapshot.owns) {
+                    scoped_snapshot.Reset(SnapshotMeasureView(view_name));
                 }
                 preapplied_deferred_drop = true;
             }
-            YardstickCreateViewResult result = yardstick_process_create_view(rewritten_statement.c_str());
+            ScopedCreateViewResult scoped_result(yardstick_process_create_view(rewritten_statement.c_str()));
+            auto &result = scoped_result.value;
 
             if (result.error) {
                 rewrite_result.error = result.error;
-                yardstick_free_create_view_result(result);
-                if (has_snapshot) {
-                    yardstick_free_measure_view_snapshot(snapshot.snapshot);
-                }
-                cleanup_temporary_measure_views();
                 return rewrite_result;
             }
 
@@ -1564,24 +1643,17 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
                     apply_deferred_drop_views(view_name);
                 }
                 if (is_temporary_measure_view && !view_name.empty()) {
-                    if (has_snapshot) {
-                        temporary_snapshots.push_back(snapshot);
+                    if (scoped_snapshot.owns) {
+                        temporary_snapshots.push_back(scoped_snapshot.Release());
                         pending_temporary_views.push_back(view_name);
-                        has_snapshot = false;
                     }
-                } else if (has_snapshot) {
-                    permanent_snapshots.push_back(snapshot);
-                    has_snapshot = false;
+                } else if (scoped_snapshot.owns) {
+                    permanent_snapshots.push_back(scoped_snapshot.Release());
                 }
                 rewritten_statements.push_back(result.clean_sql ? result.clean_sql : statement);
             } else {
                 rewritten_statements.push_back(statement);
             }
-
-            if (has_snapshot) {
-                yardstick_free_measure_view_snapshot(snapshot.snapshot);
-            }
-            yardstick_free_create_view_result(result);
             continue;
         }
 
@@ -1607,11 +1679,11 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
         }
         if (!read_temporary_views.empty() && StartsWithSelectStatement(aggregate_statement)) {
             rewrite_result.error = "TEMPORARY AS MEASURE views cannot be returned directly from a statement batch";
-            cleanup_temporary_measure_views();
             return rewrite_result;
         }
 
         std::vector<std::string> restored_shadowed_permanent_views;
+        ScopedShadowedRestore shadowed_restore(temporary_snapshots, restored_shadowed_permanent_views);
         for (auto &view_name : pending_temporary_views) {
             if (StatementReadsFromView(aggregate_statement, view_name, true) &&
                 RestoreShadowedPermanentMetadata(temporary_snapshots, view_name)) {
@@ -1619,10 +1691,9 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
             }
         }
 
-        YardstickAggregateResult result = yardstick_expand_aggregate(aggregate_statement.c_str());
+        ScopedAggregateResult scoped_result(yardstick_expand_aggregate(aggregate_statement.c_str()));
+        auto &result = scoped_result.value;
         if (result.error) {
-            RestoreTemporaryMetadata(temporary_snapshots, restored_shadowed_permanent_views);
-            yardstick_free_aggregate_result(result);
             rewritten_statements.push_back(statement);
             if (catalog_statement_seen) {
                 executable_since_catalog_mutation = true;
@@ -1651,9 +1722,6 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
             if (ParsesAsSingleSelect(expanded_sql)) {
                 if (reads_pending_temporary_view) {
                     rewrite_result.error = "TEMPORARY AS MEASURE views cannot be returned directly from a statement batch";
-                    yardstick_free_aggregate_result(result);
-                    RestoreTemporaryMetadata(temporary_snapshots, restored_shadowed_permanent_views);
-                    cleanup_temporary_measure_views();
                     return rewrite_result;
                 }
                 rewritten_statements.push_back(YardstickWrapperSql(expanded_sql, warnings));
@@ -1672,11 +1740,9 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
         } else {
             rewritten_statements.push_back(statement);
         }
-        RestoreTemporaryMetadata(temporary_snapshots, restored_shadowed_permanent_views);
         if (catalog_statement_seen) {
             executable_since_catalog_mutation = true;
         }
-        yardstick_free_aggregate_result(result);
     }
 
     for (auto &view_name : pending_temporary_views) {
@@ -1684,7 +1750,6 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
             continue;
         }
         rewrite_result.error = "TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE()";
-        cleanup_temporary_measure_views();
         return rewrite_result;
     }
 
@@ -1695,7 +1760,6 @@ static MeasureRewriteResult RewriteMeasureViewsStatementByStatement(
         rewrite_result.rewritten_sql += rewritten_statements[i];
     }
 
-    cleanup_temporary_measure_views();
     return rewrite_result;
 }
 
@@ -1906,8 +1970,16 @@ static string BatchTemporaryMeasureName(const string &sql) {
         if (create == string::npos) return "";
         // EXPLAIN alone only plans the view. ANALYZE executes its DDL.
         Parser parser(YardstickBuiltinParserOptions());
-        parser.ParseQuery(sql.substr(0, create) + " SELECT true");
-        if (parser.statements[0]->Cast<ExplainStatement>().explain_type != ExplainType::EXPLAIN_ANALYZE) return "";
+        try {
+            parser.ParseQuery(sql.substr(0, create) + " SELECT true");
+        } catch (const ParserException &) {
+            return "";
+        }
+        if (parser.statements.size() != 1 ||
+            parser.statements[0]->type != StatementType::EXPLAIN_STATEMENT ||
+            parser.statements[0]->Cast<ExplainStatement>().explain_type != ExplainType::EXPLAIN_ANALYZE) {
+            return "";
+        }
         start = create;
     }
     auto body = sql.substr(start);
@@ -2596,10 +2668,13 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
             }
 #endif
             auto statement = MakeDefinitionStatement(sql, deferred_options);
+            auto &def_data = static_cast<YardstickDefinitionParseData &>(*statement->parse_data);
             if (explicit_semantic[i]) {
-                auto &body = static_cast<YardstickDefinitionParseData &>(*statement->parse_data).sql;
-                sql = body = "SEMANTIC " + body;
+                def_data.sql = "SEMANTIC " + def_data.sql;
             }
+            // Retain MakeDefinitionStatement's positional `? -> $N` rewrite
+            // for both temporary batches and PREPARE statements.
+            sql = def_data.sql;
             statement->query = sql;
             statement->stmt_location = QueryLocation(0, sql.size());
             if (temporary_batch || is_prepare) {
@@ -2643,10 +2718,10 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
 
     bool had_measure_rewrite = false;
     std::vector<MeasureViewSnapshot> permanent_snapshots;
+    ScopedSnapshotGuard permanent_guard(permanent_snapshots);
     if (native_parsed ? native_has_measure : yardstick_has_as_measure(sql_to_check.c_str())) {
         auto measure_rewrite = RewriteMeasureViewsStatementByStatement(sql_to_check, permanent_snapshots);
         if (!measure_rewrite.error.empty()) {
-            RestoreMeasureViewSnapshots(permanent_snapshots);
             try {
                 throw ParserException(measure_rewrite.error);
             } catch (std::exception &e) {
@@ -2661,7 +2736,8 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
 
     // Check for AGGREGATE() function
     if (!had_measure_rewrite && yardstick_has_aggregate(sql_to_check.c_str())) {
-        YardstickAggregateResult result = yardstick_expand_aggregate(sql_to_check.c_str());
+        ScopedAggregateResult scoped_result(yardstick_expand_aggregate(sql_to_check.c_str()));
+        auto &result = scoped_result.value;
 
         if (result.error) {
             if (native_parsed && result.had_aggregate) {
@@ -2669,8 +2745,6 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
                 // list aggregate. Retrying a failed semantic rewrite through
                 // compatibility lowering can silently lose query correlations.
                 string error_msg(result.error);
-                yardstick_free_aggregate_result(result);
-                RestoreMeasureViewSnapshots(permanent_snapshots);
                 // DISPLAY_EXTENSION_ERROR is ignored in DuckDB's fallback
                 // override mode. This is a recognized semantic failure, so it
                 // must propagate instead of inviting another parser attempt.
@@ -2679,15 +2753,13 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
             // Expansion failed: this might not be a yardstick AGGREGATE() call
             // (e.g. DuckDB's built-in list aggregate function). Fall through to
             // the native parser in case it can handle the query.
-            yardstick_free_aggregate_result(result);
-            RestoreMeasureViewSnapshots(permanent_snapshots);
             return ParserOverrideResult();
         }
 
         if (result.had_aggregate) {
             string expanded_sql(result.expanded_sql ? result.expanded_sql : "");
             string warnings = AggregateWarnings(result);
-            yardstick_free_aggregate_result(result);
+            scoped_result.Reset();
 
             // Validate the expanded SQL parses. If expansion produced garbage
             // (e.g. because AGGREGATE() was actually DuckDB's list aggregate
@@ -2696,7 +2768,6 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
             try {
                 validation_parser.ParseQuery(expanded_sql);
             } catch (...) {
-                RestoreMeasureViewSnapshots(permanent_snapshots);
                 return ParserOverrideResult();
             }
 
@@ -2711,7 +2782,6 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
                 string wrapper_sql = YardstickWrapperSql(expanded_sql, warnings);
                 Parser parser(YardstickParserOptions());
                 parser.ParseQuery(wrapper_sql);
-                RestoreMeasureViewSnapshots(permanent_snapshots);
                 return ParserOverrideResult(std::move(parser.statements));
             }
 
@@ -2720,35 +2790,27 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
                 if (TryWarningWrappedNonSelectSql(expanded_sql, warnings, warning_sql)) {
                     Parser parser(YardstickParserOptions());
                     parser.ParseQuery(warning_sql);
-                    RestoreMeasureViewSnapshots(permanent_snapshots);
                     return ParserOverrideResult(std::move(parser.statements));
                 }
                 Parser parser(YardstickParserOptions());
                 parser.ParseQuery(WarningStatementSql(warnings) + "; " + expanded_sql);
-                RestoreMeasureViewSnapshots(permanent_snapshots);
                 return ParserOverrideResult(std::move(parser.statements));
             }
 
-            RestoreMeasureViewSnapshots(permanent_snapshots);
             return ParserOverrideResult(std::move(validation_parser.statements));
         }
-
-        yardstick_free_aggregate_result(result);
     }
 
     if (had_measure_rewrite) {
         try {
             Parser parser(YardstickParserOptions());
             parser.ParseQuery(sql_to_check);
-            FreeMeasureViewSnapshots(permanent_snapshots);
+            permanent_guard.CommitAndFree();
             return ParserOverrideResult(std::move(parser.statements));
         } catch (std::exception &e) {
-            RestoreMeasureViewSnapshots(permanent_snapshots);
             return ParserOverrideResult(e);
         }
     }
-
-    RestoreMeasureViewSnapshots(permanent_snapshots);
 
     // Not a yardstick query; fall through to DuckDB's native parser
     return ParserOverrideResult();
@@ -3507,12 +3569,17 @@ static void RegisterQueryFunction(ExtensionLoader &loader, TableFunction functio
 
 static void PruneUnusedMeasureGrouping(LogicalOperator &op) {
     for (auto &child : op.children) {
-        PruneUnusedMeasureGrouping(*child);
+        if (child) {
+            PruneUnusedMeasureGrouping(*child);
+        }
     }
     if (op.type != LogicalOperatorType::LOGICAL_LIMIT) {
         return;
     }
     auto &limit = op.Cast<LogicalLimit>();
+    if (limit.children.empty() || !limit.children[0]) {
+        return;
+    }
     auto &output = *limit.children[0];
     if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE || limit.limit_val.GetConstantValue() != 1 ||
         limit.offset_val.Type() != LimitNodeType::UNSET || output.type != LogicalOperatorType::LOGICAL_PROJECTION ||
@@ -3521,29 +3588,63 @@ static void PruneUnusedMeasureGrouping(LogicalOperator &op) {
         return;
     }
 
+    auto has_observable_effect = [](const LogicalOperator &node) {
+#if SQLCTX_GRAMMAR_EXTENSION
+        if (node.HasVolatileExpressions() || node.HasSideEffects()) {
+            return true;
+        }
+#endif
+        for (const auto &expr : node.expressions) {
+            if (!expr) continue;
+            if (expr->IsVolatile() || expr->CanThrow() || expr->HasSubquery()) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     // The outer expression only observes whether this plan yields a row.
-    // Projections and nonempty grouping sets preserve that property. A filter
-    // above the aggregate (HAVING) or a global aggregate can change it.
+    // Projections and nonempty grouping sets preserve that property ONLY if
+    // none of the elided projections, aggregates, or filters can throw, mutate
+    // state (e.g. nextval), or behave non-deterministically.
+    if (output.children.empty() || !output.children[0]) {
+        return;
+    }
     auto *source = output.children[0].get();
     while (source->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (has_observable_effect(*source) || source->children.empty() || !source->children[0]) {
+            return;
+        }
         source = source->children[0].get();
     }
     if (source->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
         return;
     }
     auto &aggregate = source->Cast<LogicalAggregate>();
+    if (has_observable_effect(aggregate)) {
+        return;
+    }
     if (aggregate.groups.empty() ||
         std::any_of(aggregate.grouping_sets.begin(), aggregate.grouping_sets.end(),
                     [](const GroupingSet &set) { return set.empty(); }) ||
         std::any_of(aggregate.groups.begin(), aggregate.groups.end(), [](const unique_ptr<Expression> &group) {
+            if (!group) return true;
             auto type = group->GetExpressionClass();
             return type != ExpressionClass::BOUND_COLUMN_REF && type != ExpressionClass::BOUND_CONSTANT;
         })) {
         return;
     }
+    if (aggregate.children.empty() || !aggregate.children[0]) {
+        return;
+    }
     // Keep grouping over computed inputs on the normal path. A scan and its
     // input filter can prove nonemptiness without evaluating any dimension.
     auto &group_input = *aggregate.children[0];
+    if (group_input.type == LogicalOperatorType::LOGICAL_FILTER) {
+        if (has_observable_effect(group_input) || group_input.children.empty() || !group_input.children[0]) {
+            return;
+        }
+    }
     auto &scan = group_input.type == LogicalOperatorType::LOGICAL_FILTER ? *group_input.children[0] : group_input;
     if (scan.type != LogicalOperatorType::LOGICAL_GET) {
         return;

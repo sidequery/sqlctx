@@ -2,6 +2,7 @@
 #include "definition_store.hpp"
 #include "yardstick_parser_compat.hpp"
 #include "measure_windows.hpp"
+#include <new>
 #include <set>
 
 #if SQLCTX_GRAMMAR_EXTENSION
@@ -991,6 +992,7 @@ shared_ptr<CompiledGrammar> SelectGrammar(ParserExtensionInfo *info, const Parse
 
 void BindDeclarationDimension(unique_ptr<ParsedExpression> &expression, const SelectNode &projection) {
     BindLocalDeclarationAggregate(expression, projection, "", "");
+    if (!projection.from_table) return;
     if (projection.from_table->type == TableReferenceType::JOIN) {
         BindJoinedDeclarationAggregate(expression, *projection.from_table, true);
         return;
@@ -1299,14 +1301,25 @@ vector<LogicalType> ValidateStoredMeasureFormulas(const CreateViewInfo &view, co
     if (!cache || !cache->emplace("inline:" + key, key).second) {
         throw BinderException("Could not isolate stored measure validation");
     }
+    struct InlineCacheGuard {
+        decltype(cache) map;
+        string entry_key;
+        ~InlineCacheGuard() { if (map) map->erase(entry_key); }
+    } cache_guard {cache, "inline:" + key};
     auto expanded = yardstick_expand_aggregate(query.c_str());
-    cache->erase("inline:" + key);
     string error = expanded.error ? expanded.error : "";
     string sql = expanded.expanded_sql ? expanded.expanded_sql : "";
     yardstick_free_aggregate_result(expanded);
     if (!error.empty()) throw BinderException(error);
-    Parser parser(*CurrentNativeYardstickParserOptions());
+    auto *options = CurrentNativeYardstickParserOptions();
+    if (!options) throw BinderException("Native Yardstick parser scope is unavailable");
+    Parser parser(*options);
     parser.ParseQuery(sql);
+    if (parser.statements.size() != 1 ||
+        parser.statements[0]->type != StatementType::SELECT_STATEMENT ||
+        !parser.statements[0]->Cast<SelectStatement>().node) {
+        throw BinderException("Failed to parse expanded stored measure validation query");
+    }
     try {
         return BindNativeYardstickProbe(*parser.statements[0]->Cast<SelectStatement>().node).types;
     } catch (const std::exception &error) {
@@ -1327,8 +1340,10 @@ bool ParseNativeYardstickQuery(const string &sql, Parser &parser, vector<unique_
     // instead refer to a nearer SELECT or lambda binding.
     capture.modifier_dimensions = modifier_dimensions;
     capture.all_dimensions = all_dimensions;
-    CaptureScope capture_scope(capture);
-    parser.ParseQuery(sql);
+    {
+        CaptureScope capture_scope(capture);
+        parser.ParseQuery(sql);
+    }
     if (modifier_values) *modifier_values = std::move(capture.modifier_expressions);
     return true;
 }
@@ -1341,9 +1356,11 @@ string RemapMeasureDimensions(const string &expression, const vector<pair<Identi
     capture.source = &sql;
     capture.capture_dimensions = true;
     capture.dimension_aliases = aliases;
-    CaptureScope capture_scope(capture);
-    Parser parser(*CurrentNativeYardstickParserOptions());
-    parser.ParseQuery(sql);
+    {
+        CaptureScope capture_scope(capture);
+        Parser parser(*CurrentNativeYardstickParserOptions());
+        parser.ParseQuery(sql);
+    }
     // Apply the same binding as a view header. An aggregate argument named
     // like a projected dimension still belongs to the original fact table.
     auto result = expression;
@@ -1367,9 +1384,11 @@ YardstickCreateViewInfo *FindNativeYardstickMeasures(const char *sql_p) {
         SyntaxCapture capture;
         capture.source = &sql;
         capture.capture_dimensions = true;
-        CaptureScope capture_scope(capture);
         Parser parser(active_parse_scope->ParserConfig());
-        parser.ParseQuery(sql);
+        {
+            CaptureScope capture_scope(capture);
+            parser.ParseQuery(sql);
+        }
         // The extension splits statements before semantic lowering. A direct
         // multi-statement FFI call retains the legacy contract.
         if (parser.statements.size() != 1) {
@@ -1483,7 +1502,8 @@ YardstickCreateViewInfo *FindNativeYardstickMeasures(const char *sql_p) {
                 // keeps the header and original aliases used by GROUP BY/HAVING.
                 // A star probe qualifies columns with catalog.schema.table.
                 // Recomputed dimensions read the same input under an inner alias.
-                if (expanded_dimensions && select.from_table->type == TableReferenceType::BASE_TABLE &&
+                if (expanded_dimensions && select.from_table &&
+                    select.from_table->type == TableReferenceType::BASE_TABLE &&
                     projection->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
                     projection->Cast<ColumnRefExpression>().ColumnNames().size() == 2 &&
                     projection->Cast<ColumnRefExpression>().ColumnNames()[0] ==
@@ -1590,6 +1610,8 @@ YardstickCreateViewInfo *FindNativeYardstickMeasures(const char *sql_p) {
         }
         return result.release();
     } catch (const std::exception &) {
+        return nullptr;
+    } catch (...) {
         return nullptr;
     }
 }
@@ -2048,17 +2070,29 @@ string StagePivotMeasures(PivotRef &pivot, const string &sql, const SyntaxCaptur
                       source_location.IsValid() && source_location.length && source_location.End() <= sql.size()
         ? sql.substr(source_location.Start(), source_location.length) : pivot.source->ToString();
     if (pivot.source->type == TableReferenceType::SUBQUERY) {
-        Parser source_parser(*CurrentNativeYardstickParserOptions());
-        ParseNativeYardstickQuery("SELECT * FROM " + source_sql, source_parser);
-        auto &source = source_parser.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>().from_table;
-        if (source->alias.empty()) {
-            auto alias = pivot.source->alias.empty() ? Identifier(prefix + "input") : pivot.source->alias;
-            source_sql += " AS " + SQLIdentifier(alias);
-        }
-        if (source->column_name_alias.empty() && !pivot.source->column_name_alias.empty()) {
-            vector<string> aliases;
-            for (auto &alias : pivot.source->column_name_alias) aliases.push_back(SQLIdentifier::ToString(alias));
-            source_sql += "(" + StringUtil::Join(aliases, ", ") + ")";
+        auto *options = CurrentNativeYardstickParserOptions();
+        if (options) {
+            Parser source_parser(*options);
+            ParseNativeYardstickQuery("SELECT * FROM " + source_sql, source_parser);
+            if (source_parser.statements.size() == 1 &&
+                source_parser.statements[0]->type == StatementType::SELECT_STATEMENT) {
+                auto &stmt = source_parser.statements[0]->Cast<SelectStatement>();
+                if (stmt.node && stmt.node->type == QueryNodeType::SELECT_NODE &&
+                    stmt.node->Cast<SelectNode>().from_table) {
+                    auto &source = stmt.node->Cast<SelectNode>().from_table;
+                    if (source->alias.empty()) {
+                        auto alias = pivot.source->alias.empty() ? Identifier(prefix + "input") : pivot.source->alias;
+                        source_sql += " AS " + SQLIdentifier(alias);
+                    }
+                    if (source->column_name_alias.empty() && !pivot.source->column_name_alias.empty()) {
+                        vector<string> aliases;
+                        for (auto &alias : pivot.source->column_name_alias) {
+                            aliases.push_back(SQLIdentifier::ToString(alias));
+                        }
+                        source_sql += "(" + StringUtil::Join(aliases, ", ") + ")";
+                    }
+                }
+            }
         }
     }
     auto stage = "SELECT DISTINCT " + StringUtil::Join(projections, ", ") + " FROM " + source_sql;
@@ -2227,21 +2261,26 @@ vector<PivotSourceReplacement> NativeMeasurePivotReplacements(
                 if (!node->GetRule()) node->SetRule(transformer.GetRule("PivotStatement"));
                 SyntaxCapture capture;
                 capture.source = &sql;
-                CaptureScope capture_scope(capture);
-                auto statement = transformer.Transform<unique_ptr<SelectStatement>>(*node);
-                auto &select = statement->node->Cast<SelectNode>();
-                if (select.from_table && select.from_table->type == TableReferenceType::PIVOT) {
-                    auto &pivot = select.from_table->Cast<PivotRef>();
-                    bool has_measure = false;
-                    for (auto &expression : pivot.aggregates) has_measure |= ContainsPivotMeasure(*expression);
-                    if (binding) PreparePivotDomains(pivot, transformer, *node, sql, capture, work.scopes,
-                                                     *binding, *domains);
-                    if (has_measure) {
-                        auto location = node->GetLocation();
-                        replacements.push_back({location.Start(), location.End(),
-                            stage ? StagePivotMeasures(pivot, sql, capture, work.scopes, transformer.pivot_entries)
-                                  : string()});
-                        rewritten = true;
+                unique_ptr<SelectStatement> statement;
+                {
+                    CaptureScope capture_scope(capture);
+                    statement = transformer.Transform<unique_ptr<SelectStatement>>(*node);
+                }
+                if (statement && statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+                    auto &select = statement->node->Cast<SelectNode>();
+                    if (select.from_table && select.from_table->type == TableReferenceType::PIVOT) {
+                        auto &pivot = select.from_table->Cast<PivotRef>();
+                        bool has_measure = false;
+                        for (auto &expression : pivot.aggregates) has_measure |= ContainsPivotMeasure(*expression);
+                        if (binding) PreparePivotDomains(pivot, transformer, *node, sql, capture, work.scopes,
+                                                         *binding, *domains);
+                        if (has_measure) {
+                            auto location = node->GetLocation();
+                            replacements.push_back({location.Start(), location.End(),
+                                stage ? StagePivotMeasures(pivot, sql, capture, work.scopes, transformer.pivot_entries)
+                                      : string()});
+                            rewritten = true;
+                        }
                     }
                 }
             }
@@ -2249,9 +2288,12 @@ vector<PivotSourceReplacement> NativeMeasurePivotReplacements(
                 if (!node->GetRule()) node->SetRule(transformer.GetRule("TableRef"));
                 SyntaxCapture capture;
                 capture.source = &sql;
-                CaptureScope capture_scope(capture);
-                auto table = transformer.Transform<unique_ptr<TableRef>>(*node);
-                if (table->type == TableReferenceType::PIVOT) {
+                unique_ptr<TableRef> table;
+                {
+                    CaptureScope capture_scope(capture);
+                    table = transformer.Transform<unique_ptr<TableRef>>(*node);
+                }
+                if (table && table->type == TableReferenceType::PIVOT) {
                     auto &pivot = table->Cast<PivotRef>();
                     bool has_measure = false;
                     for (auto &expression : pivot.aggregates) has_measure |= ContainsPivotMeasure(*expression);
@@ -2302,9 +2344,12 @@ vector<PivotSourceReplacement> NativeMeasurePivotReplacements(
                             if (!declaration->GetRule()) declaration->SetRule(transformer.GetRule("WithStatement"));
                             SyntaxCapture capture;
                             capture.source = &sql;
-                            CaptureScope capture_scope(capture);
-                            auto entry = transformer.Transform<pair<Identifier, unique_ptr<CommonTableExpressionInfo>>>(
-                                *declaration);
+                            pair<Identifier, unique_ptr<CommonTableExpressionInfo>> entry;
+                            {
+                                CaptureScope capture_scope(capture);
+                                entry = transformer.Transform<pair<Identifier, unique_ptr<CommonTableExpressionInfo>>>(
+                                    *declaration);
+                            }
                             auto scope = make_uniq<SelectNode>();
                             scope->cte_map.map.insert(entry.first, std::move(entry.second));
                             auto *binding_scope = scope.get();
@@ -2362,11 +2407,16 @@ NativeMeasurePivotBinding PrepareNativeMeasurePivotBinding(const string &sql) {
 extern "C" char *yardstick_resolve_measure_reference(const char *relation, const char *column,
     const char *const *binding_ctes, size_t binding_cte_count, char **error) {
     if (error) *error = nullptr;
-    auto *options = CurrentNativeYardstickParserOptions();
-    if (!options || !relation || !column) return nullptr;
     try {
+        auto *options = CurrentNativeYardstickParserOptions();
+        if (!options || !relation || !column) return nullptr;
+        if (binding_cte_count > 0 && !binding_ctes) return nullptr;
         vector<string> declarations;
-        for (size_t i = 0; i < binding_cte_count; i++) declarations.emplace_back(binding_ctes[i]);
+        declarations.reserve(binding_cte_count);
+        for (size_t i = 0; i < binding_cte_count; i++) {
+            if (!binding_ctes[i]) return nullptr;
+            declarations.emplace_back(binding_ctes[i]);
+        }
         NativeYardstickCteBindScope binding_scope(declarations, *options);
         vector<QueryNode *> scopes;
         if (auto bindings = CurrentNativeYardstickCteBindings()) {
@@ -2396,6 +2446,9 @@ extern "C" char *yardstick_resolve_measure_reference(const char *relation, const
         return strdup(reference.c_str());
     } catch (const std::exception &exception) {
         if (error) *error = strdup(exception.what());
+        return nullptr;
+    } catch (...) {
+        if (error) *error = strdup("Unknown C++ exception");
         return nullptr;
     }
 }
@@ -2478,6 +2531,8 @@ YardstickQueryScopeList *FindNativeYardstickQueryScopes(const char *sql_p, bool 
         }
         return output.release();
     } catch (const std::exception &) {
+        return nullptr;
+    } catch (...) {
         return nullptr;
     }
 }
@@ -2638,9 +2693,11 @@ string LowerInlineMeasureDeclarations(const string &sql) {
     SyntaxCapture capture;
     capture.capture_dimensions = true;
     capture.source = &sql;
-    CaptureScope capture_scope(capture);
     Parser parser(*CurrentNativeYardstickParserOptions());
-    parser.ParseQuery(sql);
+    {
+        CaptureScope capture_scope(capture);
+        parser.ParseQuery(sql);
+    }
     if (capture.measures.empty() || parser.statements.size() != 1) return sql;
     auto &statement = *parser.statements[0];
     SelectNode *root = nullptr;
@@ -2796,6 +2853,7 @@ string LowerInlineMeasureDeclarations(const string &sql) {
             // measures before a later declaration probes its input schema.
             // Separate lexical WITH clauses may shadow an earlier name.
             auto finish = offset(cte.end_pos);
+            idx_t orig_finish = cte.end_pos;
             while (j + 1 < scope.visible_cte_count) {
                 auto &next = scope.cte_definitions[j + 1];
                 if (next.end_pos > scope.start_pos || offset(next.start_pos) < finish) break;
@@ -2808,10 +2866,14 @@ string LowerInlineMeasureDeclarations(const string &sql) {
                 }
                 if (!sibling) break;
                 finish = offset(next.end_pos);
+                orig_finish = next.end_pos;
                 j++;
             }
             const string prefix = cte.recursive ? "WITH RECURSIVE " : "WITH ";
             const string suffix = " SELECT 1";
+            if (begin > finish || finish > result.size()) {
+                throw BinderException("Invalid inline CTE range during measure lowering");
+            }
             auto query = prefix + result.substr(begin, finish - begin) + suffix;
             if (StringUtil::Contains(StringUtil::Lower(query), "group")) {
                 auto expanded = yardstick_expand_aggregate(query.c_str());
@@ -2820,8 +2882,16 @@ string LowerInlineMeasureDeclarations(const string &sql) {
                 yardstick_free_aggregate_result(expanded);
                 if (!error.empty()) throw BinderException(error);
                 if (i == view_owner) {
+                    if (query.size() < prefix.size() + suffix.size() ||
+                        !StringUtil::StartsWith(query, prefix) ||
+                        !StringUtil::EndsWith(query, suffix)) {
+                        throw BinderException("Expanded inline CTE query lost expected WITH wrapper");
+                    }
                     auto body = query.substr(prefix.size(), query.size() - prefix.size() - suffix.size());
                     result.replace(begin, finish - begin, body);
+                    edits.emplace_back(orig_finish, int64_t(body.size()) - int64_t(finish - begin));
+                    start = offset(scope.start_pos);
+                    end = offset(scope.end_pos);
                 }
             }
             bindings.push_back(std::move(query));
@@ -2850,6 +2920,11 @@ string LowerInlineMeasureDeclarations(const string &sql) {
             // binder instead of accepting the unevaluated NULL projection.
             Parser layout(*CurrentNativeYardstickParserOptions());
             layout.ParseQuery(replacement);
+            if (layout.statements.size() != 1 ||
+                layout.statements[0]->type != StatementType::SELECT_STATEMENT ||
+                !layout.statements[0]->Cast<SelectStatement>().node) {
+                throw BinderException("Failed to parse lowered inline measure layout");
+            }
             auto bound = BindNativeYardstickProbe(*layout.statements[0]->Cast<SelectStatement>().node);
             vector<string> columns;
             for (auto &name : bound.names) columns.push_back(marker + "." + SQLIdentifier::ToString(name));
@@ -2872,19 +2947,24 @@ YardstickCurrentReferenceList *FindNativeYardstickCurrentReferences(const char *
     if (!expression || !active_parse_scope || !active_parse_scope->available) {
         return nullptr;
     }
-    const string prefix = "SELECT AGGREGATE(__yardstick_probe) AT (SET __yardstick_dimension = ";
-    string sql = prefix + expression + ")";
-    if (sql.size() > std::numeric_limits<uint32_t>::max() || Parser::NormalizeSQLString(sql) != sql) {
+    std::unique_ptr<YardstickCurrentReferenceList, decltype(&yardstick_free_current_reference_list)> output(
+        new (std::nothrow) YardstickCurrentReferenceList {}, yardstick_free_current_reference_list);
+    if (!output) {
         return nullptr;
     }
-    std::unique_ptr<YardstickCurrentReferenceList, decltype(&yardstick_free_current_reference_list)> output(
-        new YardstickCurrentReferenceList {}, yardstick_free_current_reference_list);
     try {
+        const string prefix = "SELECT AGGREGATE(__yardstick_probe) AT (SET __yardstick_dimension = ";
+        string sql = prefix + expression + ")";
+        if (sql.size() > std::numeric_limits<uint32_t>::max() || Parser::NormalizeSQLString(sql) != sql) {
+            return nullptr;
+        }
         SyntaxCapture capture;
         capture.source = &sql;
-        CaptureScope capture_scope(capture);
-        Parser parser(active_parse_scope->ParserConfig());
-        parser.ParseQuery(sql);
+        {
+            CaptureScope capture_scope(capture);
+            Parser parser(active_parse_scope->ParserConfig());
+            parser.ParseQuery(sql);
+        }
         auto &references = capture.current_references;
         std::sort(references.begin(), references.end(), [](const SyntaxCapture::CurrentReference &left,
                                                          const SyntaxCapture::CurrentReference &right) {
@@ -2909,6 +2989,8 @@ YardstickCurrentReferenceList *FindNativeYardstickCurrentReferences(const char *
         }
     } catch (const std::exception &error) {
         output->error = strdup(error.what());
+    } catch (...) {
+        output->error = strdup("Unknown C++ exception");
     }
     return output.release();
 }
@@ -2926,9 +3008,11 @@ YardstickAggregateCallList *FindNativeYardstickAggregates(const char *sql_p) {
         }
         SyntaxCapture capture;
         capture.source = &sql;
-        CaptureScope capture_scope(capture);
         Parser parser(active_parse_scope->ParserConfig());
-        parser.ParseQuery(sql);
+        {
+            CaptureScope capture_scope(capture);
+            parser.ParseQuery(sql);
+        }
         if (capture.has_measure) {
             return nullptr;
         }
@@ -3125,9 +3209,19 @@ YardstickAggregateCallList *FindNativeYardstickAggregates(const char *sql_p) {
         return result.release();
     } catch (const std::exception &error) {
         if (found_decorated_call) {
-            auto *result = new YardstickAggregateCallList {};
+            auto *result = new (std::nothrow) YardstickAggregateCallList {};
+            if (!result) return nullptr;
             result->native_parsed = true;
             result->error = strdup(error.what());
+            return result;
+        }
+        return nullptr;
+    } catch (...) {
+        if (found_decorated_call) {
+            auto *result = new (std::nothrow) YardstickAggregateCallList {};
+            if (!result) return nullptr;
+            result->native_parsed = true;
+            result->error = strdup("Unknown C++ exception");
             return result;
         }
         return nullptr;
@@ -3155,8 +3249,8 @@ bool NormalizeYardstickGrammar(ParserExtensionInfo *info, const ParserOptions &o
     native_options.extensions = nullptr;
     native_options.compiled_grammar = grammar;
     SyntaxCapture capture;
-    CaptureScope scope(capture);
     try {
+        CaptureScope scope(capture);
         Parser parser(native_options);
         parser.ParseQuery(sql);
     } catch (const ParserException &) {

@@ -21,7 +21,9 @@ namespace measure_outputs {
 
 inline SelectNode *Projection(SQLStatement &statement) {
     if (statement.type != StatementType::SELECT_STATEMENT) return nullptr;
-    auto &node = *statement.Cast<SelectStatement>().node;
+    auto &select_stmt = statement.Cast<SelectStatement>();
+    if (!select_stmt.node) return nullptr;
+    auto &node = *select_stmt.node;
     return node.type == QueryNodeType::SELECT_NODE ? &node.Cast<SelectNode>() : nullptr;
 }
 
@@ -126,13 +128,62 @@ inline void NormalizeMeasureDimensions(ClientContext &context, string &sql, SQLS
         }
     }
     if (dimensions.empty()) return;
-    case_insensitive_map_t<string> aliases;
+    case_insensitive_map_t<const ParsedExpression *> alias_exprs;
     for (auto &expr : select->select_list) {
         if (expr->HasAlias() && !expr->IsWindow() && !expr->HasSubquery() &&
             measure_outputs::MeasureName(*expr).empty()) {
-            aliases.emplace(expr->GetAlias().GetIdentifierName(), expr->ToString());
+            alias_exprs.emplace(expr->GetAlias().GetIdentifierName(), expr.get());
         }
     }
+    auto expand_alias_expr = [&](const string &alias_name) -> string {
+        case_insensitive_set_t visiting;
+        std::function<unique_ptr<ParsedExpression>(const ParsedExpression &)> expand_node =
+            [&](const ParsedExpression &node) -> unique_ptr<ParsedExpression> {
+            if (node.GetExpressionClass() == ExpressionClass::SUBQUERY ||
+                node.GetExpressionClass() == ExpressionClass::LAMBDA) {
+                auto copy = node.Copy();
+                copy->ClearAlias();
+                return copy;
+            }
+            if (node.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+                auto &col_parts = node.Cast<ColumnRefExpression>().ColumnNames();
+                if (col_parts.size() == 1) {
+                    auto &col_name = col_parts.front().GetIdentifierName();
+                    if (!known.count(col_name) && !visiting.count(col_name)) {
+                        auto it = alias_exprs.find(col_name);
+                        if (it != alias_exprs.end()) {
+                            visiting.insert(col_name);
+                            auto expanded = expand_node(*it->second);
+                            visiting.erase(col_name);
+                            return expanded;
+                        }
+                    }
+                }
+                auto copy = node.Copy();
+                copy->ClearAlias();
+                return copy;
+            }
+            auto copy = node.Copy();
+            copy->ClearAlias();
+            ParsedExpressionIterator::EnumerateChildren(*copy, [&](unique_ptr<ParsedExpression> &child) {
+                if (child) child = expand_node(*child);
+            });
+            return copy;
+        };
+        auto it = alias_exprs.find(alias_name);
+        if (it == alias_exprs.end()) return {};
+        visiting.insert(alias_name);
+        auto expanded = expand_node(*it->second);
+        visiting.erase(alias_name);
+        if (!expanded) return {};
+        expanded->ClearAlias();
+        auto rendered = expanded->ToString();
+        auto cls = expanded->GetExpressionClass();
+        if (cls == ExpressionClass::COLUMN_REF || cls == ExpressionClass::CONSTANT) {
+            return rendered;
+        }
+        return "(" + rendered + ")";
+    };
     vector<pair<QueryLocation, string>> edits;
     std::function<void(const ParsedExpression &)> validate = [&](const ParsedExpression &expr) {
         if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY ||
@@ -142,13 +193,15 @@ inline void NormalizeMeasureDimensions(ClientContext &context, string &sql, SQLS
             return;
         }
         auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+        if (parts.empty()) return;
         auto &field = parts.back().GetIdentifierName();
         if (known.count(field)) return;
         if (parts.size() == 1) {
-            auto alias = aliases.find(field);
-            if (alias != aliases.end()) {
+            if (alias_exprs.count(field)) {
                 auto location = expr.GetQueryLocation();
-                if (location.IsValid() && location.End() <= sql.size()) edits.emplace_back(location, alias->second);
+                if (location.IsValid() && location.End() <= sql.size()) {
+                    edits.emplace_back(location, expand_alias_expr(field));
+                }
                 return;
             }
         } else if (parts.size() == 2 && parts[0] == qualifier) {
@@ -174,7 +227,13 @@ inline void NormalizeMeasureDimensions(ClientContext &context, string &sql, SQLS
         visit(*expr);
     });
     std::sort(edits.begin(), edits.end(), [](auto &a, auto &b) { return a.first.Start() > b.first.Start(); });
-    for (auto &edit : edits) sql.replace(edit.first.Start(), edit.first.length, edit.second);
+    idx_t last_start = sql.size() + 1;
+    for (auto &edit : edits) {
+        if (edit.first.End() <= last_start && edit.first.End() <= sql.size()) {
+            sql.replace(edit.first.Start(), edit.first.length, edit.second);
+            last_start = edit.first.Start();
+        }
+    }
 }
 
 } // namespace duckdb

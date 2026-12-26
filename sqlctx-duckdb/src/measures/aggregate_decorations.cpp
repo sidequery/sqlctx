@@ -122,26 +122,49 @@ public:
         }
         if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &names = expression->Cast<ColumnRefExpression>().ColumnNames();
+            if (names.empty()) return;
             auto first = StringUtil::Lower(names[0].GetIdentifierName());
             if (scope.lambda_parameters.count(first)) return;
-            bool local = names.size() == 1
-                ? scope.unqualified_is_local && !scope.aliases.count(first) && !scope.shadowed_columns.count(first)
-                : local_qualifiers.count(StringUtil::Lower(names[names.size() - 2].GetIdentifierName())) &&
-                      !scope.shadowed_qualifiers.count(StringUtil::Lower(names[names.size() - 2].GetIdentifierName()));
-            if (local) {
+            bool qualified_local = names.size() >= 2 && local_qualifiers.count(first) &&
+                                   !scope.shadowed_qualifiers.count(first);
+            bool unqualified_local = names.size() == 1 && scope.unqualified_is_local &&
+                                     !scope.aliases.count(first) && !scope.shadowed_columns.count(first);
+            bool unqualified_struct_local = names.size() >= 2 && !qualified_local &&
+                                            scope.unqualified_is_local &&
+                                            !scope.aliases.count(first) &&
+                                            !scope.shadowed_columns.count(first) &&
+                                            !scope.shadowed_qualifiers.count(first) &&
+                                            dimension_expressions.count(first);
+            if (qualified_local || unqualified_local || unqualified_struct_local) {
                 if (scope.inner_alias_shadowed) {
                     throw ParserException("Conflicting recomputation alias in AGGREGATE decoration");
                 }
                 auto alias = expression->GetAlias();
-                auto entry = dimension_expressions.find(StringUtil::Lower(names.back().GetIdentifierName()));
+                const idx_t col_idx = qualified_local ? 1 : 0;
+                auto entry = dimension_expressions.find(StringUtil::Lower(names[col_idx].GetIdentifierName()));
                 if (entry == dimension_expressions.end() && preserve_dimension_qualifiers && names.size() == 1) {
                     // The window's consumer may provide this input through a
                     // join. Let its schema-aware lineage binding resolve it.
                     return;
                 }
-                expression = entry == dimension_expressions.end()
-                    ? make_uniq<ColumnRefExpression>(names.back(), Identifier("_inner"))
-                    : entry->second->Copy();
+                if (entry != dimension_expressions.end()) {
+                    auto result = entry->second->Copy();
+                    for (idx_t fi = col_idx + 1; fi < names.size(); ++fi) {
+                        vector<unique_ptr<ParsedExpression>> args;
+                        args.push_back(std::move(result));
+                        args.push_back(ConstantExpression::String(names[fi].GetIdentifierName()));
+                        result = make_uniq<FunctionExpression>(
+                            QualifiedName(Identifier("system"), Identifier("main"), Identifier("struct_extract")),
+                            std::move(args));
+                    }
+                    expression = std::move(result);
+                } else if (qualified_local && names.size() > 2) {
+                    // Preserve all struct path components after the local table qualifier.
+                    auto &mut_names = expression->Cast<ColumnRefExpression>().ColumnNamesMutable();
+                    mut_names[0] = Identifier("_inner");
+                } else {
+                    expression = make_uniq<ColumnRefExpression>(names[col_idx], Identifier("_inner"));
+                }
                 if (declaration && (!scope.shadowed_columns.empty() || !scope.aliases.empty() ||
                                     !scope.lambda_parameters.empty())) {
                     // Substitution can introduce names shadowed in the
@@ -165,7 +188,9 @@ public:
         if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
             auto &subquery = expression->Cast<SubqueryExpression>();
             Expression(subquery.GetChildMutable(), scope);
-            Query(*subquery.SubqueryMutable()->node, scope);
+            if (subquery.SubqueryMutable() && subquery.SubqueryMutable()->node) {
+                Query(*subquery.SubqueryMutable()->node, scope);
+            }
             return;
         }
         ParsedExpressionIterator::EnumerateChildren(*expression,
@@ -185,14 +210,18 @@ private:
                                  bool preserve_dimension_qualifiers) {
         if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &names = expression->Cast<ColumnRefExpression>().ColumnNamesMutable();
-            if (!bindings.count(StringUtil::Lower(names[0].GetIdentifierName()))) {
+            if (!names.empty() && !bindings.count(StringUtil::Lower(names[0].GetIdentifierName()))) {
                 if (preserve_dimension_qualifiers) {
                     // Window recomputation projects against the original FROM,
                     // where joined relations may expose the same column name.
                     names.insert(names.begin(), Identifier("_inner"));
-                } else {
-                    auto column = names.back();
+                } else if (names.size() == 1) {
+                    auto column = names[0];
                     names = {Identifier("_inner"), std::move(column)};
+                } else if (local_qualifiers.count(StringUtil::Lower(names[0].GetIdentifierName()))) {
+                    names[0] = Identifier("_inner");
+                } else {
+                    names.insert(names.begin(), Identifier("_inner"));
                 }
             }
             return;

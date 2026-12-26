@@ -88,13 +88,56 @@ unique_ptr<QueryNode> Query(const string &sql, const ParserOptions &options,
     }
     auto &statement = *parser.statements[0];
     if (statement.type == StatementType::CREATE_STATEMENT) {
-        auto &info = statement.Cast<CreateStatement>().info->Cast<CreateViewInfo>();
+        auto &create = statement.Cast<CreateStatement>();
+        if (!create.info || create.info->type != CatalogType::VIEW_ENTRY) {
+            throw ParserException("Expected a CREATE VIEW statement while rewriting a measure window");
+        }
+        auto &info = create.info->Cast<CreateViewInfo>();
+        if (!info.query || !info.query->node) {
+            throw ParserException("Measure view has no query body");
+        }
         if (view_aliases) {
             *view_aliases = info.aliases;
         }
         return info.query->node->Copy();
     }
+    if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node) {
+        throw ParserException("Expected a SELECT statement while rewriting a measure window");
+    }
     return statement.Cast<SelectStatement>().node->Copy();
+}
+
+bool IsVolatileParsedExpression(const ParsedExpression &expr, const SelectNode &context_select,
+                                const vector<QueryNode *> &scopes) {
+    // Fast syntactic check for well-known volatile functions before probing the binder.
+    bool syntactic_volatile = false;
+    std::function<void(const ParsedExpression &)> check_fn = [&](const ParsedExpression &node) {
+        if (syntactic_volatile) return;
+        if (node.GetExpressionClass() == ExpressionClass::FUNCTION) {
+            auto fn_name = Key(node.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+            if (fn_name == "random" || fn_name == "nextval" || fn_name == "currval" ||
+                fn_name == "uuid" || fn_name == "gen_random_uuid" || fn_name == "uuidv4" ||
+                fn_name == "uuidv7" || fn_name == "setseed" || fn_name == "txid_current") {
+                syntactic_volatile = true;
+                return;
+            }
+        }
+        ParsedExpressionIterator::EnumerateChildren(node, check_fn);
+    };
+    check_fn(expr);
+    if (syntactic_volatile) {
+        return true;
+    }
+    try {
+        SelectNode probe;
+        if (context_select.from_table) {
+            probe.from_table = context_select.from_table->Copy();
+        }
+        probe.select_list.push_back(expr.Copy());
+        return NativeReplayIsVolatile(probe, scopes);
+    } catch (...) {
+        return false;
+    }
 }
 
 void Walk(unique_ptr<ParsedExpression> &expression,
@@ -911,6 +954,9 @@ SourcePlan BuildSource(const MeasureWindowSource &source, const vector<MeasureWi
     while (!cte_names.insert(Key(plan.base_name)).second) {
         plan.base_name = prefix + "_base_" + std::to_string(++suffix);
     }
+    if (!plan.view || plan.view->type != QueryNodeType::SELECT_NODE) {
+        throw ParserException("Measure window source requires a SELECT query");
+    }
     auto &view = plan.view->Cast<SelectNode>();
     if (view.from_table) {
         RelationQualifiers(*view.from_table, plan.qualifiers);
@@ -1207,7 +1253,10 @@ private:
         }
         input.table = Subquery(std::move(query.query), alias);
         input.table->column_name_alias = std::move(query.column_aliases);
-        input.table->sample = original.sample ? original.sample->Copy() : nullptr;
+        if (original.sample) {
+            input.table->sample = original.sample->Copy();
+            plan.input_predicates_complete = false;
+        }
         input.lineage = Quote(alias) + "." + Quote(plan.lineage_name);
         for (auto &dimension : query.dimensions) {
             input.dimensions.emplace(Key(alias) + "." + dimension.first, dimension.second->Copy());
@@ -1224,6 +1273,10 @@ private:
             throw BinderException("Measure input lineage requires a SELECT projection");
         }
         auto &select = query->Cast<SelectNode>();
+        if (!select.from_table) {
+            result.query = std::move(query);
+            return result;
+        }
         scopes.push_back(query.get());
         ExpandStars(select, scopes);
         auto input = Table(*select.from_table, scopes);
@@ -1244,17 +1297,28 @@ private:
             }
             ResolveProjectionFilters(select, inputs);
         }
+        if (select.having || select.qualify || select.sample ||
+            !select.groups.group_expressions.empty() || !select.groups.grouping_sets.empty()) {
+            plan.input_predicates_complete = false;
+        }
         if (select.where_clause) {
-            auto predicate = select.where_clause->Copy();
-            if (MapLineageExpression(predicate, input.dimensions)) {
-                plan.input_predicates.push_back(std::move(predicate));
-            } else {
+            if (IsVolatileParsedExpression(*select.where_clause, select, scopes)) {
                 plan.input_predicates_complete = false;
+            } else {
+                auto predicate = select.where_clause->Copy();
+                if (MapLineageExpression(predicate, input.dimensions)) {
+                    plan.input_predicates.push_back(std::move(predicate));
+                } else {
+                    plan.input_predicates_complete = false;
+                }
             }
         }
         for (auto &modifier : select.modifiers) {
-            if (modifier->type != ResultModifierType::ORDER_MODIFIER &&
-                modifier->type != ResultModifierType::DISTINCT_MODIFIER) {
+            if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+                if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
+                    plan.input_predicates_complete = false;
+                }
+            } else if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
                 plan.input_predicates_complete = false;
             }
         }
@@ -1264,7 +1328,8 @@ private:
             auto dimension = projection->Copy();
             dimension->ClearAlias();
             bool mapped = MapLineageExpression(dimension, input.dimensions);
-            if (mapped && !HasAggregate(dimension)) {
+            if (mapped && !HasAggregate(dimension) &&
+                !IsVolatileParsedExpression(*projection, select, scopes)) {
                 result.dimensions.emplace(Key(name.GetIdentifierName()), std::move(dimension));
             }
         }
@@ -1659,6 +1724,57 @@ private:
                 return false;
             });
         };
+        auto references_window_stage = [&](const ParsedExpression &expr) {
+            bool found = false;
+            std::function<void(const ParsedExpression &)> inspect = [&](const ParsedExpression &node) {
+                if (found) return;
+                if (node.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+                    auto &parts = node.Cast<ColumnRefExpression>().ColumnNames();
+                    if (parts.size() >= 2 &&
+                        StringUtil::CIEquals(parts[0].GetIdentifierName(), "__ys_window_stage")) {
+                        found = true;
+                        return;
+                    }
+                }
+                if (node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+                    auto &sub = node.Cast<SubqueryExpression>();
+                    if (sub.Subquery() && sub.Subquery()->node) {
+                        ParsedExpressionIterator::EnumerateQueryNodeChildren(
+                            *sub.Subquery()->node, [&](const ParsedExpression &child) { inspect(child); });
+                    }
+                }
+                ParsedExpressionIterator::EnumerateChildren(node, inspect);
+            };
+            inspect(expr);
+            return found;
+        };
+        auto prepare_set_value = [&](unique_ptr<ParsedExpression> &value) {
+            // Expand outer SELECT aliases first (respecting FROM input columns),
+            // then resolve CURRENT(...) and bare measure dimensions, then project
+            // any remaining outer-scope aggregates or joined/non-stage columns
+            // into `owner` so choice_layers sees them at the output grain.
+            ExpandAliases(value, aliases, input_columns);
+            resolve_current(value, true);
+            Walk(value, [&](unique_ptr<ParsedExpression> &node) {
+                if (!node) return false;
+                if (HasAggregate(node) && !references_window_stage(*node)) {
+                    auto projected = Project(std::move(node));
+                    node = make_uniq<ColumnRefExpression>(Identifier(projected), Identifier("__ys_window_stage"));
+                    return false;
+                }
+                if (node->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+                    auto &parts = node->Cast<ColumnRefExpression>().ColumnNames();
+                    if (parts.empty() ||
+                        StringUtil::CIEquals(parts[0].GetIdentifierName(), "__ys_window_stage")) {
+                        return false;
+                    }
+                    auto projected = Project(std::move(node));
+                    node = make_uniq<ColumnRefExpression>(Identifier(projected), Identifier("__ys_window_stage"));
+                    return false;
+                }
+                return true;
+            });
+        };
         for (auto &modifier : call.modifiers) {
             switch (modifier.type) {
             case WindowContextType::ALL_GLOBAL:
@@ -1677,7 +1793,7 @@ private:
                 vector<string> choices;
                 for (auto &argument : list->Cast<FunctionExpression>().GetArgumentsMutable()) {
                     auto &value = argument.GetExpressionMutable();
-                    resolve_current(value, true);
+                    prepare_set_value(value);
                     choices.push_back(bind_choice(value));
                     operands.push_back(std::move(value));
                 }
@@ -1689,7 +1805,7 @@ private:
             }
             case WindowContextType::SET: {
                 auto value = ModifierExpression(modifier.value, options);
-                resolve_current(value, true);
+                prepare_set_value(value);
                 auto choice = bind_choice(value);
                 remove_dimension(modifier.dimension);
                 auto dimension = DimensionExpression(source, modifier.dimension);
@@ -1711,13 +1827,30 @@ private:
                 for (auto &condition : source.input_predicates) {
                     predicates.push_back({condition->Copy(), string(), string(), {}});
                 }
-                bool mapped = source.input_predicates_complete &&
-                              owner.from_table->type != TableReferenceType::JOIN;
+                bool owner_has_row_filter = owner.having != nullptr || owner.qualify != nullptr ||
+                                            owner.sample != nullptr;
+                for (auto &mod : owner.modifiers) {
+                    if (mod->type == ResultModifierType::DISTINCT_MODIFIER) {
+                        if (!mod->Cast<DistinctModifier>().distinct_on_targets.empty()) {
+                            owner_has_row_filter = true;
+                        }
+                    } else if (mod->type != ResultModifierType::ORDER_MODIFIER) {
+                        owner_has_row_filter = true;
+                    }
+                }
+                bool mapped = source.input_predicates_complete && !owner_has_row_filter &&
+                              owner.from_table && owner.from_table->type != TableReferenceType::JOIN;
                 if (owner.where_clause) {
-                    auto condition = owner.where_clause->Copy();
-                    if (MapLineageExpression(condition, source.consumer_dimensions)) {
-                        predicates.push_back({std::move(condition), string(), string(), {}});
-                    } else mapped = false;
+                    if (IsVolatileParsedExpression(*owner.where_clause, owner, {})) {
+                        mapped = false;
+                    } else {
+                        auto condition = owner.where_clause->Copy();
+                        if (MapLineageExpression(condition, source.consumer_dimensions)) {
+                            predicates.push_back({std::move(condition), string(), string(), {}});
+                        } else {
+                            mapped = false;
+                        }
+                    }
                 }
                 if (!mapped && !visible_frame.empty()) {
                     predicates.push_back({nullptr, string(),
@@ -2162,6 +2295,7 @@ static void FilterAggregateInput(FunctionExpression &function, const string &fla
 bool BindLocalDeclarationAggregate(unique_ptr<ParsedExpression> &expression, const SelectNode &projection,
                                    const string &source, const string &prefix, bool union_row,
                                    const ParsedExpression *declaration, bool *requires_inner_alias) {
+    if (!projection.from_table) return false;
     auto &input = *projection.from_table;
     Names qualifiers;
     RelationQualifiers(input, qualifiers);
@@ -2775,6 +2909,9 @@ string RewriteNativeMeasureWindows(const string &scope_sql, const vector<Measure
     }
     NativeYardstickCteBindScope binding_scope(binding_ctes, options);
     auto query = Query(scope_sql, options);
+    if (!query || query->type != QueryNodeType::SELECT_NODE) {
+        throw ParserException("Measure window rewrite requires a SELECT query");
+    }
     auto &owner = query->Cast<SelectNode>();
     // Model keys are schema-only bindings. They must never become physical
     // CTEs or participate in the source lineage walk below.
