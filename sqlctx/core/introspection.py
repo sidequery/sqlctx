@@ -5,26 +5,356 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
+import re
+
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 
 
+def model_is_accessible(model: Any, user_attributes: dict[str, Any] | None) -> bool:
+    """Return whether a caller with ``user_attributes`` passes ``model.security.access``.
+
+    Models without a ``SecurityPolicy`` are always accessible. Models whose
+    ``security.access`` is a literal ``bool`` return that boolean directly (so
+    ``row_filters``-only models with default ``access=True`` stay discoverable).
+    Jinja ``access`` expressions require ``user_attributes`` and fail closed on
+    missing/undefined attributes or template errors.
+    """
+    security = getattr(model, "security", None)
+    if security is None:
+        return True
+    access = security.access
+    if isinstance(access, bool):
+        return access
+    if user_attributes is None:
+        return False
+    from sqlctx.core.security import evaluate_access
+    from sqlctx.core.semantic_layer import SecurityError
+
+    try:
+        return bool(evaluate_access(access, user_attributes))
+    except SecurityError:
+        return False
+
+
+def accessible_model_names(graph: SemanticGraph, user_attributes: dict[str, Any] | None) -> set[str]:
+    """Return the set of model names that pass ``SecurityPolicy.access``."""
+    return {name for name, model in graph.models.items() if model_is_accessible(model, user_attributes)}
+
+
+def visible_dimension_name(model: Any, name: str | None, enforce_visibility: bool) -> str | None:
+    """Return ``name`` unless visibility enforcement hides that dimension on ``model``."""
+    if not name or not enforce_visibility:
+        return name
+    dimension = model.get_dimension(name) if hasattr(model, "get_dimension") else None
+    if dimension is not None and not getattr(dimension, "public", True):
+        return None
+    lowered = name.lower()
+    for dim in getattr(model, "dimensions", ()):
+        if dim.name.lower() == lowered and not getattr(dim, "public", True):
+            return None
+    return name
+
+
+def _key_is_visible(model: Any | None, key: Any, enforce_visibility: bool) -> bool:
+    if not key or not enforce_visibility or model is None:
+        return True
+    columns = key if isinstance(key, list) else [key]
+    return all(visible_dimension_name(model, str(col), True) is not None for col in columns)
+
+
+def visible_key_value(model: Any | None, key: Any, enforce_visibility: bool) -> Any:
+    """Return ``key`` (str or list[str]) or ``None`` if any column is hidden."""
+    if not key or not enforce_visibility or model is None:
+        return key
+    return key if _key_is_visible(model, key, True) else None
+
+
+def resolve_metric_ref(
+    graph: SemanticGraph,
+    ref: str,
+    *,
+    default_model: str | None = None,
+) -> tuple[str | None, Any] | None:
+    """Resolve a metric reference against ``default_model`` then the graph."""
+    if "." in ref:
+        try:
+            return graph.resolve_metric_reference(ref)
+        except KeyError:
+            return None
+    if default_model:
+        model = graph.models.get(default_model)
+        metric = model.get_metric(ref) if model is not None else None
+        if metric is not None:
+            return default_model, metric
+    try:
+        return graph.resolve_metric_reference(ref)
+    except KeyError:
+        return None
+
+
+def metric_is_accessible(
+    metric: Metric,
+    graph: SemanticGraph,
+    accessible_models: set[str],
+    *,
+    owner_model: str | None = None,
+) -> bool:
+    """Return whether ``metric`` touches only models in ``accessible_models``."""
+    if owner_model is not None and owner_model not in accessible_models:
+        return False
+
+    inaccessible = set(graph.models.keys()) - accessible_models
+    if not inaccessible:
+        return True
+
+    for ref_attr in ("base_metric", "numerator", "denominator"):
+        ref = getattr(metric, ref_attr, None)
+        if not isinstance(ref, str) or not ref:
+            continue
+        if "." in ref and ref.split(".", 1)[0] in inaccessible:
+            return False
+        resolved = resolve_metric_ref(graph, ref, default_model=owner_model)
+        if resolved is not None and resolved[0] in inaccessible:
+            return False
+
+    for dep in metric.get_dependencies(graph, owner_model):
+        if "." in dep and dep.split(".", 1)[0] in inaccessible:
+            return False
+        resolved = resolve_metric_ref(graph, dep, default_model=owner_model)
+        if resolved is not None and resolved[0] in inaccessible:
+            return False
+
+    for attr in ("entity", "base_event", "conversion_event", "sql"):
+        text = getattr(metric, attr, None)
+        if isinstance(text, str) and text:
+            for hidden_model in inaccessible:
+                if re.search(rf"\b{re.escape(hidden_model)}\s*\.", text, re.IGNORECASE):
+                    return False
+
+    return True
+
+
+def _expression_references_hidden(
+    expr: str,
+    graph: SemanticGraph,
+    *,
+    default_model: str | None = None,
+    enforce_visibility: bool = False,
+    accessible_models: set[str] | None = None,
+) -> bool:
+    if not expr:
+        return False
+    if accessible_models is not None:
+        inaccessible = set(graph.models.keys()) - accessible_models
+        for hidden_model in inaccessible:
+            if re.search(rf"\b{re.escape(hidden_model)}\s*\.", expr, re.IGNORECASE):
+                return True
+    if not enforce_visibility:
+        return False
+    for m_name, m in graph.models.items():
+        private_names = [
+            f.name
+            for f in (*m.dimensions, *m.metrics, *m.segments)
+            if not getattr(f, "public", True)
+        ]
+        for field_name in private_names:
+            if re.search(rf"\b{re.escape(m_name)}\s*\.\s*{re.escape(field_name)}(?:__\w+)?\b", expr, re.IGNORECASE):
+                return True
+            if default_model == m_name and re.search(rf"\b{re.escape(field_name)}(?:__\w+)?\b", expr, re.IGNORECASE):
+                return True
+    for g_name, g_metric in graph.metrics.items():
+        if not getattr(g_metric, "public", True):
+            if re.search(rf"\b{re.escape(g_name)}\b", expr, re.IGNORECASE):
+                return True
+    return False
+
+
+def filter_visible_filters(
+    filters: list[str] | None,
+    graph: SemanticGraph,
+    *,
+    default_model: str | None = None,
+    enforce_visibility: bool = False,
+    accessible_models: set[str] | None = None,
+) -> list[str]:
+    """Filter out metric filter strings that reference private fields or inaccessible models."""
+    if not filters:
+        return []
+    if not enforce_visibility and accessible_models is None:
+        return list(filters)
+    return [
+        expr
+        for expr in filters
+        if not _expression_references_hidden(
+            expr,
+            graph,
+            default_model=default_model,
+            enforce_visibility=enforce_visibility,
+            accessible_models=accessible_models,
+        )
+    ]
+
+
+def filter_visible_drill_fields(
+    drill_fields: list[str] | None,
+    graph: SemanticGraph,
+    *,
+    default_model: str | None = None,
+    enforce_visibility: bool = False,
+    accessible_models: set[str] | None = None,
+) -> list[str]:
+    """Filter out drill_fields referencing private fields or inaccessible models."""
+    if not drill_fields:
+        return []
+    if not enforce_visibility and accessible_models is None:
+        return list(drill_fields)
+
+    visible: list[str] = []
+    for ref in drill_fields:
+        if "." in ref:
+            m_name, f_name = ref.split(".", 1)
+        else:
+            m_name, f_name = default_model, ref
+        if accessible_models is not None and m_name in graph.models and m_name not in accessible_models:
+            continue
+        if enforce_visibility:
+            hidden = False
+            model = graph.models.get(m_name) if m_name else None
+            if model is not None:
+                base_name = f_name.rsplit("__", 1)[0] if "__" in f_name else f_name
+                for candidate in (f_name, base_name):
+                    if visible_dimension_name(model, candidate, True) is None:
+                        hidden = True
+                        break
+                    m_obj = model.get_metric(candidate)
+                    if m_obj is not None and not getattr(m_obj, "public", True):
+                        hidden = True
+                        break
+            if not hidden and "." not in ref:
+                g_metric = graph.metrics.get(ref)
+                if g_metric is not None and not getattr(g_metric, "public", True):
+                    hidden = True
+            if hidden:
+                continue
+        visible.append(ref)
+    return visible
+
+
+def metric_ref_is_visible(
+    graph: SemanticGraph,
+    ref: str | None,
+    *,
+    default_model: str | None = None,
+    enforce_visibility: bool = False,
+    accessible_models: set[str] | None = None,
+) -> bool:
+    if not ref:
+        return True
+    if accessible_models is not None and "." in ref:
+        prefix = ref.split(".", 1)[0]
+        if prefix in graph.models and prefix not in accessible_models:
+            return False
+    resolved = resolve_metric_ref(graph, ref, default_model=default_model)
+    if resolved is None:
+        return True
+    owner_model, target = resolved
+    if accessible_models is not None and owner_model is not None and owner_model not in accessible_models:
+        return False
+    if enforce_visibility and not getattr(target, "public", True):
+        return False
+    return True
+
+
+def relationship_is_visible(
+    relationship: Relationship,
+    graph: SemanticGraph,
+    *,
+    accessible_models: set[str] | None = None,
+) -> bool:
+    if accessible_models is None:
+        return True
+    if relationship.related_model in graph.models and relationship.related_model not in accessible_models:
+        return False
+    if relationship.through and relationship.through in graph.models and relationship.through not in accessible_models:
+        return False
+    return True
+
+
+def redact_relationship_keys(
+    relationship: Relationship,
+    model: Model | None,
+    graph: SemanticGraph,
+    *,
+    enforce_visibility: bool,
+) -> dict[str, Any]:
+    """Return relationship key fields redacted when referencing private dimensions."""
+    related_model = graph.models.get(relationship.related_model)
+    through_model = graph.models.get(relationship.through) if relationship.through else None
+
+    if relationship.type == "many_to_one":
+        fk_owner = model
+        pk_owner = related_model
+    else:
+        fk_owner = related_model
+        pk_owner = model
+
+    return {
+        "foreign_key": visible_key_value(fk_owner, relationship.foreign_key, enforce_visibility),
+        "primary_key": visible_key_value(pk_owner, relationship.primary_key, enforce_visibility),
+        "through": relationship.through,
+        "through_foreign_key": visible_key_value(through_model, relationship.through_foreign_key, enforce_visibility),
+        "related_foreign_key": visible_key_value(through_model, relationship.related_foreign_key, enforce_visibility),
+    }
+
+
 def describe_graph(
-    graph: SemanticGraph, model_names: list[str] | None = None, enforce_visibility: bool = False
+    graph: SemanticGraph,
+    model_names: list[str] | None = None,
+    enforce_visibility: bool = False,
+    *,
+    user_attributes: dict[str, Any] | None = None,
+    check_access: bool = False,
+    include_source_file: bool = True,
 ) -> dict[str, Any]:
     warnings = _warnings(graph)
     requested = set(model_names or [])
+    should_check_access = check_access or user_attributes is not None
+    accessible = accessible_model_names(graph, user_attributes) if should_check_access else None
+
+    if accessible is not None:
+        warnings = [w for w in warnings if not w.get("model") or w.get("model") in accessible]
+    if not include_source_file:
+        warnings = [{k: v for k, v in w.items() if k != "source_file"} for w in warnings]
+
     models = [
-        _describe_model(model, warnings, enforce_visibility)
+        _describe_model(
+            model,
+            warnings,
+            graph,
+            enforce_visibility,
+            accessible_models=accessible,
+            include_source_file=include_source_file,
+        )
         for model in graph.models.values()
-        if not requested or model.name in requested
+        if (not requested or model.name in requested) and (accessible is None or model.name in accessible)
     ]
     metrics = [
-        _describe_metric(metric, warnings, model_name=None)
+        _describe_metric(
+            metric,
+            warnings,
+            model_name=None,
+            graph=graph,
+            enforce_visibility=enforce_visibility,
+            accessible_models=accessible,
+            include_source_file=include_source_file,
+        )
         for metric in graph.metrics.values()
-        if _include_graph_metric(metric, requested) and not (enforce_visibility and not getattr(metric, "public", True))
+        if _include_graph_metric(metric, requested)
+        and not (enforce_visibility and not getattr(metric, "public", True))
+        and (accessible is None or metric_is_accessible(metric, graph, accessible))
     ]
 
     return {
@@ -51,30 +381,72 @@ def _metric_owner_model(metric: Metric) -> str | None:
     return None
 
 
-def _describe_model(model: Model, warnings: list[dict[str, Any]], enforce_visibility: bool = False) -> dict[str, Any]:
+def _describe_model(
+    model: Model,
+    warnings: list[dict[str, Any]],
+    graph: SemanticGraph,
+    enforce_visibility: bool = False,
+    *,
+    accessible_models: set[str] | None = None,
+    include_source_file: bool = True,
+) -> dict[str, Any]:
     model_kind = _model_kind(model)
     dimensions = model.dimensions if not enforce_visibility else [d for d in model.dimensions if d.public]
     metrics = model.metrics if not enforce_visibility else [m for m in model.metrics if m.public]
+    segments = model.segments if not enforce_visibility else [s for s in model.segments if getattr(s, "public", True)]
+    relationships = [
+        rel for rel in model.relationships if relationship_is_visible(rel, graph, accessible_models=accessible_models)
+    ]
     info: dict[str, Any] = {
         "name": model.name,
         "kind": model_kind,
         "table": model.table,
         "sql": model.sql,
-        "primary_key": model.primary_key,
-        "dimensions": [_describe_dimension(dimension, warnings, model) for dimension in dimensions],
-        "metrics": [_describe_metric(metric, warnings, model.name, model=model) for metric in metrics],
-        "relationships": [
-            _describe_relationship(relationship, warnings, model=model) for relationship in model.relationships
+        "primary_key": visible_dimension_name(model, model.primary_key, enforce_visibility),
+        "dimensions": [
+            _describe_dimension(dimension, warnings, model, include_source_file=include_source_file)
+            for dimension in dimensions
         ],
-        "segments": [segment.name for segment in model.segments],
+        "metrics": [
+            _describe_metric(
+                metric,
+                warnings,
+                model.name,
+                model=model,
+                graph=graph,
+                enforce_visibility=enforce_visibility,
+                accessible_models=accessible_models,
+                include_source_file=include_source_file,
+            )
+            for metric in metrics
+        ],
+        "relationships": [
+            _describe_relationship(
+                relationship,
+                warnings,
+                graph,
+                model=model,
+                enforce_visibility=enforce_visibility,
+                include_source_file=include_source_file,
+            )
+            for relationship in relationships
+        ],
+        "segments": [segment.name for segment in segments],
     }
     if model_kind == "calculated_table":
         info["calculated_table"] = True
-    _add_common_fields(info, model, warnings, context="calculated_table")
+    _add_common_fields(
+        info,
+        model,
+        warnings,
+        context="calculated_table",
+        include_source_file=include_source_file,
+    )
     if model.description:
         info["description"] = model.description
-    if model.default_time_dimension:
-        info["default_time_dimension"] = model.default_time_dimension
+    default_time_dim = visible_dimension_name(model, model.default_time_dimension, enforce_visibility)
+    if default_time_dim:
+        info["default_time_dimension"] = default_time_dim
     if model.default_grain:
         info["default_grain"] = model.default_grain
     if model.meta:
@@ -93,7 +465,13 @@ def _model_kind(model: Model) -> str:
     return "table"
 
 
-def _describe_dimension(dimension: Any, warnings: list[dict[str, Any]], model: Model) -> dict[str, Any]:
+def _describe_dimension(
+    dimension: Any,
+    warnings: list[dict[str, Any]],
+    model: Model,
+    *,
+    include_source_file: bool = True,
+) -> dict[str, Any]:
     info: dict[str, Any] = {
         "name": dimension.name,
         "type": dimension.type,
@@ -103,7 +481,15 @@ def _describe_dimension(dimension: Any, warnings: list[dict[str, Any]], model: M
         "supported_granularities": dimension.supported_granularities,
         "public": dimension.public,
     }
-    _add_common_fields(info, dimension, warnings, context="column", model_name=model.name, inherited_from=model)
+    _add_common_fields(
+        info,
+        dimension,
+        warnings,
+        context="column",
+        model_name=model.name,
+        inherited_from=model,
+        include_source_file=include_source_file,
+    )
     if dimension.description:
         info["description"] = dimension.description
     if dimension.label:
@@ -118,26 +504,78 @@ def _describe_dimension(dimension: Any, warnings: list[dict[str, Any]], model: M
 
 
 def _describe_metric(
-    metric: Metric, warnings: list[dict[str, Any]], model_name: str | None, model: Model | None = None
+    metric: Metric,
+    warnings: list[dict[str, Any]],
+    model_name: str | None,
+    model: Model | None = None,
+    *,
+    graph: SemanticGraph | None = None,
+    enforce_visibility: bool = False,
+    accessible_models: set[str] | None = None,
+    include_source_file: bool = True,
 ) -> dict[str, Any]:
+    base_metric = metric.base_metric
+    sql_expr = metric.sql
+    filters = metric.filters or []
+    drill_fields = metric.drill_fields or []
+    if graph is not None and (enforce_visibility or accessible_models is not None):
+        if base_metric and not metric_ref_is_visible(
+            graph,
+            base_metric,
+            default_model=model_name,
+            enforce_visibility=enforce_visibility,
+            accessible_models=accessible_models,
+        ):
+            base_metric = None
+        if sql_expr and _expression_references_hidden(
+            sql_expr,
+            graph,
+            default_model=model_name,
+            enforce_visibility=enforce_visibility,
+            accessible_models=accessible_models,
+        ):
+            sql_expr = None
+        filters = filter_visible_filters(
+            filters,
+            graph,
+            default_model=model_name,
+            enforce_visibility=enforce_visibility,
+            accessible_models=accessible_models,
+        )
+        drill_fields = filter_visible_drill_fields(
+            drill_fields,
+            graph,
+            default_model=model_name,
+            enforce_visibility=enforce_visibility,
+            accessible_models=accessible_models,
+        )
+
     info: dict[str, Any] = {
         "name": metric.name,
         "agg": metric.agg,
-        "sql": metric.sql,
+        "sql": sql_expr,
         "type": metric.type,
         "expression_language": getattr(metric, "expression_language", None),
-        "base_metric": metric.base_metric,
+        "base_metric": base_metric,
         "comparison_type": metric.comparison_type,
         "calculation": metric.calculation,
         "time_offset": metric.time_offset,
         "window": metric.window,
         "grain_to_date": metric.grain_to_date,
         "window_order": metric.window_order,
-        "filters": metric.filters or [],
-        "drill_fields": metric.drill_fields or [],
+        "filters": filters,
+        "drill_fields": drill_fields,
         "public": metric.public,
     }
-    _add_common_fields(info, metric, warnings, context="measure", model_name=model_name, inherited_from=model)
+    _add_common_fields(
+        info,
+        metric,
+        warnings,
+        context="measure",
+        model_name=model_name,
+        inherited_from=model,
+        include_source_file=include_source_file,
+    )
     if metric.description:
         info["description"] = metric.description
     if metric.label:
@@ -157,17 +595,24 @@ def _describe_metric(
 
 
 def _describe_relationship(
-    relationship: Relationship, warnings: list[dict[str, Any]], model: Model | None = None
+    relationship: Relationship,
+    warnings: list[dict[str, Any]],
+    graph: SemanticGraph,
+    model: Model | None = None,
+    *,
+    enforce_visibility: bool = False,
+    include_source_file: bool = True,
 ) -> dict[str, Any]:
     tmdl_name = getattr(relationship, "_tmdl_relationship_name", None)
+    redacted_keys = redact_relationship_keys(relationship, model, graph, enforce_visibility=enforce_visibility)
     info: dict[str, Any] = {
         "name": relationship.name,
         "type": relationship.type,
-        "foreign_key": relationship.foreign_key,
-        "primary_key": relationship.primary_key,
-        "through": relationship.through,
-        "through_foreign_key": relationship.through_foreign_key,
-        "related_foreign_key": relationship.related_foreign_key,
+        "foreign_key": redacted_keys["foreign_key"],
+        "primary_key": redacted_keys["primary_key"],
+        "through": redacted_keys["through"],
+        "through_foreign_key": redacted_keys["through_foreign_key"],
+        "related_foreign_key": redacted_keys["related_foreign_key"],
         "metadata": relationship.metadata,
     }
     if relationship.active is not True:
@@ -180,6 +625,7 @@ def _describe_relationship(
         model_name=model.name if model else None,
         inherited_from=model,
         alternate_warning_names=[tmdl_name] if tmdl_name else None,
+        include_source_file=include_source_file,
     )
     if tmdl_name:
         info["tmdl_name"] = tmdl_name
@@ -195,13 +641,15 @@ def _add_common_fields(
     model_name: str | None = None,
     inherited_from: Any | None = None,
     alternate_warning_names: list[str] | None = None,
+    include_source_file: bool = True,
 ) -> None:
     source_format = getattr(obj, "_source_format", None) or getattr(inherited_from, "_source_format", None)
     if source_format:
         info["source_format"] = source_format
-    source_file = getattr(obj, "_source_file", None) or getattr(inherited_from, "_source_file", None)
-    if source_file:
-        info["source_file"] = source_file
+    if include_source_file:
+        source_file = getattr(obj, "_source_file", None) or getattr(inherited_from, "_source_file", None)
+        if source_file:
+            info["source_file"] = source_file
 
     tmdl_expression = getattr(obj, "_tmdl_expression", None)
     dax_expression = _dax_expression_text(obj)

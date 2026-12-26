@@ -49,10 +49,10 @@ def build_chart_html(vega_spec: dict[str, Any]) -> str:
     # Escape </script> sequences to prevent XSS when user-provided strings
     # (e.g., chart titles) flow into the Vega spec.
     safe_json = json.dumps(vega_spec).replace("<", "\\u003c")
-    return template.replace("{{VEGA_SPEC}}", safe_json).replace(
+    return template.replace(
         "{{VEGA_VENDOR_JS}}",
         inline_vendor_scripts("vega", "vega_lite", "vega_embed"),
-    )
+    ).replace("{{VEGA_SPEC}}", safe_json)
 
 
 def create_chart_resource(vega_spec: dict[str, Any]):

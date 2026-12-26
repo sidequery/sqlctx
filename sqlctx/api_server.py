@@ -147,13 +147,20 @@ class MaxRequestBodyMiddleware(BaseHTTPMiddleware):
         self.max_body_bytes = max_body_bytes
 
     async def dispatch(self, request: Request, call_next):
-        if request.method in {"POST", "PUT", "PATCH"}:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             content_length = request.headers.get("content-length")
-            if content_length and int(content_length) > self.max_body_bytes:
-                return JSONResponse(
-                    {"error": f"Request body exceeds {self.max_body_bytes} bytes"},
-                    status_code=413,
-                )
+            if content_length is not None:
+                try:
+                    parsed_length = int(content_length)
+                except ValueError:
+                    return JSONResponse({"error": "Invalid Content-Length header"}, status_code=400)
+                if parsed_length < 0:
+                    return JSONResponse({"error": "Invalid Content-Length header"}, status_code=400)
+                if parsed_length > self.max_body_bytes:
+                    return JSONResponse(
+                        {"error": f"Request body exceeds {self.max_body_bytes} bytes"},
+                        status_code=413,
+                    )
             # Read incrementally so we can reject before buffering the full
             # payload (protects against chunked uploads without Content-Length).
             chunks: list[bytes] = []
@@ -197,6 +204,7 @@ def start_api_server(
     server_limits: ServerLimits | None = None,
     trust_user_header: bool = False,
     user_attributes_resolver: Callable[[Request], dict | None] | None = None,
+    secure_cookies: bool | None = None,
 ) -> None:
     """Start the HTTP API server."""
     try:
@@ -222,6 +230,7 @@ def start_api_server(
         server_limits=server_limits,
         trust_user_header=trust_user_header,
         user_attributes_resolver=user_attributes_resolver,
+        secure_cookies=secure_cookies,
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
 
@@ -247,6 +256,7 @@ def create_app(
     server_limits: ServerLimits | None = None,
     trust_user_header: bool = False,
     user_attributes_resolver: Callable[[Request], dict | None] | None = None,
+    secure_cookies: bool | None = None,
 ) -> FastAPI:
     """Create a FastAPI app for a loaded semantic layer.
 
@@ -264,7 +274,11 @@ def create_app(
       header with HTTP 400 before executing.
     - ``enforce_visibility`` is applied to the layer so requesting a non-public
       field is rejected.
+    - ``secure_cookies`` overrides automatic HTTPS detection for ``SESSION_COOKIE``
+      (set ``True`` when terminating TLS at a reverse proxy).
     """
+    if auth_token is not None and not auth_token.strip():
+        raise ValueError("auth_token cannot be empty")
     if trust_user_header and not auth_token:
         raise ValueError("trust_user_header requires bearer authentication and a header-sanitizing proxy")
     mcp_module = None
@@ -291,7 +305,12 @@ def create_app(
             async with mounted_mcp.session_manager.run():
                 yield
 
-    app = FastAPI(title="sqlctx API", version=__version__, lifespan=lifespan)
+    app_kwargs: dict[str, Any] = {"title": "sqlctx API", "version": __version__, "lifespan": lifespan}
+    if auth_token:
+        # Disable unauthenticated built-in docs/OpenAPI routes when bearer auth is enabled;
+        # authenticated equivalents are registered below once require_auth is defined.
+        app_kwargs.update({"openapi_url": None, "docs_url": None, "redoc_url": None})
+    app = FastAPI(**app_kwargs)
     # enforce_visibility is a SemanticLayer.__init__ arg; the layer is passed in
     # pre-built here, so set it on the instance (least invasive) rather than
     # reconstructing the layer and re-loading its models.
@@ -316,6 +335,7 @@ def create_app(
     # per-request adapter.cursor(), so HTTP reads run concurrently.
     app.state.lock = threading.RLock()
     app.state.auth_token = auth_token
+    app.state.secure_cookies = secure_cookies
     app.state.browser_sessions = _BrowserSessionStore()
     app.state.dashboard = dashboard.to_dict() if hasattr(dashboard, "to_dict") else dashboard
 
@@ -330,10 +350,13 @@ def create_app(
         app.state.result_cache = None
 
     if cors_origins:
+        has_wildcard = "*" in cors_origins
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=cors_origins,
-            allow_credentials=True,
+            allow_origins=["*"] if has_wildcard else cors_origins,
+            # Wildcard origins must never combine with allow_credentials=True
+            # (which causes Starlette to reflect any arbitrary Origin header).
+            allow_credentials=not has_wildcard,
             allow_methods=["*"],
             allow_headers=["*"],
         )
@@ -344,8 +367,10 @@ def create_app(
 
     def _valid_bearer(credentials: HTTPAuthorizationCredentials | None) -> bool:
         expected = app.state.auth_token
-        if not expected:
+        if expected is None:
             return True
+        if not expected:
+            return False
         return (
             credentials is not None
             and credentials.scheme.lower() == "bearer"
@@ -373,6 +398,21 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+    if auth_token:
+        from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
+
+        @app.get("/openapi.json", dependencies=[Depends(require_auth)], include_in_schema=False)
+        def openapi_schema() -> dict[str, Any]:
+            return app.openapi()
+
+        @app.get("/docs", dependencies=[Depends(require_auth)], include_in_schema=False)
+        def swagger_docs():
+            return get_swagger_ui_html(openapi_url="/openapi.json", title=f"{app.title} - Swagger UI")
+
+        @app.get("/redoc", dependencies=[Depends(require_auth)], include_in_schema=False)
+        def redoc_docs():
+            return get_redoc_html(openapi_url="/openapi.json", title=f"{app.title} - ReDoc")
+
     @app.exception_handler(ValueError)
     async def handle_value_error(_request: Request, exc: ValueError):
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -393,19 +433,20 @@ def create_app(
     async def handle_preagg_strict_error(_request: Request, exc: PreaggregationStrictError):
         return JSONResponse({"error": str(exc)}, status_code=409)
 
-    def resolve_user_attributes(request: Request) -> dict | None:
+    def resolve_user_attributes(request: Request, *, enforce_required: bool = True) -> dict | None:
         """Parse per-request user attributes from the trusted user header.
 
         The header value is a JSON object bound to the ``user`` namespace when
         enforcing security policies. Returns ``None`` when the header is absent.
-        Raises HTTP 400 when ``require_user_attrs`` is set and the header is
-        missing, or whenever the header is present but not a JSON object.
+        Raises HTTP 400 when ``require_user_attrs`` is set (and ``enforce_required``
+        is True) and the header is missing, or whenever the header is present but
+        not a JSON object.
         """
         if user_attributes_resolver is not None:
             attributes = user_attributes_resolver(request)
             if attributes is not None and not isinstance(attributes, dict):
                 raise HTTPException(status_code=400, detail="Identity resolver must return a JSON object")
-            if attributes is None and app.state.require_user_attrs:
+            if attributes is None and enforce_required and app.state.require_user_attrs:
                 raise HTTPException(status_code=400, detail="Missing required user attributes")
             return attributes
         header_name = app.state.user_header
@@ -415,7 +456,7 @@ def create_app(
                 status_code=403, detail="User-attributes headers require explicit trusted proxy configuration"
             )
         if raw is None or raw.strip() == "":
-            if app.state.require_user_attrs:
+            if enforce_required and app.state.require_user_attrs:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Missing required user-attributes header {header_name!r}",
@@ -434,6 +475,11 @@ def create_app(
                 detail=f"{header_name!r} header must be a JSON object",
             )
         return parsed
+
+    def _cookie_is_secure(request: Request) -> bool:
+        if app.state.secure_cookies is not None:
+            return bool(app.state.secure_cookies)
+        return request.url.scheme == "https"
 
     if mcp_asgi is not None:
 
@@ -458,8 +504,12 @@ def create_app(
         @app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
         async def redirect_mcp(request: Request):
             # The UI catch-all otherwise shadows Starlette's automatic slash
-            # redirect. Preserve the method and body when reaching the mount.
-            return RedirectResponse(request.url.replace(path=request.url.path + "/"), status_code=307)
+            # redirect. Use a relative Location so TLS-terminating proxies never
+            # downgrade the scheme to http:// and expose Authorization headers.
+            target = request.url.path.rstrip("/") + "/"
+            if request.url.query:
+                target = f"{target}?{request.url.query}"
+            return RedirectResponse(target, status_code=307)
 
         app.mount("/mcp", authenticated_mcp, name="mcp")
 
@@ -491,7 +541,7 @@ def create_app(
                 session,
                 max_age=SESSION_TTL_SECONDS,
                 httponly=True,
-                secure=request.url.scheme == "https",
+                secure=_cookie_is_secure(request),
                 samesite="strict",
                 path="/",
             )
@@ -503,7 +553,13 @@ def create_app(
         app.state.browser_sessions.revoke(request.cookies.get(SESSION_COOKIE))
         app.state.browser_sessions.revoke(_header_session(request))
         response = Response(status_code=204)
-        response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+        response.delete_cookie(
+            SESSION_COOKIE,
+            path="/",
+            httponly=True,
+            secure=_cookie_is_secure(request),
+            samesite="strict",
+        )
         response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -534,62 +590,104 @@ def create_app(
         return list(model.metrics)
 
     @app.get("/models", dependencies=[Depends(require_auth)])
-    def list_models() -> list[dict[str, Any]]:
-        # Read-only metadata over the in-memory graph. Non-public fields are omitted
-        # when the layer enforces visibility, so this catalog cannot enumerate them.
+    def list_models(request: Request) -> list[dict[str, Any]]:
+        # Read-only metadata over the in-memory graph. Access gates and non-public
+        # fields are enforced so unauthorized callers cannot enumerate restricted models.
+        from sqlctx.core.introspection import accessible_model_names, relationship_is_visible
+
         current_layer = app.state.layer
+        user_attributes = resolve_user_attributes(request, enforce_required=False)
+        accessible = accessible_model_names(current_layer.graph, user_attributes)
         models = []
         for model_name, model in current_layer.graph.models.items():
+            if model_name not in accessible:
+                continue
+            visible_rels = [
+                rel
+                for rel in model.relationships
+                if relationship_is_visible(rel, current_layer.graph, accessible_models=accessible)
+            ]
             models.append(
                 {
                     "name": model_name,
                     "table": model.table,
                     "dimensions": [d.name for d in _visible_dimensions(current_layer, model)],
                     "metrics": [m.name for m in _visible_metrics(current_layer, model)],
-                    "relationships": len(model.relationships),
+                    "relationships": len(visible_rels),
                 }
             )
         return models
 
     @app.get("/graph", dependencies=[Depends(require_auth)])
-    def graph() -> dict[str, Any]:
+    def graph(request: Request) -> dict[str, Any]:
         # Read-only metadata over the in-memory graph.
+        from sqlctx.core.introspection import (
+            accessible_model_names,
+            metric_is_accessible,
+            metric_ref_is_visible,
+            relationship_is_visible,
+        )
+
         current_layer = app.state.layer
         graph_obj = current_layer.graph
+        user_attributes = resolve_user_attributes(request, enforce_required=False)
+        accessible = accessible_model_names(graph_obj, user_attributes)
+        enforce_vis = bool(getattr(current_layer, "enforce_visibility", False))
 
         models = []
         for model_name, model in graph_obj.models.items():
+            if model_name not in accessible:
+                continue
+            visible_rels = [
+                {"name": rel.name, "type": rel.type}
+                for rel in model.relationships
+                if relationship_is_visible(rel, graph_obj, accessible_models=accessible)
+            ]
             model_info = {
                 "name": model_name,
                 "table": model.table,
                 "dimensions": [d.name for d in _visible_dimensions(current_layer, model)],
                 "metrics": [m.name for m in _visible_metrics(current_layer, model)],
-                "relationships": [{"name": rel.name, "type": rel.type} for rel in model.relationships],
+                "relationships": visible_rels,
             }
-            if model.segments:
-                model_info["segments"] = [segment.name for segment in model.segments]
+            visible_segments = [s.name for s in model.segments if not enforce_vis or getattr(s, "public", True)]
+            if visible_segments:
+                model_info["segments"] = visible_segments
             models.append(model_info)
 
         graph_metrics = []
         for metric_name, metric in graph_obj.metrics.items():
-            if getattr(current_layer, "enforce_visibility", False) and not getattr(metric, "public", True):
+            if enforce_vis and not getattr(metric, "public", True):
+                continue
+            if not metric_is_accessible(metric, graph_obj, accessible):
                 continue
             metric_info = {"name": metric_name}
             if metric.type:
                 metric_info["type"] = metric.type
             if metric.description:
                 metric_info["description"] = metric.description
-            if metric.base_metric:
+            if metric.base_metric and metric_ref_is_visible(
+                graph_obj,
+                metric.base_metric,
+                enforce_visibility=enforce_vis,
+                accessible_models=accessible,
+            ):
                 metric_info["base_metric"] = metric.base_metric
             graph_metrics.append(metric_info)
 
         joinable_pairs = []
-        model_names = list(graph_obj.models.keys())
+        model_names = [name for name in graph_obj.models.keys() if name in accessible]
         for index, left_name in enumerate(model_names):
             for right_name in model_names[index + 1 :]:
                 try:
                     path = graph_obj.find_relationship_path(left_name, right_name)
                 except (KeyError, ValueError):
+                    continue
+                if any(
+                    edge.from_model not in accessible or edge.to_model not in accessible
+                    for edge in path
+                    if hasattr(edge, "from_model") and hasattr(edge, "to_model")
+                ):
                     continue
                 joinable_pairs.append({"from": left_name, "to": right_name, "hops": len(path)})
 
@@ -599,11 +697,21 @@ def create_app(
         return payload
 
     @app.get("/describe", dependencies=[Depends(require_auth)])
-    def describe() -> dict[str, Any]:
+    def describe(request: Request) -> dict[str, Any]:
         """Rich UI/FFI model metadata (dimension types, granularities, labels, formats)."""
-        # Read-only metadata over the in-memory graph.
+        # Read-only metadata over the in-memory graph. Strip host source_file paths
+        # and enforce access gates + field visibility for remote HTTP callers.
+        from sqlctx.core.introspection import describe_graph
+
         current_layer = app.state.layer
-        payload = current_layer.describe_models()
+        user_attributes = resolve_user_attributes(request, enforce_required=False)
+        payload = describe_graph(
+            current_layer.graph,
+            enforce_visibility=bool(getattr(current_layer, "enforce_visibility", False)),
+            user_attributes=user_attributes,
+            check_access=True,
+            include_source_file=False,
+        )
         payload["dialect"] = current_layer.dialect
         return payload
 
@@ -653,7 +761,6 @@ def create_app(
         # cursor so concurrent reads do not serialize on one connection. Execution
         # flows through _query_table so the opt-in result cache can serve repeats.
         current_layer = app.state.layer
-        generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
         filters = payload.resolved_filters()
         for filter_str in filters:
@@ -675,7 +782,9 @@ def create_app(
                 timezone=payload.timezone,
             )
 
+        gen_before = current_layer.result_generation
         sql = compile_query(payload.use_preaggregations)
+        generation = gen_before if current_layer.result_generation == gen_before else None
         use_preaggs = (
             payload.use_preaggregations
             if payload.use_preaggregations is not None
@@ -722,15 +831,16 @@ def create_app(
         from sqlctx.core.transport_security import rewrite_transport_sql
 
         current_layer = app.state.layer
-        generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
         query = _normalize_sql_query(payload.query, current_layer.dialect, native=native_server_module(current_layer))
+        gen_before = current_layer.result_generation
         rewritten_sql = rewrite_transport_sql(
             current_layer,
             query,
             user_attributes=user_attributes,
             transport="HTTP /sql",
         )
+        generation = gen_before if current_layer.result_generation == gen_before else None
         table, executed_sql = _query_table_with_preagg_fallback(
             app,
             current_layer,
@@ -770,12 +880,13 @@ def create_app(
         from sqlctx.core.transport_security import deny_raw_sql
 
         current_layer = app.state.layer
-        generation = current_layer.result_generation
         user_attributes = resolve_user_attributes(request)
         deny_raw_sql(current_layer, transport="HTTP /raw")
+        gen_before = current_layer.result_generation
         query = _normalize_sql_query(
             payload.query, current_layer.dialect, native=native_server_module(current_layer), raw=True
         )
+        generation = gen_before if current_layer.result_generation == gen_before else None
         table = _query_table(app, current_layer, query, user_attributes=user_attributes, generation=generation)
         return _build_query_response(
             request,
@@ -834,21 +945,39 @@ def _query_table_with_preagg_fallback(
     *,
     use_preaggs: bool,
     strict: bool,
-    generation: int,
+    generation: int | None,
     source_sql: str | None = None,
     user_attributes: dict | None = None,
 ) -> tuple[Any, str]:
     """Execute routed SQL, falling back to raw tables when its rollup is missing."""
     executed_sql = sql
+    active_generation = generation
+
+    def recompile_with_generation() -> str:
+        nonlocal active_generation
+        gen_before = layer.result_generation
+        raw_sql = recompile_raw()
+        gen_after = layer.result_generation
+        if generation is not None and gen_before == generation and gen_after == generation:
+            active_generation = generation
+        else:
+            active_generation = None
+        return raw_sql
 
     def execute(candidate_sql: str):
         nonlocal executed_sql
         executed_sql = candidate_sql
-        return _query_table(app, layer, candidate_sql, user_attributes=user_attributes, generation=generation)
+        return _query_table(
+            app,
+            layer,
+            candidate_sql,
+            user_attributes=user_attributes,
+            generation=active_generation,
+        )
 
     table = layer._execute_with_preagg_fallback(
         sql,
-        recompile_raw,
+        recompile_with_generation,
         use_preaggs=use_preaggs,
         strict=strict,
         used_preagg=layer._uses_preagg(sql, source_sql=source_sql),
@@ -858,7 +987,7 @@ def _query_table_with_preagg_fallback(
 
 
 def _query_table(
-    app: FastAPI, layer: SemanticLayer, sql: str, user_attributes: dict | None = None, *, generation: int
+    app: FastAPI, layer: SemanticLayer, sql: str, user_attributes: dict | None = None, *, generation: int | None
 ) -> Any:
     """Return the Arrow table for ``sql``, served from the result cache if enabled.
 
@@ -866,10 +995,12 @@ def _query_table(
     SQL, dialect + connection fingerprint, layer generation, and the caller's
     security-scoped ``user_attributes`` so cached results never leak across
     users. Singleflight in ResultCache ensures a duplicate in-flight query runs
-    the underlying execute exactly once.
+    the underlying execute exactly once. When ``generation`` is ``None`` (the
+    layer mutated concurrently during compilation), bypass the cache to preserve
+    QueryRouting.tla ``CacheIsolation``.
     """
     cache = getattr(app.state, "result_cache", None)
-    if cache is None:
+    if cache is None or generation is None:
         return _execute_to_table(layer, sql)
 
     key = layer.build_result_key(sql, user_attributes=user_attributes, generation=generation)
@@ -918,15 +1049,19 @@ def _normalize_sql_query(query: str, dialect: str | None = None, *, native=None,
         return native.server_query_sql(normalized, dialect or "duckdb", raw)
     if normalized.endswith(";"):
         normalized = normalized[:-1].strip()
+    if not normalized:
+        raise ValueError("Query cannot be empty")
     # Use sqlglot to detect multiple statements so semicolons inside string
     # literals (e.g. SELECT ';') are not rejected.
     import sqlglot
     from sqlglot.errors import SqlglotError
 
     try:
-        statements = sqlglot.parse(normalized, dialect=dialect)
+        statements = [stmt for stmt in sqlglot.parse(normalized, dialect=dialect) if stmt is not None]
     except SqlglotError as exc:
         raise ValueError(f"Failed to parse SQL: {exc}") from exc
+    if not statements:
+        raise ValueError("Query cannot be empty")
     if len(statements) > 1:
         raise ValueError("Multiple SQL statements are not supported")
     if raw:
@@ -942,7 +1077,24 @@ def _get_dml_types() -> tuple[type, ...]:
     if _DML_TYPES is None:
         from sqlglot import exp
 
-        _DML_TYPES = (exp.Insert, exp.Update, exp.Delete, exp.Drop, exp.Create, exp.Alter, exp.Command)
+        candidate_names = (
+            "DML",
+            "DDL",
+            "Insert",
+            "Update",
+            "Delete",
+            "Drop",
+            "Create",
+            "Alter",
+            "Into",
+            "Merge",
+            "Copy",
+            "TruncateTable",
+            "Command",
+        )
+        _DML_TYPES = tuple(
+            node_type for name in candidate_names if (node_type := getattr(exp, name, None)) is not None
+        )
     return _DML_TYPES
 
 

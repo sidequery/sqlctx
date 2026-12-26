@@ -375,7 +375,7 @@ def test_mounted_mcp_auth_and_request_identity(monkeypatch, tmp_path, endpoint, 
         if endpoint == "/mcp":
             response = client.post(endpoint + "?client=test", headers=headers, json=payload, follow_redirects=False)
             assert response.status_code == 307
-            assert response.headers["location"] == "http://localhost:4400/mcp/?client=test"
+            assert response.headers["location"] == "/mcp/?client=test"
         for method in ("POST", "GET", "DELETE"):
             response = client.request(method, endpoint, headers=headers, json=payload)
             assert response.status_code == 401

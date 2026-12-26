@@ -14,7 +14,14 @@ from mcp.server.fastmcp import FastMCP
 
 from sqlctx.core.semantic_layer import SemanticLayer
 from sqlctx.loaders import load_from_directory
-from sqlctx.server.common import check_response_size, execute_bounded, native_server_module
+from sqlctx.server.common import (
+    check_response_size,
+    execute_bounded,
+    native_server_module,
+    normalize_sql_query,
+    run_bounded_task,
+    run_query_in_worker,
+)
 from sqlctx.server.common import validate_filter_expression as _validate_filter
 
 SQLCTX_MCP_INSTRUCTIONS = """
@@ -215,13 +222,20 @@ def _format_join_key_pairs(
 mcp = FastMCP("sqlctx", instructions=SQLCTX_MCP_INSTRUCTIONS)
 
 
+MAX_CATALOG_QUERY_CHARS = 1024
+MAX_CATALOG_QUERY_TOKENS = 32
+MAX_MODEL_NAMES = 200
+
+
+def _is_http_request() -> bool:
+    """Return True when serving a remote HTTP-mounted MCP request rather than local stdio."""
+    return _request_context.get() is not None
+
+
 def _visible_dimension_name(model: Any, name: str | None, enforce_visibility: bool) -> str | None:
-    if not name or not enforce_visibility:
-        return name
-    dimension = model.get_dimension(name)
-    if dimension is not None and not getattr(dimension, "public", True):
-        return None
-    return name
+    from sqlctx.core.introspection import visible_dimension_name
+
+    return visible_dimension_name(model, name, enforce_visibility)
 
 
 @mcp.tool(structured_output=False)
@@ -245,6 +259,14 @@ def search_semantic_catalog(
         Ranked catalog results with kind, name, qualified_name, model, description,
         and source metadata when available.
     """
+    from sqlctx.core.introspection import (
+        _expression_references_hidden,
+        accessible_model_names,
+        metric_is_accessible,
+    )
+
+    if len(query) > MAX_CATALOG_QUERY_CHARS:
+        raise ValueError(f"query exceeds maximum length of {MAX_CATALOG_QUERY_CHARS} characters")
 
     def normalize(value: str) -> str:
         return " ".join(re.findall(r"[^\W_]+", value.lower()))
@@ -268,6 +290,9 @@ def search_semantic_catalog(
     normalized_query = normalize(query)
     if not normalized_query:
         raise ValueError("query must contain at least one non-whitespace character")
+    tokens = normalized_query.split()
+    if len(tokens) > MAX_CATALOG_QUERY_TOKENS:
+        raise ValueError(f"query exceeds maximum of {MAX_CATALOG_QUERY_TOKENS} search tokens")
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
 
@@ -279,7 +304,8 @@ def search_semantic_catalog(
         raise ValueError(f"Unknown catalog kinds: {invalid}")
 
     layer = get_layer()
-    tokens = normalized_query.split()
+    accessible = accessible_model_names(layer.graph, get_user_attributes())
+    include_source_file = not _is_http_request()
     candidates: list[dict[str, Any]] = []
 
     def add_candidate(
@@ -344,13 +370,15 @@ def search_semantic_catalog(
             result["type"] = field_type
         if table:
             result["table"] = table
-        if source_file:
+        if include_source_file and source_file:
             result["source_file"] = source_file
         if source_format:
             result["source_format"] = source_format
         candidates.append(result)
 
     for model_name, model in layer.graph.models.items():
+        if model_name not in accessible:
+            continue
         source_file = getattr(model, "_source_file", None)
         source_format = getattr(model, "_source_format", None)
         add_candidate(
@@ -381,6 +409,15 @@ def search_semantic_catalog(
         for metric in model.metrics:
             if layer.enforce_visibility and not getattr(metric, "public", True):
                 continue
+            metric_sql = metric.sql
+            if metric_sql and _expression_references_hidden(
+                metric_sql,
+                layer.graph,
+                default_model=model_name,
+                enforce_visibility=layer.enforce_visibility,
+                accessible_models=accessible,
+            ):
+                metric_sql = None
             add_candidate(
                 kind="metric",
                 name=metric.name,
@@ -388,7 +425,7 @@ def search_semantic_catalog(
                 model_name=model_name,
                 description=metric.description,
                 label=metric.label,
-                sql=metric.sql,
+                sql=metric_sql,
                 field_type=metric.type or metric.agg,
                 source_file=source_file,
                 source_format=source_format,
@@ -396,13 +433,27 @@ def search_semantic_catalog(
         for segment in model.segments:
             if layer.enforce_visibility and not getattr(segment, "public", True):
                 continue
+            seg_sql = (
+                None
+                if (
+                    segment.sql
+                    and _expression_references_hidden(
+                        segment.sql,
+                        layer.graph,
+                        default_model=model_name,
+                        enforce_visibility=layer.enforce_visibility,
+                        accessible_models=accessible,
+                    )
+                )
+                else segment.sql
+            )
             add_candidate(
                 kind="segment",
                 name=segment.name,
                 qualified_name=f"{model_name}.{segment.name}",
                 model_name=model_name,
                 description=segment.description,
-                sql=segment.sql,
+                sql=seg_sql,
                 source_file=source_file,
                 source_format=source_format,
             )
@@ -416,13 +467,23 @@ def search_semantic_catalog(
             continue
         if layer.enforce_visibility and not getattr(metric, "public", True):
             continue
+        if not metric_is_accessible(metric, layer.graph, accessible):
+            continue
+        metric_sql = metric.sql
+        if metric_sql and _expression_references_hidden(
+            metric_sql,
+            layer.graph,
+            enforce_visibility=layer.enforce_visibility,
+            accessible_models=accessible,
+        ):
+            metric_sql = None
         add_candidate(
             kind="metric",
             name=metric_name,
             qualified_name=metric_name,
             description=metric.description,
             label=metric.label,
-            sql=metric.sql,
+            sql=metric_sql,
             field_type=metric.type,
         )
 
@@ -439,7 +500,7 @@ def search_semantic_catalog(
         candidates = exact_candidates
     candidates.sort(key=lambda result: (-result["score"], result["kind"], result["qualified_name"]))
     total = len(candidates)
-    return {
+    response = {
         "query": query,
         "kinds": sorted(requested_kinds),
         "results": candidates[:limit],
@@ -447,6 +508,8 @@ def search_semantic_catalog(
         "total_matches": total,
         "truncated": total > limit,
     }
+    check_response_size(response)
+    return response
 
 
 def _resolve_metric_dependency(
@@ -515,7 +578,14 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
     Returns:
         Metric definition, direct dependencies, source models, and source metadata.
     """
+    from sqlctx.core.introspection import (
+        accessible_model_names,
+        filter_visible_filters,
+        metric_is_accessible,
+    )
+
     layer = get_layer()
+    accessible = accessible_model_names(layer.graph, get_user_attributes())
     try:
         model_name, metric = layer.graph.resolve_metric_reference(metric_name)
     except KeyError as exc:
@@ -525,6 +595,8 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
         model_name = _recover_model_metric_owner(metric, layer)
 
     if layer.enforce_visibility and not getattr(metric, "public", True):
+        raise ValueError(f"Metric '{metric_name}' not found")
+    if not metric_is_accessible(metric, layer.graph, accessible, owner_model=model_name):
         raise ValueError(f"Metric '{metric_name}' not found")
 
     direct_dependencies = metric.get_dependencies(layer.graph, model_name)
@@ -543,7 +615,9 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
         if identity in visited:
             return
         visited.add(identity)
-        if layer.enforce_visibility and not getattr(dependency_metric, "public", True):
+        if (dependency_model is not None and dependency_model not in accessible) or (
+            layer.enforce_visibility and not getattr(dependency_metric, "public", True)
+        ):
             hidden_dependency_count += 1
             return
         if dependency_model:
@@ -560,7 +634,9 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
             canonical_dependencies.append(dependency)
             continue
         dependency_model, dependency_metric = resolved
-        if layer.enforce_visibility and not getattr(dependency_metric, "public", True):
+        if (dependency_model is not None and dependency_model not in accessible) or (
+            layer.enforce_visibility and not getattr(dependency_metric, "public", True)
+        ):
             hidden_dependency_count += 1
             continue
         canonical_dependencies.append(_qualified_metric_name(dependency_model, dependency_metric, dependency))
@@ -585,8 +661,15 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
         result["description"] = metric.description
     if metric.label:
         result["label"] = metric.label
-    if metric.filters:
-        result["filters"] = metric.filters
+    visible_filters = filter_visible_filters(
+        metric.filters,
+        layer.graph,
+        default_model=model_name,
+        enforce_visibility=layer.enforce_visibility,
+        accessible_models=accessible,
+    )
+    if visible_filters:
+        result["filters"] = visible_filters
     if metric.numerator and not hidden_dependency_count:
         result["numerator"] = metric.numerator
     if metric.denominator and not hidden_dependency_count:
@@ -605,8 +688,10 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
     source_owner = layer.graph.models[model_name] if model_name else metric
     if source_format := getattr(source_owner, "_source_format", None):
         result["source_format"] = source_format
-    if source_file := getattr(source_owner, "_source_file", None):
-        result["source_file"] = source_file
+    if not _is_http_request():
+        if source_file := getattr(source_owner, "_source_file", None):
+            result["source_file"] = source_file
+    check_response_size(result)
     return result
 
 
@@ -626,11 +711,27 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
         Detailed information for each requested model, including dimensions,
         metrics, segments, relationships, and metadata.
     """
+    from sqlctx.core.introspection import (
+        _expression_references_hidden,
+        accessible_model_names,
+        filter_visible_drill_fields,
+        filter_visible_filters,
+        metric_ref_is_visible,
+        redact_relationship_keys,
+        relationship_is_visible,
+    )
+
+    if len(model_names) > MAX_MODEL_NAMES:
+        raise ValueError(f"model_names exceeds maximum of {MAX_MODEL_NAMES} entries")
+
     layer = get_layer()
+    accessible = accessible_model_names(layer.graph, get_user_attributes())
+    include_source_file = not _is_http_request()
+    unique_model_names = list(dict.fromkeys(model_names))
 
     details = []
-    for model_name in model_names:
-        if model_name not in layer.graph.models:
+    for model_name in unique_model_names:
+        if model_name not in layer.graph.models or model_name not in accessible:
             continue
 
         model = layer.graph.models[model_name]
@@ -654,8 +755,12 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
             if dim.supported_granularities:
                 dim_info["supported_granularities"] = dim.supported_granularities
             if dim.parent:
-                dim_info["parent"] = dim.parent
-                dim_info["hierarchy_path"] = model.get_hierarchy_path(dim.name)
+                hierarchy = model.get_hierarchy_path(dim.name)
+                if not layer.enforce_visibility or all(
+                    _visible_dimension_name(model, ancestor, True) is not None for ancestor in hierarchy
+                ):
+                    dim_info["parent"] = dim.parent
+                    dim_info["hierarchy_path"] = hierarchy
             if dim.format:
                 dim_info["format"] = dim.format
             if dim.value_format_name:
@@ -669,9 +774,18 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
         for metric in model.metrics:
             if layer.enforce_visibility and not getattr(metric, "public", True):
                 continue
+            metric_sql = metric.sql
+            if metric_sql and _expression_references_hidden(
+                metric_sql,
+                layer.graph,
+                default_model=model_name,
+                enforce_visibility=layer.enforce_visibility,
+                accessible_models=accessible,
+            ):
+                metric_sql = None
             metric_info: dict[str, Any] = {
                 "name": metric.name,
-                "sql": metric.sql,
+                "sql": metric_sql,
             }
             if metric.agg:
                 metric_info["agg"] = metric.agg
@@ -681,16 +795,35 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
                 metric_info["description"] = metric.description
             if metric.label:
                 metric_info["label"] = metric.label
-            if metric.filters:
-                metric_info["filters"] = metric.filters
+            visible_filters = filter_visible_filters(
+                metric.filters,
+                layer.graph,
+                default_model=model_name,
+                enforce_visibility=layer.enforce_visibility,
+                accessible_models=accessible,
+            )
+            if visible_filters:
+                metric_info["filters"] = visible_filters
             if metric.format:
                 metric_info["format"] = metric.format
             if metric.value_format_name:
                 metric_info["value_format_name"] = metric.value_format_name
             # Ratio fields
-            if metric.numerator:
+            if metric.numerator and metric_ref_is_visible(
+                layer.graph,
+                metric.numerator,
+                default_model=model_name,
+                enforce_visibility=layer.enforce_visibility,
+                accessible_models=accessible,
+            ):
                 metric_info["numerator"] = metric.numerator
-            if metric.denominator:
+            if metric.denominator and metric_ref_is_visible(
+                layer.graph,
+                metric.denominator,
+                default_model=model_name,
+                enforce_visibility=layer.enforce_visibility,
+                accessible_models=accessible,
+            ):
                 metric_info["denominator"] = metric.denominator
             # Cumulative fields
             if metric.window:
@@ -698,7 +831,13 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
             if metric.grain_to_date:
                 metric_info["grain_to_date"] = metric.grain_to_date
             # Time comparison fields
-            if metric.base_metric:
+            if metric.base_metric and metric_ref_is_visible(
+                layer.graph,
+                metric.base_metric,
+                default_model=model_name,
+                enforce_visibility=layer.enforce_visibility,
+                accessible_models=accessible,
+            ):
                 metric_info["base_metric"] = metric.base_metric
             if metric.comparison_type:
                 metric_info["comparison_type"] = metric.comparison_type
@@ -709,10 +848,23 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
                 metric_info["base_event"] = metric.base_event
             if metric.conversion_event:
                 metric_info["conversion_event"] = metric.conversion_event
-            if metric.drill_fields:
-                metric_info["drill_fields"] = metric.drill_fields
+            visible_drills = filter_visible_drill_fields(
+                metric.drill_fields,
+                layer.graph,
+                default_model=model_name,
+                enforce_visibility=layer.enforce_visibility,
+                accessible_models=accessible,
+            )
+            if visible_drills:
+                metric_info["drill_fields"] = visible_drills
             if metric.non_additive_dimension:
-                metric_info["non_additive_dimension"] = metric.non_additive_dimension
+                nad_name = (
+                    metric.non_additive_dimension.get("name")
+                    if isinstance(metric.non_additive_dimension, dict)
+                    else getattr(metric.non_additive_dimension, "name", str(metric.non_additive_dimension))
+                )
+                if not layer.enforce_visibility or _visible_dimension_name(model, nad_name, True) is not None:
+                    metric_info["non_additive_dimension"] = metric.non_additive_dimension
             if metric.meta:
                 metric_info["meta"] = metric.meta
             metrics.append(metric_info)
@@ -722,9 +874,23 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
         for seg in model.segments:
             if layer.enforce_visibility and not getattr(seg, "public", True):
                 continue
+            seg_sql = (
+                None
+                if (
+                    seg.sql
+                    and _expression_references_hidden(
+                        seg.sql,
+                        layer.graph,
+                        default_model=model_name,
+                        enforce_visibility=layer.enforce_visibility,
+                        accessible_models=accessible,
+                    )
+                )
+                else seg.sql
+            )
             seg_info: dict[str, Any] = {
                 "name": seg.name,
-                "sql": seg.sql,
+                "sql": seg_sql,
             }
             if seg.description:
                 seg_info["description"] = seg.description
@@ -735,23 +901,51 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
         # Get relationship details
         rels = []
         for rel in model.relationships:
+            if not relationship_is_visible(rel, layer.graph, accessible_models=accessible):
+                continue
+            keys = redact_relationship_keys(rel, model, layer.graph, enforce_visibility=layer.enforce_visibility)
+            keys_redacted = (
+                (rel.foreign_key and keys["foreign_key"] is None)
+                or (rel.primary_key and keys["primary_key"] is None)
+                or (rel.through_foreign_key and keys["through_foreign_key"] is None)
+                or (rel.related_foreign_key and keys["related_foreign_key"] is None)
+            )
             rel_info: dict[str, Any] = {
                 "name": rel.name,
                 "type": rel.type,
             }
-            if rel.foreign_key:
-                rel_info["foreign_key"] = rel.foreign_key
-            if rel.primary_key:
-                rel_info["primary_key"] = rel.primary_key
-            if rel.through:
-                rel_info["through"] = rel.through
-            if rel.through_foreign_key:
-                rel_info["through_foreign_key"] = rel.through_foreign_key
-            if rel.related_foreign_key:
-                rel_info["related_foreign_key"] = rel.related_foreign_key
-            join_condition = _format_join_condition(model_name, rel, layer.graph.models)
-            if join_condition:
-                rel_info["join_condition"] = join_condition
+            if keys["foreign_key"]:
+                rel_info["foreign_key"] = keys["foreign_key"]
+            if keys["primary_key"]:
+                rel_info["primary_key"] = keys["primary_key"]
+            if keys["through"]:
+                rel_info["through"] = keys["through"]
+            if keys["through_foreign_key"]:
+                rel_info["through_foreign_key"] = keys["through_foreign_key"]
+            if keys["related_foreign_key"]:
+                rel_info["related_foreign_key"] = keys["related_foreign_key"]
+            if not keys_redacted:
+                related_model = layer.graph.models.get(rel.related_model)
+                pk_visible = (
+                    not layer.enforce_visibility
+                    or (
+                        _visible_dimension_name(model, model.primary_key, True) is not None
+                        if model.primary_key
+                        else True
+                    )
+                ) and (
+                    not layer.enforce_visibility
+                    or related_model is None
+                    or (
+                        _visible_dimension_name(related_model, related_model.primary_key, True) is not None
+                        if related_model.primary_key
+                        else True
+                    )
+                )
+                if pk_visible:
+                    join_condition = _format_join_condition(model_name, rel, layer.graph.models)
+                    if join_condition:
+                        rel_info["join_condition"] = join_condition
             rels.append(rel_info)
 
         detail: dict[str, Any] = {
@@ -779,12 +973,15 @@ def get_models(model_names: list[str]) -> dict[str, Any]:
             detail["meta"] = model.meta
         if source_format := getattr(model, "_source_format", None):
             detail["source_format"] = source_format
-        if source_file := getattr(model, "_source_file", None):
-            detail["source_file"] = source_file
+        if include_source_file:
+            if source_file := getattr(model, "_source_file", None):
+                detail["source_file"] = source_file
 
         details.append(detail)
 
-    return {"models": details}
+    response = {"models": details}
+    check_response_size(response)
+    return response
 
 
 def _worker_tool(**options):
@@ -793,11 +990,9 @@ def _worker_tool(**options):
     def register(fn):
         @wraps(fn)
         async def run_in_worker(*args, **kwargs):
-            import anyio
-
-            # FastMCP invokes synchronous tools on the event loop. AnyIO copies
-            # request-local identity and resource limits into the worker thread.
-            return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+            # Route through run_query_in_worker so MCP tools honor ServerAdmission.tla
+            # WorkerOwnership and NoLateAdmission invariants (queue deadline + cancel join).
+            return await run_query_in_worker(fn, *args, **kwargs)
 
         mcp.tool(**options)(run_in_worker)
         return fn
@@ -882,13 +1077,20 @@ def run_query(
         )
 
     execution_started = perf_counter()
+    executed_sql = sql
+
+    def _run_bounded(candidate_sql: str):
+        nonlocal executed_sql
+        executed_sql = candidate_sql
+        return execute_bounded(layer, candidate_sql)
+
     result = layer._execute_with_preagg_fallback(
         sql,
         recompile_raw,
         use_preaggs=layer.use_preaggregations,
         strict=layer.preagg_strict,
         used_preagg=layer._uses_preagg(sql),
-        execute=lambda sql: execute_bounded(layer, sql),
+        execute=_run_bounded,
     )
 
     # Convert to list of dicts with JSON-compatible values
@@ -896,7 +1098,7 @@ def run_query(
     execution_ms = round((perf_counter() - execution_started) * 1000, 2)
 
     response = {
-        "sql": sql,
+        "sql": executed_sql,
         "rows": row_dicts,
         "row_count": len(row_dicts),
         "timing": {
@@ -964,7 +1166,8 @@ def create_chart(
         _validate_filter(where, dialect=layer.dialect, layer=layer)
         where = _freeze_current_timestamp(where, dialect=layer.dialect, native=native_server_module(layer))
 
-    # Compile and execute query (same as run_query)
+    # Compile and execute query through _execute_with_preagg_fallback (QueryRouting.tla Strict)
+    user_attributes = get_user_attributes()
     sql = layer.compile(
         dimensions=dimensions or [],
         metrics=metrics or [],
@@ -973,10 +1176,37 @@ def create_chart(
         order_by=order_by,
         limit=limit or None,
         offset=offset or None,
-        user_attributes=get_user_attributes(),
+        user_attributes=user_attributes,
     )
 
-    row_dicts = execute_bounded(layer, sql)
+    def recompile_raw():
+        return layer.compile(
+            dimensions=dimensions or [],
+            metrics=metrics or [],
+            filters=[where] if where else None,
+            segments=segments,
+            order_by=order_by,
+            limit=limit or None,
+            offset=offset or None,
+            use_preaggregations=False,
+            user_attributes=user_attributes,
+        )
+
+    executed_sql = sql
+
+    def _run_bounded(candidate_sql: str):
+        nonlocal executed_sql
+        executed_sql = candidate_sql
+        return execute_bounded(layer, candidate_sql)
+
+    row_dicts = layer._execute_with_preagg_fallback(
+        sql,
+        recompile_raw,
+        use_preaggs=layer.use_preaggregations,
+        strict=layer.preagg_strict,
+        used_preagg=layer._uses_preagg(sql),
+        execute=_run_bounded,
+    )
 
     if not row_dicts:
         raise ValueError(
@@ -989,21 +1219,21 @@ def create_chart(
     if not title:
         title = _generate_chart_title(dimensions or [], metrics or [])
 
-    # Create chart with beautiful defaults
-    chart = make_chart(
-        data=row_dicts,
-        chart_type=chart_type,
-        title=title,
-        width=width,
-        height=height,
-    )
+    def _render_chart():
+        chart = make_chart(
+            data=row_dicts,
+            chart_type=chart_type,
+            title=title,
+            width=width,
+            height=height,
+        )
+        return chart_to_vega(chart), chart_to_base64_png(chart)
 
-    # Export to both formats
-    vega_spec = chart_to_vega(chart)
-    png_base64 = chart_to_base64_png(chart)
+    # Export to both formats inside the server's concurrency slot + deadline guard
+    vega_spec, png_base64 = run_bounded_task(_render_chart)
 
     result = {
-        "sql": sql,
+        "sql": executed_sql,
         "vega_spec": vega_spec,
         "png_base64": png_base64,
         "row_count": len(row_dicts),
@@ -1083,21 +1313,53 @@ def run_sql(query: str) -> dict[str, Any]:
         rows: Result rows as list of dicts
         row_count: Number of rows returned
     """
-    from sqlctx.core.transport_security import rewrite_transport_sql
+    from sqlctx.core.transport_security import controls_are_active, rewrite_transport_sql
 
     layer = get_layer()
+    user_attributes = get_user_attributes()
+    if controls_are_active(layer):
+        normalized_query = query.strip()
+        if not normalized_query:
+            raise ValueError("Query cannot be empty")
+    else:
+        normalized_query = normalize_sql_query(
+            query,
+            layer.dialect,
+            native=native_server_module(layer),
+            raw=False,
+        )
     rewritten_sql = rewrite_transport_sql(
         layer,
-        query,
-        user_attributes=get_user_attributes(),
+        normalized_query,
+        user_attributes=user_attributes,
         transport="MCP run_sql",
     )
 
-    row_dicts = execute_bounded(layer, rewritten_sql)
+    executed_sql = rewritten_sql
+
+    def _run_bounded(candidate_sql: str):
+        nonlocal executed_sql
+        executed_sql = candidate_sql
+        return execute_bounded(layer, candidate_sql)
+
+    row_dicts = layer._execute_with_preagg_fallback(
+        rewritten_sql,
+        lambda: rewrite_transport_sql(
+            layer,
+            normalized_query,
+            user_attributes=user_attributes,
+            transport="MCP run_sql",
+            use_preaggregations=False,
+        ),
+        use_preaggs=layer.use_preaggregations,
+        strict=layer.preagg_strict,
+        used_preagg=layer._uses_preagg(rewritten_sql, source_sql=normalized_query),
+        execute=_run_bounded,
+    )
 
     response = {
-        "sql": rewritten_sql,
-        "original_sql": query,
+        "sql": executed_sql,
+        "original_sql": normalized_query,
         "rows": row_dicts,
         "row_count": len(row_dicts),
     }
@@ -1125,9 +1387,27 @@ def validate_query(
         - valid: True if all references are valid, False otherwise
         - errors: List of validation error messages (empty if valid)
     """
+    from sqlctx.core.introspection import accessible_model_names, metric_is_accessible
+    from sqlctx.core.semantic_layer import SecurityError
     from sqlctx.validation import validate_query as _validate_query
 
     layer = get_layer()
+    accessible = accessible_model_names(layer.graph, get_user_attributes())
+
+    for ref in [*(dimensions or []), *(metrics or [])]:
+        if "." in ref:
+            model_name = ref.split(".", 1)[0]
+            if model_name in layer.graph.models and model_name not in accessible:
+                raise SecurityError(f"Access denied to model '{model_name}'")
+    for metric_ref in metrics or []:
+        try:
+            owner_model, metric = layer.graph.resolve_metric_reference(metric_ref)
+        except KeyError:
+            continue
+        if owner_model is None:
+            owner_model = _recover_model_metric_owner(metric, layer)
+        if not metric_is_accessible(metric, layer.graph, accessible, owner_model=owner_model):
+            raise SecurityError(f"Access denied to metric '{metric_ref}'")
 
     if layer.enforce_visibility:
         from sqlctx.core.security import enforce_field_visibility
@@ -1154,10 +1434,12 @@ def validate_query(
             + ", ".join(cohort_metrics)
         )
 
-    return {
+    response = {
         "valid": len(errors) == 0,
         "errors": errors,
     }
+    check_response_size(response)
+    return response
 
 
 @mcp.tool(structured_output=False)
@@ -1173,18 +1455,34 @@ def get_semantic_graph() -> dict[str, Any]:
         graph_metrics: Graph-level metrics not attached to a single model (if any).
         joinable_pairs: Model pairs that can be joined, with hop count.
     """
+    from sqlctx.core.introspection import (
+        _expression_references_hidden,
+        accessible_model_names,
+        metric_is_accessible,
+        metric_ref_is_visible,
+        relationship_is_visible,
+    )
+
     layer = get_layer()
     graph = layer.graph
+    accessible = accessible_model_names(graph, get_user_attributes())
 
     # Model summaries
     models = []
     for model_name, model in graph.models.items():
+        if model_name not in accessible:
+            continue
+        visible_rels = [
+            {"name": r.name, "type": r.type}
+            for r in model.relationships
+            if relationship_is_visible(r, graph, accessible_models=accessible)
+        ]
         model_info: dict[str, Any] = {
             "name": model_name,
             "table": model.table,
             "dimensions": [d.name for d in model.dimensions if not layer.enforce_visibility or d.public],
             "metrics": [m.name for m in model.metrics if not layer.enforce_visibility or m.public],
-            "relationships": [{"name": r.name, "type": r.type} for r in model.relationships],
+            "relationships": visible_rels,
         }
         if primary_key := _visible_dimension_name(model, model.primary_key, layer.enforce_visibility):
             model_info["primary_key"] = primary_key
@@ -1207,6 +1505,8 @@ def get_semantic_graph() -> dict[str, Any]:
             continue
         if layer.enforce_visibility and not getattr(metric, "public", True):
             continue
+        if not metric_is_accessible(metric, graph, accessible):
+            continue
         metric_info: dict[str, Any] = {
             "name": metric_name,
         }
@@ -1214,25 +1514,51 @@ def get_semantic_graph() -> dict[str, Any]:
             metric_info["type"] = metric.type
         if metric.description:
             metric_info["description"] = metric.description
-        if metric.sql:
+        if metric.sql and not _expression_references_hidden(
+            metric.sql,
+            graph,
+            enforce_visibility=layer.enforce_visibility,
+            accessible_models=accessible,
+        ):
             metric_info["sql"] = metric.sql
-        if metric.base_metric:
+        if metric.base_metric and metric_ref_is_visible(
+            graph,
+            metric.base_metric,
+            enforce_visibility=layer.enforce_visibility,
+            accessible_models=accessible,
+        ):
             metric_info["base_metric"] = metric.base_metric
         if metric.comparison_type:
             metric_info["comparison_type"] = metric.comparison_type
-        if metric.numerator:
+        if metric.numerator and metric_ref_is_visible(
+            graph,
+            metric.numerator,
+            enforce_visibility=layer.enforce_visibility,
+            accessible_models=accessible,
+        ):
             metric_info["numerator"] = metric.numerator
-        if metric.denominator:
+        if metric.denominator and metric_ref_is_visible(
+            graph,
+            metric.denominator,
+            enforce_visibility=layer.enforce_visibility,
+            accessible_models=accessible,
+        ):
             metric_info["denominator"] = metric.denominator
         graph_metrics.append(metric_info)
 
     # Discover joinable model pairs
-    model_names = list(graph.models.keys())
+    model_names = [name for name in graph.models.keys() if name in accessible]
     joinable_pairs = []
     for i, model_a in enumerate(model_names):
         for model_b in model_names[i + 1 :]:
             try:
                 path = graph.find_relationship_path(model_a, model_b)
+                if any(
+                    edge.from_model not in accessible or edge.to_model not in accessible
+                    for edge in path
+                    if hasattr(edge, "from_model") and hasattr(edge, "to_model")
+                ):
+                    continue
                 joinable_pairs.append(
                     {
                         "from": model_a,
@@ -1250,6 +1576,7 @@ def get_semantic_graph() -> dict[str, Any]:
     if graph_metrics:
         result["graph_metrics"] = graph_metrics
 
+    check_response_size(result)
     return result
 
 
@@ -1284,6 +1611,15 @@ def catalog_resource() -> str:
 
     Useful for schema discovery, IDE integration, and Postgres protocol compatibility.
     """
+    from sqlctx.core.catalog import get_catalog_metadata
+
     layer = get_layer()
-    catalog = layer.get_catalog_metadata()
-    return json.dumps(catalog, indent=2)
+    catalog = get_catalog_metadata(
+        layer.graph,
+        enforce_visibility=bool(getattr(layer, "enforce_visibility", False)),
+        user_attributes=get_user_attributes(),
+        check_access=True,
+    )
+    serialized = json.dumps(catalog, indent=2)
+    check_response_size(serialized.encode("utf-8"))
+    return serialized
