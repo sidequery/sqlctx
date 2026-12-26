@@ -67,6 +67,23 @@ def _is_metric_or_dimension(reference: str, graph: "SemanticGraph") -> bool:
     return not validate_query([reference], [], graph) or not validate_query([], [reference], graph)
 
 
+def _filter_contains_subquery(expression: str) -> str | None:
+    """Return an error message if a consumption filter contains a subquery or multiple statements."""
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        statements = sqlglot.parse(expression, read="duckdb")
+    except Exception:
+        return None
+    if len(statements) != 1 or statements[0] is None:
+        return "filter expression must be a single SQL expression"
+    parsed = statements[0]
+    if any(True for _ in parsed.find_all((exp.Subquery, exp.Query, exp.Exists))):
+        return "filter expression cannot contain subqueries"
+    return None
+
+
 def _validate_consumption_expressions(
     label: str,
     field_kind: str,
@@ -80,6 +97,12 @@ def _validate_consumption_expressions(
 ) -> list[str]:
     from sqlctx.core.consumption import expression_field_references
     from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
+
+    if field_kind == "filter":
+        for expression in expressions:
+            subquery_error = _filter_contains_subquery(expression)
+            if subquery_error is not None:
+                return [f"{label} contains an invalid {field_kind} expression: {subquery_error}"]
 
     try:
         references = expression_field_references(
@@ -651,17 +674,133 @@ def validate_model_warnings(model: "Model") -> list[str]:
     return warnings
 
 
-def validate_metric(measure: "Metric", graph: "SemanticGraph") -> list[str]:
+def _find_metric_owner_model(measure: "Metric", graph: "SemanticGraph") -> str | None:
+    """Return the model name that owns ``measure`` if it is model-scoped."""
+    for model_name, model in graph.models.items():
+        for candidate in model.metrics:
+            if candidate is measure:
+                return model_name
+    return None
+
+
+def _resolve_metric_node(
+    ref: str,
+    graph: "SemanticGraph",
+    current_owner: str | None = None,
+) -> tuple[str | None, "Metric"] | None:
+    """Resolve a metric reference to ``(owner_model_name, Metric)``."""
+    if not ref or not isinstance(ref, str):
+        return None
+    ref = ref.strip()
+    if not ref:
+        return None
+    if "." in ref and ref not in graph.metrics:
+        model_name, measure_name = ref.split(".", 1)
+        try:
+            model = graph.get_model(model_name)
+        except KeyError:
+            return None
+        metric = model.get_metric(measure_name)
+        return (model.name, metric) if metric is not None else None
+    if current_owner is not None:
+        try:
+            owner_model = graph.get_model(current_owner)
+        except KeyError:
+            owner_model = None
+        if owner_model is not None:
+            local_metric = owner_model.get_metric(ref)
+            if local_metric is not None:
+                return (owner_model.name, local_metric)
+    if ref in graph.metrics:
+        return (None, graph.metrics[ref])
+    try:
+        owner_name, metric = graph.resolve_metric_reference(ref)
+        return (owner_name, metric)
+    except KeyError:
+        pass
+    for m_name, model in graph.models.items():
+        local_metric = model.get_metric(ref)
+        if local_metric is not None:
+            return (m_name, local_metric)
+    return None
+
+
+def _metric_node_key(owner: str | None, name: str) -> str:
+    return f"{owner}.{name}" if owner else name
+
+
+def _direct_metric_dependencies(
+    measure: "Metric",
+    graph: "SemanticGraph",
+    owner_model_name: str | None = None,
+) -> list[str]:
+    """Return direct metric reference names referenced by ``measure`` across all metric types."""
+    deps: list[str] = []
+    seen: set[str] = set()
+
+    def add_dep(ref: str | None) -> None:
+        if ref and isinstance(ref, str):
+            cleaned = ref.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                deps.append(cleaned)
+
+    if measure.type == "derived":
+        for dep in measure.get_dependencies(graph):
+            add_dep(dep)
+    elif measure.type == "ratio":
+        add_dep(measure.numerator)
+        add_dep(measure.denominator)
+    elif measure.type == "time_comparison":
+        add_dep(getattr(measure, "base_metric", None))
+    elif measure.type == "cumulative":
+        add_dep(getattr(measure, "base_metric", None))
+    elif not measure.type and not measure.agg and measure.sql:
+        sql_ref = measure.sql.strip()
+        if "." in sql_ref and " " not in sql_ref and not any(op in sql_ref for op in ["+", "-", "*", "/", "(", ")"]):
+            add_dep(sql_ref)
+    return deps
+
+
+def validate_table_calculation(calc, graph: "SemanticGraph") -> tuple[list[str], list[str]]:
+    """Validate a TableCalculation definition."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    label = f"Table calculation '{calc.name}'"
+    if calc.type == "formula":
+        if not calc.expression or not calc.expression.strip():
+            errors.append(f"{label} of type 'formula' must have 'expression' defined")
+    else:
+        if calc.type != "row_number" and not calc.field:
+            errors.append(f"{label} of type '{calc.type}' must have 'field' defined")
+    if calc.type == "moving_average":
+        if calc.window_size is None or calc.window_size <= 0:
+            errors.append(f"{label} of type 'moving_average' must have a positive 'window_size'")
+    if calc.type == "percentile":
+        if calc.percentile is None or not (0.0 <= calc.percentile <= 1.0):
+            errors.append(f"{label} of type 'percentile' must have 'percentile' between 0 and 1")
+    return errors, warnings
+
+
+def validate_metric(
+    measure: "Metric",
+    graph: "SemanticGraph",
+    *,
+    model_name: str | None = None,
+    strict_refs: bool = False,
+) -> list[str]:
     """Validate a measure definition.
 
     Args:
         measure: Metric to validate
         graph: Semantic graph containing models
+        model_name: Optional owning model name for model-scoped metrics
 
     Returns:
         List of validation errors (empty if valid)
     """
     errors = []
+    owner_model_name = model_name if model_name is not None else _find_metric_owner_model(measure, graph)
 
     # Check measure type
     if measure.type and measure.type not in [
@@ -689,15 +828,15 @@ def validate_metric(measure: "Metric", graph: "SemanticGraph") -> list[str]:
             "." in sql_ref and " " not in sql_ref and not any(op in sql_ref for op in ["+", "-", "*", "/", "(", ")"])
         )
         if is_direct_ref:
-            model_name, measure_name = sql_ref.split(".", 1)
+            ref_model_name, measure_name = sql_ref.split(".", 1)
             try:
-                model = graph.get_model(model_name)
+                model = graph.get_model(ref_model_name)
             except KeyError:
                 model = None
             if not model:
-                errors.append(f"Metric '{measure.name}': model '{model_name}' not found")
+                errors.append(f"Metric '{measure.name}': model '{ref_model_name}' not found")
             elif not model.get_metric(measure_name):
-                errors.append(f"Metric '{measure.name}': measure '{measure_name}' not found in model '{model_name}'")
+                errors.append(f"Metric '{measure.name}': measure '{measure_name}' not found in model '{ref_model_name}'")
 
     # Validate based on type
     if measure.type == "ratio":
@@ -706,20 +845,32 @@ def validate_metric(measure: "Metric", graph: "SemanticGraph") -> list[str]:
         if not measure.denominator:
             errors.append(f"Ratio measure '{measure.name}' must have 'denominator' defined")
 
-        # Validate references
+        # Validate both qualified and unqualified references
         for ref_type, ref in [
             ("numerator", measure.numerator),
             ("denominator", measure.denominator),
         ]:
-            if ref and "." in ref and ref not in graph.metrics:
-                model_name, measure_name = ref.split(".", 1)
-                model = graph.models.get(model_name)
+            if not ref:
+                continue
+            if "." in ref and ref not in graph.metrics:
+                ref_model_name, measure_name = ref.split(".", 1)
+                try:
+                    model = graph.get_model(ref_model_name)
+                except KeyError:
+                    model = None
                 if not model:
-                    errors.append(f"Ratio measure '{measure.name}': {ref_type} model '{model_name}' not found")
+                    errors.append(f"Ratio measure '{measure.name}': {ref_type} model '{ref_model_name}' not found")
                 elif not model.get_metric(measure_name):
                     errors.append(
-                        f"Ratio measure '{measure.name}': {ref_type} measure '{measure_name}' not found in model '{model_name}'"
+                        f"Ratio measure '{measure.name}': {ref_type} measure '{measure_name}' not found in model '{ref_model_name}'"
                     )
+            elif strict_refs or graph.models or owner_model_name is not None:
+                if _resolve_metric_node(ref, graph, owner_model_name) is None:
+                    errors.append(f"Ratio measure '{measure.name}': {ref_type} metric '{ref}' not found")
+
+        circular_deps = _check_circular_dependencies(measure, graph, set(), owner_model_name=owner_model_name)
+        if circular_deps:
+            errors.append(f"Ratio measure '{measure.name}' has circular dependency: {' -> '.join(circular_deps)}")
 
     elif measure.type == "derived":
         if not measure.sql and not getattr(measure, "has_untranslated_dax", False):
@@ -729,24 +880,69 @@ def validate_metric(measure: "Metric", graph: "SemanticGraph") -> list[str]:
 
         # Auto-detect dependencies and check for circular references
         dependencies = measure.get_dependencies(graph)
+        self_qualified = _metric_node_key(owner_model_name, measure.name)
 
         # Check for self-reference first
-        if measure.name in dependencies:
+        if measure.name in dependencies or self_qualified in dependencies:
             errors.append(f"Derived measure '{measure.name}' cannot reference itself")
         else:
-            circular_deps = _check_circular_dependencies(measure, graph, set())
+            circular_deps = _check_circular_dependencies(measure, graph, set(), owner_model_name=owner_model_name)
             if circular_deps:
                 errors.append(f"Derived measure '{measure.name}' has circular dependency: {' -> '.join(circular_deps)}")
 
     elif measure.type == "cumulative":
-        if not measure.sql and not measure.window_expression:
+        if not measure.sql and not measure.window_expression and not getattr(measure, "base_metric", None):
             errors.append(f"Cumulative measure '{measure.name}' must have 'sql' or 'window_expression' defined")
+        base_metric = getattr(measure, "base_metric", None)
+        if base_metric and _resolve_metric_node(base_metric, graph, owner_model_name) is None:
+            errors.append(f"Cumulative measure '{measure.name}': base_metric '{base_metric}' not found")
+        circular_deps = _check_circular_dependencies(measure, graph, set(), owner_model_name=owner_model_name)
+        if circular_deps:
+            errors.append(f"Cumulative measure '{measure.name}' has circular dependency: {' -> '.join(circular_deps)}")
+
+    elif measure.type == "time_comparison":
+        base_metric = getattr(measure, "base_metric", None)
+        if not base_metric:
+            errors.append(f"Time comparison measure '{measure.name}' must have 'base_metric' defined")
+        elif _resolve_metric_node(base_metric, graph, owner_model_name) is None:
+            errors.append(f"Time comparison measure '{measure.name}': base_metric '{base_metric}' not found")
+        circular_deps = _check_circular_dependencies(measure, graph, set(), owner_model_name=owner_model_name)
+        if circular_deps:
+            errors.append(
+                f"Time comparison measure '{measure.name}' has circular dependency: {' -> '.join(circular_deps)}"
+            )
+
+    elif measure.type == "conversion":
+        if not measure.entity:
+            errors.append(f"Conversion measure '{measure.name}' must have 'entity' defined")
+        steps = getattr(measure, "steps", None)
+        if steps:
+            if len(steps) < 2:
+                errors.append(f"Conversion measure '{measure.name}' 'steps' requires at least 2 steps")
+            if getattr(measure, "conversion_window", None):
+                errors.append(
+                    f"Conversion measure '{measure.name}' cannot specify both 'steps' and 'conversion_window'"
+                )
+        elif not getattr(measure, "base_event", None) or not getattr(measure, "conversion_event", None):
+            errors.append(
+                f"Conversion measure '{measure.name}' must have 'steps' or both 'base_event' and 'conversion_event'"
+            )
 
     elif measure.type == "retention":
         if not measure.entity:
             errors.append(f"Retention measure '{measure.name}' must have 'entity' defined")
         if not measure.cohort_event:
             errors.append(f"Retention measure '{measure.name}' must have 'cohort_event' defined")
+
+    elif measure.type == "cohort":
+        if not measure.entity:
+            errors.append(f"Cohort measure '{measure.name}' must have 'entity' defined")
+        if not getattr(measure, "inner_metrics", None):
+            errors.append(f"Cohort measure '{measure.name}' must have 'inner_metrics' defined")
+        if not getattr(measure, "having", None):
+            errors.append(f"Cohort measure '{measure.name}' must have 'having' defined")
+        if not measure.agg:
+            errors.append(f"Cohort measure '{measure.name}' must have 'agg' defined")
 
     return errors
 
@@ -774,52 +970,141 @@ def _check_circular_dependencies(
     graph: "SemanticGraph",
     visited: set[str] | None = None,
     path: list[str] | None = None,
+    *,
+    owner_model_name: str | None = None,
 ) -> list[str] | None:
-    """Find a derived-metric cycle with iterative, graph-versioned DFS.
+    """Find a metric dependency cycle across all metric types and model/graph scopes.
 
     ``visited`` and ``path`` remain accepted for compatibility with callers of
     the former recursive helper.
     """
-    if measure.type != "derived":
-        return None
+    if owner_model_name is None:
+        owner_model_name = _find_metric_owner_model(measure, graph)
+    root_key = _metric_node_key(owner_model_name, measure.name)
 
     safe = _acyclic_safe_set(graph)
-    if measure.name in safe:
+    if root_key in safe:
         return None
 
-    def resolve(name: str):
-        try:
-            return graph.get_metric(name)
-        except KeyError:
-            return None
-
-    on_stack = {measure.name}
-    order = [measure.name]
-    frames = [(measure, iter(measure.get_dependencies(graph)))]
+    on_stack = {root_key}
+    order = [root_key]
+    frames = [(root_key, owner_model_name, measure, iter(_direct_metric_dependencies(measure, graph, owner_model_name)))]
 
     while frames:
-        current, dependencies = frames[-1]
+        current_key, current_owner, current_metric, dependencies = frames[-1]
         advanced = False
-        for dependency_name in dependencies:
-            dependency = resolve(dependency_name)
-            if dependency is None or dependency.type != "derived" or dependency.name in safe:
+        for dependency_ref in dependencies:
+            resolved = _resolve_metric_node(dependency_ref, graph, current_owner)
+            if resolved is None:
                 continue
-            if dependency.name in on_stack:
-                cycle_start = order.index(dependency.name)
-                return order[cycle_start:] + [dependency.name]
-            on_stack.add(dependency.name)
-            order.append(dependency.name)
-            frames.append((dependency, iter(dependency.get_dependencies(graph))))
+            dep_owner, dep_metric = resolved
+            dep_key = _metric_node_key(dep_owner, dep_metric.name)
+            if dep_key in safe:
+                continue
+            if dep_key in on_stack:
+                cycle_start = order.index(dep_key)
+                return order[cycle_start:] + [dep_key]
+            on_stack.add(dep_key)
+            order.append(dep_key)
+            frames.append(
+                (dep_key, dep_owner, dep_metric, iter(_direct_metric_dependencies(dep_metric, graph, dep_owner)))
+            )
             advanced = True
             break
         if not advanced:
             frames.pop()
-            on_stack.discard(current.name)
-            if order and order[-1] == current.name:
+            on_stack.discard(current_key)
+            if order and order[-1] == current_key:
                 order.pop()
-            safe.add(current.name)
+            safe.add(current_key)
 
     return None
+
+
+def _collect_metric_models(
+    measure: "Metric",
+    graph: "SemanticGraph",
+    metric_model_name: str | None = None,
+    visited: set[str] | None = None,
+) -> set[str]:
+    """Recursively collect all models required by a metric (including ratio/derived/time_comparison)."""
+    import re
+
+    if visited is None:
+        visited = set()
+    node_key = _metric_node_key(metric_model_name, measure.name)
+    if node_key in visited:
+        return set()
+    visited.add(node_key)
+
+    models: set[str] = set()
+    if metric_model_name:
+        models.add(metric_model_name)
+
+    def collect_ref(ref: str | None) -> None:
+        if not ref or not isinstance(ref, str):
+            return
+        cleaned = ref.strip()
+        if not cleaned:
+            return
+        resolved = _resolve_metric_node(cleaned, graph, metric_model_name)
+        if resolved is not None:
+            dep_owner, dep_metric = resolved
+            models.update(_collect_metric_models(dep_metric, graph, dep_owner, visited))
+            return
+        if "." in cleaned:
+            candidate_model = cleaned.split(".", 1)[0]
+            try:
+                graph.get_model(candidate_model)
+                models.add(candidate_model)
+            except KeyError:
+                pass
+
+    def collect_sql_model_refs(sql_text: str | None) -> None:
+        if not sql_text or not isinstance(sql_text, str):
+            return
+        for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b", sql_text):
+            candidate_model = match.group(1)
+            try:
+                graph.get_model(candidate_model)
+                models.add(candidate_model)
+            except KeyError:
+                pass
+
+    if measure.type == "ratio":
+        collect_ref(measure.numerator)
+        collect_ref(measure.denominator)
+    elif measure.type == "derived":
+        for dep in measure.get_dependencies(graph):
+            collect_ref(dep)
+        collect_sql_model_refs(measure.sql)
+    elif measure.type == "time_comparison":
+        collect_ref(getattr(measure, "base_metric", None))
+    elif measure.type == "cumulative":
+        collect_ref(getattr(measure, "base_metric", None))
+        collect_sql_model_refs(measure.sql)
+        collect_sql_model_refs(getattr(measure, "window_expression", None))
+    elif measure.type == "conversion":
+        for event_name in (getattr(measure, "base_event", None), getattr(measure, "conversion_event", None)):
+            if isinstance(event_name, str) and event_name in graph.models:
+                models.add(event_name)
+        for step in getattr(measure, "steps", None) or []:
+            if isinstance(step, dict):
+                step_model = step.get("model") or step.get("event")
+                if isinstance(step_model, str) and step_model in graph.models:
+                    models.add(step_model)
+    elif measure.type in ("retention", "cohort"):
+        for event_name in (
+            getattr(measure, "cohort_event", None),
+            getattr(measure, "return_event", None),
+            getattr(measure, "activity_event", None),
+        ):
+            if isinstance(event_name, str) and event_name in graph.models:
+                models.add(event_name)
+    elif measure.sql and "." in measure.sql:
+        collect_ref(measure.sql)
+
+    return models
 
 
 def validate_query(metrics: list[str], dimensions: list[str], graph: "SemanticGraph") -> list[str]:
@@ -859,10 +1144,21 @@ def validate_query(metrics: list[str], dimensions: list[str], graph: "SemanticGr
     # Validate metric references
     for metric_ref in metrics:
         try:
-            graph.resolve_metric_reference(metric_ref)
-            continue
+            resolved_model_name, resolved_measure = graph.resolve_metric_reference(metric_ref)
         except KeyError:
-            pass
+            resolved_model_name = None
+            resolved_measure = None
+
+        if resolved_measure is not None:
+            if resolved_model_name:
+                try:
+                    resolved_model = graph.get_model(resolved_model_name)
+                except KeyError:
+                    resolved_model = None
+                if resolved_model is not None:
+                    _add_untranslated_dax_model_error(resolved_model_name, resolved_model)
+            _add_untranslated_dax_error(metric_ref, resolved_measure)
+            continue
 
         if "." in metric_ref:
             # Direct measure reference
@@ -948,10 +1244,10 @@ def validate_query(metrics: list[str], dimensions: list[str], graph: "SemanticGr
             metric_model_name, measure = graph.resolve_metric_reference(metric_ref)
         except KeyError:
             continue  # Already reported as error above
-        if metric_model_name:
+        if measure is not None:
+            model_names.update(_collect_metric_models(measure, graph, metric_model_name))
+        elif metric_model_name:
             model_names.add(metric_model_name)
-        elif measure and measure.sql and "." in measure.sql:
-            model_names.add(measure.sql.split(".", 1)[0])
 
     for dim_ref in dimensions:
         if "__" in dim_ref:

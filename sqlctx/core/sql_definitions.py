@@ -117,11 +117,64 @@ def _split_key_value(text: str) -> tuple[str, str]:
     return text.strip(), ""
 
 
+def _is_single_quoted_literal(value: str) -> bool:
+    """Return True iff ``value`` is one complete quoted literal with no unescaped interior closing quote."""
+    if len(value) < 2 or value[0] not in ("'", '"') or value[-1] != value[0]:
+        return False
+    quote = value[0]
+    i = 1
+    end = len(value) - 1
+    while i < end:
+        ch = value[i]
+        if ch == quote:
+            if quote == "'" and i + 1 < end and value[i + 1] == "'":
+                i += 2
+                continue
+            return False
+        i += 1
+    return True
+
+
+def _is_single_container_literal(value: str, open_ch: str, close_ch: str) -> bool:
+    """Return True iff ``value`` is one balanced container from index 0 to len(value)-1."""
+    if len(value) < 2 or value[0] != open_ch or value[-1] != close_ch:
+        return False
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    length = len(value)
+    while i < length:
+        ch = value[i]
+        if in_quote:
+            if ch == in_quote:
+                if in_quote == "'" and i + 1 < length and value[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            elif ch == "\\" and i + 1 < length:
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0 and i < length - 1:
+                return False
+            if depth < 0:
+                return False
+        i += 1
+    return depth == 0 and in_quote is None
+
+
 def _parse_scalar_literal(value: str) -> object:
     if not value:
         return ""
 
-    if value[0] in ("'", '"') and value[-1] == value[0]:
+    if _is_single_quoted_literal(value):
         inner = value[1:-1]
         if value[0] == "'":
             inner = inner.replace("''", "'")
@@ -171,9 +224,9 @@ def _parse_literal(value: str) -> object:
     if not raw:
         return ""
 
-    if raw.startswith("[") and raw.endswith("]"):
+    if _is_single_container_literal(raw, "[", "]"):
         return _parse_list_literal(raw[1:-1].strip())
-    if raw.startswith("{") and raw.endswith("}"):
+    if _is_single_container_literal(raw, "{", "}"):
         return _parse_object_literal(raw[1:-1].strip())
 
     return _parse_scalar_literal(raw)
@@ -355,16 +408,22 @@ def _parse_table_block_join_def(join_def: exp.Expression) -> Relationship:
     relationship_type = join_def.args["relationship_type"]
     local_keys = join_def.args["local_keys"]
     target_keys = join_def.args["target_keys"]
+    target_name = join_def.args["target"].name
+    alias = join_def.args.get("alias")
+    rel_name = alias if alias else target_name
+    target_model = target_name if (alias and alias != target_name) else None
     if relationship_type in ("many_to_one", "one_to_one"):
         return Relationship(
-            name=join_def.args["target"].name,
+            name=rel_name,
+            target_model=target_model,
             type=relationship_type,
             foreign_key=_collapse_table_block_key_columns(local_keys),
             primary_key=_collapse_table_block_key_columns(target_keys),
         )
 
     return Relationship(
-        name=join_def.args["target"].name,
+        name=rel_name,
+        target_model=target_model,
         type=relationship_type,
         foreign_key=_collapse_table_block_key_columns(target_keys),
         primary_key=_collapse_table_block_key_columns(local_keys),
@@ -709,6 +768,9 @@ def parse_sql_model(sql: str) -> Model | None:
     return models[0]
 
 
+_FRONTMATTER_RE = re.compile(r"\A(?:\ufeff)?[ \t]*---[ \t]*\r?\n(?:(.*?)\r?\n)?[ \t]*---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+
 def parse_sql_file_with_frontmatter_extended(
     path: Path,
 ) -> tuple[dict, list[Metric], list[Segment], list[Parameter], list[PreAggregation]]:
@@ -723,17 +785,21 @@ def parse_sql_file_with_frontmatter_extended(
     with open(path) as f:
         content = f.read()
 
-    frontmatter = {}
+    frontmatter: dict = {}
     sql_body = content
 
-    if content.strip().startswith("---"):
-        parts = content.split("---", 2)
-        if len(parts) >= 3:
-            frontmatter_text = parts[1].strip()
-            sql_body = parts[2].strip()
-
-            if frontmatter_text:
-                frontmatter = _yaml_safe_load(frontmatter_text) or {}
+    match = _FRONTMATTER_RE.match(content)
+    if match:
+        frontmatter_text = (match.group(1) or "").strip()
+        sql_body = content[match.end() :].strip()
+        if frontmatter_text:
+            loaded = _yaml_safe_load(frontmatter_text)
+            if loaded is None:
+                frontmatter = {}
+            elif isinstance(loaded, dict):
+                frontmatter = loaded
+            else:
+                raise ValueError(f"SQL frontmatter in {path} must be a YAML mapping")
 
     _, _, _, metrics, segments, parameters, pre_aggregations = _parse_sql_statements(sql_body)
 
@@ -1022,6 +1088,25 @@ def _parse_segment_def(segment_def: exp.Expression) -> Segment | None:
     return Segment(**segment_data)
 
 
+_RAW_SQL_PROPERTIES = frozenset(
+    {
+        "sql",
+        "expr",
+        "expression",
+        "table",
+        "sql_table_name",
+        "window_expression",
+        "numerator",
+        "denominator",
+        "base_metric",
+        "entity",
+        "cohort_event",
+        "base_event",
+        "conversion_event",
+    }
+)
+
+
 def _extract_properties(definition: exp.Expression) -> dict[str, object]:
     """Extract property assignments from SQL definitions.
 
@@ -1046,10 +1131,18 @@ def _extract_properties(definition: exp.Expression) -> dict[str, object]:
                 value = value_expr.sql(dialect="duckdb")
 
             if isinstance(value, str):
-                parsed_value = _parse_literal(value)
-                if isinstance(parsed_value, str):
-                    parsed_value = _normalize_definition_placeholders(parsed_value)
-                props[key] = parsed_value
+                if key in _RAW_SQL_PROPERTIES:
+                    raw = value.strip()
+                    if _is_single_quoted_literal(raw):
+                        raw = raw[1:-1]
+                        if value.strip().startswith("'"):
+                            raw = raw.replace("''", "'")
+                    props[key] = _normalize_definition_placeholders(raw)
+                else:
+                    parsed_value = _parse_literal(value)
+                    if isinstance(parsed_value, str):
+                        parsed_value = _normalize_definition_placeholders(parsed_value)
+                    props[key] = parsed_value
             else:
                 props[key] = value
 

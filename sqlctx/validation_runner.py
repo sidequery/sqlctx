@@ -66,22 +66,56 @@ def validate_directory(
 
     report.info.append(f"Loaded {len(graph.models)} models")
 
+    from sqlctx.validation import (
+        validate_explore,
+        validate_governance,
+        validate_saved_query,
+        validate_table_calculation,
+    )
+
     for model_name, model in graph.models.items():
         report.errors.extend(validate_model(model))
         report.warnings.extend(validate_model_warnings(model))
+        gov_errors, gov_warnings = validate_governance(model, f"Model '{model_name}'")
+        report.errors.extend(gov_errors)
+        report.warnings.extend(gov_warnings)
 
         if not model.dimensions:
             report.warnings.append(f"Model '{model_name}' has no dimensions")
         if not model.metrics:
             report.warnings.append(f"Model '{model_name}' has no metrics")
 
+        for dim in model.dimensions:
+            dim_gov_errors, dim_gov_warnings = validate_governance(dim, f"Dimension '{model_name}.{dim.name}'")
+            report.errors.extend(dim_gov_errors)
+            report.warnings.extend(dim_gov_warnings)
+
+        for seg in model.segments:
+            seg_gov_errors, seg_gov_warnings = validate_governance(seg, f"Segment '{model_name}.{seg.name}'")
+            report.errors.extend(seg_gov_errors)
+            report.warnings.extend(seg_gov_warnings)
+
         for metric in model.metrics:
-            report.errors.extend(validate_metric(metric, graph))
+            report.errors.extend(validate_metric(metric, graph, model_name=model_name))
+            m_gov_errors, m_gov_warnings = validate_governance(metric, f"Metric '{model_name}.{metric.name}'")
+            report.errors.extend(m_gov_errors)
+            report.warnings.extend(m_gov_warnings)
 
         for rel in model.relationships:
             if rel.related_model not in graph.models:
                 role_detail = f" role '{rel.name}' targeting" if rel.target_model else " relationship to"
                 report.errors.append(f"Model '{model_name}' has{role_detail} '{rel.related_model}' which doesn't exist")
+            if rel.type == "many_to_many" and rel.through and rel.through not in graph.models:
+                report.errors.append(
+                    f"Model '{model_name}' relationship '{rel.name}' references through model '{rel.through}' which doesn't exist"
+                )
+            fk_cols = getattr(rel, "foreign_key_columns", None) or []
+            pk_cols = getattr(rel, "primary_key_columns", None) or []
+            if fk_cols and pk_cols and len(fk_cols) != len(pk_cols):
+                report.errors.append(
+                    f"Model '{model_name}' relationship '{rel.name}' has mismatched composite key arity "
+                    f"({len(fk_cols)} foreign_key vs {len(pk_cols)} primary_key)"
+                )
 
         # Hex ``view`` resources reference a base model by name and carry their
         # own ``contents``. Both are required by the Hex spec, but views are
@@ -100,6 +134,18 @@ def validate_directory(
 
     for metric in graph.metrics.values():
         report.errors.extend(validate_metric(metric, graph))
+        gm_gov_errors, gm_gov_warnings = validate_governance(metric, f"Metric '{metric.name}'")
+        report.errors.extend(gm_gov_errors)
+        report.warnings.extend(gm_gov_warnings)
+
+    for warning in getattr(graph, "import_warnings", None) or []:
+        if isinstance(warning, dict):
+            msg = str(warning.get("message") or "").strip()
+            src = warning.get("source_file") or warning.get("source_format")
+            if msg:
+                report.warnings.append(f"{src}: {msg}" if src else msg)
+        elif isinstance(warning, str) and warning.strip():
+            report.warnings.append(warning.strip())
 
     if len(graph.models) > 1:
         orphaned = _find_orphaned_models(graph.models)
@@ -117,11 +163,10 @@ def validate_directory(
 
     # A single query intentionally ignores unused definitions. An explicit
     # project validation checks every contract after loading all sidecars.
-    from sqlctx.validation import validate_explore, validate_saved_query
-
     for definitions, validate, kind in (
         (graph.explores, validate_explore, "Explore"),
         (graph.saved_queries, validate_saved_query, "Saved query"),
+        (getattr(graph, "table_calculations", None) or {}, validate_table_calculation, "Table calculation"),
     ):
         for name, definition in definitions.items():
             errors, warnings = validate(definition, graph)
