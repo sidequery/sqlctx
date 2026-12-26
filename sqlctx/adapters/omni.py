@@ -9,13 +9,14 @@ from typing import Any
 import yaml
 from sqlglot import exp, parse_one
 
-from sqlctx.adapters.base import BaseAdapter, graph_only_metric_names, strip_model_qualifier
+from sqlctx.adapters.base import BaseAdapter, graph_only_metric_names, reject_unsupported_export, strip_model_qualifier
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
+from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_feature, record_import_note
+from sqlctx.fidelity import record_export_feature, record_import_feature, record_import_note
 from sqlctx.paths import output_child
 from sqlctx.sql.fragment import parse_sql_fragment, protected_sql_spans, rewrite_sql_column_spans
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
@@ -452,6 +453,26 @@ class OmniAdapter(BaseAdapter):
                 location=topic_path,
             )
 
+        # Fail closed if the Omni project model.yaml defines access_grants/access_filters/always_where_sql
+        # that sqlctx cannot faithfully evaluate across models.
+        project_model = project.get("model") or {}
+        if isinstance(project_model, dict):
+            model_sec_keys = [
+                k for k in ("access_filters", "required_access_grants", "access_grants", "always_where_sql")
+                if project_model.get(k)
+            ]
+            if model_sec_keys:
+                detail = (
+                    f"Omni model configuration defines security controls ({', '.join(model_sec_keys)}) "
+                    "that sqlctx cannot enforce; failing closed (access=False)"
+                )
+                record_import_feature("access_control", "rejected", source="omni", detail=detail)
+                for m in graph.models.values():
+                    m.security = SecurityPolicy(
+                        access=False,
+                        row_filters=list(m.security.row_filters) if m.security else [],
+                    )
+
         return graph
 
     @staticmethod
@@ -585,6 +606,51 @@ class OmniAdapter(BaseAdapter):
             if definition.get("sql") != metric.sql:
                 metric.metadata = {**(metric.metadata or {}), "omni_lowered_sql": metric.sql}
 
+        # Enforce view/field-level access controls and always_where_sql (fail closed).
+        security: SecurityPolicy | None = None
+        invariant_filters: list[str] = []
+        sec_controls: list[str] = [
+            key
+            for key in ("access_filters", "required_access_grants", "access_grants")
+            if view.get(key)
+        ]
+        for section_name, section in (("dimensions", fields), ("measures", view.get("measures") or {})):
+            if not isinstance(section, dict):
+                continue
+            for member_name, member_def in section.items():
+                if isinstance(member_def, dict):
+                    for key in ("access_filters", "required_access_grants", "access_grants"):
+                        if member_def.get(key):
+                            sec_controls.append(f"{section_name}.{member_name}.{key}")
+
+        always_where = view.get("always_where_sql")
+        if always_where is not None and always_where != "":
+            if isinstance(always_where, str) and "{{" not in always_where and "{%" not in always_where:
+                try:
+                    remote: set[str] = set()
+                    lowered_where = _lower_sql(always_where, name, fields, remote=remote)
+                    if remote or not lowered_where.strip():
+                        sec_controls.append("always_where_sql")
+                    else:
+                        invariant_filters.append(lowered_where)
+                except Exception:
+                    sec_controls.append("always_where_sql")
+            else:
+                sec_controls.append("always_where_sql")
+
+        if sec_controls:
+            security = SecurityPolicy(access=False)
+            record_import_feature(
+                "access_control",
+                "rejected",
+                source="omni",
+                location=name,
+                detail=(
+                    f"Omni view '{name}' defines security controls ({', '.join(sec_controls)}) "
+                    "that sqlctx cannot enforce; failing closed (access=False)"
+                ),
+            )
+
         # Use description if available, otherwise use label
         description = view.get("description")
         if not description:
@@ -598,6 +664,8 @@ class OmniAdapter(BaseAdapter):
             primary_key=primary_key,
             dimensions=dimensions,
             metrics=metrics,
+            invariant_filters=invariant_filters,
+            security=security,
             metadata={"omni_view": deepcopy(view)},
         )
 
@@ -689,6 +757,7 @@ class OmniAdapter(BaseAdapter):
             supported_granularities=supported_granularities,
             description=dim_def.get("description"),
             format=dim_def.get("format"),
+            public=not bool(dim_def.get("hidden", False)),
             metadata=metadata or None,
         )
 
@@ -702,6 +771,7 @@ class OmniAdapter(BaseAdapter):
         Returns:
             Metric instance or None
         """
+        measure_public = not bool(measure_def.get("hidden", False))
         # Check for time comparison pattern first (date_offset_from_query + cancel_query_filter)
         filter_defs = measure_def.get("filters", {})
         if filter_defs:
@@ -735,6 +805,7 @@ class OmniAdapter(BaseAdapter):
                             calculation="difference",  # Omni defaults to difference
                             label=measure_def.get("label"),
                             description=measure_def.get("description"),
+                            public=measure_public,
                             metadata={
                                 "omni_time_comparison": {
                                     "definition": deepcopy(measure_def),
@@ -857,6 +928,7 @@ class OmniAdapter(BaseAdapter):
             label=measure_def.get("label"),
             description=measure_def.get("description"),
             format=measure_def.get("format"),
+            public=measure_public,
             metadata=metadata or None,
         )
         if filters and not agg:
@@ -1232,6 +1304,29 @@ class OmniAdapter(BaseAdapter):
                 )
             )
 
+        topic_sec_keys = [
+            key
+            for key in ("access_filters", "required_access_grants", "access_grants", "always_where_sql")
+            if topic_def.get(key)
+        ]
+        if topic_sec_keys:
+            base_model = graph.models.get(base_view)
+            if base_model is not None:
+                base_model.security = SecurityPolicy(
+                    access=False,
+                    row_filters=list(base_model.security.row_filters) if base_model.security else [],
+                )
+            record_import_feature(
+                "access_control",
+                "rejected",
+                source="omni",
+                location=topic_record["name"],
+                detail=(
+                    f"Omni topic '{topic_record['name']}' defines security controls ({', '.join(topic_sec_keys)}) "
+                    "that sqlctx cannot enforce; failing closed (access=False)"
+                ),
+            )
+
     def export(self, graph: SemanticGraph, output_path: str | Path) -> None:
         """Export semantic graph to Omni view format.
 
@@ -1245,6 +1340,17 @@ class OmniAdapter(BaseAdapter):
         from sqlctx.core.inheritance import resolve_model_inheritance
 
         resolved_models = resolve_model_inheritance(graph.models)
+
+        security_problems = [
+            (
+                "security",
+                model_name,
+                f"Model '{model_name}' defines security policies that Omni export cannot preserve",
+            )
+            for model_name, model in resolved_models.items()
+            if model.security is not None
+        ]
+        reject_unsupported_export("omni", security_problems)
 
         placed: dict[str, dict] = {}
         rejected = []

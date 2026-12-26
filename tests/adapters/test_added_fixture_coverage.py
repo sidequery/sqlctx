@@ -613,6 +613,8 @@ def _pick_execution_query(graph):
                     continue
                 if not metric.agg or metric.type in {"cumulative", "time_comparison", "conversion", "ratio"}:
                     continue
+                if metric.non_additive_dimension:
+                    continue
                 if metric.sql_expr and ("${" in metric.sql_expr or "{%" in metric.sql_expr):
                     continue
                 if metric.filters:

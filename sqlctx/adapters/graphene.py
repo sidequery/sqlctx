@@ -377,19 +377,35 @@ class GrapheneAdapter(BaseAdapter):
             model.primary_key = _choose_primary_key(model.dimensions, candidates.get(model_name))
 
     def _add_alias_models(self, graph: SemanticGraph) -> None:
-        aliases: dict[str, str] = {}
+        alias_targets: dict[str, set[str]] = {}
+        entries: list[tuple[Model, Relationship, str, str]] = []
         for model in graph.models.values():
             for relationship in model.relationships:
                 metadata = (relationship.metadata or {}).get("graphene") or {}
                 alias = metadata.get("alias")
                 target = metadata.get("target_table")
-                if alias and target and alias not in graph.models and target in graph.models:
-                    aliases[alias] = target
+                if alias and target and target in graph.models:
+                    alias_targets.setdefault(alias, set()).add(target)
+                    entries.append((model, relationship, alias, target))
 
-        for alias, target in aliases.items():
+        created: dict[str, str] = {}
+        for model, relationship, alias, target in entries:
+            targets = alias_targets.get(alias, set())
+            collides = len(targets) > 1 or (alias in graph.models and alias != target)
+            if collides:
+                scoped_alias = f"{model.name}__{alias}"
+                relationship.name = scoped_alias
+                alias_name = scoped_alias
+            else:
+                alias_name = alias
+            if alias_name in graph.models or alias_name in created:
+                continue
+            created[alias_name] = target
+
+        for alias_name, target in created.items():
             target_model = graph.models[target]
             alias_model = copy.deepcopy(target_model)
-            alias_model.name = alias
+            alias_model.name = alias_name
             alias_model.metadata = dict(alias_model.metadata or {})
             alias_model.metadata["graphene"] = {
                 **((target_model.metadata or {}).get("graphene") or {}),
@@ -830,14 +846,11 @@ def _remove_gsql_comments(sql: str) -> str:
         if quote:
             chars.append(char)
             if char == quote:
-                if quote == "'" and idx + 1 < len(sql) and sql[idx + 1] == "'":
+                if quote in {"'", '"'} and idx + 1 < len(sql) and sql[idx + 1] == quote:
                     idx += 1
                     chars.append(sql[idx])
                 else:
                     quote = None
-            elif char == "\\" and idx + 1 < len(sql):
-                idx += 1
-                chars.append(sql[idx])
             idx += 1
             continue
 
@@ -1244,7 +1257,10 @@ def _inline_computed_dimensions(
                 replacement = _parse_expression(replacement_sql) if replacement_sql else None
                 if replacement is not None:
                     changed = True
-                    return replacement.copy()
+                    copied = replacement.copy()
+                    if isinstance(copied, (exp.Column, exp.Literal, exp.Paren, exp.Identifier)):
+                        return copied
+                    return exp.Paren(this=copied)
             return node
 
         inlined = parsed.transform(replace, copy=True)
@@ -1338,7 +1354,9 @@ def _matching_right_paren_index(tokens_: list[Token], open_idx: int) -> int | No
 def _has_inline_aggregate(expression: str) -> bool:
     parsed = _parse_expression(expression)
     if parsed:
-        for node in parsed.walk():
+        for node in parsed.walk(prune=lambda n: isinstance(n, (exp.Window, exp.Subquery, exp.Query))):
+            if isinstance(node, (exp.Window, exp.Subquery, exp.Query)):
+                continue
             if isinstance(node, exp.AggFunc):
                 return True
             if isinstance(node, exp.Anonymous):
@@ -1371,14 +1389,12 @@ def _graphene_percentile_fraction(function_name: str) -> str | None:
 def _referenced_field_names(expression: str) -> set[str]:
     parsed = _parse_expression(expression)
     if parsed:
-        return {column.name for column in parsed.find_all(exp.Column)}
+        return {column.name for column in parsed.find_all(exp.Column) if not column.table}
 
     names: set[str] = set()
     tokens_ = _tokenize_gsql(expression)
     for idx, token in enumerate(tokens_):
-        if not _is_name_token(token):
-            continue
-        if idx + 1 < len(tokens_) and tokens_[idx + 1].token_type == TokenType.L_PAREN:
+        if not _is_name_token(token) or not _is_unqualified_field_token(tokens_, idx):
             continue
         names.add(_name_text(token))
     return names

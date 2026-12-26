@@ -7,13 +7,14 @@ from pathlib import Path
 import yaml
 from sqlglot import exp
 
-from sqlctx.adapters.base import BaseAdapter
+from sqlctx.adapters.base import BaseAdapter, reject_unsupported_export
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
+from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_feature, record_export_note, record_import_note
+from sqlctx.fidelity import record_export_feature, record_export_note, record_import_feature, record_import_note
 from sqlctx.paths import output_child
 from sqlctx.sql.aggregation_detection import sql_has_aggregate
 from sqlctx.sql.fragment import parse_sql_fragment, protected_sql_spans
@@ -448,10 +449,30 @@ class HexAdapter(BaseAdapter):
         meta = {}
         if visibility is not None:
             meta["visibility"] = visibility
+        vis_lower = str(visibility).strip().lower() if isinstance(visibility, str) else ""
+        security: SecurityPolicy | None = None
+        if vis_lower in ("private", "internal"):
+            for dim in dimensions:
+                dim.public = False
+            for measure in measures:
+                measure.public = False
+        if vis_lower == "private":
+            security = SecurityPolicy(access=False)
+            record_import_feature(
+                "model_visibility",
+                "rejected",
+                source="hex",
+                location=model_id,
+                detail=f"Hex model '{model_id}' has visibility 'private'; failing closed (access=False)",
+            )
 
         # Display label (Model has no `label`, so it rides on `metadata`).
         name = model_def.get("name")
-        metadata = {"label": name} if name else None
+        metadata: dict = {}
+        if name:
+            metadata["label"] = name
+        if security is not None:
+            metadata["hex_private_visibility_security"] = True
 
         return Model(
             name=model_id,
@@ -462,8 +483,9 @@ class HexAdapter(BaseAdapter):
             unique_keys=unique_keys[1:] or None,
             dimensions=dimensions,
             metrics=measures,
-            metadata=metadata,
+            metadata=metadata or None,
             meta=meta or None,
+            security=security,
         )
 
     def _parse_view(self, view_def: dict) -> Model | None:
@@ -498,12 +520,21 @@ class HexAdapter(BaseAdapter):
         visibility = view_def.get("visibility")
         if visibility is not None:
             meta["visibility"] = visibility
+        vis_lower = str(visibility).strip().lower() if isinstance(visibility, str) else ""
+        security: SecurityPolicy | None = None
+        metadata: dict = {}
+        if name:
+            metadata["label"] = name
+        if vis_lower == "private":
+            security = SecurityPolicy(access=False)
+            metadata["hex_private_visibility_security"] = True
 
         return Model(
             name=view_id,
             description=view_def.get("description"),
-            metadata={"label": name} if name else None,
+            metadata=metadata or None,
             meta=meta,
+            security=security,
         )
 
     def _parse_dimension(self, dim_def: dict) -> Dimension | None:
@@ -640,7 +671,9 @@ class HexAdapter(BaseAdapter):
 
         # Semi-additive measures: non-additive across the given dimension(s).
         semi_additive = measure_def.get("semi_additive")
-        non_additive_dimension = self._parse_semi_additive(semi_additive)
+        non_additive_dimension, non_additive_window, non_additive_window_groupings = self._parse_semi_additive_details(
+            semi_additive
+        )
 
         # Build metadata payload.
         meta = {}
@@ -659,11 +692,7 @@ class HexAdapter(BaseAdapter):
             meta["visibility"] = visibility
         public = visibility is None or visibility == "public"
 
-        # Preserve the full object-form ``semi_additive`` config so that
-        # ``pick``/``groupings`` survive a round-trip. sqlctx only models a
-        # single ``non_additive_dimension``; without stashing the original, an
-        # export would drop ``pick`` and the Hex spec would default it to ``max``,
-        # silently corrupting opening-balance (``pick: min``) snapshots.
+        # Preserve the full object-form ``semi_additive`` config for round-tripping.
         if isinstance(semi_additive, dict):
             meta["hex_semi_additive"] = semi_additive
 
@@ -676,57 +705,58 @@ class HexAdapter(BaseAdapter):
             description=measure_def.get("description"),
             label=measure_def.get("name"),
             non_additive_dimension=non_additive_dimension,
+            non_additive_window=non_additive_window,
+            non_additive_window_groupings=non_additive_window_groupings,
             public=public,
             meta=meta or None,
         )
 
     @staticmethod
-    def _parse_semi_additive(semi_additive) -> str | None:
-        """Extract the non-additive dimension from a Hex ``semi_additive`` config.
+    def _parse_semi_additive_details(semi_additive) -> tuple[str | None, str, list[str] | None]:
+        """Extract ``(dimension, pick, groupings)`` from a Hex ``semi_additive`` config."""
+        if not semi_additive or not isinstance(semi_additive, dict):
+            return None, "max", None
 
-        Current Hex YAML uses an object form::
+        dim_id: str | None = None
+        window: str = "max"
+        over = semi_additive.get("over") or []
+        for entry in over:
+            if isinstance(entry, dict) and entry.get("dimension") is not None:
+                dimension = entry["dimension"]
+                if isinstance(dimension, dict):
+                    candidate = dimension.get("id")
+                    if isinstance(candidate, str):
+                        dim_id = candidate
+                elif isinstance(dimension, str):
+                    dim_id = dimension
+                if dim_id is not None:
+                    raw_pick = entry.get("pick")
+                    if isinstance(raw_pick, str) and raw_pick.strip().lower() == "min":
+                        window = "min"
+                    break
+            elif isinstance(entry, str):
+                dim_id = entry
+                break
 
-            semi_additive:
-              over:
-                - dimension: <dimension_id>
-                  pick: min | max
-              groupings:
-                - <dimension_id>
+        groupings_raw = semi_additive.get("groupings")
+        groupings: list[str] | None = None
+        if isinstance(groupings_raw, list) and groupings_raw:
+            parsed_groupings: list[str] = []
+            for item in groupings_raw:
+                if isinstance(item, str) and item.strip():
+                    parsed_groupings.append(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                    parsed_groupings.append(item["id"].strip())
+            if parsed_groupings:
+                groupings = parsed_groupings
 
-        Legacy/shorthand string forms (e.g. ``semi_additive: last``) are also
-        accepted and ignored for the dimension extraction (there is no associated
-        dimension to record). Returns the first ``over`` dimension id, which maps
-        to sqlctx's single ``non_additive_dimension``.
+        return dim_id, window, groupings
 
-        Args:
-            semi_additive: Raw value of the ``semi_additive`` field
-
-        Returns:
-            Dimension id the measure is non-additive across, or None
-        """
-        if not semi_additive:
-            return None
-
-        if isinstance(semi_additive, dict):
-            over = semi_additive.get("over") or []
-            for entry in over:
-                if isinstance(entry, dict) and entry.get("dimension") is not None:
-                    dimension = entry["dimension"]
-                    # The Hex spec allows ``dimension`` to be either a bare
-                    # dimension id or an inline Dimension object (``{id: ...}``).
-                    # sqlctx's ``non_additive_dimension`` is a plain string,
-                    # so extract the id from the object form.
-                    if isinstance(dimension, dict):
-                        dimension_id = dimension.get("id")
-                        if isinstance(dimension_id, str):
-                            return dimension_id
-                        continue
-                    if isinstance(dimension, str):
-                        return dimension
-                    continue
-                if isinstance(entry, str):
-                    return entry
-        return None
+    @classmethod
+    def _parse_semi_additive(cls, semi_additive) -> str | None:
+        """Extract the non-additive dimension from a Hex ``semi_additive`` config."""
+        dim_id, _, _ = cls._parse_semi_additive_details(semi_additive)
+        return dim_id
 
     def _parse_relation(self, relation_def: dict, model: Model, graph: SemanticGraph) -> Relationship | None:
         """Parse Hex relation into sqlctx relationship.
@@ -836,6 +866,25 @@ class HexAdapter(BaseAdapter):
         from sqlctx.core.inheritance import resolve_model_inheritance
 
         resolved_models = resolve_model_inheritance(graph.models)
+
+        security_problems = []
+        for model_name, model in resolved_models.items():
+            if model.security is None:
+                continue
+            is_preserved_private = (
+                (model.metadata or {}).get("hex_private_visibility_security") is True
+                and model.security == SecurityPolicy(access=False)
+                and str((model.meta or {}).get("visibility") or "").strip().lower() == "private"
+            )
+            if not is_preserved_private:
+                security_problems.append(
+                    (
+                        "security",
+                        model_name,
+                        f"Model '{model_name}' defines security policies that Hex export cannot preserve",
+                    )
+                )
+        reject_unsupported_export("hex", security_problems)
 
         local_metrics = [metric for model in resolved_models.values() for metric in model.metrics]
         reserved = {name.casefold() for name in graph.metrics}
@@ -1112,17 +1161,27 @@ class HexAdapter(BaseAdapter):
             if metric.description:
                 measure_def["description"] = metric.description
 
-            # Semi-additive: prefer the preserved object-form config (keeps
-            # ``pick``/``groupings`` intact on round-trip), otherwise emit the
-            # minimal form derived from ``non_additive_dimension``.
+            # Semi-additive: prefer the preserved object-form config only when
+            # dimension, pick, and groupings still match; otherwise emit from Metric fields.
             preserved_semi_additive = (metric.meta or {}).get("hex_semi_additive")
             if (
                 preserved_semi_additive
-                and self._parse_semi_additive(preserved_semi_additive) == metric.non_additive_dimension
+                and self._parse_semi_additive_details(preserved_semi_additive)
+                == (
+                    metric.non_additive_dimension,
+                    metric.non_additive_window or "max",
+                    metric.non_additive_window_groupings,
+                )
             ):
                 measure_def["semi_additive"] = preserved_semi_additive
             elif metric.non_additive_dimension:
-                measure_def["semi_additive"] = {"over": [{"dimension": metric.non_additive_dimension}]}
+                over_entry: dict[str, object] = {"dimension": metric.non_additive_dimension}
+                if metric.non_additive_window and metric.non_additive_window != "max":
+                    over_entry["pick"] = metric.non_additive_window
+                semi_def: dict[str, object] = {"over": [over_entry]}
+                if metric.non_additive_window_groupings:
+                    semi_def["groupings"] = list(metric.non_additive_window_groupings)
+                measure_def["semi_additive"] = semi_def
 
             measures.append(measure_def)
 

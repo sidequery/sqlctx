@@ -30,6 +30,7 @@ class ParsedExpr:
     aggregation: str | None = None
     date_part: str | None = None  # year, month, day, etc.
     where: str | None = None  # SQL predicate from an aggregate's ``where=`` argument
+    is_complete_sql: bool = False  # True when column already contains aggregate SQL (e.g. SUM(a) / SUM(b))
 
 
 # Aggregation method to sqlctx agg type
@@ -41,6 +42,15 @@ AGG_METHOD_MAP = {
     "max": "max",
     "count": "count",
     "nunique": "count_distinct",
+}
+
+_AGG_SQL_TEMPLATES = {
+    "sum": "SUM({expr})",
+    "avg": "AVG({expr})",
+    "min": "MIN({expr})",
+    "max": "MAX({expr})",
+    "count": "COUNT({expr})",
+    "count_distinct": "COUNT(DISTINCT {expr})",
 }
 
 # sqlctx agg type to BSL method
@@ -196,15 +206,37 @@ def _expr_to_sql(node: ast.AST) -> str | None:
 
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         value = _expr_to_sql(node.func.value)
+        if node.func.attr in AGG_METHOD_MAP and not node.args:
+            where_node = next((kw.value for kw in node.keywords if kw.arg == "where"), None)
+            where_sql = None
+            if where_node is not None:
+                where_sql = _filter_node_to_sql(where_node)
+                if where_sql is None:
+                    raise ValueError("Cannot translate BSL measure filter to SQL")
+            agg_name = AGG_METHOD_MAP[node.func.attr]
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "_":
+                if agg_name != "count":
+                    return None
+                rendered_agg = "COUNT(*)"
+            else:
+                if value is None:
+                    return None
+                rendered_agg = _AGG_SQL_TEMPLATES[agg_name].format(expr=value)
+            if where_sql:
+                rendered_agg = f"{rendered_agg} FILTER (WHERE {where_sql})"
+            return rendered_agg
         if (
-            node.func.attr == "isin"
+            node.func.attr in {"isin", "notin"}
             and value is not None
             and len(node.args) == 1
             and isinstance(node.args[0], ast.List)
         ):
             values = [_expr_to_sql(item) for item in node.args[0].elts]
             if all(item is not None for item in values):
-                return f"{value} IN ({', '.join(values)})"
+                if not values:
+                    return "1 = 0" if node.func.attr == "isin" else "1 = 1"
+                op = "IN" if node.func.attr == "isin" else "NOT IN"
+                return f"{value} {op} ({', '.join(values)})"
         args = [_expr_to_sql(arg) for arg in node.args]
         if value is None or any(arg is None for arg in args):
             return None
@@ -227,6 +259,17 @@ def _expr_to_sql(node: ast.AST) -> str | None:
             return f"CASE WHEN {condition} THEN {true} ELSE {false} END"
 
     return None
+
+
+def _contains_agg_call(node: ast.AST) -> bool:
+    """Return True if an AST contains any deferred BSL aggregate call."""
+    return any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Attribute)
+        and child.func.attr in AGG_METHOD_MAP
+        and not child.args
+        for child in ast.walk(node)
+    )
 
 
 def _binop_to_sql(node: ast.BinOp) -> str | None:
@@ -307,15 +350,20 @@ def _filter_node_to_sql(node: ast.AST) -> str | None:
             return f" {op} ".join(parts)
         return None
 
-    # BSL uses ~ for logical NOT (Ibis convention)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+    # BSL uses ~ for logical NOT (Ibis convention), plus unary +/- for numeric literals
+    if isinstance(node, ast.UnaryOp):
         operand = _filter_node_to_sql(node.operand)
-        if operand:
-            return f"NOT ({operand})"
+        if operand is not None:
+            if isinstance(node.op, ast.Invert):
+                return f"NOT ({operand})"
+            if isinstance(node.op, ast.USub):
+                return f"-{operand}"
+            if isinstance(node.op, ast.UAdd):
+                return operand
         return None
 
     # BSL/Ibis filter method calls: _.col.isin([...]), _.col.notin([...]),
-    # _.col.between(a, b), _.col.isnull(), _.col.notnull()
+    # _.col.between(a, b), _.col.like(p), _.col.ilike(p), _.col.isnull(), _.col.notnull()
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         method = node.func.attr
         col_sql = _filter_node_to_sql(node.func.value)
@@ -323,16 +371,20 @@ def _filter_node_to_sql(node: ast.AST) -> str | None:
             if method == "isin" and node.args:
                 values = _filter_list_to_sql(node.args[0])
                 if values is not None:
-                    return f"{col_sql} IN ({values})"
+                    return "1 = 0" if values == "" else f"{col_sql} IN ({values})"
             elif method == "notin" and node.args:
                 values = _filter_list_to_sql(node.args[0])
                 if values is not None:
-                    return f"{col_sql} NOT IN ({values})"
+                    return "1 = 1" if values == "" else f"{col_sql} NOT IN ({values})"
             elif method == "between" and len(node.args) == 2:
                 low = _filter_node_to_sql(node.args[0])
                 high = _filter_node_to_sql(node.args[1])
-                if low and high:
+                if low is not None and high is not None:
                     return f"{col_sql} BETWEEN {low} AND {high}"
+            elif method in {"like", "ilike"} and len(node.args) == 1:
+                pattern = _filter_node_to_sql(node.args[0])
+                if pattern is not None:
+                    return f"{col_sql} {method.upper()} {pattern}"
             elif method == "isnull":
                 return f"{col_sql} IS NULL"
             elif method == "notnull":
@@ -348,6 +400,10 @@ def _filter_node_to_sql(node: ast.AST) -> str | None:
         return None
 
     if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return "TRUE" if node.value else "FALSE"
+        if node.value is None:
+            return "NULL"
         if isinstance(node.value, str):
             escaped = node.value.replace("'", "''")
             return f"'{escaped}'"
@@ -394,7 +450,7 @@ def bsl_filter_to_sql(expr: str) -> str:
         pass
     raise ValueError(
         f"Cannot translate BSL filter expression to SQL: {expr!r}. "
-        "Supported: comparisons, &/|, ~, isin/notin/between/isnull/notnull."
+        "Supported: comparisons, &/|, ~, isin/notin/between/like/ilike/isnull/notnull."
     )
 
 
@@ -708,7 +764,7 @@ def parse_bsl_expr(expr: str) -> ParsedExpr:
     """
     expr = expr.strip()
 
-    if not expr.startswith("_.") and not expr.startswith("(") and not expr.startswith("getattr("):
+    if "_." not in expr and not expr.startswith("getattr("):
         # Not a BSL expression, might be a calc measure reference
         return ParsedExpr(column=expr)
 
@@ -764,6 +820,12 @@ def parse_bsl_expr(expr: str) -> ParsedExpr:
         attrs = _collect_attrs(node)
         if attrs:
             return ParsedExpr(column=".".join(attrs))
+
+    # Case 3: Compound expression (e.g. _.a.sum() / _.b.sum(), 100 * _.a.mean(), _.a + _.b)
+    if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare, ast.IfExp, ast.BoolOp, ast.Call)):
+        sql_expr = _expr_to_sql(node)
+        if sql_expr is not None:
+            return ParsedExpr(column=sql_expr, is_complete_sql=_contains_agg_call(node))
 
     # Fallback
     return ParsedExpr(column=expr[2:] if expr.startswith("_.") else expr)
@@ -855,12 +917,8 @@ def is_calc_measure_expr(expr: str) -> bool:
     """
     expr = expr.strip()
 
-    # If it starts with _., it's a regular BSL expression
-    if expr.startswith("_."):
-        return False
-
-    # If it starts with ( and contains _. references, it's a compound BSL expression
-    if expr.startswith("(") and "_." in expr:
+    # If it contains _. references or getattr(_, ...), it's a BSL expression
+    if "_." in expr or expr.startswith("getattr("):
         return False
 
     # Try to parse as Python and check for binary operations

@@ -308,7 +308,9 @@ def test_import_thoughtspot_multi_join_worksheet():
     net_revenue = model.get_metric("net_revenue")
     assert net_revenue is not None
     assert net_revenue.agg == "sum"
-    assert "gross_revenue" in (net_revenue.sql or "")
+    assert "price" in (net_revenue.sql or "")
+    assert "quantity" in (net_revenue.sql or "")
+    assert "discount" in (net_revenue.sql or "")
 
 
 def test_import_thoughtspot_formula_name_id():

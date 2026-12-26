@@ -13,6 +13,7 @@ from sqlctx.adapters.base import (
     filtered_aggregate_sql,
     foreign_ratio_operands,
     graph_only_metric_names,
+    reject_unsupported_export,
     strip_model_qualifier,
 )
 from sqlctx.core.dimension import Dimension
@@ -21,7 +22,7 @@ from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.segment import Segment
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_note
+from sqlctx.fidelity import record_export_note, record_import_note
 from sqlctx.sql.fragment import parse_sql_fragment, rewrite_sql_column_spans
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
@@ -151,6 +152,25 @@ def _resolve_row_definitions(model: Model) -> None:
 
     for field in [*model.dimensions, *model.metrics]:
         expand(field)
+
+    # Expand logical field references inside table filters (segments) so a
+    # filter referencing a computed dimension or fact binds to its expression.
+    for segment in model.segments:
+        if not segment.sql:
+            continue
+        unqualified = strip_model_qualifier(segment.sql, dialect="snowflake")
+
+        def resolve_segment(column: exp.Column, source: str) -> str | None:
+            if column.table and column.table.casefold() != model.name.casefold():
+                return None
+            dependency = _find_field(model, column)
+            if dependency is None or not dependency.sql or dependency.sql == dependency.name:
+                return None
+            return f"({dependency.sql})"
+
+        expanded_seg = rewrite_sql_column_spans(unqualified, resolve_segment, dialect="snowflake")
+        if expanded_seg and expanded_seg != unqualified:
+            segment.sql = _qualify_columns(expanded_seg)
 
 
 def _simple_aggregate(sql_expr: str) -> tuple[str, str] | None:
@@ -706,12 +726,19 @@ class SnowflakeAdapter(BaseAdapter):
         if not fact_def.get("data_type"):
             metadata["snowflake"]["implicit_data_type"] = True
 
+        non_add_dim, non_add_win, non_add_groupings = self._parse_non_additive_dimensions(
+            fact_def.get("non_additive_dimensions")
+        )
+
         return Metric(
             name=name,
             agg=agg,
             sql=fact_def.get("expr"),
             description=fact_def.get("description"),
             synonyms=fact_def.get("synonyms"),
+            non_additive_dimension=non_add_dim,
+            non_additive_window=non_add_win,
+            non_additive_window_groupings=non_add_groupings,
             metadata=metadata,
             public=self._public_from_access_modifier(fact_def),
         )
@@ -737,6 +764,17 @@ class SnowflakeAdapter(BaseAdapter):
             return None
 
         expr = metric_def.get("expr", "")
+        non_add_dim, non_add_win, non_add_groupings = self._parse_non_additive_dimensions(
+            metric_def.get("non_additive_dimensions")
+        )
+        if metric_def.get("using_relationships"):
+            record_import_note(
+                "using_relationships",
+                f"Snowflake metric '{name}' declares using_relationships={metric_def['using_relationships']!r}; "
+                "explicit relationship-path routing is preserved for export only and not enforced at execution",
+                severity="unsupported",
+                source="snowflake",
+            )
 
         simple_aggregate = _simple_aggregate(expr)
         if simple_aggregate is not None:
@@ -747,6 +785,9 @@ class SnowflakeAdapter(BaseAdapter):
                 sql=inner_expr,
                 description=metric_def.get("description"),
                 synonyms=metric_def.get("synonyms"),
+                non_additive_dimension=non_add_dim,
+                non_additive_window=non_add_win,
+                non_additive_window_groupings=non_add_groupings,
                 metadata=self._metric_metadata(metric_def),
                 public=self._public_from_access_modifier(metric_def),
             )
@@ -762,9 +803,29 @@ class SnowflakeAdapter(BaseAdapter):
             sql=derived_expr,
             description=metric_def.get("description"),
             synonyms=metric_def.get("synonyms"),
+            non_additive_dimension=non_add_dim,
+            non_additive_window=non_add_win,
+            non_additive_window_groupings=non_add_groupings,
             metadata=self._metric_metadata(metric_def),
             public=self._public_from_access_modifier(metric_def),
         )
+
+    @staticmethod
+    def _parse_non_additive_dimensions(raw) -> tuple[str | None, str, list[str] | None]:
+        """Map Snowflake ``non_additive_dimensions`` onto sqlctx semi-additive Metric fields."""
+        if not raw or not isinstance(raw, list):
+            return None, "max", None
+        first = raw[0]
+        if isinstance(first, str) and first.strip():
+            return first.strip(), "max", None
+        if isinstance(first, dict):
+            dim_name = first.get("dimension") or first.get("name")
+            choice_raw = str(first.get("window_choice") or "max").strip().lower()
+            window_choice = "min" if choice_raw == "min" else "max"
+            groupings_raw = first.get("window_groupings") or first.get("groupings")
+            groupings = [str(g) for g in groupings_raw if g] if isinstance(groupings_raw, list) else None
+            return (str(dim_name) if dim_name else None), window_choice, (groupings or None)
+        return None, "max", None
 
     @staticmethod
     def _cortex_search_service_name(dim_def: dict) -> str | None:
@@ -785,13 +846,15 @@ class SnowflakeAdapter(BaseAdapter):
 
     @staticmethod
     def _public_from_access_modifier(definition: dict) -> bool:
-        """Map Snowflake ``access_modifier`` onto sqlctx visibility.
+        """Map Snowflake ``access_modifier`` onto sqlctx visibility (case-insensitive).
 
-        Snowflake uses ``private_access`` for hidden helper fields. The original
-        modifier is still preserved in metadata, but reflect it on ``public`` so
-        CLI ``info``/catalog and native export treat the field as non-public.
+        Snowflake uses ``private_access`` (or ``PRIVATE_ACCESS``) for hidden helper
+        fields. The original modifier is still preserved in metadata, but reflect
+        it on ``public`` so CLI ``info``/catalog and visibility enforcement treat
+        the field as non-public.
         """
-        return definition.get("access_modifier") != "private_access"
+        modifier = definition.get("access_modifier")
+        return not (isinstance(modifier, str) and modifier.strip().lower() == "private_access")
 
     @staticmethod
     def _sample_values(dim_def: dict) -> list[str] | None:
@@ -1028,6 +1091,17 @@ class SnowflakeAdapter(BaseAdapter):
         from sqlctx.core.inheritance import resolve_model_inheritance
 
         resolved_models = resolve_model_inheritance(graph.models)
+
+        security_problems = [
+            (
+                "security",
+                model_name,
+                f"Model '{model_name}' defines security policies that Snowflake semantic model YAML cannot represent",
+            )
+            for model_name, model in resolved_models.items()
+            if model.security is not None
+        ]
+        reject_unsupported_export("snowflake", security_problems)
 
         # Build semantic model structure
         semantic_model = {
@@ -1354,7 +1428,7 @@ class SnowflakeAdapter(BaseAdapter):
         if not dim.public:
             # The sqlctx ``public`` flag is authoritative: hide private fields.
             dim_def["access_modifier"] = "private_access"
-        elif dim_def.get("access_modifier") == "private_access":
+        elif str(dim_def.get("access_modifier") or "").strip().lower() == "private_access":
             # Drop a stale ``private_access`` carried over in metadata so flipping
             # ``public`` back to true actually unhides the field on export.
             del dim_def["access_modifier"]
@@ -1393,7 +1467,7 @@ class SnowflakeAdapter(BaseAdapter):
         if not metric.public:
             # The sqlctx ``public`` flag is authoritative: hide private fields.
             fact["access_modifier"] = "private_access"
-        elif fact.get("access_modifier") == "private_access":
+        elif str(fact.get("access_modifier") or "").strip().lower() == "private_access":
             # Drop a stale ``private_access`` carried over in metadata so flipping
             # ``public`` back to true actually unhides the field on export.
             del fact["access_modifier"]
@@ -1492,7 +1566,7 @@ class SnowflakeAdapter(BaseAdapter):
         if not metric.public:
             # The sqlctx ``public`` flag is authoritative: hide private fields.
             metric_def["access_modifier"] = "private_access"
-        elif metric_def.get("access_modifier") == "private_access":
+        elif str(metric_def.get("access_modifier") or "").strip().lower() == "private_access":
             # Drop a stale ``private_access`` carried over in metadata so flipping
             # ``public`` back to true actually unhides the field on export.
             del metric_def["access_modifier"]

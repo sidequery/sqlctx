@@ -17,6 +17,7 @@ import yaml
 
 from sqlctx.adapters.base import BaseAdapter, graph_only_metric_names, reject_unsupported_export
 from sqlctx.adapters.bsl_expr import (
+    AGG_METHOD_MAP,
     AGG_TO_METHOD_MAP,
     GRANULARITY_TO_TIME_GRAIN,
     TIME_GRAIN_MAP,
@@ -99,7 +100,7 @@ class BSLAdapter(BaseAdapter):
         with open(file_path) as f:
             data = _yaml_safe_load(f)
 
-        if not data:
+        if not isinstance(data, dict):
             return
 
         # Store profile if present (for metadata)
@@ -334,18 +335,29 @@ class BSLAdapter(BaseAdapter):
                 },
             )
 
-        sql_expr, agg_type, date_part = bsl_to_sql(expr)
+        parsed = parse_bsl_expr(expr)
+        sql_expr = parsed.column
+        agg_type = AGG_METHOD_MAP.get(parsed.aggregation) if parsed.aggregation else None
+        date_part = parsed.date_part
+
+        if parsed.is_complete_sql:
+            return Metric(
+                name=name,
+                agg=None,
+                sql=sql_expr,
+                sql_is_complete=True,
+                description=description,
+                metadata=metadata,
+            )
 
         if date_part and sql_expr:
             sql_expr = f"EXTRACT({date_part.upper()} FROM {sql_expr})"
-
-        where = parse_bsl_expr(expr).where
 
         return Metric(
             name=name,
             agg=agg_type,
             sql=sql_expr,
-            filters=[where] if where else None,
+            filters=[parsed.where] if parsed.where else None,
             description=description,
             metadata=metadata,
         )
@@ -565,6 +577,68 @@ class BSLAdapter(BaseAdapter):
             with open(output_path, "w") as f:
                 yaml.dump(data, f, sort_keys=False, default_flow_style=False)
 
+    @staticmethod
+    def _model_sql_matches_bsl_filter(model: Model) -> bool:
+        if not model.sql:
+            return True
+        bsl_filter = (model.metadata or {}).get("bsl_filter")
+        if not bsl_filter or not model.table:
+            return False
+        source_table = (model.metadata or {}).get("bsl_table", model.table)
+        try:
+            expected_sql = f"SELECT * FROM {source_table} WHERE {bsl_filter_to_sql(str(bsl_filter))}"
+        except ValueError:
+            return False
+        return model.sql == expected_sql
+
+    @staticmethod
+    def _fresh_metric_bsl_expr(metric: Metric) -> str | None:
+        metadata = metric.metadata or {}
+        expr = metadata.get("bsl_expr")
+        if not isinstance(expr, str):
+            return None
+        if metadata.get("bsl_is_calculated_measure"):
+            try:
+                expected = bsl_calc_to_sql(expr)
+            except ValueError:
+                expected = expr
+            if metric.type == "derived" and metric.agg is None and not metric.filters and metric.sql in (expected, expr):
+                return expr
+            return None
+        try:
+            parsed = parse_bsl_expr(expr)
+        except ValueError:
+            return None
+        if parsed.is_complete_sql:
+            if metric.type is None and metric.agg is None and not metric.filters and metric.sql == parsed.column:
+                return expr
+            return None
+        expected_agg = AGG_METHOD_MAP.get(parsed.aggregation) if parsed.aggregation else None
+        expected_sql = (
+            f"EXTRACT({parsed.date_part.upper()} FROM {parsed.column})"
+            if parsed.date_part and parsed.column
+            else parsed.column
+        )
+        expected_filters = [parsed.where] if parsed.where else None
+        if (
+            metric.type is None
+            and metric.agg == expected_agg
+            and metric.sql == expected_sql
+            and (metric.filters or None) == expected_filters
+        ):
+            return expr
+        return None
+
+    @staticmethod
+    def _fresh_dimension_bsl_expr(dim: Dimension) -> str | None:
+        metadata = dim.metadata or {}
+        expr = metadata.get("bsl_expr")
+        if not isinstance(expr, str):
+            return None
+        sql_expr, _, date_part = bsl_to_sql(expr)
+        expected_sql = f"EXTRACT({date_part.upper()} FROM {sql_expr})" if (date_part and sql_expr) else sql_expr
+        return expr if dim.sql == expected_sql else None
+
     def _unsupported_constructs(self, graph: SemanticGraph, models: dict[str, Model]) -> list[tuple[str, str, str]]:
         """Constructs a BSL model file cannot carry, as ``(feature, location, detail)``."""
         problems = [
@@ -576,13 +650,60 @@ class BSLAdapter(BaseAdapter):
             for name in graph_only_metric_names(graph, models)
         ]
         for model in models.values():
+            if model.metadata and model.metadata.get("bsl_alias_of"):
+                continue
+            if model.security is not None:
+                problems.append(
+                    (
+                        "security",
+                        model.name,
+                        f"Model '{model.name}' declares security rules that BSL export cannot represent",
+                    )
+                )
+            if not model.table:
+                problems.append(
+                    (
+                        "model_sql",
+                        model.name,
+                        f"Model '{model.name}' has no table name; BSL requires a table reference",
+                    )
+                )
+            elif model.sql and not self._model_sql_matches_bsl_filter(model):
+                problems.append(
+                    (
+                        "model_sql",
+                        model.name,
+                        f"Model '{model.name}' uses custom SQL that BSL export cannot represent",
+                    )
+                )
             for metric in model.metrics:
-                if metric.filters and "bsl_expr" not in (metric.metadata or {}) and self._measure_expr(metric) is None:
+                location = f"{model.name}.{metric.name}"
+                if metric.type not in (None, "derived", "ratio"):
+                    problems.append(
+                        (
+                            "metric_type",
+                            location,
+                            f"Metric '{location}' ({metric.type}) has no BSL representation",
+                        )
+                    )
+                    continue
+                if self._fresh_metric_bsl_expr(metric) is not None:
+                    continue
+                if metric.type is None and metric.agg is not None and metric.agg not in AGG_TO_METHOD_MAP:
+                    problems.append(
+                        (
+                            "metric_aggregation",
+                            location,
+                            f"Aggregation '{metric.agg}' on '{location}' has no BSL method",
+                        )
+                    )
+                    continue
+                if metric.filters and (metric.type in ("derived", "ratio") or self._measure_expr(metric) is None):
                     problems.append(
                         (
                             "metric_filter",
-                            f"{model.name}.{metric.name}",
-                            f"Filter on '{model.name}.{metric.name}' has no BSL where= translation",
+                            location,
+                            f"Filter on '{location}' has no BSL where= translation",
                         )
                     )
         return problems
@@ -651,7 +772,7 @@ class BSLAdapter(BaseAdapter):
             if grain_key:
                 model_def["smallest_time_grain"] = grain_key
 
-        if model.metadata and "bsl_filter" in model.metadata:
+        if model.metadata and "bsl_filter" in model.metadata and self._model_sql_matches_bsl_filter(model):
             model_def["filter"] = model.metadata["bsl_filter"]
 
         # Export dimensions
@@ -670,10 +791,7 @@ class BSLAdapter(BaseAdapter):
         calculated_measures = {}
         for metric in model.metrics:
             measure_data = self._export_measure(metric)
-            if (metric.metadata and metric.metadata.get("bsl_is_calculated_measure")) or metric.type in (
-                "derived",
-                "ratio",
-            ):
+            if metric.type in ("derived", "ratio"):
                 calculated_measures[metric.name] = measure_data
             else:
                 measures[metric.name] = measure_data
@@ -696,10 +814,9 @@ class BSLAdapter(BaseAdapter):
 
     def _export_dimension(self, dim: Dimension, primary_key: str | None = None) -> str | dict:
         """Export dimension to BSL format (simple or extended)."""
-        # Use stored original BSL expression if available, otherwise reconstruct
-        if dim.metadata and "bsl_expr" in dim.metadata:
-            bsl_expr = dim.metadata["bsl_expr"]
-        else:
+        # Use stored original BSL expression only if it still matches current SQL
+        bsl_expr = self._fresh_dimension_bsl_expr(dim)
+        if bsl_expr is None:
             bsl_expr = sql_to_bsl(dim.sql, None, None)
 
         metadata = dim.metadata or {}
@@ -745,20 +862,20 @@ class BSLAdapter(BaseAdapter):
 
     def _export_measure(self, metric: Metric) -> str | dict:
         """Export metric to BSL format (simple or extended)."""
-        # Use stored original BSL expression if available
-        if metric.metadata and "bsl_expr" in metric.metadata:
-            bsl_expr = metric.metadata["bsl_expr"]
-        elif metric.type in ("derived", "ratio"):
-            if metric.sql:
-                bsl_expr = metric.sql
-            elif metric.type == "ratio" and metric.numerator and metric.denominator:
-                bsl_expr = f"{metric.numerator} / {metric.denominator}"
+        # Use stored original BSL expression only if it still matches current metric
+        bsl_expr = self._fresh_metric_bsl_expr(metric)
+        if bsl_expr is None:
+            if metric.type in ("derived", "ratio"):
+                if metric.sql:
+                    bsl_expr = metric.sql
+                elif metric.type == "ratio" and metric.numerator and metric.denominator:
+                    bsl_expr = f"{metric.numerator} / {metric.denominator}"
+                else:
+                    bsl_expr = f"_.{metric.name}"
             else:
-                bsl_expr = f"_.{metric.name}"
-        else:
-            # Cross-format conversion: reconstruct BSL from SQL + aggregation.
-            # export() has already refused filters that cannot be written.
-            bsl_expr = self._measure_expr(metric)
+                # Cross-format conversion or edited metric: reconstruct BSL from SQL + agg.
+                # export() has already refused filters/aggs that cannot be written.
+                bsl_expr = self._measure_expr(metric)
 
         result_metadata = (metric.metadata or {}).get("bsl_metadata")
 

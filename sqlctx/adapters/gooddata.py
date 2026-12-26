@@ -10,8 +10,9 @@ from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
+from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_feature
+from sqlctx.fidelity import record_export_feature, record_import_feature
 from sqlctx.paths import output_child
 
 GOODDATA_METADATA_KEY = "gooddata"
@@ -243,6 +244,24 @@ class GoodDataAdapter(BaseAdapter):
         if not data_source_id and isinstance(data_source_table_id, dict):
             data_source_id = data_source_table_id.get("dataSourceId") or data_source_table_id.get("data_source_id")
 
+        wdf_columns = dataset_def.get("workspaceDataFilterColumns") or dataset_def.get("workspace_data_filter_columns")
+        wdf_refs = dataset_def.get("workspaceDataFilterReferences") or dataset_def.get(
+            "workspace_data_filter_references"
+        )
+        security: SecurityPolicy | None = None
+        if wdf_columns or wdf_refs:
+            security = SecurityPolicy(access=False)
+            record_import_feature(
+                "workspace_data_filter",
+                "rejected",
+                source="gooddata",
+                location=dataset_id,
+                detail=(
+                    f"GoodData dataset '{dataset_id}' defines workspace data filters that sqlctx "
+                    "cannot enforce; failing closed (access=False)"
+                ),
+            )
+
         metadata = {
             GOODDATA_METADATA_KEY: {
                 "id": dataset_id,
@@ -255,8 +274,8 @@ class GoodDataAdapter(BaseAdapter):
                 "data_source_table_id": data_source_table_id,
                 "table_path": dataset_def.get("tablePath") or dataset_def.get("table_path"),
                 "grain": grain_ids,
-                "workspace_data_filter_columns": dataset_def.get("workspaceDataFilterColumns")
-                or dataset_def.get("workspace_data_filter_columns"),
+                "workspace_data_filter_columns": wdf_columns,
+                "wdf_imported_security": security is not None,
                 "extra": self._extract_extra(dataset_def, self._cloud_dataset_keys()),
             }
         }
@@ -271,6 +290,7 @@ class GoodDataAdapter(BaseAdapter):
             metrics=metrics,
             relationships=relationships,
             metadata=metadata,
+            security=security,
         )
 
     def _parse_cloud_attribute(self, attr_def: dict[str, Any]) -> Dimension | None:
@@ -738,8 +758,22 @@ class GoodDataAdapter(BaseAdapter):
         """
         problems: list[tuple[str, str, str]] = []
         for model in models.values():
-            if (model.metadata or {}).get(GOODDATA_METADATA_KEY, {}).get("kind") in ("date_instance", "date_dimension"):
+            gd_meta = (model.metadata or {}).get(GOODDATA_METADATA_KEY, {})
+            if gd_meta.get("kind") in ("date_instance", "date_dimension"):
                 continue
+            if model.security is not None:
+                is_preserved_wdf = (
+                    gd_meta.get("wdf_imported_security") is True
+                    and model.security == SecurityPolicy(access=False)
+                )
+                if not is_preserved_wdf:
+                    problems.append(
+                        (
+                            "security",
+                            model.name,
+                            f"Model '{model.name}' defines security policies that GoodData LDM export cannot represent",
+                        )
+                    )
             for metric in model.metrics:
                 location = f"{model.name}.{metric.name}"
                 fact_meta = (metric.metadata or {}).get(GOODDATA_METADATA_KEY, {})

@@ -1,6 +1,7 @@
 """Superset adapter for importing/exporting Apache Superset datasets."""
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -81,7 +82,7 @@ class SupersetAdapter(BaseAdapter):
         with open(file_path) as f:
             dataset = _yaml_safe_load(f)
 
-        if not dataset:
+        if not isinstance(dataset, dict):
             return None
 
         table_name = dataset.get("table_name")
@@ -106,6 +107,8 @@ class SupersetAdapter(BaseAdapter):
         main_dttm_col = dataset.get("main_dttm_col")
 
         for col_def in dataset.get("columns") or []:
+            if not isinstance(col_def, dict):
+                continue
             dim = self._parse_column(col_def, main_dttm_col)
             if dim:
                 dimensions.append(dim)
@@ -117,6 +120,8 @@ class SupersetAdapter(BaseAdapter):
         # Parse metrics
         metrics = []
         for metric_def in dataset.get("metrics") or []:
+            if not isinstance(metric_def, dict):
+                continue
             metric = self._parse_metric(metric_def)
             if metric:
                 metrics.append(metric)
@@ -146,6 +151,11 @@ class SupersetAdapter(BaseAdapter):
 
         meta = {"superset": superset_meta} if superset_meta else None
 
+        default_time_dimension = None
+        if isinstance(main_dttm_col, str) and main_dttm_col.strip():
+            if any(d.name == main_dttm_col for d in dimensions):
+                default_time_dimension = main_dttm_col
+
         return Model(
             name=table_name,
             table=table if not sql else None,
@@ -154,6 +164,7 @@ class SupersetAdapter(BaseAdapter):
             primary_key=primary_key,
             dimensions=dimensions,
             metrics=metrics,
+            default_time_dimension=default_time_dimension,
             meta=meta,
         )
 
@@ -171,9 +182,9 @@ class SupersetAdapter(BaseAdapter):
         if not column_name:
             return None
 
-        # Determine dimension type
+        # Determine dimension type (case-insensitive word matching so e.g. POINT != INT).
         is_dttm = col_def.get("is_dttm", False)
-        sql_type = col_def.get("type") or ""
+        sql_type = str(col_def.get("type") or "").strip().upper()
 
         dim_type = "categorical"
         granularity = None
@@ -185,9 +196,12 @@ class SupersetAdapter(BaseAdapter):
                 granularity = "day"
             else:
                 granularity = "hour"
-        elif "INT" in sql_type or "NUMERIC" in sql_type or "FLOAT" in sql_type or "DOUBLE" in sql_type:
+        elif re.search(
+            r"\b(?:INT|INT2|INT4|INT8|INTEGER|BIGINT|SMALLINT|TINYINT|MEDIUMINT|NUMERIC|DECIMAL|FLOAT|FLOAT4|FLOAT8|DOUBLE|REAL|NUMBER)\b",
+            sql_type,
+        ):
             dim_type = "numeric"
-        elif "BOOL" in sql_type:
+        elif re.search(r"\b(?:BOOL|BOOLEAN)\b", sql_type):
             dim_type = "boolean"
 
         # Get expression or use column name
@@ -215,6 +229,53 @@ class SupersetAdapter(BaseAdapter):
             meta=meta,
         )
 
+    @staticmethod
+    def _unwrap_simple_aggregate(expression: str, expected_agg: str) -> tuple[bool, str | None]:
+        """Unwrap a top-level aggregate AST node matching ``expected_agg``.
+
+        Returns ``(matched, inner_sql)`` where ``matched`` is False for compound
+        expressions like ``SUM(a) / COUNT(b)`` or ``SUM(a) + 1`` so callers keep
+        them as derived expressions rather than double-wrapping or truncating.
+        """
+        import sqlglot
+        from sqlglot import exp
+        from sqlglot.errors import SqlglotError
+
+        try:
+            parsed = sqlglot.parse_one(expression)
+        except SqlglotError:
+            return False, None
+
+        if expected_agg == "count_distinct":
+            if isinstance(parsed, exp.Count) and isinstance(parsed.this, exp.Distinct):
+                exprs = parsed.this.expressions
+                if len(exprs) == 1:
+                    return True, exprs[0].sql()
+            if isinstance(parsed, exp.Anonymous) and parsed.name.upper() == "COUNT_DISTINCT":
+                if len(parsed.expressions) == 1:
+                    return True, parsed.expressions[0].sql()
+            return False, None
+
+        agg_node_types = {
+            "count": exp.Count,
+            "sum": exp.Sum,
+            "avg": exp.Avg,
+            "min": exp.Min,
+            "max": exp.Max,
+        }
+        expected_type = agg_node_types.get(expected_agg)
+        if expected_type is None or not isinstance(parsed, expected_type):
+            return False, None
+        if expected_agg == "count":
+            if isinstance(parsed.this, exp.Distinct):
+                return False, None
+            if isinstance(parsed.this, exp.Star):
+                return True, None
+            return True, parsed.this.sql() if parsed.this is not None else None
+        if parsed.this is None:
+            return False, None
+        return True, parsed.this.sql()
+
     def _parse_metric(self, metric_def: dict[str, Any]) -> Metric | None:
         """Parse Superset metric definition.
 
@@ -228,8 +289,8 @@ class SupersetAdapter(BaseAdapter):
         if not metric_name:
             return None
 
-        metric_type_str = metric_def.get("metric_type", "")
-        expression = metric_def.get("expression", "")
+        metric_type_str = metric_def.get("metric_type") or ""
+        expression = metric_def.get("expression") or ""
 
         # Map Superset metric types to sqlctx aggregation types
         type_mapping = {
@@ -241,25 +302,29 @@ class SupersetAdapter(BaseAdapter):
             "max": "max",
         }
 
-        agg = type_mapping.get(metric_type_str)
+        agg = type_mapping.get(str(metric_type_str).lower()) if metric_type_str else None
 
-        # Extract inner expression if it's wrapped in an aggregation function
-        # e.g., "COUNT(*)" -> "*", "SUM(amount)" -> "amount"
-        sql = expression
-        if agg and expression:
-            import re
-
-            # Pattern to match AGG_FUNC(...) and extract the inner part
-            if agg == "count_distinct":
-                pattern = r"^\s*(?:COUNT\s*\(\s*DISTINCT\s+|COUNT_DISTINCT\s*\(\s*)(.+)\)\s*$"
+        # Extract inner expression only when the AST root is a single matching
+        # aggregate call (handling multiline SQL and rejecting compound expressions
+        # like `SUM(a) / COUNT(b)` or `SUM(a) + 1` which must stay derived).
+        sql = expression.strip() if isinstance(expression, str) else expression
+        if agg and isinstance(sql, str) and sql:
+            matched, inner_sql = self._unwrap_simple_aggregate(sql, agg)
+            if matched:
+                sql = inner_sql
             else:
-                pattern = rf"^\s*{agg.upper()}\s*\(\s*(.*)\s*\)\s*$"
-            match = re.match(pattern, expression, re.IGNORECASE)
-            if match:
-                sql = match.group(1).strip()
-                # For COUNT(*), the inner is "*" - we store None for this case
-                if sql == "*":
-                    sql = None
+                # If the expression already contains an aggregate (e.g. SUM(a) / COUNT(b)
+                # or SUM(a) + 1), keep it as a derived SQL expression instead of double-wrapping.
+                import sqlglot
+                from sqlglot import exp
+                from sqlglot.errors import SqlglotError
+
+                try:
+                    parsed = sqlglot.parse_one(sql)
+                    if parsed.find(exp.AggFunc) is not None:
+                        agg = None
+                except SqlglotError:
+                    pass
 
         # If no standard aggregation, treat as derived metric
         metric_type = None
@@ -366,6 +431,14 @@ class SupersetAdapter(BaseAdapter):
                 )
             )
         for model in models.values():
+            if model.security is not None:
+                problems.append(
+                    (
+                        "security",
+                        model.name,
+                        f"Model '{model.name}' defines security policies that Superset dataset YAML cannot preserve",
+                    )
+                )
             for metric in model.metrics:
                 location = f"{model.name}.{metric.name}"
                 foreign = foreign_ratio_operands(metric, model.name) if metric.type == "ratio" else []

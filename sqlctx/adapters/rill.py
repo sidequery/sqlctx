@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from sqlctx.adapters.base import (
+    BaseAdapter,
     filtered_aggregate_sql,
     foreign_ratio_operands,
     graph_only_metric_names,
@@ -19,13 +20,41 @@ from sqlctx.adapters.base import (
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
+from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_note
+from sqlctx.fidelity import record_export_note, record_import_feature
 from sqlctx.paths import output_child
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
 
-class RillAdapter:
+def _combine_security(parent: SecurityPolicy | None, child: SecurityPolicy | None) -> SecurityPolicy | None:
+    """Combine parent and child SecurityPolicy conjunctively (fail closed)."""
+    if parent is None:
+        return child.model_copy(deep=True) if child is not None else None
+    if child is None:
+        return parent.model_copy(deep=True)
+    if parent.access is False or child.access is False:
+        access: str | bool = False
+    elif parent.access is True:
+        access = child.access
+    elif child.access is True:
+        access = parent.access
+    else:
+        p_expr = parent.access.strip()
+        c_expr = child.access.strip()
+        if p_expr.startswith("{{") and p_expr.endswith("}}"):
+            p_expr = p_expr[2:-2].strip()
+        if c_expr.startswith("{{") and c_expr.endswith("}}"):
+            c_expr = c_expr[2:-2].strip()
+        access = f"{{{{ ({p_expr}) and ({c_expr}) }}}}"
+    row_filters = list(parent.row_filters)
+    for rf in child.row_filters:
+        if rf not in row_filters:
+            row_filters.append(rf)
+    return SecurityPolicy(access=access, row_filters=row_filters)
+
+
+class RillAdapter(BaseAdapter):
     """Adapter for Rill metrics view YAML format."""
 
     def parse(self, source: str | Path) -> SemanticGraph:
@@ -72,88 +101,96 @@ class RillAdapter:
     def _resolve_parents(self, graph: SemanticGraph) -> None:
         """Resolve parent/derived metrics views against their parsed parents.
 
-        Rill `parent` views inherit fields from a parent metrics view via
-        `parent_dimensions` / `parent_measures` selectors (or inherit everything
-        when no selectors are given). When the parent metrics view is available in
-        the same project, copy the selected dimensions/measures onto the derived
-        model and adopt the parent's table so that fields like
-        ``derived_view.revenue`` resolve for CLI ``info`` / ``query``.
-
-        The parent linkage stays in metadata; if the parent is not present in the
-        parsed graph the derived model is left as-is (still valid via the parent
-        name fallback table).
+        Rill `parent` views inherit fields, data source, and security policies
+        from a parent metrics view via `parent_dimensions` / `parent_measures`
+        selectors (or inherit everything when no selectors are given). Resolves
+        multi-level parent chains in topological order with cycle protection.
         """
-        for model in graph.models.values():
-            meta = model.meta or {}
-            parent_name = meta.get("rill_parent")
-            if not parent_name:
-                continue
+        resolved: set[str] = set()
+        visiting: set[str] = set()
 
-            parent = graph.models.get(parent_name)
-            if parent is None:
-                continue
+        def resolve_one(model: Model) -> None:
+            if model.name in resolved or model.name in visiting:
+                return
+            visiting.add(model.name)
+            try:
+                meta = model.meta or {}
+                parent_name = meta.get("rill_parent")
+                if not parent_name:
+                    return
+                parent = graph.models.get(parent_name)
+                if parent is None:
+                    return
+                resolve_one(parent)
 
-            # Inherit the parent's data source so the derived view points at a real
-            # relation rather than just the parent metrics-view name.
-            if parent.table:
-                model.table = parent.table
+                # Inherit the parent's data source so the derived view points at a real
+                # relation rather than just the parent metrics-view name.
+                if parent.table:
+                    model.table = parent.table
 
-            existing_dims = {d.name for d in model.dimensions}
-            existing_metrics = {m.name for m in model.metrics}
+                # Inherit parent security conjunctively so derived views never drop RLS/access.
+                if parent.security is not None:
+                    model.security = _combine_security(parent.security, model.security)
 
-            dim_selected = self._field_selector(meta.get("rill_parent_dimensions"))
-            for dim in parent.dimensions:
-                if not dim_selected(dim.name):
-                    continue
-                if dim.name in existing_dims:
-                    continue
-                model.dimensions.append(dim.model_copy(deep=True))
-                existing_dims.add(dim.name)
+                existing_dims = {d.name for d in model.dimensions}
+                existing_metrics = {m.name for m in model.metrics}
 
-            measure_selected = self._field_selector(meta.get("rill_parent_measures"))
-            parent_metric_names = {m.name for m in parent.metrics}
-            for metric in parent.metrics:
-                if not measure_selected(metric.name):
-                    continue
-                if metric.name in existing_metrics:
-                    continue
-                model.metrics.append(metric.model_copy(deep=True))
-                existing_metrics.add(metric.name)
-
-            # A selected derived/ratio measure may reference other parent measures
-            # that were not selected (e.g. `aov = revenue / orders`). Pull those
-            # dependencies in as hidden (public=False) measures so the formula
-            # resolves on the child without advertising the extra fields.
-            for metric in list(model.metrics):
-                for dep in metric.get_dependencies(graph, model_context=parent_name):
-                    dep_name = dep.split(".")[-1]
-                    if dep_name in existing_metrics or dep_name not in parent_metric_names:
+                dim_selected = self._field_selector(meta.get("rill_parent_dimensions"))
+                for dim in parent.dimensions:
+                    if not dim_selected(dim.name):
                         continue
-                    parent_metric = parent.get_metric(dep_name)
-                    if parent_metric is None:
+                    if dim.name in existing_dims:
                         continue
-                    hidden = parent_metric.model_copy(deep=True)
-                    hidden.public = False
-                    model.metrics.append(hidden)
-                    existing_metrics.add(dep_name)
+                    model.dimensions.append(dim.model_copy(deep=True))
+                    existing_dims.add(dim.name)
 
-            # Inherit the parent's default time series/grain when the derived view
-            # does not define its own, mirroring Rill (derived views inherit the
-            # parent's timeseries). Without this, metric-only CLI queries lose the
-            # parent's time dimension. Ensure the referenced time dimension is also
-            # present on the model.
-            if not model.default_time_dimension and parent.default_time_dimension:
-                model.default_time_dimension = parent.default_time_dimension
-                # Honor a child-only smallest_time_grain override before falling
-                # back to the parent's grain.
-                grain_override = meta.get("rill_smallest_time_grain")
-                child_grain = self._map_time_grain(grain_override) if grain_override else None
-                model.default_grain = model.default_grain or child_grain or parent.default_grain
-                if parent.default_time_dimension not in existing_dims:
-                    parent_time_dim = parent.get_dimension(parent.default_time_dimension)
-                    if parent_time_dim is not None:
-                        model.dimensions.append(parent_time_dim.model_copy(deep=True))
-                        existing_dims.add(parent_time_dim.name)
+                measure_selected = self._field_selector(meta.get("rill_parent_measures"))
+                parent_metric_names = {m.name for m in parent.metrics}
+                for metric in parent.metrics:
+                    if not measure_selected(metric.name):
+                        continue
+                    if metric.name in existing_metrics:
+                        continue
+                    model.metrics.append(metric.model_copy(deep=True))
+                    existing_metrics.add(metric.name)
+
+                # Fixed-point transitive dependency closure: pull in any parent
+                # measure dependencies as hidden (public=False) measures so
+                # multi-hop derived/ratio formulas resolve on the child.
+                queue = list(model.metrics)
+                while queue:
+                    metric = queue.pop(0)
+                    for dep in metric.get_dependencies(graph, model_context=parent_name):
+                        dep_name = dep.split(".")[-1]
+                        if dep_name in existing_metrics or dep_name not in parent_metric_names:
+                            continue
+                        parent_metric = parent.get_metric(dep_name)
+                        if parent_metric is None:
+                            continue
+                        hidden = parent_metric.model_copy(deep=True)
+                        hidden.public = False
+                        model.metrics.append(hidden)
+                        existing_metrics.add(dep_name)
+                        queue.append(hidden)
+
+                # Inherit the parent's default time series/grain when the derived view
+                # does not define its own, mirroring Rill.
+                if not model.default_time_dimension and parent.default_time_dimension:
+                    model.default_time_dimension = parent.default_time_dimension
+                    grain_override = meta.get("rill_smallest_time_grain")
+                    child_grain = self._map_time_grain(grain_override) if grain_override else None
+                    model.default_grain = model.default_grain or child_grain or parent.default_grain
+                    if parent.default_time_dimension not in existing_dims:
+                        parent_time_dim = parent.get_dimension(parent.default_time_dimension)
+                        if parent_time_dim is not None:
+                            model.dimensions.append(parent_time_dim.model_copy(deep=True))
+                            existing_dims.add(parent_time_dim.name)
+            finally:
+                visiting.discard(model.name)
+                resolved.add(model.name)
+
+        for model in list(graph.models.values()):
+            resolve_one(model)
 
     @staticmethod
     def _field_selector(selector: Any):
@@ -185,9 +222,13 @@ class RillAdapter:
                 excluded = set(selector.get("exclude") or [])
                 return lambda name: name not in excluded
             if "regex" in selector:
-                import re
-
-                pattern = re.compile(selector["regex"])
+                raw_regex = selector["regex"]
+                if not isinstance(raw_regex, str):
+                    raise ValueError(f"Invalid Rill selector regex: expected string, got {type(raw_regex).__name__}")
+                try:
+                    pattern = re.compile(raw_regex)
+                except re.error as exc:
+                    raise ValueError(f"Invalid Rill selector regex {raw_regex!r}: {exc}") from exc
                 return lambda name: pattern.search(name) is not None
             if "expr" in selector:
                 return RillAdapter._parse_expr_selector(selector["expr"])
@@ -205,8 +246,6 @@ class RillAdapter:
         """
         if not isinstance(expr, str):
             return lambda _name: True
-
-        import re
 
         text = expr.strip()
         match = re.match(r"^\*\s*EXCLUDE\s*\((?P<names>[^)]*)\)\s*$", text, re.IGNORECASE)
@@ -229,7 +268,7 @@ class RillAdapter:
         with open(file_path) as f:
             data = _yaml_safe_load(f)
 
-        if not data or data.get("type") != "metrics_view":
+        if not isinstance(data, dict) or data.get("type") != "metrics_view":
             return None
 
         model_name = data.get("name") or file_path.stem
@@ -332,7 +371,7 @@ class RillAdapter:
             if smallest_time_grain and not timeseries_column:
                 meta["rill_smallest_time_grain"] = smallest_time_grain
 
-        security = self._parse_security(data.get("security"))
+        security = self._parse_security(data.get("security"), model_name=model_name)
 
         return Model(
             name=model_name,
@@ -349,19 +388,36 @@ class RillAdapter:
     @staticmethod
     def _translate_user_refs(template: str) -> str:
         """Rewrite Rill/Go-template ``{{ .user.x }}`` refs to sqlctx's Jinja ``{{ user.x }}``."""
-        # Rill exposes attributes as `.user.email`; sqlctx's namespace is `user.email`.
-        return re.sub(r"\.user\.", "user.", template)
+        # Rill exposes attributes as `.user.email`; anchor so `tbl.user.id` is untouched.
+        return re.sub(r"(?<!\w)\.user\.", "user.", template)
 
-    def _parse_security(self, security_def: Any):
+    def _parse_security(self, security_def: Any, *, model_name: str | None = None):
         """Map a Rill metrics-view ``security:`` block to a SecurityPolicy (access + row filter).
 
         Rill uses Go templates over ``.user.*``; we translate those to sqlctx's ``user.*``
-        Jinja namespace. Only the mechanical subset (``access`` and ``row_filter``) is mapped.
+        Jinja namespace. Unsupported directives (``rules``, ``include``, ``exclude``, or
+        unrecognized keys) fail closed (``access=False``) so restricted views never
+        silently execute unrestricted.
         """
-        if not isinstance(security_def, dict):
+        if security_def is None:
             return None
-        from sqlctx.core.security import SecurityPolicy
+        if not isinstance(security_def, dict):
+            record_import_feature(
+                "security",
+                "rejected",
+                source="Rill",
+                location=model_name,
+                detail="Malformed Rill security block; failing closed (access=False)",
+            )
+            return SecurityPolicy(access=False)
+        if not security_def:
+            return None
 
+        unsupported_keys = sorted(
+            key
+            for key, val in security_def.items()
+            if key not in {"access", "row_filter"} and val not in (None, [], {})
+        )
         access = security_def.get("access")
         row_filter = security_def.get("row_filter")
         kwargs: dict[str, Any] = {}
@@ -369,8 +425,26 @@ class RillAdapter:
             kwargs["access"] = self._translate_user_refs(access)
         elif isinstance(access, bool):
             kwargs["access"] = access
+        elif access is not None:
+            unsupported_keys.append("access")
         if isinstance(row_filter, str) and row_filter.strip():
             kwargs["row_filters"] = [self._translate_user_refs(row_filter)]
+        elif row_filter is not None and not (isinstance(row_filter, str) and not row_filter.strip()):
+            unsupported_keys.append("row_filter")
+
+        if unsupported_keys:
+            record_import_feature(
+                "security",
+                "rejected",
+                source="Rill",
+                location=model_name,
+                detail=(
+                    f"Rill security directives ({', '.join(unsupported_keys)}) cannot be faithfully "
+                    "translated; failing closed (access=False)"
+                ),
+            )
+            kwargs["access"] = False
+            return SecurityPolicy(**kwargs)
         if not kwargs:
             return None
         return SecurityPolicy(**kwargs)
@@ -825,6 +899,14 @@ class RillAdapter:
             for name in graph_only_metric_names(graph, models)
         ]
         for model in models.values():
+            if model.security is not None:
+                problems.append(
+                    (
+                        "security",
+                        model.name,
+                        f"Model '{model.name}' defines security policies that Rill export cannot preserve",
+                    )
+                )
             for metric in model.metrics:
                 location = f"{model.name}.{metric.name}"
                 foreign = foreign_ratio_operands(metric, model.name) if metric.type == "ratio" else []
@@ -997,7 +1079,7 @@ class RillAdapter:
 
             # Use column if SQL is simple column reference, otherwise use expression
             sql = dim.sql or dim.name  # Default to name if no SQL specified
-            if sql and (sql.isidentifier() or sql.replace("_", "").isalnum()):
+            if sql and sql.isidentifier():
                 dim_def["column"] = sql
             else:
                 dim_def["expression"] = sql

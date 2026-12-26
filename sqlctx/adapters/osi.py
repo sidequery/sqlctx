@@ -675,6 +675,20 @@ class LegacyOSIAdapter(BaseAdapter):
         if custom_extensions:
             result["custom_extensions"] = custom_extensions
 
+        # Reject models with security policies that OSI cannot preserve.
+        from sqlctx.adapters.base import reject_unsupported_export
+
+        security_problems = [
+            (
+                "security",
+                model_name,
+                f"model {model_name!r} defines security policies that OSI cannot represent",
+            )
+            for model_name, model in models.items()
+            if model.security is not None
+        ]
+        reject_unsupported_export("osi", security_problems)
+
         # Export datasets
         datasets = []
         for model in models.values():
@@ -692,18 +706,28 @@ class LegacyOSIAdapter(BaseAdapter):
         if relationships:
             result["relationships"] = relationships
 
-        # Export graph-level metrics
+        # Export model-level metrics first, then graph-only metrics (deduplicating
+        # model-owned metrics that are also registered in graph.metrics).
         metrics = []
-        for metric in graph.metrics.values():
-            metric_def = self._export_metric(metric, models)
-            if metric_def:
-                metrics.append(metric_def)
-        # Also export model-level metrics as graph-level (OSI style)
+        owned_ids: set[int] = set()
+        exported_names: set[str] = set()
         for model in models.values():
             for metric in model.metrics:
+                owned_ids.add(id(metric))
                 metric_def = self._export_metric(metric, models, model.name)
                 if metric_def:
+                    exported_names.add(metric_def["name"])
                     metrics.append(metric_def)
+        for model in graph.models.values():
+            for metric in model.metrics:
+                owned_ids.add(id(metric))
+        for metric in graph.metrics.values():
+            if id(metric) in owned_ids or metric.name in exported_names:
+                continue
+            metric_def = self._export_metric(metric, models)
+            if metric_def:
+                exported_names.add(metric_def["name"])
+                metrics.append(metric_def)
         if metrics:
             result["metrics"] = metrics
 

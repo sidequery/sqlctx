@@ -735,11 +735,11 @@ class TestSimpleManifestMetrics:
         assert mtd.grain_to_date == "month"
 
     def test_cumulative_with_filter(self, graph):
-        """Cumulative metric with filter parses."""
-        metric = graph.get_metric("trailing_2_months_revenue_with_filter")
-        assert metric is not None
-        assert metric.type == "cumulative"
-        assert metric.filters is not None
+        """Cumulative metric with cross-entity filter is retained in unbound metrics."""
+        assert "trailing_2_months_revenue_with_filter" not in graph.metrics
+        metric = graph.metadata["metricflow_unbound_metrics"]["trailing_2_months_revenue_with_filter"]
+        assert metric["type"] == "cumulative"
+        assert metric["filter"] is not None
 
     def test_derived_basic(self, graph):
         """Basic derived metric parses with expression."""
@@ -1180,14 +1180,17 @@ class TestAmbiguousResolutionManifest:
         assert metric.type == "derived"
 
     def test_derived_with_filtered_input(self, graph):
-        """Derived metric with TimeDimension filter on input parses."""
-        metric = graph.get_metric("derived_metric_with_common_filtered_metric_0")
-        assert metric.type == "derived"
+        """Derived metric with unbindable TimeDimension filter on input is retained in unbound metrics."""
+        assert "derived_metric_with_common_filtered_metric_0" not in graph.metrics
+        metric = graph.metadata["metricflow_unbound_metrics"]["derived_metric_with_common_filtered_metric_0"]
+        assert metric["type"] == "derived"
 
     def test_total_metric_count(self, graph):
-        """All metrics from the ambiguous resolution manifest are parsed."""
+        """All metrics from the ambiguous resolution manifest are parsed or retained as unbound."""
         # 5 simple + 9 derived + 1 cumulative + 1 derived w/o time_gran = 16
-        assert sum(m.public for m in graph.metrics.values()) == 16
+        published = sum(m.public for m in graph.metrics.values())
+        unbound = len(graph.metadata.get("metricflow_unbound_metrics") or {})
+        assert published + unbound == 16
 
 
 # =============================================================================

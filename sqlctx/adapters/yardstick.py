@@ -86,6 +86,17 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[
             if shifted:
                 if tokens[start].token_type == TokenType.DISTINCT:
                     start += 1
+                    if start < i and tokens[start].token_type == TokenType.ON:
+                        start += 1
+                        if start < i and tokens[start].token_type == TokenType.L_PAREN:
+                            paren_depth = 1
+                            start += 1
+                            while start < i and paren_depth > 0:
+                                if tokens[start].token_type == TokenType.L_PAREN:
+                                    paren_depth += 1
+                                elif tokens[start].token_type == TokenType.R_PAREN:
+                                    paren_depth -= 1
+                                start += 1
                 measures[alias_start] = (tokens[start].start, sql[tokens[start].start : tokens[i].start].strip())
 
     if not remove_indices:
@@ -448,6 +459,54 @@ class YardstickAdapter(BaseAdapter):
                     item.meta["yardstick_edits"].append((start, end, replacement.sql(dialect=self.dialect)))
                 column.replace(replacement)
             if item.args.get("yardstick_formula"):
+                # Columns inside stripped AT (...) clauses are absent from the parsed AST.
+                # Bind any remaining owner-qualified references in yardstick_source directly.
+                _, formula_sql = item.meta["yardstick_source"]
+                existing_edits = item.meta["yardstick_edits"]
+                formula_tokens = sqlglot.tokenize(formula_sql, read=self.dialect)
+                tok_idx = 0
+                while tok_idx + 2 < len(formula_tokens):
+                    tbl_tok = formula_tokens[tok_idx]
+                    dot_tok = formula_tokens[tok_idx + 1]
+                    col_tok = formula_tokens[tok_idx + 2]
+                    if (
+                        tbl_tok.token_type in {TokenType.VAR, TokenType.IDENTIFIER}
+                        and dot_tok.token_type == TokenType.DOT
+                        and col_tok.token_type in {TokenType.VAR, TokenType.IDENTIFIER}
+                        and tbl_tok.text.lower() in owners
+                        and (tok_idx == 0 or formula_tokens[tok_idx - 1].token_type != TokenType.DOT)
+                        and (
+                            tok_idx + 3 >= len(formula_tokens)
+                            or formula_tokens[tok_idx + 3].token_type not in {TokenType.DOT, TokenType.L_PAREN}
+                        )
+                    ):
+                        span_start = tbl_tok.start
+                        span_end = col_tok.end + 1
+                        overlaps = any(
+                            not (span_end <= edit_start or span_start >= edit_end)
+                            for edit_start, edit_end, _ in existing_edits
+                        )
+                        if not overlaps:
+                            col_ident = exp.Identifier(
+                                this=col_tok.text, quoted=col_tok.token_type == TokenType.IDENTIFIER
+                            )
+                            tbl_ident = exp.Identifier(
+                                this=tbl_tok.text, quoted=tbl_tok.token_type == TokenType.IDENTIFIER
+                            )
+                            col_node = exp.Column(this=col_ident, table=tbl_ident)
+                            if joins:
+                                label = f"__ys_input_{len(captured)}"
+                                while label in reserved:
+                                    label += "_"
+                                bound_name = exp.to_identifier(captured.setdefault(col_node, label))
+                            else:
+                                bound_name = col_ident.copy()
+                            existing_edits.append(
+                                (span_start, span_end, exp.Column(this=bound_name).sql(dialect=self.dialect))
+                            )
+                        tok_idx += 3
+                        continue
+                    tok_idx += 1
                 _apply_formula_edits(item)
 
         if captured and sql:
@@ -638,7 +697,11 @@ class YardstickAdapter(BaseAdapter):
         measure_lookup = {
             measure_name.lower() for measure_name in all_measure_names if measure_name.lower() != name.lower()
         }
-        referenced_columns = {column.name.lower() for column in expression.find_all(exp.Column)}
+        referenced_columns = {
+            column.name.lower()
+            for column in expression.find_all(exp.Column)
+            if not column.table and not column.find_ancestor(exp.AggFunc, exp.Filter, exp.Subquery)
+        }
         return bool(referenced_columns & measure_lookup)
 
     def _extract_filtered_aggregation(self, expression: exp.Expression) -> tuple[str, str, list[str] | None] | None:

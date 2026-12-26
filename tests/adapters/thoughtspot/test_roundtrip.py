@@ -62,7 +62,8 @@ def test_thoughtspot_roundtrip_worksheet(tmp_path: Path):
 
     net_revenue = model.get_metric("net_revenue")
     assert net_revenue is not None
-    assert "gross_revenue" in (net_revenue.sql or "")
+    assert "price" in (net_revenue.sql or "")
+    assert "discount" in (net_revenue.sql or "")
 
 
 def test_thoughtspot_export_one_to_many_join_direction(tmp_path: Path):

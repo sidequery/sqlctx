@@ -22,7 +22,9 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.pre_aggregation import PreAggregation
 from sqlctx.core.relationship import Relationship
+from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
+from sqlctx.fidelity import record_import_feature
 from sqlctx.paths import output_child
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
@@ -54,6 +56,20 @@ _CALC_METHOD_SQL_MAP = {
     "stddev_samp": "STDDEV_SAMP",
     "var_pop": "VAR_POP",
     "var_samp": "VAR_SAMP",
+}
+
+_SML_AGG_METHOD_MAP = {
+    "sum": "sum",
+    "avg": "average",
+    "count": "count non-null",
+    "count_distinct": "count distinct",
+    "min": "minimum",
+    "max": "maximum",
+    "median": "percentile",
+    "stddev": "stddev_samp",
+    "stddev_pop": "stddev_pop",
+    "variance": "var_samp",
+    "variance_pop": "var_pop",
 }
 
 _MEASURE_REF = r"\[Measures\]\.\[([a-zA-Z_][a-zA-Z0-9_]*)\]"
@@ -144,7 +160,8 @@ def _parse_named_quantile(value: str | None) -> float | None:
     if lowered == "median":
         return 0.5
     if lowered.startswith("p") and lowered[1:].isdigit():
-        return int(lowered[1:]) / 100
+        numeric = int(lowered[1:]) / 100
+        return numeric if 0 < numeric < 1 else None
     try:
         numeric = float(lowered)
     except ValueError:
@@ -241,6 +258,8 @@ class AtScaleSMLAdapter(BaseAdapter):
         "model",
         "composite_model",
         "package",
+        "row_security",
+        "security_dimension",
     }
 
     _object_type_by_dir = {
@@ -275,11 +294,14 @@ class AtScaleSMLAdapter(BaseAdapter):
         metrics = objects["metric"]
         calculations = objects["metric_calc"]
         models = objects["model"]
+        row_security_objs = objects["row_security"]
+        security_dimensions = objects["security_dimension"]
 
         dimension_attrs = self._collect_dimension_attrs(dimensions, datasets)
         metric_infos = self._collect_metric_infos(metrics, calculations, dimensions)
 
         graph = SemanticGraph()
+        dataset_to_model: dict[str, str] = {}
 
         if models:
             dataset_to_model = self._build_models_from_model_defs(
@@ -305,6 +327,15 @@ class AtScaleSMLAdapter(BaseAdapter):
             self._apply_metric_infos_to_models(metric_infos, graph, datasets, {})
             self._apply_relationships_from_dimensions(dimensions, datasets, {}, graph)
 
+        self._apply_row_security_fail_closed(
+            graph=graph,
+            models=models,
+            dimensions=dimensions,
+            row_security_objs=row_security_objs,
+            security_dimensions=security_dimensions,
+            dataset_to_model=dataset_to_model,
+        )
+
         # Resolve MDX references only after the model's metric set is known.
         # More general MDX (tuples, scoped evaluations, etc.) is not SQL.
         for model in graph.models.values():
@@ -320,6 +351,113 @@ class AtScaleSMLAdapter(BaseAdapter):
                 metric.metadata = {**(metric.metadata or {}), "atscale_mdx": metric.sql}
                 metric.sql = _measure_sql(left, operator, right)
         return graph
+
+    @staticmethod
+    def _apply_row_security_fail_closed(
+        *,
+        graph: SemanticGraph,
+        models: dict[str, dict[str, Any]],
+        dimensions: dict[str, dict[str, Any]],
+        row_security_objs: dict[str, dict[str, Any]],
+        security_dimensions: dict[str, dict[str, Any]],
+        dataset_to_model: dict[str, str],
+    ) -> None:
+        """Fail closed on models governed by SML row_security or security_dimension."""
+        for obj_name, obj in row_security_objs.items():
+            record_import_feature(
+                "row_security",
+                "rejected",
+                detail=f"AtScale SML row_security '{obj_name}' cannot be enforced by sqlctx",
+                source="atscale-sml",
+                location=obj_name,
+            )
+        for obj_name, obj in security_dimensions.items():
+            record_import_feature(
+                "security_dimension",
+                "rejected",
+                detail=f"AtScale SML security_dimension '{obj_name}' cannot be enforced by sqlctx",
+                source="atscale-sml",
+                location=obj_name,
+            )
+
+        secured_models: set[str] = set()
+        secured_datasets: set[str] = set()
+        global_scope = False
+
+        for obj in [*row_security_objs.values(), *security_dimensions.values()]:
+            scope = str(obj.get("scope") or "").strip().lower()
+            if scope in {"all", "fact", "all_related"}:
+                global_scope = True
+            ds = obj.get("dataset")
+            if isinstance(ds, str) and ds:
+                secured_datasets.add(ds)
+
+        def _inspect_relationships(rels: list[dict[str, Any]] | None, owner_model: str | None = None) -> None:
+            for rel in rels or []:
+                if not isinstance(rel, dict):
+                    continue
+                to_def = rel.get("to") or {}
+                from_def = rel.get("from") or {}
+                if not isinstance(to_def, dict):
+                    continue
+                target_sec = to_def.get("row_security") or to_def.get("security_dimension")
+                if target_sec or (
+                    isinstance(to_def.get("dimension"), str) and to_def["dimension"] in security_dimensions
+                ):
+                    from_ds = from_def.get("dataset") if isinstance(from_def, dict) else None
+                    if isinstance(from_ds, str) and from_ds:
+                        secured_datasets.add(from_ds)
+                    if owner_model:
+                        secured_models.add(owner_model)
+                    record_import_feature(
+                        "row_security",
+                        "rejected",
+                        detail=(
+                            f"AtScale SML relationship '{rel.get('unique_name', '<unnamed>')}' targets "
+                            f"security object '{target_sec or to_def.get('dimension')}'; failing closed"
+                        ),
+                        source="atscale-sml",
+                        location=owner_model or str(from_ds or ""),
+                    )
+
+        for dim_name, dim_def in dimensions.items():
+            if dim_def.get("row_security") or dim_def.get("security_dimension"):
+                for attr in dim_def.get("level_attributes") or []:
+                    if isinstance(attr, dict) and isinstance(attr.get("dataset"), str):
+                        secured_datasets.add(attr["dataset"])
+            _inspect_relationships(dim_def.get("relationships"))
+
+        for model_name, model_def in models.items():
+            if model_def.get("row_security") or model_def.get("security_dimension"):
+                secured_models.add(model_name)
+            _inspect_relationships(model_def.get("relationships"), owner_model=model_name)
+            for dim_ref in model_def.get("dimensions") or []:
+                if isinstance(dim_ref, str) and dim_ref in security_dimensions:
+                    secured_models.add(model_name)
+
+        for ds in secured_datasets:
+            mapped = dataset_to_model.get(ds, ds)
+            if mapped in graph.models:
+                secured_models.add(mapped)
+
+        if global_scope:
+            secured_models.update(graph.models.keys())
+
+        # Propagate row_security across models referencing a secured dimension model
+        changed = True
+        while changed:
+            changed = False
+            for model_name, model in graph.models.items():
+                if model_name in secured_models:
+                    continue
+                if any(rel.related_model in secured_models for rel in model.relationships):
+                    secured_models.add(model_name)
+                    changed = True
+
+        for model_name in sorted(secured_models):
+            model = graph.models.get(model_name)
+            if model is not None:
+                model.security = SecurityPolicy(access=False)
 
     def export(self, graph: SemanticGraph, output_path: str | Path) -> None:
         """Export semantic graph to SML repository structure.
@@ -378,6 +516,14 @@ class AtScaleSMLAdapter(BaseAdapter):
         ]
         owners: dict[str, str] = {}
         for model in models.values():
+            if model.security is not None:
+                problems.append(
+                    (
+                        "security",
+                        model.name,
+                        f"Model '{model.name}' declares security rules that AtScale SML export cannot represent",
+                    )
+                )
             for metric in model.metrics:
                 location = f"{model.name}.{metric.name}"
                 # SML metric names are repository-wide and one file per metric.
@@ -390,6 +536,24 @@ class AtScaleSMLAdapter(BaseAdapter):
                             "SML metric names are unique across the repository",
                         )
                     )
+                if metric.type not in (None, "derived", "ratio"):
+                    problems.append(
+                        (
+                            "metric_type",
+                            location,
+                            f"'{location}' ({metric.type}) has no AtScale SML representation",
+                        )
+                    )
+                    continue
+                if metric.type in (None, "derived") and metric.agg is not None and metric.agg not in _SML_AGG_METHOD_MAP:
+                    problems.append(
+                        (
+                            "metric_aggregation",
+                            location,
+                            f"Aggregation '{metric.agg}' on '{location}' has no AtScale SML calculation_method",
+                        )
+                    )
+                    continue
                 foreign = foreign_ratio_operands(metric, model.name) if metric.type == "ratio" else []
                 if foreign:
                     problems.append(
@@ -447,6 +611,8 @@ class AtScaleSMLAdapter(BaseAdapter):
             "model": {},
             "composite_model": {},
             "package": {},
+            "row_security": {},
+            "security_dimension": {},
         }
 
         for file_path in files:
@@ -1201,11 +1367,17 @@ class AtScaleSMLAdapter(BaseAdapter):
         if rel_type not in {"many_to_one", "one_to_one", "one_to_many", "many_to_many"}:
             rel_type = "many_to_one"
 
+        from_key: str | list[str] = join_columns[0] if len(join_columns) == 1 else list(join_columns)
+        if rel_type in {"one_to_many", "one_to_one"}:
+            foreign_key, primary_key = target_key, from_key
+        else:
+            foreign_key, primary_key = from_key, target_key
+
         return Relationship(
             name=target_model_name,
             type=rel_type,
-            foreign_key=join_columns[0] if len(join_columns) == 1 else join_columns,
-            primary_key=target_key,
+            foreign_key=foreign_key,
+            primary_key=primary_key,
         )
 
     def _resolve_dimension_target(
@@ -1464,14 +1636,42 @@ class AtScaleSMLAdapter(BaseAdapter):
         if level_attributes:
             dimension["level_attributes"] = level_attributes
 
-        if level_attributes:
-            hierarchy_levels = [{"unique_name": attr["unique_name"]} for attr in level_attributes]
-            dimension["hierarchies"] = [
-                {
-                    "unique_name": model.name,
-                    "levels": hierarchy_levels,
-                }
-            ]
+        # Emit hierarchies only from actual parent chains so flat dimensions do
+        # not acquire fabricated parent links on re-import.
+        dim_names = {dim.name for dim in model.dimensions}
+        parent_by_name = {
+            dim.name: dim.parent
+            for dim in model.dimensions
+            if dim.parent and dim.parent in dim_names and dim.parent != dim.name
+        }
+        if parent_by_name:
+            parents_used = set(parent_by_name.values())
+            leaves = [name for name in parent_by_name if name not in parents_used]
+            # Handle cycles deterministically if no leaf exists
+            if not leaves:
+                leaves = list(parent_by_name.keys())
+            hierarchies: list[dict[str, Any]] = []
+            seen_chains: set[tuple[str, ...]] = set()
+            for leaf in leaves:
+                chain: list[str] = []
+                visited: set[str] = set()
+                curr: str | None = leaf
+                while curr and curr not in visited:
+                    visited.add(curr)
+                    chain.append(curr)
+                    curr = parent_by_name.get(curr)
+                chain.reverse()
+                key_tuple = tuple(chain)
+                if len(chain) >= 2 and key_tuple not in seen_chains:
+                    seen_chains.add(key_tuple)
+                    hierarchies.append(
+                        {
+                            "unique_name": model.name if not hierarchies else f"{model.name}_{leaf}",
+                            "levels": [{"unique_name": level_name} for level_name in chain],
+                        }
+                    )
+            if hierarchies:
+                dimension["hierarchies"] = hierarchies
 
         return dimension
 
@@ -1493,20 +1693,10 @@ class AtScaleSMLAdapter(BaseAdapter):
         if metric.agg is None:
             return self._export_metric_calc(metric)
 
-        method_mapping = {
-            "sum": "sum",
-            "avg": "average",
-            "count": "count non-null",
-            "count_distinct": "count distinct",
-            "min": "minimum",
-            "max": "maximum",
-            "median": "percentile",
-        }
-
         if not metric.sql:
             return self._export_metric_calc(metric)
 
-        calculation_method = method_mapping.get(metric.agg, "sum")
+        calculation_method = _SML_AGG_METHOD_MAP[metric.agg]
         metric_def = {
             "unique_name": metric.name,
             "object_type": "metric",
@@ -1600,11 +1790,19 @@ class AtScaleSMLAdapter(BaseAdapter):
             calculation["format"] = metric.format
         return calculation
 
-    def _resolve_relationship_level(self, related_model: Model | None, rel: Relationship, join_column: str) -> str:
+    def _resolve_relationship_level(
+        self, related_model: Model | None, rel: Relationship, join_columns: list[str]
+    ) -> str:
+        target_key_cols = (
+            rel.foreign_key_columns if rel.type in {"one_to_many", "one_to_one"} else rel.primary_key_columns
+        )
+        target_key = target_key_cols[0] if target_key_cols else None
+        first_join = join_columns[0] if join_columns else None
         if not related_model:
-            return rel.primary_key or "id"
+            return target_key or "id"
 
-        candidates = [rel.primary_key, related_model.primary_key, join_column]
+        related_pk = related_model.primary_key_columns[0] if related_model.primary_key_columns else None
+        candidates = [target_key, related_pk, first_join]
         for candidate in candidates:
             if not candidate:
                 continue
@@ -1621,7 +1819,7 @@ class AtScaleSMLAdapter(BaseAdapter):
         if related_model.dimensions:
             return related_model.dimensions[0].name
 
-        return rel.primary_key or related_model.primary_key or "id"
+        return target_key or related_pk or "id"
 
     def _export_model(self, model: Model, models: dict[str, Model]) -> dict[str, Any]:
         model_def: dict[str, Any] = {
@@ -1633,14 +1831,17 @@ class AtScaleSMLAdapter(BaseAdapter):
         if model.relationships:
             relationships = []
             for rel in model.relationships:
-                join_column = rel.foreign_key or f"{rel.name}_id"
+                if rel.type in {"one_to_many", "one_to_one"}:
+                    join_columns = list(rel.primary_key_columns or model.primary_key_columns or [f"{rel.name}_id"])
+                else:
+                    join_columns = list(rel.foreign_key_columns or [f"{rel.name}_id"])
                 related_model = models.get(rel.related_model)
-                related_level = self._resolve_relationship_level(related_model, rel, join_column)
+                related_level = self._resolve_relationship_level(related_model, rel, join_columns)
 
                 relationships.append(
                     {
                         "unique_name": f"{model.name}_{rel.name}",
-                        "from": {"dataset": model.name, "join_columns": [join_column]},
+                        "from": {"dataset": model.name, "join_columns": join_columns},
                         "to": {"dimension": rel.related_model, "level": related_level},
                         "type": rel.type,
                     }

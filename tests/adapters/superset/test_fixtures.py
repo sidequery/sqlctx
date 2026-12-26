@@ -234,9 +234,7 @@ class TestEcommerceProductsParsing:
     def test_decimal_type(self, model):
         """DECIMAL(p,s) columns are mapped to numeric."""
         price = model.get_dimension("price")
-        # DECIMAL(p,s) not recognized by adapter type check (only INT, NUMERIC, FLOAT, DOUBLE)
-        # Falls back to categorical
-        assert price.type == "categorical"
+        assert price.type == "numeric"
 
     def test_boolean_type(self, model):
         """BOOLEAN columns are mapped to boolean."""

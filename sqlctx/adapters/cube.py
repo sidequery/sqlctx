@@ -1,5 +1,6 @@
 """Cube adapter for importing Cube.js semantic models."""
 
+import math
 import os
 import re
 import warnings
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from sqlctx.adapters.base import BaseAdapter
+from sqlctx.adapters.base import BaseAdapter, reject_unsupported_export
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
@@ -17,7 +18,7 @@ from sqlctx.core.pre_aggregation import Index, PreAggregation, RefreshKey
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph
-from sqlctx.fidelity import record_export_note, record_import_note
+from sqlctx.fidelity import record_export_note, record_import_feature, record_import_note
 from sqlctx.sql.fragment import (
     mask_sql_literals_comments_and_quoted_identifiers,
     parse_sql_fragment,
@@ -117,9 +118,10 @@ def _remove_generated_meta(member, exported: dict) -> dict:
     return result
 
 
-# Matches a Cube member reference: ${cube.col}, {cube.col}, ${CUBE}.col, {cube}.col, etc.
+# Matches a Cube member reference: ${cube.col}, {cube.col}, ${CUBE}.col, {cube}.col,
+# including quoted trailing column identifiers like ${CUBE}."user_id" or ${CUBE}.`user_id`.
 # group(1) = content inside braces, group(2) = optional trailing ".column".
-_CUBE_MEMBER_RE = re.compile(r"\$?\{([^}]+)\}(?:\.(\w+))?")
+_CUBE_MEMBER_RE = re.compile(r"\$?\{([^}]+)\}(?:\.(\"[^\"]+\"|`[^`]+`|\w+))?")
 
 # Preserve literals and SQL comments while rewriting executable Cube references.
 # Only a member match sets group(1) and group(2).
@@ -179,19 +181,23 @@ def _normalize_cube_sql(sql: str | None, cube_name: str | None = None) -> str | 
     return _CUBE_MEMBER_OR_STRING_RE.sub(repl, sql)
 
 
-# Cube join "relationship" values -> sqlctx relationship types. Cube accepts both the
-# camelCase forms (belongsTo/hasMany/hasOne) and the snake_case forms.
+# Cube join "relationship" values -> sqlctx relationship types. Lookup is normalized
+# case-insensitively to handle camelCase, snake_case, and uppercase spellings.
 _CUBE_RELATIONSHIP_MAP = {
-    "belongsTo": "many_to_one",
-    "hasMany": "one_to_many",
-    "hasOne": "one_to_one",
-    # Legacy snake_case aliases Cube also accepts.
+    "belongsto": "many_to_one",
+    "hasmany": "one_to_many",
+    "hasone": "one_to_one",
     "belongs_to": "many_to_one",
     "has_many": "one_to_many",
     "has_one": "one_to_one",
     "many_to_one": "many_to_one",
+    "manytoone": "many_to_one",
     "one_to_many": "one_to_many",
+    "onetomany": "one_to_many",
     "one_to_one": "one_to_one",
+    "onetoone": "one_to_one",
+    "many_to_many": "many_to_many",
+    "manytomany": "many_to_many",
 }
 
 # Directories pruned when scanning a Cube project root for .js files: a YAML-only adapter
@@ -199,75 +205,191 @@ _CUBE_RELATIONSHIP_MAP = {
 _JS_SCAN_SKIP_DIRS = {"node_modules", "dist", "build", ".git", ".venv", "__pycache__"}
 
 
-def _sql_literal(value: object) -> str:
-    """Render a Cube filter value as a SQL literal, escaping single quotes in strings."""
+def _escape_jinja_literal(text: str) -> str:
+    """Prevent literal strings from being interpreted as Jinja templates in SecurityPolicy."""
+    if "{{" not in text and "{%" not in text and "{#" not in text:
+        return text
+    chunks: list[str] = []
+    pos = 0
+    lower = text.lower()
+    while True:
+        idx = lower.find("endraw", pos)
+        if idx == -1:
+            chunks.append(f"{{% raw %}}{text[pos:]}{{% endraw %}}")
+            break
+        chunks.append(f"{{% raw %}}{text[pos:idx + 3]}{{% endraw %}}")
+        pos = idx + 3
+    return "".join(chunks)
+
+
+def _sql_literal(value: object) -> str | None:
+    """Render a Cube filter value as a SQL literal, escaping single quotes and Jinja syntax.
+
+    Returns ``None`` for non-scalar / ``None`` / non-finite float values so the caller
+    fails closed rather than emitting broken SQL (``col = nan`` / ``col = None``).
+    """
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return None
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
         return str(value)
-    return "'" + str(value).replace("'", "''") + "'"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return str(value)
+    escaped = _escape_jinja_literal(str(value).replace("'", "''"))
+    return f"'{escaped}'"
 
 
-def _cube_filter_to_sql(member: str, operator: str, values: list) -> str | None:
+def _like_pattern_sql(prefix: str, value: object, suffix: str) -> str | None:
+    """Render a SQL LIKE pattern, escaping literal ``%``, ``_``, and ``!`` wildcards."""
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    raw = str(value)
+    needs_escape = any(ch in raw for ch in ("%", "_", "!"))
+    escaped_pattern = raw.replace("!", "!!").replace("%", "!%").replace("_", "!_") if needs_escape else raw
+    literal = _sql_literal(f"{prefix}{escaped_pattern}{suffix}")
+    if literal is None:
+        return None
+    return f"{literal} ESCAPE '!'" if needs_escape else literal
+
+
+def _cube_filter_to_sql(
+    member: str, operator: str, values: list, *, cube_name: str | None = None
+) -> tuple[str | None, str | None]:
     """Translate one Cube row_level filter (member/operator/values) to a SQL fragment.
 
-    Returns None for operators that have no mechanical SQL equivalent here (the caller
-    records them as unmapped). Member references like ``{CUBE}.status`` are reduced to the
-    bare column name; the enforcement layer scopes the fragment to the owning model's CTE.
+    Returns ``(sql, unmapped_reason)``. Member references to another cube (foreign members)
+    or dynamic ``security_context`` expressions cannot be safely rewritten to bare local
+    columns and return ``(None, reason)`` so the caller fails closed.
     """
-    # Strip a leading Cube self-reference (``{CUBE}.col`` / ``{cube_name}.col``) and any prefix.
-    col = re.sub(r"^\{[^}]*\}\.", "", member or "")
-    col = col.split(".")[-1] if "." in col else col
+    raw_member = (member or "").strip()
+    if not raw_member:
+        return None, "member"
+
+    # Parse self-cube prefixes ({CUBE}.col, ${CUBE}.col, {cube_name}.col, cube_name.col)
+    # and reject foreign cube prefixes instead of silently stripping them.
+    self_prefixes = {"CUBE"}
+    if cube_name:
+        self_prefixes.add(cube_name)
+
+    braced_match = re.fullmatch(r"\$?\{([^}]+)\}(?:\.(.+))?", raw_member)
+    if braced_match:
+        head, col = _split_cube_ref(braced_match.group(1), braced_match.group(2))
+        if col is None:
+            col = head
+        elif head not in self_prefixes:
+            return None, "foreign_member"
+    elif "." in raw_member:
+        head, col = raw_member.split(".", 1)
+        if head not in self_prefixes:
+            return None, "foreign_member"
+    else:
+        col = raw_member
+
+    if not col or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", col):
+        return None, "member"
+
     op = (operator or "").strip()
     # Operators without operands still map (set/notSet); everything else needs LITERAL values.
     # Cube also allows dynamic values (e.g. ``values: security_context.auth.userAttributes.x``),
-    # which arrive as a string, not a list. Those cannot be translated to static SQL -- treat the
-    # filter as unmapped rather than iterating the string character by character.
+    # which arrive as a string or reference security_context inside a list.
     if op in ("set", "notSet"):
         vals: list = []
     elif isinstance(values, (list, tuple)):
         vals = list(values)
+        for v in vals:
+            if isinstance(v, str) and (
+                "security_context" in v.lower() or "securitycontext" in v.lower()
+            ):
+                return None, "security_context"
     else:
-        return None
+        return None, f"operator:{op}"
+
     if op in ("equals", "in"):
-        if len(vals) == 1:
-            return f"{col} = {_sql_literal(vals[0])}"
-        return f"{col} IN ({', '.join(_sql_literal(v) for v in vals)})" if vals else None
+        if not vals:
+            return None, f"operator:{op}"
+        rendered = [_sql_literal(v) for v in vals]
+        if any(item is None for item in rendered):
+            return None, f"operator:{op}"
+        if len(rendered) == 1:
+            return f"{col} = {rendered[0]}", None
+        return f"{col} IN ({', '.join(rendered)})", None
     if op in ("notEquals", "notIn"):
-        if len(vals) == 1:
-            return f"{col} != {_sql_literal(vals[0])}"
-        return f"{col} NOT IN ({', '.join(_sql_literal(v) for v in vals)})" if vals else None
+        if not vals:
+            return None, f"operator:{op}"
+        rendered = [_sql_literal(v) for v in vals]
+        if any(item is None for item in rendered):
+            return None, f"operator:{op}"
+        if len(rendered) == 1:
+            return f"{col} != {rendered[0]}", None
+        return f"{col} NOT IN ({', '.join(rendered)})", None
     if op == "contains":
-        return " OR ".join(f"{col} LIKE {_sql_literal('%' + str(v) + '%')}" for v in vals) if vals else None
+        if not vals:
+            return None, f"operator:{op}"
+        patterns = [_like_pattern_sql("%", v, "%") for v in vals]
+        if any(p is None for p in patterns):
+            return None, f"operator:{op}"
+        return " OR ".join(f"{col} LIKE {p}" for p in patterns), None
     if op == "notContains":
-        return " AND ".join(f"{col} NOT LIKE {_sql_literal('%' + str(v) + '%')}" for v in vals) if vals else None
+        if not vals:
+            return None, f"operator:{op}"
+        patterns = [_like_pattern_sql("%", v, "%") for v in vals]
+        if any(p is None for p in patterns):
+            return None, f"operator:{op}"
+        return " AND ".join(f"{col} NOT LIKE {p}" for p in patterns), None
     if op == "startsWith":
-        return " OR ".join(f"{col} LIKE {_sql_literal(str(v) + '%')}" for v in vals) if vals else None
+        if not vals:
+            return None, f"operator:{op}"
+        patterns = [_like_pattern_sql("", v, "%") for v in vals]
+        if any(p is None for p in patterns):
+            return None, f"operator:{op}"
+        return " OR ".join(f"{col} LIKE {p}" for p in patterns), None
     if op == "endsWith":
-        return " OR ".join(f"{col} LIKE {_sql_literal('%' + str(v))}" for v in vals) if vals else None
+        if not vals:
+            return None, f"operator:{op}"
+        patterns = [_like_pattern_sql("%", v, "") for v in vals]
+        if any(p is None for p in patterns):
+            return None, f"operator:{op}"
+        return " OR ".join(f"{col} LIKE {p}" for p in patterns), None
     if op in ("gt", "gte", "lt", "lte") and vals:
+        rendered_val = _sql_literal(vals[0])
+        if rendered_val is None:
+            return None, f"operator:{op}"
         sql_op = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[op]
-        return f"{col} {sql_op} {_sql_literal(vals[0])}"
+        return f"{col} {sql_op} {rendered_val}", None
     if op == "set":
-        return f"{col} IS NOT NULL"
+        return f"{col} IS NOT NULL", None
     if op == "notSet":
-        return f"{col} IS NULL"
-    return None
+        return f"{col} IS NULL", None
+    return None, f"operator:{op}"
 
 
-def _access_policy_to_security(access_policy: object) -> tuple[SecurityPolicy | None, set[str]]:
+def _access_policy_to_security(
+    access_policy: object, *, cube_name: str | None = None
+) -> tuple[SecurityPolicy | None, set[str]]:
     """Map a Cube ``access_policy`` to a SecurityPolicy, returning (policy, unmapped_constructs).
 
     Translates the mechanical subset -- ``row_level.filters`` with member/operator/values --
-    into ANDed SQL row filters. Role/condition gating and member-level rules have no direct
-    equivalent and are reported as unmapped so the caller can warn and preserve them in meta.
+    into ANDed SQL row filters. Role/condition gating, member-level rules, ``allow_all: false``,
+    nested boolean filters, foreign members, and dynamic ``security_context`` expressions are
+    reported as unmapped so the caller fails closed (``SecurityPolicy(access=False)``).
     """
-    if not isinstance(access_policy, list):
+    if access_policy is None:
         return None, set()
+    if not isinstance(access_policy, list):
+        return None, {"access_policy"}
     row_filters: list[str] = []
     unmapped: set[str] = set()
+    deny_all = False
+    if len(access_policy) > 1:
+        unmapped.add("multi_policy")
     for policy in access_policy:
         if not isinstance(policy, dict):
+            unmapped.add("access_policy")
             continue
         if policy.get("conditions"):
             unmapped.add("conditions")
@@ -275,19 +397,38 @@ def _access_policy_to_security(access_policy: object) -> tuple[SecurityPolicy | 
             unmapped.add("role")
         if policy.get("member_level"):
             unmapped.add("member_level")
-        row_level = policy.get("row_level") or {}
+        row_level = policy.get("row_level")
+        if row_level is None:
+            row_level = {}
+        elif not isinstance(row_level, dict):
+            unmapped.add("row_level")
+            continue
+        if row_level.get("allow_all") is False:
+            unmapped.add("allow_all")
+            deny_all = True
         combine = str(row_level.get("filters_type") or "and").lower()
+        if combine not in ("and", "or"):
+            unmapped.add("filters_type")
         filters = row_level.get("filters") or []
+        if not isinstance(filters, list):
+            unmapped.add("filters")
+            continue
         fragments: list[str] = []
         for filt in filters:
             if not isinstance(filt, dict):
+                unmapped.add("filters")
                 continue
             if "and" in filt or "or" in filt:
                 unmapped.add("nested_filters")
                 continue
-            sql = _cube_filter_to_sql(filt.get("member", ""), filt.get("operator", ""), filt.get("values", []))
+            sql, reason = _cube_filter_to_sql(
+                filt.get("member", ""),
+                filt.get("operator", ""),
+                filt.get("values", []),
+                cube_name=cube_name,
+            )
             if sql is None:
-                unmapped.add(f"operator:{filt.get('operator')}")
+                unmapped.add(reason or f"operator:{filt.get('operator')}")
             else:
                 fragments.append(f"({sql})" if " OR " in sql or " AND " in sql else sql)
         if not fragments:
@@ -302,6 +443,8 @@ def _access_policy_to_security(access_policy: object) -> tuple[SecurityPolicy | 
             row_filters.append("(" + " OR ".join(fragments) + ")")
         else:
             row_filters.append(" AND ".join(fragments))
+    if deny_all:
+        return SecurityPolicy(access=False, row_filters=row_filters), unmapped
     if not row_filters:
         return None, unmapped
     return SecurityPolicy(row_filters=row_filters), unmapped
@@ -660,7 +803,7 @@ def _bind_view_source(
         column = dim.sql_expr.removeprefix("{model}.") if dim else None
         if not column or not column.isidentifier():
             raise ValueError("default_filters require projected physical dimensions")
-        predicate = _cube_filter_to_sql(column, condition.get("operator"), condition.get("values"))
+        predicate, _ = _cube_filter_to_sql(column, condition.get("operator"), condition.get("values"))
         if not predicate:
             raise ValueError("default_filters contain unsupported expressions")
         view.invariant_filters.append(f"({predicate})")
@@ -946,7 +1089,12 @@ class CubeAdapter(BaseAdapter):
         if is_simple_equality:
             from_col = next(col for side, col in refs if side == "from")
             to_col = next(col for side, col in refs if side == "to")
-            return native_sql, from_col, to_col
+            # Strip matching quote delimiters if the underlying identifier is plain;
+            # keep full native_sql when quoted identifiers contain spaces/special chars.
+            unquoted_from = from_col[1:-1] if len(from_col) >= 2 and from_col[0] == from_col[-1] and from_col[0] in ('"', "`") else from_col
+            unquoted_to = to_col[1:-1] if len(to_col) >= 2 and to_col[0] == to_col[-1] and to_col[0] in ('"', "`") else to_col
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", unquoted_from) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", unquoted_to):
+                return native_sql, unquoted_from, unquoted_to
         return native_sql, None, None
 
     def _relationship_from_join(self, join_def: dict, self_name: str) -> Relationship | None:
@@ -956,7 +1104,11 @@ class CubeAdapter(BaseAdapter):
             return None
 
         raw_relationship = join_def.get("relationship", "many_to_one")
-        rel_type = _CUBE_RELATIONSHIP_MAP.get(raw_relationship) if isinstance(raw_relationship, str) else None
+        rel_type = (
+            _CUBE_RELATIONSHIP_MAP.get(raw_relationship.strip().lower())
+            if isinstance(raw_relationship, str)
+            else None
+        )
         metadata = {}
         if rel_type is None:
             metadata["cube_approximate_relationship"] = raw_relationship
@@ -1029,17 +1181,20 @@ class CubeAdapter(BaseAdapter):
         if not name:
             return None
 
-        # Get table name and extends
+        # Get table name and extends (accept both snake_case and camelCase)
         table = cube_def.get("sql_table")
+        if table is None:
+            table = cube_def.get("sqlTable")
         sql = cube_def.get("sql")
         extends = cube_def.get("extends")
         cube_meta = cube_def.get("meta")
 
         # Cube-level governance/visibility fields. Row-level access_policy filters map to an
-        # enforced SecurityPolicy; anything we cannot translate is preserved in meta and warned.
+        # enforced SecurityPolicy; any untranslatable policy fails closed (access=False) so
+        # restricted cubes never silently execute unrestricted.
         extra_meta = {}
         access_policy = cube_def.get("access_policy")
-        security_policy, unmapped_policy = _access_policy_to_security(access_policy)
+        security_policy, unmapped_policy = _access_policy_to_security(access_policy, cube_name=name)
         if access_policy is not None:
             extra_meta["access_policy"] = access_policy
         if cube_def.get("public") is False or cube_def.get("shown") is False:
@@ -1048,16 +1203,23 @@ class CubeAdapter(BaseAdapter):
             cosmetic_val = cube_def.get(cosmetic_key)
             if cosmetic_val is not None:
                 extra_meta[cosmetic_key] = cosmetic_val
-        if security_policy is not None and security_policy.row_filters:
-            imported = f"{len(security_policy.row_filters)} row-level filter(s) imported as an enforced SecurityPolicy"
-            if unmapped_policy:
-                warnings.warn(
-                    f"Cube '{name}': {imported}; some access_policy constructs "
-                    f"({', '.join(sorted(unmapped_policy))}) could not be translated and are preserved in meta only.",
-                    CubeImportWarning,
-                    stacklevel=2,
-                )
-        elif access_policy is not None or extra_meta.get("public") is False:
+        if access_policy is not None and (unmapped_policy or security_policy is None):
+            # Fail closed: untranslatable access_policy constructs must deny access at query time.
+            security_policy = SecurityPolicy(
+                access=False,
+                row_filters=security_policy.row_filters if security_policy is not None else [],
+            )
+            detail = (
+                f"Cube '{name}' access_policy uses untranslatable constructs "
+                f"({', '.join(sorted(unmapped_policy)) or 'unmapped'}); failing closed (access=False)"
+            )
+            record_import_feature("access_policy", "rejected", source="Cube", location=name, detail=detail)
+            warnings.warn(
+                f"{detail}; preserved in meta only.",
+                CubeImportWarning,
+                stacklevel=2,
+            )
+        elif security_policy is None and extra_meta.get("public") is False:
             warnings.warn(
                 f"Cube '{name}' uses access_policy/public visibility controls that sqlctx "
                 f"could not translate; preserved in meta only.",
@@ -1082,8 +1244,8 @@ class CubeAdapter(BaseAdapter):
             if dim:
                 dimensions.append(dim)
 
-                # Check if this is a primary key
-                if dim_def.get("primary_key"):
+                # Check if this is a primary key (snake_case or camelCase)
+                if dim_def.get("primary_key") or dim_def.get("primaryKey"):
                     primary_keys.append(dim.name)
 
         # Parse measures
@@ -1128,6 +1290,9 @@ class CubeAdapter(BaseAdapter):
                 pre_aggregations.append(preagg)
 
         # Build kwargs, omitting None table/sql/primary_key so inheritance can provide them
+        model_metadata = _source_metadata(cube_def, ("hierarchies",))
+        if segments:
+            model_metadata["cube"] = {**(model_metadata.get("cube") or {}), "physical_segments": True}
         model_kwargs = {
             "name": name,
             "relationships": relationships,
@@ -1135,7 +1300,7 @@ class CubeAdapter(BaseAdapter):
             "metrics": measures,
             "segments": segments,
             "pre_aggregations": pre_aggregations,
-            "metadata": _source_metadata(cube_def, ("hierarchies",)),
+            "metadata": model_metadata,
         }
         if primary_keys:
             model_kwargs["primary_key"] = primary_keys[0] if len(primary_keys) == 1 else primary_keys
@@ -1152,6 +1317,8 @@ class CubeAdapter(BaseAdapter):
             model_kwargs["description"] = desc
         if security_policy is not None and (security_policy.row_filters or security_policy.access is not True):
             model_kwargs["security"] = security_policy
+            if access_policy is not None:
+                model_metadata["cube_imported_security"] = security_policy.model_dump()
 
         return Model(**model_kwargs)
 
@@ -1361,11 +1528,25 @@ class CubeAdapter(BaseAdapter):
         type_mapping = {
             "count": "count",
             "count_distinct": "count_distinct",
+            "countDistinct": "count_distinct",
             "count_distinct_approx": "approx_count_distinct",
+            "countDistinctApprox": "approx_count_distinct",
             "sum": "sum",
             "avg": "avg",
             "min": "min",
             "max": "max",
+            "stddev": "stddev",
+            "stddev_samp": "stddev",
+            "stddevSamp": "stddev",
+            "stddev_pop": "stddev_pop",
+            "stddevPop": "stddev_pop",
+            "variance": "variance",
+            "var_samp": "variance",
+            "varSamp": "variance",
+            "variance_pop": "variance_pop",
+            "var_pop": "variance_pop",
+            "varPop": "variance_pop",
+            "variancePop": "variance_pop",
             "number": None,  # Calculated measures - determine type from context
         }
 
@@ -1998,16 +2179,29 @@ class CubeAdapter(BaseAdapter):
             if default_ui_filters is not None:
                 meta["default_ui_filters"] = default_ui_filters
 
-        # View-level access_policy (RBAC) has no first-class equivalent; preserve + warn.
+        # View-level access_policy: translate if purely mechanical, otherwise fail closed.
         access_policy = view_def.get("access_policy")
+        view_security: SecurityPolicy | None = None
         if access_policy is not None:
             meta["access_policy"] = access_policy
-            warnings.warn(
-                f"Cube view '{name}' defines access_policy (RBAC), which sqlctx does not "
-                f"enforce; preserved in meta only.",
-                CubeImportWarning,
-                stacklevel=2,
-            )
+            parsed_policy, unmapped_view_policy = _access_policy_to_security(access_policy, cube_name=name)
+            if unmapped_view_policy or parsed_policy is None:
+                view_security = SecurityPolicy(
+                    access=False,
+                    row_filters=parsed_policy.row_filters if parsed_policy is not None else [],
+                )
+                detail = (
+                    f"Cube view '{name}' defines access_policy (RBAC) that sqlctx cannot "
+                    f"faithfully enforce; failing closed (access=False)"
+                )
+                record_import_feature("access_policy", "rejected", source="Cube", location=name, detail=detail)
+                warnings.warn(
+                    f"{detail}; preserved in meta only.",
+                    CubeImportWarning,
+                    stacklevel=2,
+                )
+            else:
+                view_security = parsed_policy
         view_title = view_def.get("title")
         if view_title is not None:
             meta["title"] = view_title
@@ -2018,6 +2212,7 @@ class CubeAdapter(BaseAdapter):
             dimensions=dimensions,
             metrics=metrics,
             meta=meta,
+            security=view_security,
         )
         try:
             if view_def.get("extends") and not parent_model:
@@ -2107,6 +2302,29 @@ class CubeAdapter(BaseAdapter):
         from sqlctx.core.inheritance import resolve_model_inheritance
 
         resolved_models = resolve_model_inheritance(graph.models)
+
+        security_problems: list[tuple[str, str, str]] = []
+        for model_name, model in resolved_models.items():
+            if model.security is None:
+                continue
+            if model.meta and model.meta.get("cube_type") == "view":
+                continue
+            top_level = _cube_internal(model.meta).get("top_level")
+            imported_sec = (model.metadata or {}).get("cube_imported_security")
+            has_preserved = (
+                isinstance(top_level, dict)
+                and "access_policy" in top_level
+                and imported_sec == model.security.model_dump()
+            )
+            if not has_preserved:
+                security_problems.append(
+                    (
+                        "security",
+                        model_name,
+                        f"model {model_name!r} defines security policies that Cube export cannot represent",
+                    )
+                )
+        reject_unsupported_export("cube", security_problems)
 
         for name, metric in graph.metrics.items():
             declared = graph.metric_owners.get(name)
