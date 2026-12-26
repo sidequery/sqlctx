@@ -281,7 +281,7 @@ class TestBuildSymmetricAggregateSql:
             dialect="postgres",
         )
 
-        assert "hashtext(order_id::text)::numeric" in sql
+        assert "hashtextextended(order_id::text, 0)::numeric" in sql
         assert "1000000000000" in sql
 
     def test_postgresql_dialect_alias(self):
@@ -1121,7 +1121,7 @@ class TestSymmetricAggregateEdgeCases:
         )
 
         result = conn.execute(f"SELECT {symmetric_sql} FROM joined_data").fetchone()[0]
-        assert result == 0
+        assert result is None
 
     def test_avg_with_zero_count(self, conn):
         """Test AVG returns NULL when count is zero (empty set)."""
@@ -1171,3 +1171,97 @@ class TestBigQueryBignumericOverflow:
             dialect="bigquery",
         )
         assert "BIGNUMERIC" in sql
+
+
+class TestSymmetricAggregateHardeningRegressions:
+    """Regression tests for float64 precision, overflow, NULL PKs, dialect dispatch, and expression aliasing."""
+
+    def test_duckdb_double_measure_preserves_precision(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("""
+            CREATE TABLE orders AS
+            SELECT * FROM (VALUES (1, 10.25::DOUBLE), (2, 0.50::DOUBLE), (3, 100.125::DOUBLE)) AS t(order_id, amount)
+        """)
+        conn.execute("""
+            CREATE TABLE items AS
+            SELECT * FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, 3), (6, 3)) AS t(item_id, order_id)
+        """)
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", model_alias="o", dialect="duckdb")
+        val = conn.execute(
+            f"SELECT {sql} FROM orders o JOIN items i ON o.order_id = i.order_id"
+        ).fetchone()[0]
+        assert float(val) == pytest.approx(110.875)
+
+    def test_duckdb_decimal_18_8_no_overflow(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("""
+            CREATE TABLE orders AS
+            SELECT i AS order_id, CAST(i * 1.25 AS DECIMAL(18, 8)) AS amount
+            FROM generate_series(1, 1000) AS t(i)
+        """)
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="duckdb")
+        val = conn.execute(f"SELECT {sql} FROM orders").fetchone()[0]
+        assert float(val) == pytest.approx(sum(i * 1.25 for i in range(1, 1001)), rel=1e-6)
+
+    def test_duckdb_null_primary_key_rows_excluded(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("""
+            CREATE TABLE orders AS
+            SELECT * FROM (VALUES (1, 100.0), (NULL, 999.0), (2, 50.0)) AS t(order_id, amount)
+        """)
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="duckdb")
+        val = conn.execute(f"SELECT {sql} FROM orders").fetchone()[0]
+        assert float(val) == pytest.approx(150.0)
+
+    def test_duckdb_zero_sum_not_null(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("CREATE TABLE orders AS SELECT * FROM (VALUES (1, 0.0), (2, NULL)) AS t(order_id, amount)")
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="duckdb")
+        val = conn.execute(f"SELECT {sql} FROM orders").fetchone()[0]
+        assert val is not None
+        assert float(val) == pytest.approx(0.0)
+
+    def test_dialect_exact_casts_and_normalization(self):
+        db_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="  DATABRICKS ")
+        assert "CAST(xxhash64(CAST(order_id AS STRING)) AS DECIMAL(38, 0))" in db_sql
+        assert "CAST(COALESCE(amount, 0) AS DECIMAL(38, 4))" in db_sql
+
+        ch_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="ClickHouse")
+        assert "Int256" in ch_sql
+        assert "Decimal(76, 6)" in ch_sql
+
+        pg_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="POSTGRESQL")
+        assert "hashtextextended(order_id::text, 0)::numeric" in pg_sql
+        assert "CAST(COALESCE(amount, 0) AS numeric)" in pg_sql
+
+        sf_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="Snowflake")
+        assert "CAST(COALESCE(amount, 0) AS NUMBER(38, 4))" in sf_sql
+
+        bq_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="BigQuery")
+        assert "CAST(COALESCE(amount, 0) AS BIGNUMERIC)" in bq_sql
+
+    def test_unsupported_dialect_rejected(self):
+        with pytest.raises(ValueError, match="Unsupported dialect"):
+            build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="sqlite")
+
+    def test_approx_count_distinct_dialect_dispatch(self):
+        assert build_symmetric_aggregate_sql("user_id", "order_id", "approx_count_distinct", dialect="clickhouse") == "uniq(user_id)"
+        assert build_symmetric_aggregate_sql("user_id", "order_id", "approx_count_distinct", dialect="duckdb") == "APPROX_COUNT_DISTINCT(user_id)"
+        for bad_dialect in ("postgres", "postgresql", "mysql", "sqlite"):
+            with pytest.raises(ValueError, match="(?i)approx_count_distinct"):
+                build_symmetric_aggregate_sql("user_id", "order_id", "approx_count_distinct", dialect=bad_dialect)
+
+    def test_expression_measure_qualifies_columns_not_keywords(self):
+        sql = build_symmetric_aggregate_sql(
+            measure_expr="CASE WHEN status = 'paid' THEN price * quantity ELSE 0 END",
+            primary_key="order_id",
+            agg_type="sum",
+            dialect="duckdb",
+            model_alias="o",
+        )
+        assert "o.CASE" not in sql
+        assert "o.status" in sql
+        assert "o.price" in sql
+        assert "o.quantity" in sql
+        assert "o.order_id" in sql
+

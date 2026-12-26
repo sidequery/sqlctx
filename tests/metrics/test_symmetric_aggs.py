@@ -22,7 +22,7 @@ def test_build_symmetric_aggregate_sum():
     assert "SUM(DISTINCT" in sql
     assert "HASH(order_id)" in sql
     assert "HUGEINT" in sql
-    assert "+ COALESCE(amount, 0))" in sql
+    assert "+ CAST(COALESCE(amount, 0) AS DECIMAL(38, 4))" in sql
 
 
 def test_build_symmetric_aggregate_sum_with_alias():
@@ -36,7 +36,7 @@ def test_build_symmetric_aggregate_sum_with_alias():
 
     # Check key components with alias are present
     assert "HASH(orders_cte.order_id)" in sql
-    assert "COALESCE(orders_cte.amount, 0))" in sql
+    assert "CAST(COALESCE(orders_cte.amount, 0) AS DECIMAL(38, 4))" in sql
 
 
 def test_build_symmetric_aggregate_avg():
