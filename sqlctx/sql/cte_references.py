@@ -106,15 +106,45 @@ def rename_references(root: exp.Expression, renames: dict[str, str]) -> None:
         table.set("this", exp.to_identifier(replacement, quoted=True))
 
 
+def _rename_outer_cte_references(root: exp.Expression, renames: dict[str, str]) -> None:
+    """Rename unqualified table references to outer CTEs without hijacking inner shadowing CTEs."""
+    initial = {k.lower(): v for k, v in renames.items()}
+    pending: list[tuple[exp.Expression, dict[str, str]]] = [(root, initial)]
+    while pending:
+        node, active = pending.pop()
+        if not active:
+            continue
+        if isinstance(node, exp.Table) and _is_unqualified(node):
+            replacement = active.get(node.name.lower())
+            if replacement is not None:
+                if not node.alias:
+                    node.set("alias", exp.TableAlias(this=node.this.copy()))
+                node.set("this", exp.to_identifier(replacement, quoted=True))
+        with_clause = node.args.get("with_")
+        if with_clause is not None:
+            is_recursive = bool(with_clause.args.get("recursive"))
+            for cte in with_clause.expressions:
+                cte_name = cte.alias.lower()
+                if is_recursive:
+                    active = {k: v for k, v in active.items() if k != cte_name}
+                    pending.append((cte.this, active))
+                else:
+                    pending.append((cte.this, active))
+                    active = {k: v for k, v in active.items() if k != cte_name}
+        pending.extend((child, active) for child in node.iter_expressions() if child is not with_clause)
+
+
 def rename_ctes_in_fragment(sql: str, renames: dict[str, str], dialect: str) -> str:
     """Apply CTE renames to the subqueries of a clause held as text."""
+    if not renames:
+        return sql
 
     def rename(query_sql: str) -> str:
         try:
-            query = mark_cte_references(parse_fragment(query_sql, dialect), renames)
+            query = parse_fragment(query_sql, dialect)
         except SqlglotError:
             return query_sql
-        rename_references(query, renames)
+        _rename_outer_cte_references(query, renames)
         return query.sql(dialect=dialect)
 
     return rewrite_subqueries(sql, rename, dialect)
@@ -136,7 +166,12 @@ def rewrite_subqueries(sql: str, rewrite: Callable[[str], str], dialect: str) ->
         depth, close = 1, index
         while depth:
             close += 1
+            if close >= len(tokens):
+                break
             depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(tokens[close].token_type, 0)
+        if depth != 0:
+            index += 1
+            continue
         start, end = tokens[index].end + 1, tokens[close].start
         pieces += [sql[cursor:start], rewrite(sql[start:end])]
         cursor, index = end, close + 1

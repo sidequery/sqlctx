@@ -111,7 +111,7 @@ def wrap_table_calculations(sql, catalog, names, order_by, dialect, *, aliases=N
             result = f"(SELECT PERCENTILE_CONT({calc.percentile}) WITHIN GROUP (ORDER BY {field}) FROM {previous})"
         elif calc.type == "rank":
             position, boundary = quote(reserved + "position"), quote(reserved + "boundary")
-            rank_order = f"ORDER BY {value} DESC, {ordinal}"
+            rank_order = f"ORDER BY {field} DESC NULLS LAST, {ordinal}"
             rank_cte = f"{reserved}rank{index}"
             ctes.append(
                 f"{rank_cte} AS (SELECT *, ROW_NUMBER() OVER ({rank_order}) AS {position}, CASE WHEN {field} IS DISTINCT FROM LAG({field}) OVER ({rank_order}) THEN 1 ELSE 0 END AS {boundary} FROM {previous})"

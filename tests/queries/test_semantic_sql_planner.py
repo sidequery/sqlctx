@@ -3152,8 +3152,8 @@ def test_set_operation_mismatched_branch_projection_is_rejected(semantic_layer):
 
     explanation = rewriter.explain(sql)
 
-    assert explanation.chosen_plan == "passthrough_plain_sql"
-    assert explanation.semantic_islands == []
+    assert explanation.chosen_plan == "semantic_plus_postprocess"
+    assert len(explanation.semantic_islands) == 2
     assert explanation.rejected_rules["set_operation_branch_optimization"] == (
         "set operation branch projections do not align"
     )
@@ -3168,8 +3168,8 @@ def test_set_operation_branch_order_by_is_rejected(semantic_layer):
 
     explanation = _python_plan(semantic_layer, sql)
 
-    assert explanation.chosen_plan == "passthrough_plain_sql"
-    assert explanation.semantic_islands == []
+    assert explanation.chosen_plan == "semantic_plus_postprocess"
+    assert len(explanation.semantic_islands) == 2
     assert explanation.rejected_rules["set_operation_branch_optimization"] == (
         "branch-level ORDER BY is not safe to optimize inside a set operation"
     )

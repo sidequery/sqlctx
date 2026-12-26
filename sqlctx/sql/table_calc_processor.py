@@ -4,9 +4,16 @@ Table calculations are applied to query results after they're fetched from the d
 """
 
 import ast
+from decimal import Decimal
+import math
 import operator
+import re
 
 from sqlctx.core.table_calculation import TableCalculation
+
+_FIELD_REF_RE = re.compile(r"\$\{([^}]+)\}")
+_MAX_EXPONENT = 1000
+_MAX_INT_RESULT_BITS = 1024
 
 
 class TableCalculationProcessor:
@@ -33,56 +40,87 @@ class TableCalculationProcessor:
         """
         self.calculations = calculations
 
-    def _safe_eval(self, expr: str) -> float | None:
+    @staticmethod
+    def _coerce_numeric(value: object) -> int | float:
+        """Validate and coerce a value to a finite int or float."""
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not allowed in numeric expressions")
+        if isinstance(value, Decimal):
+            value = float(value)
+        if not isinstance(value, (int, float)):
+            raise ValueError(f"Non-numeric value not allowed: {type(value).__name__}")
+        if not math.isfinite(value):
+            raise ValueError("Non-finite numeric value not allowed")
+        return value
+
+    def _safe_eval(self, expr: str, env: dict[str, int | float] | None = None) -> float | int | None:
         """Safely evaluate a mathematical expression.
 
-        Only allows basic arithmetic operations, no function calls or attribute access.
+        Only allows basic arithmetic operations on finite numeric constants and
+        explicitly bound AST variable names; no function calls, strings, or
+        attribute access.
 
         Args:
-            expr: Expression string containing only numbers and operators
+            expr: Expression string containing only numbers, bound names, and operators
+            env: Optional mapping of AST variable names to numeric values
 
         Returns:
-            Result of evaluation or None if expression is invalid
+            Result of evaluation
 
         Raises:
-            ValueError: If expression contains disallowed operations
+            ValueError: If expression contains disallowed operations or overflows
         """
         try:
             node = ast.parse(expr, mode="eval").body
-            return self._eval_node(node)
+            return self._eval_node(node, env or {})
         except Exception as e:
             raise ValueError(f"Invalid expression: {expr}") from e
 
-    def _eval_node(self, node):
+    def _eval_node(self, node: ast.AST, env: dict[str, int | float] | None = None) -> int | float:
         """Recursively evaluate an AST node.
 
         Args:
             node: AST node to evaluate
+            env: Mapping of allowed variable names to numeric values
 
         Returns:
-            Evaluated result
+            Evaluated finite numeric result
 
         Raises:
-            ValueError: If node type is not allowed
+            ValueError: If node type, constant type, or exponent is not allowed
         """
+        bindings = env or {}
         if isinstance(node, ast.Constant):
-            # Python 3.8+ uses ast.Constant for literals
-            return node.value
+            return self._coerce_numeric(node.value)
+        elif isinstance(node, ast.Name):
+            if node.id not in bindings:
+                raise ValueError(f"Unknown variable: {node.id}")
+            return self._coerce_numeric(bindings[node.id])
         elif isinstance(node, ast.BinOp):
-            # Binary operation (e.g., a + b)
             op_type = type(node.op)
             if op_type not in self._SAFE_OPERATORS:
                 raise ValueError(f"Unsupported operator: {op_type.__name__}")
-            left = self._eval_node(node.left)
-            right = self._eval_node(node.right)
-            return self._SAFE_OPERATORS[op_type](left, right)
+            left = self._eval_node(node.left, bindings)
+            right = self._eval_node(node.right, bindings)
+            if op_type is ast.Pow:
+                if abs(right) > _MAX_EXPONENT:
+                    raise ValueError(f"Exponent exceeds maximum allowed magnitude ({_MAX_EXPONENT})")
+                if (
+                    isinstance(left, int)
+                    and isinstance(right, int)
+                    and right > 0
+                    and abs(left) > 1
+                    and right * abs(left).bit_length() > _MAX_INT_RESULT_BITS
+                ):
+                    raise ValueError("Exponentiation result exceeds size limit")
+            result = self._SAFE_OPERATORS[op_type](left, right)
+            return self._coerce_numeric(result)
         elif isinstance(node, ast.UnaryOp):
-            # Unary operation (e.g., -a)
             op_type = type(node.op)
             if op_type not in self._SAFE_OPERATORS:
                 raise ValueError(f"Unsupported operator: {op_type.__name__}")
-            operand = self._eval_node(node.operand)
-            return self._SAFE_OPERATORS[op_type](operand)
+            operand = self._eval_node(node.operand, bindings)
+            return self._coerce_numeric(self._SAFE_OPERATORS[op_type](operand))
         else:
             raise ValueError(f"Unsupported node type: {type(node).__name__}")
 
@@ -155,16 +193,39 @@ class TableCalculationProcessor:
         if not calc.expression:
             raise ValueError(f"Formula calculation {calc.name} missing expression")
 
-        for row in rows:
-            # Replace ${field} with actual values
-            expr = calc.expression
-            for field_name, value in row.items():
-                expr = expr.replace(f"${{{field_name}}}", str(value if value is not None else 0))
+        # Bind ${field_name} placeholders to synthetic AST names in a single pass
+        # so cell values are never textually interpolated into Python syntax.
+        field_to_var: dict[str, str] = {}
+        var_to_field: dict[str, str] = {}
 
-            # Evaluate the expression using safe evaluator
+        def _bind_placeholder(match: re.Match[str]) -> str:
+            field_name = match.group(1)
+            var_name = field_to_var.get(field_name)
+            if var_name is None:
+                var_name = f"__sqlctx_field_{len(field_to_var)}"
+                while var_name in calc.expression:
+                    var_name += "_"
+                field_to_var[field_name] = var_name
+                var_to_field[var_name] = field_name
+            return var_name
+
+        template_expr = _FIELD_REF_RE.sub(_bind_placeholder, calc.expression)
+        try:
+            parsed_body = ast.parse(template_expr, mode="eval").body
+        except Exception:
+            for row in rows:
+                row[calc.name] = None
+            return rows
+
+        for row in rows:
             try:
-                result = self._safe_eval(expr)
-                row[calc.name] = result
+                env: dict[str, int | float] = {}
+                for var_name, field_name in var_to_field.items():
+                    if field_name not in row:
+                        raise ValueError(f"Missing field reference: {field_name}")
+                    raw_val = row[field_name]
+                    env[var_name] = 0 if raw_val is None else self._coerce_numeric(raw_val)
+                row[calc.name] = self._eval_node(parsed_body, env)
             except Exception:
                 row[calc.name] = None
 
@@ -242,16 +303,24 @@ class TableCalculationProcessor:
         return rows
 
     def _apply_rank(self, calc: TableCalculation, rows: list[dict]) -> list[dict]:
-        """Assign rank based on field value."""
+        """Assign rank based on field value descending with NULLs last."""
         if not calc.field:
             raise ValueError(f"rank calculation {calc.name} missing field")
 
-        # Sort by field value descending
-        sorted_rows = sorted(rows, key=lambda r: r.get(calc.field, 0) or 0, reverse=True)
+        # Sort non-NULL values descending, placing NULLs last so NULLs never
+        # interleave with 0 or rank above negative numbers.
+        non_null_rows = sorted(
+            (r for r in rows if r.get(calc.field) is not None),
+            key=lambda r: r.get(calc.field),
+            reverse=True,
+        )
+        null_rows = [r for r in rows if r.get(calc.field) is None]
+        sorted_rows = non_null_rows + null_rows
 
-        # Assign ranks (handles ties)
+        # Assign competition ranks (handles ties consistently including 0 and NULL)
         rank = 1
-        prev_value = None
+        sentinel = object()
+        prev_value = sentinel
         for i, row in enumerate(sorted_rows):
             value = row.get(calc.field)
             if value != prev_value:

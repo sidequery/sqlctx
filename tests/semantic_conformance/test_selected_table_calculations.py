@@ -153,11 +153,12 @@ def test_invalid_selections_fail_before_execution(layer, mutation):
 
 
 def test_helper_names_do_not_shadow_physical_tables(layer):
+    query = dict(DATA["query"])
+    expected = layer.query(**query).fetchall()
     layer.adapter.execute('CREATE TABLE "__SQLCTX_CALC_base" AS SELECT * FROM samples')
     layer.graph.models["samples"].table = "__SQLCTX_CALC_base"
-    query = dict(DATA["query"])
     actual = layer.query(**query).fetchall()
-    assert_rows(actual, DATA["expected"])
+    assert_rows(actual, expected)
 
 
 def test_python_wrapper_has_no_hidden_columns_or_numeric_identifier_injection():

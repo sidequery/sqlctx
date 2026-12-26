@@ -229,6 +229,57 @@ def _unique_identifier(forbidden: str, label: str, used: set[str] | None = None)
         nonce += 1
 
 
+def _dollar_quoted_end(sql: str, start: int) -> int | None:
+    """Return the exclusive end of a PostgreSQL/DuckDB ``$tag$...$tag$`` string literal, or None."""
+    if start >= len(sql) or sql[start] != "$" or sql.startswith("${", start):
+        return None
+    marker_end = sql.find("$", start + 1)
+    if marker_end < 0:
+        return None
+    marker = sql[start : marker_end + 1]
+    tag = marker[1:-1]
+    if tag and not ((tag[0].isalpha() or tag[0] == "_") and all(c.isalnum() or c == "_" for c in tag)):
+        return None
+    end_marker = sql.find(marker, marker_end + 1)
+    if end_marker < 0:
+        return None
+    return end_marker + len(marker)
+
+
+def _tsql_bracket_identifier_end(sql: str, start: int) -> int | None:
+    """Return the exclusive end of a T-SQL ``[identifier]`` token, or None for array literals/subscripts."""
+    if start >= len(sql) or sql[start] != "[":
+        return None
+    if start > 0 and (sql[start - 1].isalnum() or sql[start - 1] in "_)]'\"`"):
+        return None
+    prefix = sql[:start].rstrip()
+    if prefix:
+        word_start = len(prefix)
+        while word_start > 0 and (prefix[word_start - 1].isalnum() or prefix[word_start - 1] == "_"):
+            word_start -= 1
+        if prefix[word_start:].upper() == "ARRAY":
+            return None
+
+    # Scan for closing ']' (supporting ']]' escape), rejecting array/subquery/template syntax.
+    i = start + 1
+    while i < len(sql):
+        if sql[i] == "]":
+            if i + 1 < len(sql) and sql[i + 1] == "]":
+                i += 2
+                continue
+            inner = sql[start + 1 : i]
+            if not inner or inner.strip().isdigit():
+                return None
+            if any(
+                marker in inner
+                for marker in ("${", "{{", "{%", "{model}", "'", "\n", ";", "--", "/*", ",", "[", "(")
+            ):
+                return None
+            return i + 1
+        i += 1
+    return None
+
+
 def protect_lookml_sql(sql: str) -> ProtectedLookMLSQL:
     """Protect LookML/Liquid fragments without touching markers inside SQL literals.
 
@@ -265,10 +316,11 @@ def protect_lookml_sql(sql: str) -> ProtectedLookMLSQL:
             i = end
             continue
         if ch == "[":
-            end = _quoted_end(sql, i, "]")
-            out.append(sql[i:end])
-            i = end
-            continue
+            bracket_end = _tsql_bracket_identifier_end(sql, i)
+            if bracket_end is not None:
+                out.append(sql[i:bracket_end])
+                i = bracket_end
+                continue
         if sql.startswith("--", i):
             end = sql.find("\n", i + 2)
             end = len(sql) if end < 0 else end
@@ -281,18 +333,11 @@ def protect_lookml_sql(sql: str) -> ProtectedLookMLSQL:
             out.append(sql[i:end])
             i = end
             continue
-        if ch == "$" and not sql.startswith("${", i):
-            marker_end = sql.find("$", i + 1)
-            if marker_end >= 0:
-                marker = sql[i : marker_end + 1]
-                tag = marker[1:-1]
-                if not tag or (tag[0].isalpha() or tag[0] == "_") and all(c.isalnum() or c == "_" for c in tag):
-                    end_marker = sql.find(marker, marker_end + 1)
-                    if end_marker >= 0:
-                        end = end_marker + len(marker)
-                        out.append(sql[i:end])
-                        i = end
-                        continue
+        dollar_end = _dollar_quoted_end(sql, i)
+        if dollar_end is not None:
+            out.append(sql[i:dollar_end])
+            i = dollar_end
+            continue
         if sql.startswith("{{", i) or sql.startswith("{%", i):
             close = "}}" if sql.startswith("{{", i) else "%}"
             end = sql.find(close, i + 2)
@@ -470,20 +515,71 @@ def lookml_expression_has_subquery(sql: str) -> bool:
     after Liquid control tags are replaced by identifier sentinels, however.  In
     that case SQLGlot's tokenizer provides the conservative syntax boundary after
     strings, quoted identifiers, comments, dollar literals, and LookML fragments
-    have been hidden.  This fails closed for genuine subqueries without reviving
-    the old false positives from literal or template contents.
+    have been hidden.  This fails closed for genuine subqueries or tokenizer
+    failures without reviving false positives from literal or template contents.
     """
-    parsed = parse_lookml_expression(sql)
-    if parsed is not None:
-        return parsed.tree.find(exp.Select) is not None
-
     protected = protect_lookml_sql(sql)
-    masked = mask_sql_literals_comments_and_quoted_identifiers(protected.text)
+    parsed_any = False
+    for dialect in _PARSE_DIALECTS:
+        try:
+            tree = sqlglot.parse_one(protected.text, read=dialect)
+        except Exception:
+            continue
+        parsed_any = True
+        if tree.find(exp.Select) is not None or tree.find(exp.SetOperation) is not None:
+            return True
+    if parsed_any:
+        return False
+
+    # Unparseable template SQL: fail closed if any SELECT token appears outside
+    # strings, comments, dollar literals, or genuine quoted identifiers.
+    masked = _mask_non_tsql_array_literals_and_comments(protected.text)
     try:
         tokens = sqlglot.Tokenizer().tokenize(masked)
     except Exception:
-        return False
+        return True
     return any(token.token_type is TokenType.SELECT for token in tokens)
+
+
+def _mask_non_tsql_array_literals_and_comments(sql: str) -> str:
+    """Mask SQL literals, comments, dollar-quotes, and genuine quoted identifiers (preserving ARRAY[...])."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if sql.startswith("--", i):
+            nl = sql.find("\n", i)
+            end = n if nl < 0 else nl
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if sql.startswith("/*", i):
+            close = sql.find("*/", i + 2)
+            end = n if close < 0 else close + 2
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch in ("'", '"', "`"):
+            end = _quoted_end(sql, i, ch)
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "$":
+            dq_end = _dollar_quoted_end(sql, i)
+            if dq_end is not None:
+                out.append(" " * (dq_end - i))
+                i = dq_end
+                continue
+        if ch == "[":
+            br_end = _tsql_bracket_identifier_end(sql, i)
+            if br_end is not None:
+                out.append(" " * (br_end - i))
+                i = br_end
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 ColumnResolver = Callable[[str, tuple[str, ...], bool], str | None]
@@ -584,6 +680,9 @@ def _real_columns(parsed: ParsedLookMLSQL, scope: exp.Expression | None = None) 
     ]
 
 
+_NULL_UNSAFE_FUNCTIONS = frozenset({"HASH", "CONCAT", "CONCAT_WS", "NVL2", "ZEROIFNULL", "IFNULL", "NVL"})
+
+
 def _nulling_is_unsafe(tree: exp.Expression) -> bool:
     case_with_default = any(node.args.get("default") is not None for node in tree.find_all(exp.Case))
     if_with_default = any(node.args.get("false") is not None for node in tree.find_all(exp.If))
@@ -596,11 +695,16 @@ def _nulling_is_unsafe(tree: exp.Expression) -> bool:
         or any(isinstance(item, exp.Tuple) and len(item.expressions) > 1 for item in node.expressions)
         for node in tree.find_all(exp.Distinct)
     )
-    has_hash = any(_function_name(node) == "HASH" for node in tree.find_all(exp.Func))
+    has_null_unsafe_func = any(_function_name(node) in _NULL_UNSAFE_FUNCTIONS for node in tree.find_all(exp.Func))
     return (
         tree.find(exp.Is) is not None
+        or tree.find(exp.NullSafeEQ) is not None
+        or tree.find(exp.NullSafeNEQ) is not None
         or tree.find(exp.Coalesce) is not None
-        or has_hash
+        or tree.find(exp.Concat) is not None
+        or tree.find(exp.ConcatWs) is not None
+        or tree.find(exp.Nvl2) is not None
+        or has_null_unsafe_func
         or case_with_default
         or if_with_default
         or iff_with_default
@@ -621,12 +725,8 @@ def generator_column_nulling_suffices(sql: str) -> bool:
     )
 
 
-def complete_sql_fold_is_safe(sql: str) -> bool:
-    """Whether wrapping every aggregate input in a filter produces valid semantics."""
-    parsed = parse_lookml_expression(sql)
-    if parsed is None:
-        return False
-    tree = parsed.tree
+def _tree_fold_is_safe(tree: exp.Expression) -> bool:
+    """Whether wrapping every aggregate input in a parsed tree produces valid semantics."""
     if any(tree.find_all(exp.List)) or any(tree.find_all(exp.ArrayAgg)):
         return False
     if any(order.find_ancestor(exp.WithinGroup) is None for order in tree.find_all(exp.Order)):
@@ -639,6 +739,14 @@ def complete_sql_fold_is_safe(sql: str) -> bool:
         if any(id(column) not in primary_columns for column in aggregate.find_all(exp.Column)):
             return False
     return all(len(node.expressions) <= 1 for node in tree.find_all(exp.Distinct))
+
+
+def complete_sql_fold_is_safe(sql: str) -> bool:
+    """Whether wrapping every aggregate input in a filter produces valid semantics."""
+    parsed = parse_lookml_expression(sql)
+    if parsed is None:
+        return False
+    return _tree_fold_is_safe(parsed.tree)
 
 
 def lookml_expression_references_column(sql: str) -> bool:
@@ -724,7 +832,13 @@ def _contains_sql_comment(sql: str) -> bool:
             i = _quoted_end(sql, i, ch)
             continue
         if ch == "[":
-            i = _quoted_end(sql, i, "]")
+            bracket_end = _tsql_bracket_identifier_end(sql, i)
+            if bracket_end is not None:
+                i = bracket_end
+                continue
+        dollar_end = _dollar_quoted_end(sql, i)
+        if dollar_end is not None:
+            i = dollar_end
             continue
         hash_identifier = ""
         previous_word = ""
@@ -765,25 +879,74 @@ def _contains_sql_comment(sql: str) -> bool:
     return False
 
 
+def _tokens_preserve_case_when_boundary(tokens: list[sqlglot.Token]) -> bool:
+    """Return True when tokens cannot escape an enclosing ``CASE WHEN (...) THEN ... END``."""
+    paren_depth = 0
+    case_depth = 0
+    for token in tokens:
+        tt = token.token_type
+        if tt == TokenType.SEMICOLON or token.comments:
+            return False
+        if tt == TokenType.L_PAREN:
+            paren_depth += 1
+        elif tt == TokenType.R_PAREN:
+            paren_depth -= 1
+            if paren_depth < 0:
+                return False
+        elif tt == TokenType.CASE:
+            case_depth += 1
+        elif tt == TokenType.END:
+            case_depth -= 1
+            if case_depth < 0:
+                return False
+        elif tt in (TokenType.WHEN, TokenType.THEN, TokenType.ELSE):
+            if case_depth <= 0:
+                return False
+    return paren_depth == 0 and case_depth == 0
+
+
 def _predicate_fragment_is_safe(filter_sql: str, parsed: ParsedLookMLSQL | None) -> bool:
     """Whether raw predicate text can be inserted inside ``CASE WHEN`` unchanged.
 
     A balanced Liquid/Jinja block may render a valid predicate even though its protected
     control-tag sentinels do not form a parseable SQL AST. The folder restores the exact
-    predicate bytes after transforming the aggregate, so lexical statement safety and
-    balanced template control flow are sufficient for that special case.
+    predicate bytes after transforming the aggregate, so lexical statement safety,
+    balanced CASE/parentheses across supported dialects, and balanced template control
+    flow are enforced before splicing.
     """
     protected = parsed.protected if parsed is not None else protect_lookml_sql(filter_sql)
     has_control_block, blocks_are_balanced = _template_control_blocks_are_balanced(protected)
     if not blocks_are_balanced or (parsed is None and not has_control_block):
         return False
+    if parsed is not None and isinstance(parsed.tree, (exp.Query, exp.Command, exp.DML, exp.DDL)):
+        return False
     if _contains_sql_comment(protected.text):
         return False
+
+    # Tokenize across every supported dialect so dialect-specific string delimiters
+    # (e.g. PostgreSQL/DuckDB $$...$$, BigQuery/MySQL # comments) cannot hide
+    # statement terminators, comments, or CASE/parenthesis breakouts.
+    primary_dialect = parsed.dialect if parsed is not None else None
     try:
-        tokens = sqlglot.tokenize(protected.text, dialect=parsed.dialect if parsed is not None else None)
+        primary_tokens = sqlglot.tokenize(protected.text, dialect=primary_dialect)
     except Exception:
         return False
-    return not any(token.token_type == TokenType.SEMICOLON or token.comments for token in tokens)
+    if not _tokens_preserve_case_when_boundary(primary_tokens):
+        return False
+
+    has_hash_token = "#" in protected.text
+    for dialect in _PARSE_DIALECTS:
+        if dialect == primary_dialect:
+            continue
+        if dialect == "bigquery" and has_hash_token:
+            continue
+        try:
+            tokens = sqlglot.tokenize(protected.text, dialect=dialect)
+        except Exception:
+            continue
+        if not _tokens_preserve_case_when_boundary(tokens):
+            return False
+    return True
 
 
 def fold_lookml_aggregate_filters(sql: str, filters: list[str], *, force: bool = False) -> str | None:
@@ -796,7 +959,7 @@ def fold_lookml_aggregate_filters(sql: str, filters: list[str], *, force: bool =
     """
     parsed = parse_lookml_expression(sql)
     parsed_filters = [parse_lookml_expression(filter_sql) for filter_sql in filters]
-    if parsed is None or any(
+    if parsed is None or not _tree_fold_is_safe(parsed.tree) or any(
         not _predicate_fragment_is_safe(filter_sql, item) for filter_sql, item in zip(filters, parsed_filters)
     ):
         return None
@@ -874,13 +1037,60 @@ def fold_lookml_aggregate_filters(sql: str, filters: list[str], *, force: bool =
     return rendered
 
 
+_NON_AGGREGATE_FOLLOWING_ALL = frozenset(
+    {
+        TokenType.R_PAREN,
+        TokenType.COMMA,
+        TokenType.DOT,
+        TokenType.SLASH,
+        TokenType.MOD,
+        TokenType.EQ,
+        TokenType.NEQ,
+        TokenType.GT,
+        TokenType.GTE,
+        TokenType.LT,
+        TokenType.LTE,
+        TokenType.AND,
+        TokenType.OR,
+        TokenType.IS,
+        TokenType.IN,
+        TokenType.LIKE,
+        TokenType.ILIKE,
+        TokenType.BETWEEN,
+        TokenType.DPIPE,
+        TokenType.DCOLON,
+        TokenType.ALIAS,
+        TokenType.ORDER_BY,
+        TokenType.WHEN,
+        TokenType.THEN,
+        TokenType.ELSE,
+        TokenType.END,
+        TokenType.FROM,
+        TokenType.WHERE,
+    }
+)
+
+
+def _all_token_is_set_quantifier(tokens: list[sqlglot.Token], index: int) -> bool:
+    """Return True when ``tokens[index]`` (``ALL``) introduces an operand expression."""
+    if index + 1 >= len(tokens):
+        return False
+    nxt = tokens[index + 1].token_type
+    if nxt in _NON_AGGREGATE_FOLLOWING_ALL:
+        return False
+    if nxt == TokenType.STAR:
+        return index + 2 < len(tokens) and tokens[index + 2].token_type == TokenType.R_PAREN
+    return True
+
+
 def strip_outer_aggregate_all(sql: str) -> tuple[str, bool]:
     """Remove an explicit outer aggregate ``ALL`` modifier using SQL tokens.
 
     SQLGlot currently rejects ``FUNC(ALL value)`` even though ``ALL`` is the SQL
     default.  Removing it makes the expression parseable; callers can restore the
     spelling after the AST transform.  A column literally named ``all`` is not a
-    modifier because it has no following argument token.
+    modifier because it has no following argument token (or is followed by a
+    separator/operator such as ``,`` in ``COALESCE(all, 0)``).
     """
     protected = protect_lookml_sql(sql)
     try:
@@ -891,7 +1101,7 @@ def strip_outer_aggregate_all(sql: str) -> tuple[str, bool]:
         len(tokens) >= 5
         and tokens[1].token_type == TokenType.L_PAREN
         and tokens[2].token_type == TokenType.ALL
-        and tokens[3].token_type != TokenType.R_PAREN
+        and _all_token_is_set_quantifier(tokens, 2)
     ):
         normalized = protected.text[: tokens[2].start] + protected.text[tokens[3].start :]
         return protected.restore(normalized), True
@@ -924,13 +1134,10 @@ def strip_aggregate_all(sql: str) -> str:
     for index, token in enumerate(tokens):
         if token.token_type != TokenType.ALL:
             continue
+        if not _all_token_is_set_quantifier(tokens, index):
+            continue
         is_leading = index == 0 and len(tokens) >= 2
-        is_function_modifier = (
-            index >= 2
-            and index + 1 < len(tokens)
-            and tokens[index - 1].token_type == TokenType.L_PAREN
-            and tokens[index + 1].token_type != TokenType.R_PAREN
-        )
+        is_function_modifier = index >= 2 and tokens[index - 1].token_type == TokenType.L_PAREN
         if not (is_leading or is_function_modifier):
             continue
         end = token.end + 1
