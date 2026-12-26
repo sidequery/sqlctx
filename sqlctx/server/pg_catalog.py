@@ -217,19 +217,23 @@ def postgres_column_names(statement: Any, table: Any) -> Any:
     return table.rename_columns(names)
 
 
-def wire_tokens(sql: str, dialect: str, native=None) -> list[tuple[str, str, int, int]]:
+def wire_tokens(sql: str, dialect: str, native=None, *, strict: bool = False) -> list[tuple[str, str, int, int]]:
     """Normalize SQL tokens to kind, text and half-open source offsets."""
     if native is not None:
         try:
             return native.wire_tokens(sql, dialect)
         except ValueError:
+            if strict:
+                raise
             return []
     import sqlglot
     from sqlglot.errors import SqlglotError
 
     try:
         tokens = sqlglot.tokenize(sql, read=dialect)
-    except SqlglotError:
+    except SqlglotError as exc:
+        if strict:
+            raise ValueError(f"Failed to tokenize SQL: {exc}") from exc
         return []
     return [(t.token_type.name.lower(), t.text, t.start, t.end + 1) for t in tokens]
 
@@ -273,30 +277,137 @@ def use_compatibility_objects(sql: str, *, native=None) -> str:
     return "".join(pieces)
 
 
+import re as _re
+
+_SAFE_CATALOG_DATA_TYPE = _re.compile(
+    r"^[A-Za-z][A-Za-z0-9_ ]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\s*\[\s*\])*$"
+)
+_DISALLOWED_TYPE_KEYWORDS = frozenset(
+    {
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "UNION",
+        "JOIN",
+        "COPY",
+        "ATTACH",
+        "DETACH",
+        "INSTALL",
+        "LOAD",
+        "DROP",
+        "CREATE",
+        "ALTER",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "TRUNCATE",
+        "SET",
+        "PRAGMA",
+        "CALL",
+        "EXECUTE",
+        "PREPARE",
+        "INTO",
+        "VALUES",
+    }
+)
+
+
+def _is_safe_catalog_data_type(data_type: str) -> bool:
+    """Allowlist simple SQL type declarations before executing CAST/CREATE TABLE."""
+    stripped = data_type.strip()
+    if not stripped or len(stripped) > 128:
+        return False
+    if not _SAFE_CATALOG_DATA_TYPE.fullmatch(stripped):
+        return False
+    words = _re.findall(r"[A-Za-z_][A-Za-z0-9_]*", stripped)
+    return not any(word.upper() in _DISALLOWED_TYPE_KEYWORDS for word in words)
+
+
 class PgCatalog:
     """Builds and queries the per-visibility catalog databases."""
 
     def __init__(self, layer: Any, source_tables: list[SourceTable] | None = None):
         self.layer = layer
         self._source_tables = source_tables
-        self._databases: dict[tuple[frozenset[str], bool], Any] = {}
+        self._databases: dict[tuple[frozenset[str], bool, int, bool], Any] = {}
         self._lock = threading.Lock()
 
     def query(self, sql: str, visible_models: list[str], *, include_sources: bool) -> Any:
-        """Run a catalog query for a session and return a PyArrow table."""
-        from sqlctx.db._duckdb_compat import fetch_arrow_reader
+        """Run a catalog query for a session under ServerLimits and return a PyArrow table."""
+        from time import monotonic
 
-        cursor = self._database(frozenset(visible_models), include_sources).cursor()
+        import duckdb
+
+        from sqlctx.db._duckdb_compat import fetch_arrow_reader
+        from sqlctx.server.common import (
+            QueryConcurrencyError,
+            _acquire_query_slot,
+            _execution_deadline,
+            bounded_table,
+            current_limits,
+            remaining_execution_time,
+        )
+
+        limits = current_limits()
+        if not _acquire_query_slot(limits):
+            raise QueryConcurrencyError("Server query concurrency limit reached")
+        deadline = monotonic() + limits.timeout_seconds
+        token = _execution_deadline.set(deadline)
+        cursor = None
+        watchdog = None
+        finished = threading.Event()
         try:
+            cursor = self._database(frozenset(visible_models), include_sources).cursor()
+
+            def interrupt():
+                if finished.wait(max(0.0, deadline - monotonic())):
+                    return
+                while not finished.is_set():
+                    try:
+                        cursor.interrupt()
+                    except (duckdb.Error, RuntimeError, OSError):
+                        pass
+                    finished.wait(0.01)
+
+            if callable(getattr(cursor, "interrupt", None)):
+                watchdog = threading.Thread(target=interrupt, name="sqlctx-pgcat-watchdog", daemon=True)
+                watchdog.start()
+
+            remaining_execution_time()
             cursor.execute(f"USE {CATALOG_DATABASE}")
             native = native_server_module(self.layer)
-            return fetch_arrow_reader(cursor.execute(use_compatibility_objects(sql, native=native))).read_all()
+            remaining_execution_time()
+            result = cursor.execute(use_compatibility_objects(sql, native=native))
+            remaining_execution_time()
+            return bounded_table(fetch_arrow_reader(result))
         finally:
-            cursor.close()
+            try:
+                if watchdog is not None:
+                    finished.set()
+                    watchdog.join(timeout=1.0)
+            finally:
+                try:
+                    if cursor is not None:
+                        cursor.close()
+                finally:
+                    _execution_deadline.reset(token)
+                    limits.slots.release()
 
     def _database(self, visible_models: frozenset[str], include_sources: bool) -> Any:
-        key = (visible_models, include_sources)
+        generation = int(getattr(self.layer, "result_generation", 0))
+        enforce_visibility = bool(getattr(self.layer, "enforce_visibility", False))
+        key = (visible_models, include_sources, generation, enforce_visibility)
         with self._lock:
+            # Evict stale-generation databases so schema/visibility updates never serve stale metadata.
+            stale_keys = [k for k in self._databases if k[2] != generation or k[3] != enforce_visibility]
+            for stale_key in stale_keys:
+                stale_db = self._databases.pop(stale_key, None)
+                if stale_db is not None:
+                    try:
+                        stale_db.close()
+                    except Exception:
+                        pass
             database = self._databases.get(key)
             if database is None:
                 database = self._build(visible_models, include_sources)
@@ -325,6 +436,9 @@ class PgCatalog:
         database = duckdb.connect(":memory:")
         database.execute(f"ATTACH ':memory:' AS {CATALOG_DATABASE}")
         database.execute(f"USE {CATALOG_DATABASE}")
+        # Disable external access immediately — BEFORE executing any compatibility
+        # statements, CAST probes, or CREATE TABLE DDL over remote schema metadata.
+        database.execute("SET enable_external_access = false")
         version = f"PostgreSQL {PG_VERSION} (sqlctx {sqlctx.__version__})"
         for statement in (
             f"CREATE OR REPLACE MACRO version() AS '{version}'",
@@ -338,13 +452,18 @@ class PgCatalog:
         known_types: dict[str, str] = {}
 
         def column_type(data_type: str) -> str:
-            # Source types come from any backend; advertise unknown ones as text.
+            # Source types come from any backend; allowlist syntax before probing DuckDB
+            # and advertise unrecognized or unsafe types as VARCHAR.
             if data_type not in known_types:
-                try:
-                    database.execute(f"SELECT CAST(NULL AS {data_type})")
-                    known_types[data_type] = data_type
-                except duckdb.Error:
+                stripped = data_type.strip()
+                if not _is_safe_catalog_data_type(stripped):
                     known_types[data_type] = "VARCHAR"
+                else:
+                    try:
+                        database.execute(f"SELECT CAST(NULL AS {stripped})")
+                        known_types[data_type] = stripped
+                    except duckdb.Error:
+                        known_types[data_type] = "VARCHAR"
             return known_types[data_type]
 
         def create_table(schema_name: str, table_name: str, columns: list[tuple[str, str]]) -> None:
@@ -391,8 +510,6 @@ class PgCatalog:
                 columns += [(dim.name, semantic_column_type(dim.type)) for dim in model.dimensions if is_listed(dim)]
             create_table(SEMANTIC_SCHEMA, "metrics", columns)
 
-        # Catalog queries never need files or the network.
-        database.execute("SET enable_external_access = false")
         return database
 
 

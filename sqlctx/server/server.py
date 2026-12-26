@@ -4,12 +4,9 @@ import riffq
 import typer
 
 from sqlctx.core.semantic_layer import SemanticLayer
+from sqlctx.server.common import ServerLimits
 from sqlctx.server.connection import SemanticLayerConnection
 from sqlctx.server.pg_catalog import PgCatalog
-
-
-def _sql_string_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def map_type(duckdb_type: str) -> str:
@@ -43,6 +40,7 @@ def start_server(
     username: str | None = None,
     password: str | None = None,
     user_attrs_map: dict[str, dict] | None = None,
+    server_limits: ServerLimits | None = None,
 ):
     """Start PostgreSQL-compatible server for the semantic layer.
 
@@ -55,6 +53,7 @@ def start_server(
         user_attrs_map: Optional mapping of Postgres startup username -> security
             ``user_attributes`` dict. Loaded from --user-attrs-file at startup and
             used to enforce model access gates per connecting user.
+        server_limits: Optional row, byte, timeout, and concurrency limits.
     """
     if (username is None) != (password is None):
         raise ValueError("Both username and password must be provided together")
@@ -68,6 +67,8 @@ def start_server(
             "connecting username cannot be spoofed to select another user's security attributes."
         )
 
+    effective_limits = server_limits or ServerLimits()
+
     # Physical tables are snapshotted below and shared with the catalog that
     # answers information_schema/pg_catalog queries for every connection.
     source_tables: list[tuple[str, str, list[tuple[str, str]]]] = []
@@ -78,6 +79,7 @@ def start_server(
         def __init__(self, connection_id, executor):
             super().__init__(connection_id, executor, layer, username, password, user_attrs_map=user_attrs_map)
             self.catalog = catalog
+            self.server_limits = effective_limits
 
     # Start server
     server = riffq.RiffqServer(f"{host}:{port}", connection_cls=BoundConnection)
@@ -88,48 +90,53 @@ def start_server(
     # Register database
     server._server.register_database("sqlctx")
 
-    # First, register all actual database tables
-    tbls = layer.adapter.execute(
-        "SELECT table_schema, table_name FROM information_schema.tables "
-        "WHERE table_schema NOT IN ('pg_catalog', 'information_schema')"
+    # Fetch all physical table columns in a single static query (no N+1 or SQL interpolation).
+    cols_by_table: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+    all_cols = layer.adapter.execute(
+        "SELECT table_schema, table_name, column_name, data_type, is_nullable "
+        "FROM information_schema.columns "
+        "WHERE table_schema NOT IN ('pg_catalog', 'information_schema') "
+        "ORDER BY table_schema, table_name, ordinal_position"
     ).fetchall()
+    for schema_name, table_name, col_name, data_type, is_nullable in all_cols:
+        cols_by_table.setdefault((schema_name, table_name), []).append((col_name, data_type, is_nullable))
 
     # riffq >= 0.4 raises on a duplicate schema or table, so register each once.
     # Attached databases can repeat a schema.table pair; the first one wins.
     registered_schemas: set[str] = {"semantic_layer"}
     registered_tables: set[tuple[str, str]] = set()
-    for schema_name, table_name in tbls:
+    for (schema_name, table_name), cols_info in cols_by_table.items():
         if schema_name == "semantic_layer" or (schema_name, table_name) in registered_tables:
             continue
         registered_tables.add((schema_name, table_name))
         if schema_name not in registered_schemas:
             server._server.register_schema("sqlctx", schema_name)
             registered_schemas.add(schema_name)
-        cols_info = layer.adapter.execute(
-            "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
-            f"WHERE table_schema = {_sql_string_literal(schema_name)} "
-            f"AND table_name = {_sql_string_literal(table_name)} "
-            "ORDER BY ordinal_position"
-        ).fetchall()
         columns = []
         source_columns: list[tuple[str, str]] = []
+        seen_names: set[str] = set()
         for col_name, data_type, is_nullable in cols_info:
-            if any(col_name == seen_name for seen_name, _ in source_columns):
+            if col_name in seen_names:
                 continue
-            columns.append({col_name: {"type": map_type(data_type), "nullable": is_nullable.upper() == "YES"}})
-            source_columns.append((col_name, data_type))
+            seen_names.add(col_name)
+            nullable = str(is_nullable).upper() == "YES" if is_nullable is not None else True
+            columns.append({col_name: {"type": map_type(str(data_type)), "nullable": nullable}})
+            source_columns.append((col_name, str(data_type)))
         server._server.register_table("sqlctx", schema_name, table_name, columns)
         source_tables.append((schema_name, table_name, source_columns))
         typer.echo(f"  Registered source table: {schema_name}.{table_name}", err=True)
 
-    # Register models as tables in the 'semantic_layer' schema
+    # Register models as tables in the 'semantic_layer' schema, honoring enforce_visibility.
     server._server.register_schema("sqlctx", "semantic_layer")
+    enforce_visibility = bool(getattr(layer, "enforce_visibility", False))
 
     for model_name, model in layer.graph.models.items():
         columns = []
 
-        # Add dimensions
+        # Add visible dimensions
         for dim in model.dimensions:
+            if enforce_visibility and not getattr(dim, "public", True):
+                continue
             # Map dimension type to SQL type
             if dim.type == "time":
                 sql_type = "timestamp"
@@ -142,8 +149,10 @@ def start_server(
 
             columns.append({dim.name: {"type": sql_type, "nullable": True}})
 
-        # Add metrics
+        # Add visible metrics
         for metric in model.metrics:
+            if enforce_visibility and not getattr(metric, "public", True):
+                continue
             # Metrics are typically numeric
             columns.append({metric.name: {"type": "numeric", "nullable": True}})
 
@@ -154,15 +163,19 @@ def start_server(
     if layer.graph.metrics and "metrics" not in layer.graph.models:
         metric_columns = []
         for metric in layer.graph.metrics.values():
+            if enforce_visibility and not getattr(metric, "public", True):
+                continue
             metric_columns.append({metric.name: {"type": "numeric", "nullable": True}})
 
-        # Add all dimension columns from all models
+        # Add all visible dimension columns from all models
         all_dims = set()
         for model in layer.graph.models.values():
             for dim in model.dimensions:
+                if enforce_visibility and not getattr(dim, "public", True):
+                    continue
                 all_dims.add((dim.name, dim.type))
 
-        for dim_name, dim_type in all_dims:
+        for dim_name, dim_type in sorted(all_dims):
             if dim_type == "time":
                 sql_type = "timestamp"
             elif dim_type in ("numeric", "number"):

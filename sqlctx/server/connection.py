@@ -3,12 +3,28 @@
 import json
 import logging
 import re
+import secrets
+import threading
+from time import monotonic
 
 import riffq
 
 from sqlctx.core.semantic_layer import SemanticLayer
 from sqlctx.core.transport_security import controls_are_active, rewrite_transport_sql
-from sqlctx.server.common import native_server_module, result_to_record_batch_reader, to_json_compatible
+from sqlctx.server.common import (
+    QueryConcurrencyError,
+    ServerLimits,
+    _acquire_query_slot,
+    _execution_deadline,
+    bounded_table,
+    current_limits,
+    execute_bounded,
+    native_server_module,
+    remaining_execution_time,
+    request_limits,
+    result_to_record_batch_reader,
+    to_json_compatible,
+)
 from sqlctx.server.pg_catalog import (
     PG_VERSION,
     SEMANTIC_SCHEMA,
@@ -54,6 +70,19 @@ _SESSION_SETTINGS = {
 }
 _SESSION_SETTING_ALIASES = {"transaction isolation level": "transaction_isolation"}
 
+# Safe read-only SHOW introspection targets allowed when security controls are inactive.
+_ALLOWED_SHOW_TARGETS = frozenset(
+    {
+        "tables",
+        "all tables",
+        "databases",
+        "schemas",
+        "columns",
+        *_SESSION_SETTINGS.keys(),
+        *_SESSION_SETTING_ALIASES.keys(),
+    }
+)
+
 # SQLSTATE codes by exception class name, so clients can tell failures apart.
 _SQLSTATE_BY_EXCEPTION = {
     "SecurityError": "42501",
@@ -65,6 +94,7 @@ _SQLSTATE_BY_EXCEPTION = {
     "ParserException": "42601",
     "CatalogException": "42P01",
     "BinderException": "42703",
+    "QueryConcurrencyError": "53300",
 }
 
 
@@ -111,10 +141,17 @@ def _parameter_literal(value, dialect: str, native=None) -> str:
         return "NULL"
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, Decimal)) or (isinstance(value, float) and math.isfinite(value)):
+    if isinstance(value, int):
         # Parenthesized so "x-$1" cannot turn into a "--" comment.
         return f"({value})" if value < 0 else str(value)
+    if isinstance(value, Decimal):
+        if value.is_finite():
+            return f"({value})" if value < 0 else str(value)
+        text = "NaN" if value.is_nan() else str(value)
+        return render(text, "double")
     if isinstance(value, float):
+        if math.isfinite(value):
+            return f"({value})" if value < 0 else str(value)
         return render(str(value), "double")
     if isinstance(value, datetime):
         target = "timestamptz" if value.tzinfo is not None else "timestamp"
@@ -130,6 +167,17 @@ def _parameter_literal(value, dialect: str, native=None) -> str:
     raise ParameterError(f"Unsupported parameter type: {type(value).__name__}")
 
 
+def _tokenizer_dialect_for_parameters(dialect: str, native=None) -> str:
+    """Return a tokenizer dialect matching ``dialect``'s string escaping without breaking ``$n``."""
+    target = (dialect or "postgres").lower()
+    # SQLGlot's ClickHouse tokenizer treats bare `$` as a dollar-quote delimiter and
+    # errors on `$1`; MySQL shares ClickHouse's backslash-escaped single-quoted strings
+    # while tokenizing `$1` cleanly as a VAR token.
+    if native is None and target == "clickhouse":
+        return "mysql"
+    return target
+
+
 def inline_parameters(sql: str, query_args, *, dialect: str, describe: bool = False, native=None) -> str:
     """Replace ``$n`` placeholders with the values a client bound to them.
 
@@ -140,22 +188,30 @@ def inline_parameters(sql: str, query_args, *, dialect: str, describe: bool = Fa
     """
     if "$" not in sql:
         return sql
-    tokens = wire_tokens(sql, "postgres", native)
+    tok_dialect = _tokenizer_dialect_for_parameters(dialect, native=native)
+    try:
+        tokens = wire_tokens(sql, tok_dialect, native, strict=True)
+    except ValueError as exc:
+        raise ParameterError(f"Failed to tokenize SQL for parameter binding: {exc}") from exc
     values = list(query_args or [])
     pieces: list[str] = []
     position = 0
-    for i, (kind, number, start, end) in enumerate(tokens):
-        if kind != "parameter":
-            continue
-        # Polyglot tokenizes $n as one parameter. SQLGlot separates the marker.
-        if native is None:
-            if i + 1 == len(tokens):
-                continue
-            following, number, offset, stop = tokens[i + 1]
-            if following != "number" or offset != end:
-                continue
-            end = stop
-        if not number.isdigit():
+    for i, (kind, text, start, end) in enumerate(tokens):
+        number: str | None = None
+        placeholder_end = end
+        if kind == "parameter":
+            if native is not None:
+                number = text
+            elif i + 1 < len(tokens):
+                following, next_text, offset, stop = tokens[i + 1]
+                if following == "number" and offset == end:
+                    number = next_text
+                    placeholder_end = stop
+        elif native is None and kind == "var" and text.startswith("$") and len(text) > 1 and text[1:].isdigit():
+            # Dialects such as MySQL, BigQuery, T-SQL, Trino, and SQLite tokenize $1 as a single VAR.
+            number = text[1:]
+
+        if not number or not number.isdigit():
             continue
         index = int(number)
         if 1 <= index <= len(values):
@@ -166,32 +222,66 @@ def inline_parameters(sql: str, query_args, *, dialect: str, describe: bool = Fa
             raise ParameterError(f"No value was bound for parameter ${index}")
         pieces.append(sql[position:start])
         pieces.append(literal)
-        position = end
+        position = placeholder_end
     pieces.append(sql[position:])
     return "".join(pieces)
 
 
-def _is_read_statement(statement) -> bool:
+def _command_expression_text(statement) -> str:
+    expr = getattr(statement, "expression", None)
+    if expr is None:
+        return ""
+    if isinstance(expr, str):
+        return expr
+    return getattr(expr, "name", "") or str(expr)
+
+
+def _is_safe_show_target(statement) -> bool:
+    raw_target = _command_expression_text(statement)
+    normalized = " ".join(raw_target.strip().rstrip(";").lower().split())
+    return normalized in _ALLOWED_SHOW_TARGETS
+
+
+def _is_read_statement(statement, dialect: str | None = None) -> bool:
     from sqlglot import exp
 
     if isinstance(statement, exp.Command):
         keyword = statement.name.upper()
         if keyword == "SHOW":
-            return True
+            return _is_safe_show_target(statement)
         if keyword == "EXPLAIN":
             import sqlglot
             from sqlglot.errors import SqlglotError
 
-            explained = re.sub(r"^\s*analyze\b", "", statement.expression.name, flags=re.IGNORECASE)
+            explained = re.sub(r"^\s*analyze\b", "", _command_expression_text(statement), flags=re.IGNORECASE)
             try:
-                inner = [parsed for parsed in sqlglot.parse(explained) if parsed is not None]
+                inner = [parsed for parsed in sqlglot.parse(explained, dialect=dialect) if parsed is not None]
             except SqlglotError:
                 return False
-            return len(inner) == 1 and isinstance(inner[0], exp.Query) and _is_read_statement(inner[0])
+            return len(inner) == 1 and isinstance(inner[0], exp.Query) and _is_read_statement(inner[0], dialect=dialect)
         return False
-    if not isinstance(statement, (exp.Query, exp.Values, exp.Describe, exp.Show, exp.Summarize)):
+    if isinstance(statement, exp.Show):
+        # Allow structured read-only SHOW forms (SHOW TABLES, SHOW ALL TABLES, session settings, etc.)
+        # while still checking there are no embedded DML/DDL/Command nodes.
+        show_kind = " ".join((statement.name or "").strip().lower().split())
+        if show_kind and show_kind not in _ALLOWED_SHOW_TARGETS and show_kind != "terse tables":
+            return False
+        return not any(isinstance(node, (exp.DML, exp.DDL, exp.Into, exp.Command)) for node in statement.walk())
+    if not isinstance(statement, (exp.Query, exp.Values, exp.Describe, exp.Summarize)):
         return False
     return not any(isinstance(node, (exp.DML, exp.DDL, exp.Into, exp.Command)) for node in statement.walk())
+
+
+def _is_select_query(sql: str, dialect: str) -> bool:
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import SqlglotError
+
+    try:
+        statements = [stmt for stmt in sqlglot.parse(sql, dialect=dialect) if stmt is not None]
+    except SqlglotError:
+        return False
+    return len(statements) == 1 and isinstance(statements[0], (exp.Select, exp.SetOperation, exp.Subquery, exp.Values))
 
 
 def _native_statement(sql: str, dialect: str, native, *, secured: bool) -> dict:
@@ -231,7 +321,7 @@ def require_read_only(sql: str, dialect: str, *, native=None) -> None:
 
     statements = [statement for statement in sqlglot.parse(sql, dialect=dialect) if statement is not None]
     for statement in statements:
-        if _is_read_statement(statement):
+        if _is_read_statement(statement, dialect=dialect):
             continue
         words = statement.sql(dialect=dialect).split(None, 1)
         keyword = words[0].upper() if words else "statement"
@@ -259,8 +349,16 @@ def split_statements(sql: str, dialect: str, *, native=None) -> list[str]:
     if ";" not in sql:
         return [sql]
     best: list[str] = []
-    for reading in dict.fromkeys(("postgres", dialect)):
-        tokens = wire_tokens(sql, reading, native)
+    tokenized_any = False
+    last_error: ValueError | None = None
+    target_reading = _tokenizer_dialect_for_parameters(dialect, native=native)
+    for reading in dict.fromkeys(("postgres", target_reading)):
+        try:
+            tokens = wire_tokens(sql, reading, native, strict=True)
+        except ValueError as exc:
+            last_error = exc
+            continue
+        tokenized_any = True
         statements: list[str] = []
         start = 0
         has_content = False
@@ -276,13 +374,63 @@ def split_statements(sql: str, dialect: str, *, native=None) -> list[str]:
             statements.append(sql[start:])
         if len(statements) > len(best):
             best = statements
-    # Nothing but separators, or text no reading can tokenize, stays one message.
+    if not tokenized_any and last_error is not None:
+        raise UnsupportedStatementError(f"Failed to tokenize SQL statement: {last_error}") from last_error
+    # Nothing but separators stays one message.
     return best or [sql]
 
 
 def _is_session_statement(statement: str) -> bool:
     """Whether a statement is acknowledged without running anything."""
     return statement.lstrip().lower().startswith("set ") or _SESSION_COMMAND.match(statement) is not None
+
+
+def _execute_non_select_bounded(layer: SemanticLayer, sql: str):
+    """Execute a read-only non-SELECT statement (SHOW/EXPLAIN/DESCRIBE) under ServerLimits."""
+    import duckdb
+
+    limits = current_limits()
+    if not _acquire_query_slot(limits):
+        raise QueryConcurrencyError("Server query concurrency limit reached")
+    deadline = monotonic() + limits.timeout_seconds
+    token = _execution_deadline.set(deadline)
+    cursor = None
+    watchdog = None
+    finished = threading.Event()
+    try:
+        cursor = layer.adapter.cursor()
+
+        def interrupt():
+            if finished.wait(max(0.0, deadline - monotonic())):
+                return
+            while not finished.is_set():
+                try:
+                    cursor.interrupt()
+                except (duckdb.Error, RuntimeError, OSError):
+                    pass
+                finished.wait(0.01)
+
+        if callable(getattr(cursor, "interrupt", None)):
+            watchdog = threading.Thread(target=interrupt, name="sqlctx-pg-watchdog", daemon=True)
+            watchdog.start()
+
+        remaining_execution_time()
+        result = cursor.execute(sql)
+        remaining_execution_time()
+        reader = result_to_record_batch_reader(result, layer.adapter)
+        return bounded_table(reader)
+    finally:
+        try:
+            if watchdog is not None:
+                finished.set()
+                watchdog.join(timeout=1.0)
+        finally:
+            try:
+                if cursor is not None:
+                    cursor.close()
+            finally:
+                _execution_deadline.reset(token)
+                limits.slots.release()
 
 
 def wire_safe_table(table):
@@ -348,6 +496,7 @@ class SemanticLayerConnection(riffq.BaseConnection):
         username: str | None = None,
         password: str | None = None,
         user_attrs_map: dict[str, dict] | None = None,
+        server_limits: ServerLimits | None = None,
     ):
         super().__init__(connection_id, executor)
         self.layer = layer
@@ -357,11 +506,12 @@ class SemanticLayerConnection(riffq.BaseConnection):
         # dict (loaded from --user-attrs-file at startup). riffq does not cleanly
         # expose the full per-session startup parameters to the query handler, so
         # we key security attributes off the authenticated username only. The
-        # connecting username is captured in handle_auth and looked up here.
+        # connecting username is captured in handle_auth once auth succeeds.
         self.user_attrs_map = user_attrs_map or {}
         self.session_user: str | None = None
         # start_server replaces this with one catalog shared by all connections.
         self.catalog: PgCatalog | None = None
+        self.server_limits: ServerLimits | None = server_limits
 
     def _user_attributes(self) -> dict | None:
         """Resolve security user attributes for the current session.
@@ -377,17 +527,23 @@ class SemanticLayerConnection(riffq.BaseConnection):
         return user_attrs_map.get(session_user)
 
     def handle_auth(self, user, pwd, host, database=None, callback=callable):
-        """Handle authentication."""
-        # Capture the connecting username so query handling can map it to
-        # security user attributes, regardless of whether password auth is on.
-        self.session_user = user
+        """Handle authentication using constant-time comparison and deferred session capture."""
         if self.username is None and self.password is None:
             # No auth required
+            self.session_user = user
             callback(True)
         elif self.username is not None and self.password is not None:
-            callback(user == self.username and pwd == self.password)
+            authenticated = (
+                isinstance(user, str)
+                and isinstance(pwd, str)
+                and secrets.compare_digest(user, self.username)
+                and secrets.compare_digest(pwd, self.password)
+            )
+            self.session_user = user if authenticated else None
+            callback(authenticated)
         else:
             # Partial auth config must fail closed.
+            self.session_user = None
             callback(False)
 
     def handle_connect(self, ip, port, callback=callable, **kwargs):
@@ -411,22 +567,17 @@ class SemanticLayerConnection(riffq.BaseConnection):
 
     def _send_result(self, result, callback):
         reader = result_to_record_batch_reader(result, self.layer.adapter)
-        self._send_table(reader.read_all(), callback)
+        self._send_table(bounded_table(reader), callback)
 
     def _handle_query(self, sql, callback, **kwargs):
         """Handle a SQL query."""
+        limits_token = request_limits.set(self.server_limits) if getattr(self, "server_limits", None) is not None else None
         try:
             query_args = kwargs.get("query_args")
             describe = bool(kwargs.get("do_describe"))
             sql_lower = sql.lower().strip()
 
             user_attributes = self._user_attributes()
-
-            # Each executor thread gets its own cursor so concurrent reads do not
-            # serialize on a single shared connection. For DuckDB this is an
-            # independent handle over the same database; other adapters fall back
-            # to a lock-guarded wrapper preserving today's behavior.
-            cursor = self.layer.adapter.cursor()
 
             # The shortcuts below match a statement by its first keyword, so they
             # apply only when the message is that one statement. Acknowledging
@@ -437,8 +588,9 @@ class SemanticLayerConnection(riffq.BaseConnection):
 
             # Session configuration is acknowledged without touching the database.
             if sql_lower.startswith("set ") and not batch:
-                result = cursor.execute("SELECT 1 as ok WHERE FALSE")
-                self._send_result(result, callback)
+                import pyarrow as pa
+
+                self._send_table(pa.table({"ok": pa.array([], type=pa.int32())}), callback)
                 return
 
             session_command = None if batch else _SESSION_COMMAND.match(sql)
@@ -463,7 +615,7 @@ class SemanticLayerConnection(riffq.BaseConnection):
 
                 raise SecurityError("PostgreSQL requires a single statement while security controls are active.")
             if not batch and self._try_handle_system_query(
-                sql, sql_lower, callback, cursor, query_args=query_args, describe=describe
+                sql, sql_lower, callback, None, query_args=query_args, describe=describe
             ):
                 return
 
@@ -498,20 +650,23 @@ class SemanticLayerConnection(riffq.BaseConnection):
                 transport="PostgreSQL",
             )
 
-            # Execute the query. A Describe runs the same statement to learn its
-            # columns: rewriting it to fetch no rows would regenerate the SQL, and a
-            # query that only fails after regeneration could not be told apart from
-            # one that really fails.
-            result = cursor.execute(rendered_sql)
+            # Execute under ServerLimits on an isolated cursor that is always closed.
+            if _is_select_query(rendered_sql, self.layer.dialect):
+                table = execute_bounded(self.layer, rendered_sql, arrow=True)
+            else:
+                table = _execute_non_select_bounded(self.layer, rendered_sql)
 
             # Convert to Arrow and send
-            self._send_result(result, callback)
+            self._send_table(table, callback)
 
         except Exception:
             logging.exception("Error executing query")
             # Raise so _run_query reports a PG ErrorResponse to the client.
             # Returning errors as data rows confuses BI tools that expect PG protocol errors.
             raise
+        finally:
+            if limits_token is not None:
+                request_limits.reset(limits_token)
 
     def _enforce_pg_access(self, rendered_sql: str, user_attributes: dict | None) -> None:
         """Validate SQL using the same parsed policy boundary as execution."""
@@ -526,13 +681,22 @@ class SemanticLayerConnection(riffq.BaseConnection):
     def _visible_model_names(self) -> list[str]:
         """Expose semantic names only when the session passes their access gate."""
         from sqlctx.core.security import evaluate_access
+        from sqlctx.core.semantic_layer import SecurityError
 
         attrs = self._user_attributes()
-        return [
-            name
-            for name, model in self.layer.graph.models.items()
-            if model.security is None or (attrs is not None and evaluate_access(model.security.access, attrs))
-        ]
+        visible: list[str] = []
+        for name, model in self.layer.graph.models.items():
+            if model.security is None:
+                visible.append(name)
+                continue
+            if attrs is None:
+                continue
+            try:
+                if evaluate_access(model.security.access, attrs):
+                    visible.append(name)
+            except SecurityError:
+                continue
+        return visible
 
     def _catalog(self) -> PgCatalog:
         catalog = getattr(self, "catalog", None)

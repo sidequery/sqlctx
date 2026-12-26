@@ -71,37 +71,94 @@ def validate_filter_expression(filter_str: str, dialect: str | None = None, *, l
     import sqlglot
     from sqlglot.errors import SqlglotError
 
+    from sqlctx.sql.fragment import parse_query_fragment
+
     try:
-        parsed = sqlglot.parse_one(f"SELECT 1 WHERE {filter_str}", dialect=dialect)
+        statements = sqlglot.parse(f"SELECT 1 WHERE {filter_str}", read=dialect)
     except SqlglotError as exc:
         raise ValueError(f"Invalid filter expression: {filter_str}") from exc
-
-    # Check for multi-statement input after parsing succeeds. The raw ";"
-    # check was removed because it rejected valid filters containing
-    # semicolons inside string literals (e.g. status = ';').
-    statements = sqlglot.parse(f"SELECT 1 WHERE {filter_str}", dialect=dialect)
     if len(statements) > 1:
         raise ValueError("Filter contains disallowed SQL: multi-statement input")
+    try:
+        parse_query_fragment(filter_str, dialect=dialect)
+    except ValueError as exc:
+        raise ValueError(f"Invalid filter expression: {exc}") from exc
 
-    disallowed_type_names = (
-        "Drop",
-        "Insert",
-        "Delete",
-        "Update",
-        "Create",
-        "Command",
-        "AlterTable",
-        "Alter",
-    )
-    disallowed_types = tuple(
-        expr_type
-        for type_name in disallowed_type_names
-        if (expr_type := getattr(sqlglot.exp, type_name, None)) is not None
-    )
 
+_DISALLOWED_STATEMENT_TYPES: tuple[type, ...] | None = None
+
+
+def _disallowed_statement_types() -> tuple[type, ...]:
+    global _DISALLOWED_STATEMENT_TYPES
+    if _DISALLOWED_STATEMENT_TYPES is None:
+        from sqlglot import exp
+
+        candidate_names = (
+            "DML",
+            "DDL",
+            "Insert",
+            "Update",
+            "Delete",
+            "Drop",
+            "Create",
+            "Alter",
+            "Into",
+            "Merge",
+            "Copy",
+            "TruncateTable",
+            "Command",
+        )
+        _DISALLOWED_STATEMENT_TYPES = tuple(
+            node_type for name in candidate_names if (node_type := getattr(exp, name, None)) is not None
+        )
+    return _DISALLOWED_STATEMENT_TYPES
+
+
+def require_select_statement(query: str, dialect: str | None = None) -> None:
+    """Reject non-SELECT statements and nested DML/DDL/Into/Command nodes."""
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import SqlglotError
+
+    try:
+        parsed = sqlglot.parse_one(query, dialect=dialect)
+    except SqlglotError as exc:
+        raise ValueError(f"Failed to parse SQL: {exc}") from exc
+    query_types = (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Subquery, exp.Values)
+    if not isinstance(parsed, query_types):
+        raise ValueError("Only SELECT statements are allowed")
+    disallowed = _disallowed_statement_types()
     for node in parsed.walk():
-        if disallowed_types and isinstance(node, disallowed_types):
-            raise ValueError(f"Filter contains disallowed SQL: {type(node).__name__}")
+        if isinstance(node, disallowed):
+            raise ValueError("Only SELECT statements are allowed")
+
+
+def normalize_sql_query(query: str, dialect: str | None = None, *, native=None, raw: bool = False) -> str:
+    """Validate single-statement SQL and optionally enforce read-only SELECT."""
+    normalized = query.strip()
+    if not normalized:
+        raise ValueError("Query cannot be empty")
+    if native is not None:
+        return native.server_query_sql(normalized, dialect or "duckdb", raw)
+    if normalized.endswith(";"):
+        normalized = normalized[:-1].strip()
+    if not normalized:
+        raise ValueError("Query cannot be empty")
+
+    import sqlglot
+    from sqlglot.errors import SqlglotError
+
+    try:
+        statements = [stmt for stmt in sqlglot.parse(normalized, dialect=dialect) if stmt is not None]
+    except SqlglotError as exc:
+        raise ValueError(f"Failed to parse SQL: {exc}") from exc
+    if not statements:
+        raise ValueError("Query cannot be empty")
+    if len(statements) > 1:
+        raise ValueError("Multiple SQL statements are not supported")
+    if raw:
+        require_select_statement(normalized, dialect)
+    return normalized
 
 
 def result_to_record_batch_reader(result: Any, adapter: BaseDatabaseAdapter) -> Any:
@@ -206,15 +263,60 @@ def bounded_sql(sql: str, dialect: str, *, layer=None) -> str:
         return native.server_query_sql(sql, dialect, True, maximum)
 
     import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import SqlglotError
 
-    query = sqlglot.parse_one(sql, dialect=dialect)
+    try:
+        statements = [stmt for stmt in sqlglot.parse(sql, dialect=dialect) if stmt is not None]
+    except SqlglotError as exc:
+        raise ValueError(f"Failed to parse SQL: {exc}") from exc
+    if not statements:
+        raise ValueError("Query cannot be empty")
+    if len(statements) > 1:
+        raise ValueError("Multiple SQL statements are not supported")
+
+    query = statements[0]
+    if not isinstance(query, (exp.Select, exp.SetOperation, exp.Subquery, exp.Values)):
+        raise ValueError("Only SELECT statements are allowed")
+    disallowed = _disallowed_statement_types()
+    for node in query.walk():
+        if isinstance(node, disallowed):
+            raise ValueError("Only SELECT statements are allowed")
+
     limit = query.args.get("limit")
+    fetch = query.args.get("fetch")
+    limit_by = query.args.get("limit_by")
+    limit_options = limit.args.get("limit_options") if limit is not None else None
+    has_special_limit = (
+        fetch is not None
+        or limit_by is not None
+        or isinstance(limit, exp.Fetch)
+        or (limit is not None and bool(limit.expressions))
+        or (limit is not None and bool(limit.args.get("percent") or limit.args.get("with_ties")))
+        or (
+            limit_options is not None
+            and bool(limit_options.args.get("percent") or limit_options.args.get("with_ties"))
+        )
+    )
+    dialect_lower = (dialect or "").lower()
+    if (
+        has_special_limit
+        or isinstance(query, (exp.Values, exp.Subquery))
+        or (isinstance(query, exp.SetOperation) and dialect_lower == "clickhouse")
+    ):
+        return exp.select("*").from_(query.subquery("_sqlctx_result")).limit(maximum).sql(dialect=dialect)
+
     expression = limit.expression if limit is not None else None
     if expression is None:
         return query.limit(maximum).sql(dialect=dialect)
-    if isinstance(expression, sqlglot.exp.Literal) and expression.is_int:
-        return query.limit(min(int(expression.this), maximum)).sql(dialect=dialect)
-    return sqlglot.exp.select("*").from_(query.subquery("_sqlctx_result")).limit(maximum).sql(dialect=dialect)
+    if isinstance(expression, exp.Literal) and expression.is_int:
+        try:
+            limit_val = int(expression.this)
+        except ValueError:
+            return exp.select("*").from_(query.subquery("_sqlctx_result")).limit(maximum).sql(dialect=dialect)
+        if limit_val >= 0:
+            return query.limit(min(limit_val, maximum)).sql(dialect=dialect)
+    return exp.select("*").from_(query.subquery("_sqlctx_result")).limit(maximum).sql(dialect=dialect)
 
 
 def check_response_size(value: Any) -> None:
@@ -372,6 +474,45 @@ def execute_bounded(layer: Any, sql: str, *, arrow: bool = False) -> Any:
     return outcome.result()
 
 
+def run_bounded_task(fn, *args, **kwargs) -> Any:
+    """Execute a blocking server task (e.g. chart PNG rendering) inside slot + deadline limits."""
+    from concurrent.futures import Future, wait
+    from contextvars import copy_context
+
+    limits = current_limits()
+    outcome: Future[Any] = Future()
+
+    def run():
+        try:
+            try:
+                request_limits.set(limits)
+                _execution_deadline.set(deadline)
+                result = fn(*args, **kwargs)
+            finally:
+                limits.slots.release()
+        except BaseException as exc:
+            outcome.set_exception(exc)
+        else:
+            outcome.set_result(result)
+
+    if not _acquire_query_slot(limits):
+        raise QueryConcurrencyError("Server query concurrency limit reached")
+    started = False
+    try:
+        deadline = monotonic() + limits.timeout_seconds
+        worker = threading.Thread(target=copy_context().run, args=(run,), name="sqlctx-task", daemon=True)
+        worker.start()
+        started = True
+    finally:
+        if not started:
+            limits.slots.release()
+
+    done, _ = wait([outcome], timeout=max(0, deadline - monotonic()))
+    if not done or monotonic() >= deadline:
+        raise ValueError("Task exceeded server execution deadline")
+    return outcome.result()
+
+
 def _execute_and_drain(layer: Any, query: str, arrow: bool, deadline: float) -> Any:
     import duckdb
 
@@ -399,7 +540,7 @@ def _execute_and_drain(layer: Any, query: str, arrow: bool, deadline: float) -> 
             watchdog = threading.Thread(target=interrupt, name="sqlctx-watchdog", daemon=True)
             watchdog.start()
             timer = watchdog
-        execute = getattr(cursor, "execute_bounded", cursor.execute)
+        execute = cursor.execute_bounded if callable(getattr(type(cursor), "execute_bounded", None)) else cursor.execute
         remaining_execution_time()
         result = execute(query)
         remaining_execution_time()
