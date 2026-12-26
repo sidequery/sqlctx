@@ -14,7 +14,12 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/cte_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/pivotref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -30,10 +35,18 @@ thread_local const vector<unique_ptr<QueryNode>> *active_ctes = nullptr;
 thread_local const vector<unique_ptr<QueryNode>> *active_sources = nullptr;
 }
 
-SqlctxMeasureBindScope::SqlctxMeasureBindScope(ClientContext &context) : previous(active_context) {
+SqlctxMeasureBindScope::SqlctxMeasureBindScope(ClientContext &context)
+    : previous(active_context), previous_ctes(active_ctes), previous_sources(active_sources) {
     active_context = &context;
+    // Isolate reentrant binds so an inner bind never inherits the outer query's CTE/source scopes.
+    active_ctes = nullptr;
+    active_sources = nullptr;
 }
-SqlctxMeasureBindScope::~SqlctxMeasureBindScope() { active_context = previous; }
+SqlctxMeasureBindScope::~SqlctxMeasureBindScope() {
+    active_context = previous;
+    active_ctes = previous_ctes;
+    active_sources = previous_sources;
+}
 ClientContext *CurrentSqlctxMeasureContext() { return active_context; }
 const vector<unique_ptr<QueryNode>> *CurrentSqlctxMeasureCtes() { return active_ctes; }
 
@@ -118,7 +131,13 @@ bool IsDistinctState(const ParsedExpression &expression) {
     return function.Distinct() && function.ExportState() && function.FunctionName() != "aggregate";
 }
 
-unique_ptr<ParsedExpression> LowerDistinctState(FunctionExpression &function) {
+ParserOptions ActiveMeasureParserOptions() {
+    auto options = SqlctxBuiltinParserOptions();
+    if (active_context) options.context = *active_context;
+    return options;
+}
+
+unique_ptr<ParsedExpression> LowerDistinctState(FunctionExpression &function, const ParserOptions &options) {
     // Native states intentionally retain sufficient statistics, not a global
     // distinct-value set. Deduplicate within this input group before exporting
     // the ordinary aggregate state, so combining shards sums their statistics.
@@ -132,11 +151,30 @@ unique_ptr<ParsedExpression> LowerDistinctState(FunctionExpression &function) {
     ordinary.FilterMutable().reset();
     ordinary.ClearAlias();
     auto &arguments = ordinary.GetArgumentsMutable();
+    bool has_row_arg = false;
     for (idx_t i = 0; i < arguments.size(); i++) {
+        if (!arguments[i].HasName() &&
+            arguments[i].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+            has_row_arg = true;
+            break;
+        }
+    }
+    for (idx_t i = 0; i < arguments.size(); i++) {
+        // Keep named parameters and auxiliary constant parameters (e.g. the
+        // quantile fraction in quantile_disc(DISTINCT x, 0.5)) outside the
+        // struct_pack so DuckDB still sees compile-time constants and names.
+        if (arguments[i].HasName()) continue;
+        if (has_row_arg && arguments[i].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) continue;
         auto field = "v" + std::to_string(i);
         fields.push_back(field + " := " + function.GetArguments()[i].GetExpression().ToString());
-        auto replacement = ParseSqlctxMeasureExpressions(alias + ".value." + field);
-        arguments[i] = FunctionArgument(std::move(replacement[0]));
+        auto replacement = ParseSqlctxMeasureExpressions(alias + ".value." + field, options);
+        arguments[i].GetExpressionMutable() = std::move(replacement[0]);
+    }
+    if (fields.empty() && !arguments.empty()) {
+        auto field = "v0";
+        fields.push_back(string(field) + " := " + function.GetArguments()[0].GetExpression().ToString());
+        auto replacement = ParseSqlctxMeasureExpressions(alias + ".value." + field, options);
+        arguments[0].GetExpressionMutable() = std::move(replacement[0]);
     }
     if (ordinary.OrderBy()) {
         for (auto &order : ordinary.OrderByMutable()->orders) {
@@ -151,10 +189,10 @@ unique_ptr<ParsedExpression> LowerDistinctState(FunctionExpression &function) {
             if (!found) throw BinderException("In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list");
         }
     }
-    string rows = "list(DISTINCT struct_pack(" + StringUtil::Join(fields, ", ") + "))";
+    string rows = "system.main.list(DISTINCT system.main.struct_pack(" + StringUtil::Join(fields, ", ") + "))";
     if (function.Filter()) rows += " FILTER (WHERE " + function.Filter()->ToString() + ")";
-    auto rewritten = "(SELECT " + ordinary.ToString() + " FROM unnest(" + rows + ") " + alias + "(value))";
-    auto parsed = ParseSqlctxMeasureExpressions(rewritten);
+    auto rewritten = "(SELECT " + ordinary.ToString() + " FROM system.main.unnest(" + rows + ") " + alias + "(value))";
+    auto parsed = ParseSqlctxMeasureExpressions(rewritten, options);
     parsed[0]->SetAlias(function.GetAlias());
     return std::move(parsed[0]);
 }
@@ -168,6 +206,154 @@ string PayloadString(const FunctionExpression &function, idx_t index) {
     if (literal.kind != LiteralKind::STRING) throw BinderException("SQLCtx measure payload must contain strings");
     return literal.text;
 }
+
+class DecorationLowerer;
+unique_ptr<QueryNode> LowerWindowPayload(FunctionExpression &function, const ParserOptions &options);
+
+// Rust owns recomputation populations; this final AST pass supplies DuckDB's
+// aggregate decorations and EXPORT_STATE, preserving its exact state types.
+class DecorationLowerer {
+public:
+    void Query(QueryNode &node) {
+        vector<unique_ptr<QueryNode>> ctes;
+        if (active_ctes) for (auto &scope : *active_ctes) ctes.push_back(scope->Copy());
+        // Lower CTEs incrementally before snapshotting them into active_ctes so
+        // later CTEs and the main body never probe unlowered placeholder calls.
+        for (auto &entry : node.cte_map.map) {
+            SqlctxMeasureCteBindScope cte_scope(&ctes);
+            if (entry.second && entry.second->query_node) {
+                Query(*entry.second->query_node);
+                auto holder = make_uniq<SelectNode>();
+                holder->cte_map.map.insert(entry.first, entry.second->Copy());
+                ctes.push_back(std::move(holder));
+            }
+        }
+        SqlctxMeasureCteBindScope scope(&ctes);
+        if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+            for (auto &child : node.Cast<SetOperationNode>().children) {
+                if (child) Query(*child);
+            }
+        } else if (node.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+            auto &recursive = node.Cast<RecursiveCTENode>();
+            if (recursive.left) Query(*recursive.left);
+            if (recursive.right) Query(*recursive.right);
+        } else if (node.type == QueryNodeType::CTE_NODE) {
+            auto &cte = node.Cast<CTENode>();
+            if (cte.query) Query(*cte.query);
+            if (cte.child) Query(*cte.child);
+        } else if (node.type == QueryNodeType::SELECT_NODE) {
+            auto &select = node.Cast<SelectNode>();
+            if (select.from_table) Table(select.from_table);
+            for (auto &expr : select.select_list) Expression(expr);
+            for (auto &expr : select.groups.group_expressions) Expression(expr);
+            Expression(select.where_clause);
+            Expression(select.having);
+            Expression(select.qualify);
+        }
+        ParsedExpressionIterator::EnumerateQueryNodeModifiers(node,
+            [&](unique_ptr<ParsedExpression> &expression) { Expression(expression); });
+    }
+
+    void Table(unique_ptr<TableRef> &ref) {
+        if (!ref) return;
+        if (ref->type == TableReferenceType::TABLE_FUNCTION) {
+            auto &table = ref->Cast<TableFunctionRef>();
+            if (table.function && table.function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+                auto &function = table.function->Cast<FunctionExpression>();
+                if (function.FunctionName() == "__sqlctx_measure_windows") {
+                    auto options = ActiveMeasureParserOptions();
+                    auto lowered = LowerWindowPayload(function, options);
+                    auto statement = make_uniq<SelectStatement>();
+                    statement->node = std::move(lowered);
+                    auto alias = ref->alias.empty() ? Identifier("__sqlctx_window_result") : ref->alias;
+                    auto replacement = make_uniq<SubqueryRef>(std::move(statement), std::move(alias));
+                    replacement->column_name_alias = std::move(table.column_name_alias);
+                    ref = std::move(replacement);
+                    return;
+                }
+            }
+            if (table.subquery && table.subquery->node) Query(*table.subquery->node);
+            if (table.function) Expression(table.function);
+            return;
+        }
+        if (ref->type == TableReferenceType::SUBQUERY) {
+            auto &subquery = ref->Cast<SubqueryRef>();
+            if (subquery.subquery && subquery.subquery->node) Query(*subquery.subquery->node);
+            return;
+        }
+        if (ref->type == TableReferenceType::JOIN) {
+            auto &join = ref->Cast<JoinRef>();
+            Table(join.left);
+            Table(join.right);
+            if (join.condition) Expression(join.condition);
+            return;
+        }
+        if (ref->type == TableReferenceType::PIVOT) {
+            auto &pivot = ref->Cast<PivotRef>();
+            Table(pivot.source);
+            ParsedExpressionIterator::EnumerateTableRefChildren(*ref,
+                [&](unique_ptr<ParsedExpression> &expr) { Expression(expr); });
+            return;
+        }
+        ParsedExpressionIterator::EnumerateTableRefChildren(*ref,
+            [&](unique_ptr<ParsedExpression> &expr) { Expression(expr); });
+    }
+
+    void Expression(unique_ptr<ParsedExpression> &expression) {
+        if (!expression) return;
+        if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+            auto &subquery = expression->Cast<SubqueryExpression>();
+            if (subquery.SubqueryMutable() && subquery.SubqueryMutable()->node) {
+                Query(*subquery.SubqueryMutable()->node);
+            }
+        }
+        if (expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
+            auto &function = expression->Cast<FunctionExpression>();
+            if (function.FunctionName() == "__sqlctx_visible_join") {
+                if (function.GetArguments().size() < 2) throw BinderException("Invalid joined visibility payload");
+                vector<string> excluded;
+                for (idx_t i = 2; i < function.GetArguments().size(); i++) excluded.push_back(PayloadString(function, i));
+                auto options = ActiveMeasureParserOptions();
+                auto lowered = LowerSqlctxVisibleJoin(PayloadString(function, 0), PayloadString(function, 1), excluded, options);
+                lowered->SetAlias(expression->GetAlias());
+                expression = std::move(lowered);
+                Expression(expression);
+                return;
+            }
+            if (function.FunctionName() == "__sqlctx_decorated_measure") {
+                auto &args = function.GetArguments();
+                if (args.size() < 4 || (args.size() - 4) % 2) throw BinderException("Invalid measure decoration payload");
+                auto text = [&](idx_t index) {
+                    auto &arg = args[index].GetExpression();
+                    if (arg.GetExpressionClass() != ExpressionClass::CONSTANT) {
+                        throw BinderException("Measure decoration payload must contain string literals");
+                    }
+                    auto &literal = arg.Cast<ConstantExpression>().GetLiteral();
+                    if (literal.kind != LiteralKind::STRING) {
+                        throw BinderException("Measure decoration payload must contain string literals");
+                    }
+                    return literal.text;
+                };
+                vector<pair<string, string>> dimensions;
+                for (idx_t i = 4; i < args.size(); i += 2) dimensions.emplace_back(text(i), text(i + 1));
+                auto options = ActiveMeasureParserOptions();
+                auto sql = DecorateSqlctxMeasureExpression(text(0), text(1), dimensions, {text(2), text(3)}, options);
+                auto parsed = ParseSqlctxMeasureExpressions(sql, options);
+                parsed[0]->SetAlias(expression->GetAlias());
+                expression = std::move(parsed[0]);
+                Expression(expression);
+                return;
+            }
+        }
+        // Lower children before LowerDistinctState so nested placeholders (e.g.
+        // __sqlctx_visible_join inside FILTER or arguments) are lowered first.
+        ParsedExpressionIterator::EnumerateChildren(*expression,
+            [&](unique_ptr<ParsedExpression> &child) { Expression(child); });
+        if (IsDistinctState(*expression)) {
+            expression = LowerDistinctState(expression->Cast<FunctionExpression>(), ActiveMeasureParserOptions());
+        }
+    }
+};
 
 unique_ptr<QueryNode> LowerWindowPayload(FunctionExpression &function, const ParserOptions &options) {
     idx_t cursor = 0;
@@ -263,7 +449,7 @@ unique_ptr<QueryNode> LowerWindowPayload(FunctionExpression &function, const Par
     for (auto &source : sources) probe_sources.emplace_back(source.relation_name, source.clean_select_sql);
     SqlctxMeasureSourceBindScope source_scope(probe_sources, options);
     auto &query = *scope_parser.statements[0]->Cast<SelectStatement>().node;
-    LowerSqlctxAggregateDecorations(*active_context, query);
+    DecorationLowerer().Query(query);
     NativeYardstickBindScope binding(*active_context);
     auto rewritten = RewriteNativeMeasureWindows(query.ToString(), sources, calls, visible_ctes, binding_ctes,
                                                  options, active_sources);
@@ -274,97 +460,6 @@ unique_ptr<QueryNode> LowerWindowPayload(FunctionExpression &function, const Par
     }
     return std::move(parser.statements[0]->Cast<SelectStatement>().node);
 }
-
-// Rust owns recomputation populations; this final AST pass supplies DuckDB's
-// aggregate decorations and EXPORT_STATE, preserving its exact state types.
-class DecorationLowerer {
-public:
-    void Query(QueryNode &node) {
-        vector<unique_ptr<QueryNode>> ctes;
-        if (active_ctes) for (auto &scope : *active_ctes) ctes.push_back(scope->Copy());
-        ctes.push_back(node.Copy());
-        SqlctxMeasureCteBindScope scope(&ctes);
-        if (node.type == QueryNodeType::SELECT_NODE) {
-            auto &select = node.Cast<SelectNode>();
-            if (select.from_table && select.from_table->type == TableReferenceType::TABLE_FUNCTION) {
-                auto &table = select.from_table->Cast<TableFunctionRef>();
-                if (table.function->GetExpressionClass() == ExpressionClass::FUNCTION) {
-                    auto &function = table.function->Cast<FunctionExpression>();
-                    if (function.FunctionName() == "__sqlctx_measure_windows") {
-                        auto options = SqlctxBuiltinParserOptions();
-                        options.context = *active_context;
-                        auto lowered = LowerWindowPayload(function, options);
-                        auto statement = make_uniq<SelectStatement>();
-                        statement->node = std::move(lowered);
-                        select.from_table = make_uniq<SubqueryRef>(std::move(statement), Identifier("__sqlctx_window_result"));
-                    }
-                }
-            }
-        }
-        for (auto &entry : node.cte_map.map) Query(*entry.second->query_node);
-        ParsedExpressionIterator::EnumerateQueryNodeChildren(node,
-            [&](unique_ptr<ParsedExpression> &expression) { Expression(expression); },
-            [&](TableRef &table) {
-                if (table.type == TableReferenceType::SUBQUERY) {
-                    Query(*table.Cast<SubqueryRef>().subquery->node);
-                }
-            });
-    }
-
-    void Expression(unique_ptr<ParsedExpression> &expression) {
-        if (!expression) return;
-        if (IsDistinctState(*expression)) {
-            expression = LowerDistinctState(expression->Cast<FunctionExpression>());
-            return;
-        }
-        if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
-            auto &subquery = expression->Cast<SubqueryExpression>();
-            Query(*subquery.SubqueryMutable()->node);
-        }
-        if (expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
-            auto &function = expression->Cast<FunctionExpression>();
-            if (function.FunctionName() == "__sqlctx_visible_join") {
-                if (function.GetArguments().size() < 2) throw BinderException("Invalid joined visibility payload");
-                vector<string> excluded;
-                for (idx_t i = 2; i < function.GetArguments().size(); i++) excluded.push_back(PayloadString(function, i));
-                auto options = SqlctxBuiltinParserOptions();
-                options.context = *active_context;
-                auto lowered = LowerSqlctxVisibleJoin(PayloadString(function, 0), PayloadString(function, 1), excluded, options);
-                lowered->SetAlias(expression->GetAlias());
-                expression = std::move(lowered);
-                Expression(expression);
-                return;
-            }
-            if (function.FunctionName() == "__sqlctx_decorated_measure") {
-                auto &args = function.GetArguments();
-                if (args.size() < 4 || (args.size() - 4) % 2) throw BinderException("Invalid measure decoration payload");
-                auto text = [&](idx_t index) {
-                    auto &arg = args[index].GetExpression();
-                    if (arg.GetExpressionClass() != ExpressionClass::CONSTANT) {
-                        throw BinderException("Measure decoration payload must contain string literals");
-                    }
-                    auto &literal = arg.Cast<ConstantExpression>().GetLiteral();
-                    if (literal.kind != LiteralKind::STRING) {
-                        throw BinderException("Measure decoration payload must contain string literals");
-                    }
-                    return literal.text;
-                };
-                vector<pair<string, string>> dimensions;
-                for (idx_t i = 4; i < args.size(); i += 2) dimensions.emplace_back(text(i), text(i + 1));
-                auto options = SqlctxBuiltinParserOptions();
-                options.context = *active_context;
-                auto sql = DecorateSqlctxMeasureExpression(text(0), text(1), dimensions, {text(2), text(3)}, options);
-                auto parsed = ParseSqlctxMeasureExpressions(sql, options);
-                parsed[0]->SetAlias(expression->GetAlias());
-                expression = std::move(parsed[0]);
-                Expression(expression);
-                return;
-            }
-        }
-        ParsedExpressionIterator::EnumerateChildren(*expression,
-            [&](unique_ptr<ParsedExpression> &child) { Expression(child); });
-    }
-};
 }
 
 void LowerSqlctxAggregateDecorations(ClientContext &context, QueryNode &query) {
@@ -375,18 +470,52 @@ void LowerSqlctxAggregateDecorations(ClientContext &context, QueryNode &query) {
 bool RequiresSqlctxAggregateLowering(QueryNode &query) {
     bool required = false;
     std::function<void(unique_ptr<ParsedExpression> &)> inspect;
+    std::function<void(QueryNode &)> inspect_query;
+    std::function<void(TableRef &)> inspect_table;
     inspect = [&](unique_ptr<ParsedExpression> &expression) {
-        if (!expression) return;
+        if (!expression || required) return;
         required |= IsDistinctState(*expression);
         if (expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
-            required |= expression->Cast<FunctionExpression>().FunctionName() == "__sqlctx_visible_join";
+            auto &name = expression->Cast<FunctionExpression>().FunctionName();
+            required |= name == "__sqlctx_visible_join" || name == "__sqlctx_decorated_measure" ||
+                        name == "__sqlctx_measure_windows";
         }
         if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
-            required |= RequiresSqlctxAggregateLowering(*expression->Cast<SubqueryExpression>().Subquery()->node);
+            auto &sub = expression->Cast<SubqueryExpression>().Subquery();
+            if (sub && sub->node) inspect_query(*sub->node);
         }
-        ParsedExpressionIterator::EnumerateChildren(*expression, inspect);
+        if (!required) ParsedExpressionIterator::EnumerateChildren(*expression, inspect);
     };
-    ParsedExpressionIterator::EnumerateQueryNodeChildren(query, inspect);
+    inspect_table = [&](TableRef &table) {
+        if (required) return;
+        if (table.type == TableReferenceType::TABLE_FUNCTION) {
+            auto &fn = table.Cast<TableFunctionRef>();
+            if (fn.function) inspect(fn.function);
+            if (fn.subquery && fn.subquery->node) inspect_query(*fn.subquery->node);
+        } else if (table.type == TableReferenceType::SUBQUERY) {
+            auto &sub = table.Cast<SubqueryRef>();
+            if (sub.subquery && sub.subquery->node) inspect_query(*sub.subquery->node);
+        } else if (table.type == TableReferenceType::JOIN) {
+            auto &join = table.Cast<JoinRef>();
+            if (join.left) inspect_table(*join.left);
+            if (join.right) inspect_table(*join.right);
+            if (join.condition) inspect(join.condition);
+        } else if (table.type == TableReferenceType::PIVOT) {
+            auto &pivot = table.Cast<PivotRef>();
+            if (pivot.source) inspect_table(*pivot.source);
+            ParsedExpressionIterator::EnumerateTableRefChildren(table, inspect);
+        } else {
+            ParsedExpressionIterator::EnumerateTableRefChildren(table, inspect);
+        }
+    };
+    inspect_query = [&](QueryNode &node) {
+        if (required) return;
+        for (auto &entry : node.cte_map.map) {
+            if (entry.second && entry.second->query_node) inspect_query(*entry.second->query_node);
+        }
+        ParsedExpressionIterator::EnumerateQueryNodeChildren(node, inspect, inspect_table);
+    };
+    inspect_query(query);
     return required;
 }
 } // namespace duckdb

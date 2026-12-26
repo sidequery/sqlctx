@@ -10,12 +10,14 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/planner/bound_statement.hpp"
 namespace duckdb {
 // De Morgan, distributivity, idempotence, and absorption hold for SQL's
 // three-valued AND/OR/NOT. Normalize before separating dimension predicates so
@@ -43,7 +45,7 @@ static unique_ptr<ParsedExpression> ContextNegationNormalForm(const ParsedExpres
 using ContextClause = vector<unique_ptr<ParsedExpression>>;
 using ContextConjunction = vector<ContextClause>;
 
-static bool ContextExpressionCanRepeat(const ParsedExpression &expression) {
+bool SqlctxContextExpressionCanRepeat(const ParsedExpression &expression) {
     if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) return false;
     if (expression.GetExpressionClass() == ExpressionClass::FUNCTION) {
 #if SQLCTX_GRAMMAR_EXTENSION
@@ -66,7 +68,7 @@ static bool ContextExpressionCanRepeat(const ParsedExpression &expression) {
     }
     bool repeatable = true;
     ParsedExpressionIterator::EnumerateChildren(expression, [&](const ParsedExpression &child) {
-        repeatable &= ContextExpressionCanRepeat(child);
+        repeatable &= SqlctxContextExpressionCanRepeat(child);
     });
     return repeatable;
 }
@@ -116,12 +118,44 @@ static unique_ptr<ParsedExpression> ContextDimensionReference(const ParsedExpres
     ParsedExpressionIterator::VisitExpressionClassMutable(*result, ExpressionClass::COLUMN_REF,
         [&](ParsedExpression &column) {
             auto &names = column.Cast<ColumnRefExpression>().ColumnNamesMutable();
-            if (names.size() == 1 || (names.size() == 2 && StringUtil::CIEquals(names[0].GetIdentifierName(), source_alias))) {
-                auto name = names.back();
-                names = {Identifier("_inner"), std::move(name)};
+            if (names.size() == 1) {
+                names.insert(names.begin(), Identifier("_inner"));
+            } else if (names.size() >= 2 && StringUtil::CIEquals(names[0].GetIdentifierName(), source_alias)) {
+                names[0] = Identifier("_inner");
             }
         });
     return result;
+}
+
+static bool SubqueryBodyReferencesSource(const QueryNode &node, const string &source_alias) {
+    bool referenced = false;
+    std::function<void(const ParsedExpression &)> inspect_expr;
+    inspect_expr = [&](const ParsedExpression &expr) {
+        if (referenced) return;
+        if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+            auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+            if (names.size() >= 2 &&
+                (StringUtil::CIEquals(names[0].GetIdentifierName(), source_alias) ||
+                 StringUtil::CIEquals(names[0].GetIdentifierName(), "_inner"))) {
+                referenced = true;
+                return;
+            }
+        } else if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+            auto &sub = expr.Cast<SubqueryExpression>();
+            if (sub.GetChild()) inspect_expr(*sub.GetChild());
+            if (sub.Subquery() && sub.Subquery()->node) {
+                referenced |= SubqueryBodyReferencesSource(*sub.Subquery()->node, source_alias);
+            }
+            return;
+        }
+        ParsedExpressionIterator::EnumerateChildren(expr, inspect_expr);
+    };
+    auto copy = node.Copy();
+    ParsedExpressionIterator::EnumerateQueryNodeChildren(*copy,
+        [&](unique_ptr<ParsedExpression> &expr) {
+            if (expr) inspect_expr(*expr);
+        });
+    return referenced;
 }
 
 static bool ContextReferencesDimension(const ParsedExpression &expression,
@@ -131,7 +165,34 @@ static bool ContextReferencesDimension(const ParsedExpression &expression,
     for (auto &dimension : dimensions) {
         if (canonical->Equals(*dimension)) return true;
     }
-    if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) return false;
+    if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+        auto &subquery = expression.Cast<SubqueryExpression>();
+        if (subquery.GetChild() && ContextReferencesDimension(*subquery.GetChild(), dimensions, source_alias)) {
+            return true;
+        }
+        if (subquery.Subquery() && subquery.Subquery()->node &&
+            SubqueryBodyReferencesSource(*subquery.Subquery()->node, source_alias)) {
+            // Check whether a correlated subquery body explicitly references an excluded source dimension.
+            bool correlated_dim = false;
+            auto copy = subquery.Subquery()->node->Copy();
+            ParsedExpressionIterator::EnumerateQueryNodeChildren(*copy,
+                [&](unique_ptr<ParsedExpression> &expr) {
+                    if (!expr || correlated_dim) return;
+                    ParsedExpressionIterator::VisitExpressionClass(*expr, ExpressionClass::COLUMN_REF,
+                        [&](const ParsedExpression &col) {
+                            auto &names = col.Cast<ColumnRefExpression>().ColumnNames();
+                            if (names.size() >= 2 &&
+                                (StringUtil::CIEquals(names[0].GetIdentifierName(), source_alias) ||
+                                 StringUtil::CIEquals(names[0].GetIdentifierName(), "_inner"))) {
+                                auto canon = ContextDimensionReference(col, source_alias);
+                                for (auto &dim : dimensions) correlated_dim |= canon->Equals(*dim);
+                            }
+                        });
+                });
+            return correlated_dim;
+        }
+        return false;
+    }
     bool found = false;
     ParsedExpressionIterator::EnumerateChildren(expression, [&](const ParsedExpression &child) {
         found |= ContextReferencesDimension(child, dimensions, source_alias);
@@ -141,15 +202,16 @@ static bool ContextReferencesDimension(const ParsedExpression &expression,
 
 static void DropContextDimensions(unique_ptr<ParsedExpression> &expression,
                                   const vector<unique_ptr<ParsedExpression>> &excluded,
-                                  const string &source_alias = string()) {
+                                  const string &source_alias = string(),
+                                  bool preserve_join_edges = false) {
     if (!expression || excluded.empty()) return;
     // Unrelated subtrees are already valid context terms. Keep their original
     // shape and repeated evaluations, including separate volatile OR calls.
     if (!ContextReferencesDimension(*expression, excluded, source_alias)) return;
-    if (!ContextExpressionCanRepeat(*expression)) {
+    if (!SqlctxContextExpressionCanRepeat(*expression)) {
         if (expression->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
             ParsedExpressionIterator::EnumerateChildren(*expression, [&](unique_ptr<ParsedExpression> &child) {
-                DropContextDimensions(child, excluded, source_alias);
+                DropContextDimensions(child, excluded, source_alias, preserve_join_edges);
             });
             return;
         }
@@ -188,8 +250,14 @@ static void DropContextDimensions(unique_ptr<ParsedExpression> &expression,
             if (subset) absorbed[j] = true;
         }
     }
-    std::function<void(const ParsedExpression &, bool &, bool &)> dependencies;
-    dependencies = [&](const ParsedExpression &term, bool &overridden, bool &other) {
+    std::function<void(const ParsedExpression &, bool &, bool &, bool &)> dependencies;
+    dependencies = [&](const ParsedExpression &term, bool &overridden, bool &other, bool &foreign_dimension) {
+        if (preserve_join_edges && term.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+            auto &names = term.Cast<ColumnRefExpression>().ColumnNames();
+            foreign_dimension |= names.size() > 1 &&
+                !StringUtil::CIEquals(names[0].GetIdentifierName(), source_alias) &&
+                !StringUtil::CIEquals(names[0].GetIdentifierName(), "_inner");
+        }
         auto canonical = ContextDimensionReference(term, source_alias);
         for (auto &dimension : excluded) {
             if (canonical->Equals(*dimension)) {
@@ -197,13 +265,26 @@ static void DropContextDimensions(unique_ptr<ParsedExpression> &expression,
                 return;
             }
         }
-        if (term.GetExpressionClass() == ExpressionClass::COLUMN_REF ||
-            term.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+        if (term.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             other = true;
             return;
         }
+        if (term.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+            auto &subquery = term.Cast<SubqueryExpression>();
+            if (subquery.GetChild()) {
+                dependencies(*subquery.GetChild(), overridden, other, foreign_dimension);
+            }
+            if (subquery.Subquery() && subquery.Subquery()->node &&
+                SubqueryBodyReferencesSource(*subquery.Subquery()->node, source_alias)) {
+                overridden |= ContextReferencesDimension(term, excluded, source_alias);
+                other = true;
+            } else if (!subquery.GetChild()) {
+                other = true;
+            }
+            return;
+        }
         ParsedExpressionIterator::EnumerateChildren(term, [&](const ParsedExpression &child) {
-            dependencies(child, overridden, other);
+            dependencies(child, overridden, other, foreign_dimension);
         });
     };
     vector<unique_ptr<ParsedExpression>> remaining;
@@ -211,13 +292,22 @@ static void DropContextDimensions(unique_ptr<ParsedExpression> &expression,
         if (absorbed[i]) continue;
         bool overridden = false, other = false;
         for (auto &atom : clauses[i]) {
-            bool atom_overridden = false, atom_other = false;
-            dependencies(*atom, atom_overridden, atom_other);
-            if (atom_overridden && atom_other && atom->GetExpressionClass() == ExpressionClass::COMPARISON) {
+            bool atom_overridden = false, atom_other = false, foreign_dimension = false;
+            dependencies(*atom, atom_overridden, atom_other, foreign_dimension);
+            // WHERE can supply the same join edge as ON. A call-level
+            // foreign FILTER still needs that edge after SET or ALL.
+            if (foreign_dimension) {
+                atom_overridden = false;
+                atom_other = true;
+            } else if (atom_overridden && atom_other && atom->GetExpressionClass() == ExpressionClass::COMPARISON) {
                 // A join equality such as source.year = allowed.year constrains
                 // the source year using an external value. It is a year term;
-                // the external operand is not another source dimension.
+                // the external operand is not another source dimension. Reject
+                // mixed comparisons involving subqueries or 3+ part struct paths
+                // on the source relation.
                 bool other_source_dimension = false;
+                ParsedExpressionIterator::VisitExpressionClass(*atom, ExpressionClass::SUBQUERY,
+                    [&](const ParsedExpression &) { other_source_dimension = true; });
                 ParsedExpressionIterator::VisitExpressionClass(*atom, ExpressionClass::COLUMN_REF,
                     [&](const ParsedExpression &column) {
                         auto canonical = ContextDimensionReference(column, source_alias);
@@ -226,7 +316,9 @@ static void DropContextDimensions(unique_ptr<ParsedExpression> &expression,
                         if (removed) return;
                         auto &names = column.Cast<ColumnRefExpression>().ColumnNames();
                         other_source_dimension |= names.size() == 1 ||
-                            (names.size() == 2 && (StringUtil::CIEquals(names[0].GetIdentifierName(), source_alias) || StringUtil::CIEquals(names[0].GetIdentifierName(), "_inner")));
+                            (names.size() >= 2 &&
+                             (StringUtil::CIEquals(names[0].GetIdentifierName(), source_alias) ||
+                              StringUtil::CIEquals(names[0].GetIdentifierName(), "_inner")));
                     });
                 if (!other_source_dimension) atom_other = false;
             }
@@ -265,12 +357,14 @@ unique_ptr<ParsedExpression> LowerSqlctxVisibleJoin(const string &source_alias, 
     }
     // Joining does not itself restrict a measure's population. Preserve its
     // source rows, then apply the consumer's WHERE against the joined values.
+    bool has_join = false;
     std::function<bool(TableRef &)> preserve_source = [&](TableRef &table) {
         if (table.type != TableReferenceType::JOIN) {
             if (!table.alias.empty()) return StringUtil::CIEquals(table.alias.GetIdentifierName(), source_alias);
             return table.type == TableReferenceType::BASE_TABLE &&
                 StringUtil::CIEquals(table.Cast<BaseTableRef>().Table().GetIdentifierName(), source_alias);
         }
+        has_join = true;
         auto &join = table.Cast<JoinRef>();
         bool left = preserve_source(*join.left);
         bool right = !left && preserve_source(*join.right);
@@ -287,10 +381,43 @@ unique_ptr<ParsedExpression> LowerSqlctxVisibleJoin(const string &source_alias, 
         return true;
     };
     if (select.from_table) preserve_source(*select.from_table);
-    DropContextDimensions(select.where_clause, excluded, source_alias);
+    DropContextDimensions(select.where_clause, excluded, source_alias, has_join);
+    auto probe_columns = [](const TableRef &table) -> vector<Identifier> {
+        auto probe = make_uniq<SelectNode>();
+        probe->select_list.push_back(make_uniq<StarExpression>());
+        probe->from_table = table.Copy();
+        return BindSqlctxMeasureProbe(*probe).names;
+    };
     std::function<void(TableRef &)> prune_joins = [&](TableRef &table) {
         if (table.type != TableReferenceType::JOIN) return;
         auto &join = table.Cast<JoinRef>();
+        if (join.ref_type == JoinRefType::NATURAL && !excluded.empty()) {
+            if (!CurrentSqlctxMeasureContext()) {
+                throw ParserException("AT dimension replacement on NATURAL JOIN requires bind context");
+            }
+            auto left_cols = probe_columns(*join.left);
+            auto right_cols = probe_columns(*join.right);
+            case_insensitive_set_t right_set;
+            for (auto &col : right_cols) right_set.insert(col.GetIdentifierName());
+            vector<Identifier> kept_using;
+            bool removed_natural = false;
+            for (auto &col : left_cols) {
+                if (!right_set.count(col.GetIdentifierName())) continue;
+                auto column = make_uniq<ColumnRefExpression>(col);
+                auto canonical = ContextDimensionReference(*column, source_alias);
+                bool removed = false;
+                for (auto &dimension : excluded) removed |= canonical->Equals(*dimension);
+                if (removed) removed_natural = true;
+                else kept_using.push_back(col);
+            }
+            if (removed_natural) {
+                join.ref_type = JoinRefType::REGULAR;
+                join.using_columns = std::move(kept_using);
+                if (join.using_columns.empty() && !join.condition) {
+                    join.condition = ConstantExpression::Boolean(true);
+                }
+            }
+        }
         DropContextDimensions(join.condition, excluded, source_alias);
         bool removed_using = false;
         for (idx_t i = 0; i < join.using_columns.size();) {

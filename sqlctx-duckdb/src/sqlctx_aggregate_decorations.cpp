@@ -76,24 +76,57 @@ public:
             auto &names = expression->Cast<ColumnRefExpression>().ColumnNames();
             auto first = StringUtil::Lower(names[0].GetIdentifierName());
             if (scope.lambda_parameters.count(first)) return;
-            bool local = names.size() == 1
-                ? scope.unqualified_is_local && !scope.aliases.count(first) && !scope.shadowed_columns.count(first)
-                : local_qualifiers.count(StringUtil::Lower(names[names.size() - 2].GetIdentifierName())) &&
-                      !scope.shadowed_qualifiers.count(StringUtil::Lower(names[names.size() - 2].GetIdentifierName()));
+            bool local = false;
+            idx_t col_index = 0;
+            if (names.size() == 1) {
+                local = scope.unqualified_is_local && !scope.aliases.count(first) && !scope.shadowed_columns.count(first);
+                col_index = 0;
+            } else if (local_qualifiers.count(first) && !scope.shadowed_qualifiers.count(first)) {
+                local = true;
+                col_index = 1;
+            } else if (scope.unqualified_is_local && !scope.aliases.count(first) && !scope.shadowed_columns.count(first) &&
+                       !scope.shadowed_qualifiers.count(first) && dimension_expressions.count(first)) {
+                // Unqualified struct path on a local dimension (e.g. meta.region).
+                local = true;
+                col_index = 0;
+            }
             if (local) {
                 if (scope.inner_alias_shadowed) {
                     throw ParserException("Conflicting recomputation alias in AGGREGATE decoration");
                 }
                 auto alias = expression->GetAlias();
-                auto entry = dimension_expressions.find(StringUtil::Lower(names.back().GetIdentifierName()));
+                auto col_name = names[col_index];
+                auto entry = dimension_expressions.find(StringUtil::Lower(col_name.GetIdentifierName()));
                 if (entry == dimension_expressions.end() && preserve_dimension_qualifiers && names.size() == 1) {
                     // The window's consumer may provide this input through a
                     // join. Let its schema-aware lineage binding resolve it.
                     return;
                 }
-                expression = entry == dimension_expressions.end()
-                    ? make_uniq<ColumnRefExpression>(names.back(), Identifier("_inner"))
-                    : entry->second->Copy();
+                if (entry == dimension_expressions.end()) {
+                    auto qualified = make_uniq<ColumnRefExpression>(col_name, Identifier("_inner"));
+                    for (idx_t i = col_index + 1; i < names.size(); ++i) {
+                        qualified->ColumnNamesMutable().push_back(names[i]);
+                    }
+                    expression = std::move(qualified);
+                } else {
+                    auto base = entry->second->Copy();
+                    if (col_index + 1 < names.size()) {
+                        if (base->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+                            auto &base_names = base->Cast<ColumnRefExpression>().ColumnNamesMutable();
+                            for (idx_t i = col_index + 1; i < names.size(); ++i) base_names.push_back(names[i]);
+                        } else {
+                            for (idx_t i = col_index + 1; i < names.size(); ++i) {
+                                vector<unique_ptr<ParsedExpression>> extract_args;
+                                extract_args.push_back(std::move(base));
+                                extract_args.push_back(ConstantExpression::String(names[i].GetIdentifierName()));
+                                base = make_uniq<FunctionExpression>(
+                                    QualifiedName(Identifier("system"), Identifier("main"), Identifier("struct_extract")),
+                                    std::move(extract_args));
+                            }
+                        }
+                    }
+                    expression = std::move(base);
+                }
                 expression->SetAlias(std::move(alias));
             }
             return;
@@ -135,18 +168,22 @@ private:
         return true;
     }
 
-    static void QualifyDimension(unique_ptr<ParsedExpression> &expression, Names bindings,
-                                 bool preserve_dimension_qualifiers) {
+    void QualifyDimension(unique_ptr<ParsedExpression> &expression, Names bindings,
+                          bool preserve_dimension_qualifiers) const {
         if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &names = expression->Cast<ColumnRefExpression>().ColumnNamesMutable();
-            if (!bindings.count(StringUtil::Lower(names[0].GetIdentifierName()))) {
+            auto first = StringUtil::Lower(names[0].GetIdentifierName());
+            if (!bindings.count(first)) {
                 if (preserve_dimension_qualifiers) {
                     // Window recomputation projects against the original FROM,
                     // where joined relations may expose the same column name.
                     names.insert(names.begin(), Identifier("_inner"));
+                } else if (names.size() >= 2 && local_qualifiers.count(first)) {
+                    // Replace the relation qualifier while preserving any trailing struct fields.
+                    names[0] = Identifier("_inner");
                 } else {
-                    auto column = names.back();
-                    names = {Identifier("_inner"), std::move(column)};
+                    // Prepend _inner without truncating multi-part struct paths (e.g. meta.region).
+                    names.insert(names.begin(), Identifier("_inner"));
                 }
             }
             return;
@@ -341,18 +378,54 @@ private:
     }
 };
 
+bool IsStandardAggregateName(const string &name) {
+    static const Names aggregates {
+        "any_value", "approx_count_distinct", "approx_quantile", "arbitrary", "arg_max", "arg_min", "array_agg",
+        "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "corr", "count", "count_if", "covar_pop",
+        "covar_samp", "entropy", "first", "fsum", "geomean", "group_concat", "histogram", "kahan_sum", "kurtosis",
+        "last", "list", "mad", "max", "max_by", "mean", "median", "min", "min_by", "mode", "percentile_cont",
+        "percentile_disc", "product", "quantile", "quantile_cont", "quantile_disc", "regr_avgx", "regr_avgy",
+        "regr_count", "regr_intercept", "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness",
+        "stddev", "stddev_pop", "stddev_samp", "string_agg", "sum", "var_pop", "var_samp", "variance"
+    };
+    return aggregates.count(StringUtil::Lower(name)) != 0;
+}
+
 bool IsAggregate(const FunctionExpression &function) {
     if (auto context = CurrentSqlctxMeasureContext()) {
         EntryLookupInfo lookup(CatalogType::AGGREGATE_FUNCTION_ENTRY, function.GetQualifiedName());
         auto entry = Catalog::GetEntry(*context, lookup, OnEntryNotFound::RETURN_NULL);
         return entry && entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY;
     }
-    return IsSqlctxMeasureAggregate(function.FunctionName().GetIdentifierName());
+    return IsStandardAggregateName(function.FunctionName().GetIdentifierName());
+}
+
+unique_ptr<ParsedExpression> GuardRepeatedDecoration(unique_ptr<ParsedExpression> expression) {
+    if (SqlctxContextExpressionCanRepeat(*expression)) return expression;
+    vector<unique_ptr<ParsedExpression>> args;
+    args.push_back(std::move(expression));
+    return make_uniq<FunctionExpression>(
+        QualifiedName(Identifier("system"), Identifier("main"), Identifier("__yardstick_repeatable_decoration")),
+        std::move(args));
+}
+
+idx_t CountAggregates(const ParsedExpression &expression) {
+    if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY ||
+        expression.GetExpressionClass() == ExpressionClass::WINDOW) return 0;
+    if (expression.GetExpressionClass() == ExpressionClass::FUNCTION &&
+        IsAggregate(expression.Cast<FunctionExpression>())) {
+        return 1;
+    }
+    idx_t count = 0;
+    ParsedExpressionIterator::EnumerateChildren(expression, [&](const ParsedExpression &child) {
+        count += CountAggregates(child);
+    });
+    return count;
 }
 
 class AggregateDecorator {
 public:
-    explicit AggregateDecorator(FunctionExpression &call) : call(call) {
+    AggregateDecorator(FunctionExpression &call, bool repeated) : call(call), repeated(repeated) {
     }
 
     void Expression(unique_ptr<ParsedExpression> &expression) {
@@ -361,17 +434,21 @@ public:
         if (expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &function = expression->Cast<FunctionExpression>();
             if (IsAggregate(function)) {
+                bool guard = repeated || aggregate_count > 0;
+                auto copy = [guard](const ParsedExpression &expr) {
+                    return guard ? GuardRepeatedDecoration(expr.Copy()) : expr.Copy();
+                };
                 function.DistinctMutable() |= call.Distinct();
                 if (call.Filter()) {
                     function.FilterMutable() = function.Filter()
                         ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-                              std::move(function.FilterMutable()), call.Filter()->Copy())
-                        : call.Filter()->Copy();
+                              std::move(function.FilterMutable()), copy(*call.Filter()))
+                        : copy(*call.Filter());
                 }
                 if (call.OrderBy() && !call.OrderBy()->orders.empty()) {
                     auto ordering = make_uniq<OrderModifier>();
                     for (auto &order : call.OrderBy()->orders) {
-                        ordering->orders.emplace_back(order.type, order.null_order, order.expression->Copy());
+                        ordering->orders.emplace_back(order.type, order.null_order, copy(*order.expression));
                     }
                     // The caller chooses primary ordering; declaration ordering
                     // remains deterministic for ties in those call-level keys.
@@ -404,6 +481,7 @@ public:
 
 private:
     FunctionExpression &call;
+    bool repeated = false;
 };
 } // namespace
 
@@ -428,7 +506,8 @@ string DecorateSqlctxMeasureExpression(const string &measure_expression, const s
     }
     bool direct_aggregate = expression->GetExpressionClass() == ExpressionClass::FUNCTION &&
         IsAggregate(expression->Cast<FunctionExpression>());
-    AggregateDecorator decorator(call);
+    bool repeated = CountAggregates(*expression) > 1;
+    AggregateDecorator decorator(call, repeated);
     decorator.Expression(expression);
     if (!decorator.aggregate_count) {
         throw ParserException("Decorated AGGREGATE requires a measure containing aggregate functions");
@@ -437,8 +516,12 @@ string DecorateSqlctxMeasureExpression(const string &measure_expression, const s
         if (direct_aggregate) return decorator.states[0].GetExpression().ToString();
         vector<unique_ptr<ParsedExpression>> arguments;
         arguments.push_back(ConstantExpression::String(expression->ToString()));
-        arguments.push_back(make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(decorator.states)));
-        expression = make_uniq<FunctionExpression>(Identifier("sqlctx_state"), std::move(arguments));
+        arguments.push_back(make_uniq<FunctionExpression>(
+            QualifiedName(Identifier("system"), Identifier("main"), Identifier("struct_pack")),
+            std::move(decorator.states)));
+        expression = make_uniq<FunctionExpression>(
+            QualifiedName(Identifier("system"), Identifier("main"), Identifier("sqlctx_state")),
+            std::move(arguments));
     }
     return expression->ToString();
 }

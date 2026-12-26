@@ -21,6 +21,8 @@ public:
     ~SqlctxMeasureBindScope();
 private:
     ClientContext *previous;
+    const vector<unique_ptr<QueryNode>> *previous_ctes;
+    const vector<unique_ptr<QueryNode>> *previous_sources;
 };
 ClientContext *CurrentSqlctxMeasureContext();
 
@@ -53,6 +55,7 @@ inline vector<unique_ptr<ParsedExpression>> ParseSqlctxMeasureExpressions(
 }
 
 bool IsSqlctxMeasureAggregate(const string &name);
+bool SqlctxContextExpressionCanRepeat(const ParsedExpression &expression);
 unique_ptr<ParsedExpression> LowerSqlctxVisibleJoin(const string &source_alias, const string &query_sql,
                                                   const vector<string> &excluded_dimensions,
                                                   const ParserOptions &options);
