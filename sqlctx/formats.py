@@ -439,13 +439,34 @@ def prepare_conversion_destination(output: Path, *, overwrite: bool = True) -> b
 
 def _recover_promotion(output: Path, prefix: str) -> None:
     """A previous tree alongside an unpublished next tree means the writer died mid-swap."""
+    import os
     import shutil
+    import stat
 
     from sqlctx._file_exchange import entry_exists, rename_exclusive
 
+    current_uid = os.getuid() if hasattr(os, "getuid") else None
     for transaction in output.parent.glob(prefix + "*"):
+        try:
+            tx_stat = transaction.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(tx_stat.st_mode):
+            continue
+        if current_uid is not None and tx_stat.st_uid != current_uid:
+            continue
+        next_dir = transaction / "next"
         previous = transaction / "previous"
-        if transaction.is_symlink() or not (transaction / "next").is_dir() or not entry_exists(previous):
+        try:
+            next_stat = next_dir.lstat()
+            prev_stat = previous.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(next_stat.st_mode) or stat.S_ISLNK(prev_stat.st_mode):
+            continue
+        if current_uid is not None and prev_stat.st_uid != current_uid:
+            continue
+        if not entry_exists(previous):
             continue
         try:
             rename_exclusive(previous, output)

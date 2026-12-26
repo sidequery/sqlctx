@@ -1,11 +1,15 @@
 """Configuration file format for sqlctx."""
 
+import os
+import re
+import stat
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlencode
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from sqlctx.paths import is_within
 from sqlctx.runtime import default_engine
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
@@ -44,7 +48,9 @@ class PostgreSQLConnection(BaseModel):
     port: int = Field(default=5432, description="PostgreSQL port")
     database: str = Field(..., description="Database name")
     username: str = Field(..., description="Username")
-    password: str | None = Field(default=None, description="Inline password (prefer password_file in shared config)")
+    password: str | None = Field(
+        default=None, repr=False, description="Inline password (prefer password_file in shared config)"
+    )
     password_file: str | None = Field(default=None, description="Credential file containing the password")
 
 
@@ -65,7 +71,7 @@ class ClickHouseConnection(BaseModel):
     port: int = Field(default=8123, description="ClickHouse port")
     database: str = Field(default="default", description="Database name")
     username: str = Field(default="default", description="Username")
-    password: str | None = Field(default=None, description="Password (optional)")
+    password: str | None = Field(default=None, repr=False, description="Password (optional)")
     password_file: str | None = Field(default=None, description="Credential file containing the password")
 
 
@@ -77,7 +83,9 @@ class SnowflakeConnection(BaseModel):
     type: Literal["snowflake"] = "snowflake"
     account: str = Field(..., description="Snowflake account identifier")
     username: str = Field(..., description="Username")
-    password: str | None = Field(default=None, description="Inline password (prefer password_file in shared config)")
+    password: str | None = Field(
+        default=None, repr=False, description="Inline password (prefer password_file in shared config)"
+    )
     password_file: str | None = Field(default=None, description="Credential file containing the password")
     database: str | None = Field(default=None, description="Database name (optional)")
     schema_name: str | None = Field(default=None, alias="schema", description="Schema name (optional)")
@@ -93,7 +101,7 @@ class SparkConnection(BaseModel):
     port: int = Field(default=10000, description="Spark port")
     database: str = Field(default="default", description="Database name")
     username: str | None = Field(default=None, description="Username (optional)")
-    password: str | None = Field(default=None, description="Password (optional)")
+    password: str | None = Field(default=None, repr=False, description="Password (optional)")
     password_file: str | None = Field(default=None, description="Credential file containing the password")
 
 
@@ -135,7 +143,9 @@ class PostgresServerConfig(BaseModel):
     port: int = Field(default=5433, description="Port to listen on")
     username: str | None = Field(default=None, description="Username for authentication (optional)")
     password_file: str | None = Field(default=None, description="Credential file containing the password")
-    password: str | None = Field(default=None, description="Inline password (prefer password_file in shared config)")
+    password: str | None = Field(
+        default=None, repr=False, description="Inline password (prefer password_file in shared config)"
+    )
 
 
 class APIServerConfig(BaseModel):
@@ -145,7 +155,7 @@ class APIServerConfig(BaseModel):
     port: int = Field(default=4400, description="Port to listen on")
     auth_token_file: str | None = Field(default=None, description="Credential file containing the bearer token")
     auth_token: str | None = Field(
-        default=None, description="Inline bearer token (prefer auth_token_file in shared config)"
+        default=None, repr=False, description="Inline bearer token (prefer auth_token_file in shared config)"
     )
     cors_origins: list[str] = Field(default_factory=list, description="Allowed CORS origins")
     max_request_body_bytes: int = Field(default=1024 * 1024, description="Maximum request body size in bytes")
@@ -320,6 +330,50 @@ class SqlctxConfig(BaseModel):
         )
 
 
+_SINGLE_PASS_ENV_RE = re.compile(r"\$\{([^}]+)\}|\$([A-Z_][A-Z0-9_]*)")
+_SENSITIVE_CONFIG_KEYS = frozenset({"password", "auth_token", "token", "secret", "api_key", "private_key"})
+
+
+def _collect_sensitive_values(value: object, out: set[str]) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_lower = str(key).lower()
+            if isinstance(item, str) and item and any(marker in key_lower for marker in _SENSITIVE_CONFIG_KEYS):
+                out.add(item)
+            else:
+                _collect_sensitive_values(item, out)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_sensitive_values(item, out)
+
+
+def _redact_config_error(message: str, data: object) -> str:
+    secrets: set[str] = set()
+    _collect_sensitive_values(data, secrets)
+    redacted = message
+    for secret in sorted(secrets, key=len, reverse=True):
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def _substitute_env_single_pass(text: str) -> str:
+    """Substitute ${VAR}, ${VAR:-default}, and $VAR in one non-recursive pass."""
+
+    def replace(match: re.Match[str]) -> str:
+        braced = match.group(1)
+        if braced is not None:
+            if ":-" in braced:
+                var_name, default = braced.split(":-", 1)
+                return os.environ.get(var_name, default)
+            value = os.environ.get(braced)
+            return match.group(0) if value is None else value
+        simple = match.group(2)
+        value = os.environ.get(simple)
+        return match.group(0) if value is None else value
+
+    return _SINGLE_PASS_ENV_RE.sub(replace, text)
+
+
 def load_config(config_path: Path) -> SqlctxConfig:
     """Load configuration from YAML or JSON file.
 
@@ -347,7 +401,16 @@ def load_config(config_path: Path) -> SqlctxConfig:
     else:
         raise ValueError(f"Unsupported config format: {suffix}. Use .yaml, .yml, or .json")
 
-    config = SqlctxConfig(**_substitute_config_env_values(data))
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Config file {config_path} must contain a mapping")
+
+    substituted = _substitute_config_env_values(data)
+    try:
+        config = SqlctxConfig(**substituted)
+    except ValidationError as exc:
+        raise ValueError(_redact_config_error(str(exc), substituted)) from None
 
     # Resolve relative paths relative to config file directory
     return config.resolve_paths(config_path.parent)
@@ -356,13 +419,12 @@ def load_config(config_path: Path) -> SqlctxConfig:
 def _substitute_config_env_values(value):
     """Substitute environment placeholders after parsing YAML or JSON.
 
-    Substituting parsed string scalars keeps quotes, backslashes, and newlines in
-    environment values from changing the surrounding serialization syntax.
+    Substituting parsed string scalars in a single pass keeps quotes,
+    backslashes, newlines, and dollar signs in environment values from changing
+    the surrounding serialization syntax or re-expanding other variables.
     """
-    from sqlctx.adapters.sqlctx import substitute_env_vars
-
     if isinstance(value, str):
-        return substitute_env_vars(value)
+        return _substitute_env_single_pass(value)
     if isinstance(value, list):
         return [_substitute_config_env_values(item) for item in value]
     if isinstance(value, dict):
@@ -370,10 +432,27 @@ def _substitute_config_env_values(value):
     return value
 
 
+def _is_trusted_discovery_dir(directory: Path, *, expected_dev: int | None = None) -> bool:
+    """Return True if a directory stays within the current user's mount and trust boundary."""
+    try:
+        st = directory.stat()
+    except OSError:
+        return False
+    if expected_dev is not None and st.st_dev != expected_dev:
+        return False
+    if hasattr(os, "getuid"):
+        if st.st_uid != os.getuid():
+            return False
+        if bool(st.st_mode & stat.S_IWOTH):
+            return False
+    return True
+
+
 def find_config(start_dir: Path | None = None) -> Path | None:
     """Find config file by searching up the directory tree.
 
-    Searches for sqlctx.yaml, sqlctx.yml, or sqlctx.json.
+    Searches for sqlctx.yaml, sqlctx.yml, or sqlctx.json, stopping at UID,
+    mount-point, and world-writable directory boundaries.
 
     Args:
         start_dir: Directory to start searching from (defaults to cwd)
@@ -382,9 +461,16 @@ def find_config(start_dir: Path | None = None) -> Path | None:
         Path to config file if found, None otherwise
     """
     current = (start_dir or Path.cwd()).resolve()
+    try:
+        start_dev = current.stat().st_dev
+    except OSError:
+        return None
 
-    # Search up to root
+    # Search upward within trusted boundaries
     while True:
+        if not _is_trusted_discovery_dir(current, expected_dev=start_dev):
+            break
+
         for name in (
             "sqlctx.yaml",
             "sqlctx.yml",
@@ -394,7 +480,7 @@ def find_config(start_dir: Path | None = None) -> Path | None:
             "sidemantic.json",
         ):
             config_path = current / name
-            if config_path.exists():
+            if config_path.is_file():
                 return config_path
 
         parent = current.parent
@@ -429,21 +515,51 @@ def _expand_data_paths(entries: list[str], base: Path) -> list[str]:
 
     import glob as glob_module
 
+    base_resolved = base.resolve()
     resolved: list[str] = []
     for entry in entries:
-        entry_path = Path(entry).expanduser()
-        if not entry_path.is_absolute():
-            entry_path = base / entry_path
-        if glob_module.has_magic(str(entry_path)):
-            matches = sorted(Path(match).resolve() for match in glob_module.glob(str(entry_path)))
+        expanded_entry = os.path.expanduser(entry)
+        entry_path = Path(expanded_entry)
+        is_relative = not entry_path.is_absolute()
+        allows_parent_escape = (not is_relative) or (".." in entry_path.parts)
+        if glob_module.has_magic(expanded_entry):
+            if is_relative:
+                pattern = os.path.join(glob_module.escape(str(base_resolved)), expanded_entry)
+            else:
+                pattern = expanded_entry
+            raw_matches = sorted(Path(match) for match in glob_module.glob(pattern))
+            matches: list[Path] = []
+            for match in raw_matches:
+                try:
+                    resolved_match = match.resolve()
+                except (RuntimeError, OSError):
+                    continue
+                if not allows_parent_escape and not is_within(resolved_match, base_resolved):
+                    raise ValueError(f"files connection pattern match escapes config directory: {match}")
+                if glob_module.has_magic(str(resolved_match)):
+                    raise ValueError(f"files connection path contains glob metacharacters: {resolved_match}")
+                matches.append(resolved_match)
             if not matches:
                 raise ValueError(f"files connection pattern matched nothing: {entry}")
             resolved.extend(str(match) for match in matches)
         else:
-            if not entry_path.exists():
-                raise ValueError(f"files connection path not found: {entry_path}")
-            resolved.append(str(entry_path.resolve()))
+            full_path = base_resolved / entry_path if is_relative else entry_path
+            if not full_path.exists():
+                raise ValueError(f"files connection path not found: {full_path}")
+            resolved_path = full_path.resolve()
+            if not allows_parent_escape and not is_within(resolved_path, base_resolved):
+                raise ValueError(f"files connection path escapes config directory: {entry}")
+            if glob_module.has_magic(str(resolved_path)):
+                raise ValueError(f"files connection path contains glob metacharacters: {resolved_path}")
+            resolved.append(str(resolved_path))
     return resolved
+
+
+def _validate_uri_authority_component(value: str, label: str) -> str:
+    """Reject URI authority/query/fragment delimiters in host/account/project/driver fields."""
+    if not value or any(ch in value for ch in "/?#@\\") or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"Invalid {label} in connection config: {value!r}")
+    return value
 
 
 def build_connection_string(config: SqlctxConfig) -> str:
@@ -459,64 +575,79 @@ def build_connection_string(config: SqlctxConfig) -> str:
         return "duckdb:///:memory:"
 
     if isinstance(config.connection, DuckDBConnection):
-        connection = f"duckdb:///{config.connection.path}"
+        if config.connection.path == ":memory:":
+            encoded_path = ":memory:"
+        else:
+            encoded_path = quote(config.connection.path, safe="/:\\")
+        connection = f"duckdb:///{encoded_path}"
         if config.connection.config:
             connection = f"{connection}?{urlencode(config.connection.config)}"
         return connection
     elif isinstance(config.connection, FilesConnection):
         return "duckdb:///:memory:"
     elif isinstance(config.connection, PostgreSQLConnection):
+        host = _validate_uri_authority_component(config.connection.host, "postgres host")
+        database = quote(config.connection.database, safe="")
         password = _connection_password(config.connection)
         password_part = f":{quote(password, safe='')}" if password else ""
         return (
             f"postgres://{quote(config.connection.username, safe='')}{password_part}@"
-            f"{config.connection.host}:{config.connection.port}/{config.connection.database}"
+            f"{host}:{config.connection.port}/{database}"
         )
     elif isinstance(config.connection, BigQueryConnection):
-        dataset_part = f"/{config.connection.dataset_id}" if config.connection.dataset_id else ""
-        return f"bigquery://{config.connection.project_id}{dataset_part}"
+        project_id = _validate_uri_authority_component(config.connection.project_id, "bigquery project_id")
+        dataset_part = f"/{quote(config.connection.dataset_id, safe='')}" if config.connection.dataset_id else ""
+        return f"bigquery://{project_id}{dataset_part}"
     elif isinstance(config.connection, ClickHouseConnection):
+        host = _validate_uri_authority_component(config.connection.host, "clickhouse host")
+        database = quote(config.connection.database, safe="")
         password = _connection_password(config.connection)
         password_part = f":{quote(password, safe='')}" if password else ""
         return (
             f"clickhouse://{quote(config.connection.username, safe='')}{password_part}@"
-            f"{config.connection.host}:{config.connection.port}/{config.connection.database}"
+            f"{host}:{config.connection.port}/{database}"
         )
     elif isinstance(config.connection, SnowflakeConnection):
+        account = _validate_uri_authority_component(config.connection.account, "snowflake account")
         path = ""
         if config.connection.database:
-            path = f"/{config.connection.database}"
+            path = f"/{quote(config.connection.database, safe='')}"
             if config.connection.schema_name:
-                path = f"{path}/{config.connection.schema_name}"
+                path = f"{path}/{quote(config.connection.schema_name, safe='')}"
 
-        params = []
+        params: dict[str, str] = {}
         if config.connection.warehouse:
-            params.append(f"warehouse={config.connection.warehouse}")
+            params["warehouse"] = config.connection.warehouse
         if config.connection.role:
-            params.append(f"role={config.connection.role}")
-        query = f"?{'&'.join(params)}" if params else ""
+            params["role"] = config.connection.role
+        query = f"?{urlencode(params)}" if params else ""
 
         password = _connection_password(config.connection)
         if password is None:
             raise ValueError("snowflake connection requires password or password_file")
-        return f"snowflake://{quote(config.connection.username, safe='')}:{quote(password, safe='')}@{config.connection.account}{path}{query}"
+        return f"snowflake://{quote(config.connection.username, safe='')}:{quote(password, safe='')}@{account}{path}{query}"
     elif isinstance(config.connection, SparkConnection):
+        host = _validate_uri_authority_component(config.connection.host, "spark host")
+        database = quote(config.connection.database, safe="")
         if config.connection.username:
             password = _connection_password(config.connection)
             password_part = f":{quote(password, safe='')}" if password else ""
             return (
                 f"spark://{quote(config.connection.username, safe='')}{password_part}@"
-                f"{config.connection.host}:{config.connection.port}/{config.connection.database}"
+                f"{host}:{config.connection.port}/{database}"
             )
-        return f"spark://{config.connection.host}:{config.connection.port}/{config.connection.database}"
+        return f"spark://{host}:{config.connection.port}/{database}"
     elif isinstance(config.connection, ADBCConnection):
         conn = config.connection
+        driver = _validate_uri_authority_component(conn.driver, "adbc driver")
+        if ".." in driver:
+            raise ValueError(f"Invalid adbc driver in connection config: {conn.driver!r}")
         # Pass through all fields except type and driver
-        params = []
+        params_list = []
         for key, value in conn.model_dump(exclude={"type", "driver"}, exclude_none=True).items():
-            params.append(f"{quote(key, safe='')}={quote(str(value), safe='')}")
+            params_list.append(f"{quote(key, safe='')}={quote(str(value), safe='')}")
 
-        query = "&".join(params)
-        return f"adbc://{conn.driver}?{query}" if query else f"adbc://{conn.driver}"
+        query = "&".join(params_list)
+        return f"adbc://{driver}?{query}" if query else f"adbc://{driver}"
     else:
         raise ValueError(f"Unknown connection type: {type(config.connection)}")

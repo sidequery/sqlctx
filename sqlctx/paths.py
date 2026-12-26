@@ -5,7 +5,10 @@ from pathlib import Path, PureWindowsPath
 
 def is_within(path: Path, root: Path) -> bool:
     """Check resolved containment, including symlinks in parent directories."""
-    return path.resolve().is_relative_to(root.resolve())
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (RuntimeError, OSError):
+        return False
 
 
 def output_child(directory: Path, name: str) -> Path:

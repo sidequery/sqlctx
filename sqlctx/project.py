@@ -88,10 +88,19 @@ def _data_file_views(path: Path, *, trusted_root: Path | None = None) -> list[st
 
 
 def _find_conventional_root(start: Path) -> Path:
+    from sqlctx.config import _is_trusted_discovery_dir
+
+    try:
+        start_dev = start.stat().st_dev
+    except OSError:
+        return start
     current = start
     while True:
+        if not _is_trusted_discovery_dir(current, expected_dev=start_dev):
+            return start
         has_dashboard = any(
-            (current / name).is_file() for name in ("dashboard.yml", "dashboard.yaml", "dashboard.json")
+            (current / name).is_file() and is_within(current / name, current)
+            for name in ("dashboard.yml", "dashboard.yaml", "dashboard.json")
         )
         has_database = any(
             path.is_file() and is_within(path, current)
@@ -109,6 +118,52 @@ def _find_conventional_root(start: Path) -> Path:
         current = current.parent
 
 
+def _validate_ancestor_config_trust(config: SqlctxConfig, config_root: Path, config_values: dict[str, Any]) -> None:
+    """Reject privileged or out-of-tree entries from an auto-discovered ancestor config."""
+    from sqlctx.config import DuckDBConnection, FilesConnection
+
+    if isinstance(config.connection, DuckDBConnection):
+        if config.connection.init_sql:
+            raise ProjectResolutionError(
+                f"Refusing to execute init_sql from auto-discovered ancestor config in {config_root}; "
+                "pass --config explicitly to trust it"
+            )
+        if config.connection.path != ":memory:" and not is_within(Path(config.connection.path), config_root):
+            raise ProjectResolutionError(
+                f"Auto-discovered ancestor config references out-of-tree database {config.connection.path}; "
+                "pass --config explicitly to trust it"
+            )
+    elif isinstance(config.connection, FilesConnection):
+        for file_path in config.connection.paths:
+            if not is_within(Path(file_path), config_root):
+                raise ProjectResolutionError(
+                    f"Auto-discovered ancestor config references out-of-tree data file {file_path}; "
+                    "pass --config explicitly to trust it"
+                )
+    if config.connection is not None:
+        password_file = getattr(config.connection, "password_file", None)
+        if password_file and not is_within(Path(password_file), config_root):
+            raise ProjectResolutionError(
+                f"Auto-discovered ancestor config references out-of-tree password_file {password_file}; "
+                "pass --config explicitly to trust it"
+            )
+    if config.pg_server.password_file and not is_within(Path(config.pg_server.password_file), config_root):
+        raise ProjectResolutionError(
+            f"Auto-discovered ancestor config references out-of-tree pg_server.password_file; "
+            "pass --config explicitly to trust it"
+        )
+    if config.api_server.auth_token_file and not is_within(Path(config.api_server.auth_token_file), config_root):
+        raise ProjectResolutionError(
+            f"Auto-discovered ancestor config references out-of-tree api_server.auth_token_file; "
+            "pass --config explicitly to trust it"
+        )
+    if "models_dir" in config_values and not is_within(Path(config.models_dir), config_root):
+        raise ProjectResolutionError(
+            f"Auto-discovered ancestor config references out-of-tree models_dir {config.models_dir}; "
+            "pass --config explicitly to trust it"
+        )
+
+
 @dataclass(frozen=True)
 class ProjectContext:
     """Discovered sqlctx project and its shared command defaults."""
@@ -118,12 +173,15 @@ class ProjectContext:
     config_path: Path | None = None
     config: SqlctxConfig | None = None
     config_values: dict[str, Any] | None = None
+    auto_discovered_ancestor: bool = False
 
     @classmethod
     def discover(
         cls,
         start_dir: str | Path | None = None,
         config_path: str | Path | None = None,
+        *,
+        trust_ancestor_config: bool = False,
     ) -> ProjectContext:
         """Discover a project upward from ``start_dir``.
 
@@ -140,8 +198,10 @@ class ProjectContext:
         if config_path is not None:
             selected_config = _resolve_cli_path(config_path, start)
             _require_path(selected_config, "Config file")
+            ancestor = False
         else:
             selected_config = find_config(start)
+            ancestor = selected_config is not None and selected_config.parent.resolve() != start
 
         if selected_config is None:
             return cls(start_dir=start, root=_find_conventional_root(start))
@@ -151,12 +211,18 @@ class ProjectContext:
         except Exception as exc:
             raise ProjectResolutionError(f"Could not load config {selected_config}: {exc}") from exc
 
+        config_values = _load_config_values(selected_config)
+        config_root = selected_config.parent.resolve()
+        if ancestor and not trust_ancestor_config:
+            _validate_ancestor_config_trust(config, config_root, config_values)
+
         return cls(
             start_dir=start,
-            root=selected_config.parent.resolve(),
+            root=config_root,
             config_path=selected_config.resolve(),
             config=config,
-            config_values=_load_config_values(selected_config),
+            config_values=config_values,
+            auto_discovered_ancestor=ancestor and not trust_ancestor_config,
         )
 
     def resolve_models(self, explicit: str | Path | None = None) -> Path:
@@ -195,12 +261,17 @@ class ProjectContext:
             path = Path(configured).expanduser()
             if not path.is_absolute():
                 path = self.root / path
-            return _require_path(path.resolve(), "Configured dashboard spec")
+            resolved = _require_path(path.resolve(), "Configured dashboard spec")
+            if not is_within(resolved, self.root):
+                raise ProjectResolutionError(
+                    f"Configured dashboard spec escapes project root: {resolved}; pass it explicitly"
+                )
+            return resolved
 
         matches = [
             path
             for path in (self.root / "dashboard.yml", self.root / "dashboard.yaml", self.root / "dashboard.json")
-            if path.is_file()
+            if path.is_file() and is_within(path, self.root)
         ]
         if len(matches) > 1:
             choices = ", ".join(str(path) for path in matches)

@@ -1,5 +1,6 @@
 """Auto-discovery loaders for semantic layer definitions."""
 
+import ast
 import copy
 import logging
 import runpy
@@ -13,6 +14,7 @@ import yaml
 
 from sqlctx._yaml_snapshot import read_yaml_snapshot
 from sqlctx.fidelity import record_import_note
+from sqlctx.paths import is_within
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 from sqlctx.yaml_compat import safe_load_all as _yaml_safe_load_all
 
@@ -157,16 +159,24 @@ _PRUNED_DIR_NAMES = frozenset(
 
 
 def _scan_project_files(directory: Path) -> list[Path]:
-    """Walk a project once while pruning dependency, VCS, and cache trees."""
+    """Walk a project once while pruning dependency, VCS, cache, and escaping symlink trees."""
     import os
 
+    root_dir = directory.resolve()
     files: list[Path] = []
     for root, dirnames, filenames in os.walk(directory):
-        dirnames[:] = sorted(
-            name for name in dirnames if name not in _PRUNED_DIR_NAMES and not name.startswith(".sqlctx-promote-")
-        )
         root_path = Path(root)
-        files.extend(root_path / name for name in sorted(filenames))
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in _PRUNED_DIR_NAMES
+            and not name.startswith(".sqlctx-promote-")
+            and is_within(root_path / name, root_dir)
+        )
+        for name in sorted(filenames):
+            candidate = root_path / name
+            if is_within(candidate, root_dir):
+                files.append(candidate)
     return files
 
 
@@ -178,6 +188,7 @@ def load_from_directory(
     only_file: "Path | None" = None,
     ossie_scope_id: str | None = None,
     ossie_adapter_options: Mapping[str, object] | None = None,
+    allow_python: bool = True,
 ) -> None:
     """Load all semantic layer definitions from a directory.
 
@@ -193,6 +204,7 @@ def load_from_directory(
             ``directory``) instead of scanning the whole tree, while still using
             ``directory`` as the discovery root. Malloy additionally resolves the
             entry's reachable local imports. See :func:`load_from_file`.
+        allow_python: If False, skip executing Python semantic definition files.
 
     Example:
         >>> layer = SemanticLayer()
@@ -209,6 +221,7 @@ def load_from_directory(
             only_file=only_file,
             ossie_scope_id=ossie_scope_id,
             ossie_adapter_options=ossie_adapter_options,
+            allow_python=allow_python,
         )
 
 
@@ -220,6 +233,7 @@ def _load_from_directory(
     only_file: Path | None,
     ossie_scope_id: str | None,
     ossie_adapter_options: Mapping[str, object] | None,
+    allow_python: bool = True,
 ) -> None:
     # Native projects need only the native adapter. Import each external
     # parser when its file format has actually been selected.
@@ -250,6 +264,9 @@ def _load_from_directory(
 
     if not directory.exists():
         raise ValueError(f"Directory {directory} does not exist")
+
+    if only_file is not None and not is_within(only_file, directory):
+        raise ValueError(f"File {only_file} escapes root directory {directory}")
 
     # Collect parsed definitions first, then register in dependency order.
     from sqlctx.core.semantic_graph import SemanticGraph
@@ -489,7 +506,8 @@ def _load_from_directory(
     # Discovery and parsing must agree on a single batch, even when a writer
     # commits while we are importing a large project.
     yaml_snapshot = read_yaml_snapshot(
-        path for path in scan_files if path.suffix.lower() in (".yaml", ".yml") and path.is_file()
+        (path for path in scan_files if path.suffix.lower() in (".yaml", ".yml") and path.is_file()),
+        project_root=directory,
     )
     # Cross-file references must bind within a format, without handing unrelated
     # YAML or pruned files to a directory parser.
@@ -506,7 +524,9 @@ def _load_from_directory(
         if not file_path.is_file():
             continue
 
-        if _try_load_python_file(file_path, directory, all_models, all_metrics, import_warnings, strict=strict):
+        if allow_python and _try_load_python_file(
+            file_path, directory, all_models, all_metrics, import_warnings, strict=strict
+        ):
             continue
 
         # Detect format and parse
@@ -624,7 +644,14 @@ def _load_from_directory(
             adapter = TableauAdapter()
         elif suffix in (".yml", ".yaml"):
             # Try to detect which format by reading the file
-            content = yaml_snapshot[file_path].decode()
+            try:
+                raw_bytes = yaml_snapshot.get(file_path)
+                if raw_bytes is None:
+                    raw_bytes = file_path.read_bytes()
+                content = raw_bytes.decode("utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                _handle_parse_error(file_path, e, strict=strict)
+                continue
             try:
                 yaml_data = _load_yaml_mapping(content)
             except Exception as e:
@@ -948,8 +975,15 @@ def _load_from_directory(
         if model.name not in layer.graph.models:
             layer.add_model(model)
 
-    # Register graph-level metrics and parameters after models.
-    for metric in all_metrics.values():
+    # Register graph-level metrics and parameters after models. Register base
+    # metrics before composite metrics (e.g. MetricFlow synthetic ratio helpers
+    # like `share_numerator` before `share`).
+    _composite_metric_types = {"ratio", "derived", "cumulative", "time_comparison"}
+    ordered_metrics = sorted(
+        all_metrics.values(),
+        key=lambda m: 1 if getattr(m, "type", None) in _composite_metric_types else 0,
+    )
+    for metric in ordered_metrics:
         if metric.name not in layer.graph.metrics:
             layer.add_metric(metric)
             if metric.name in all_metric_owners:
@@ -980,6 +1014,7 @@ def load_from_file(
     strict: bool = True,
     ossie_scope_id: str | None = None,
     ossie_adapter_options: Mapping[str, object] | None = None,
+    allow_python: bool = True,
 ) -> None:
     """Load semantic definitions from a single file, ignoring sibling files.
 
@@ -994,6 +1029,7 @@ def load_from_file(
         layer: SemanticLayer to add models to
         file: Path to a single semantic-layer definition file
         strict: If True, fail on parse errors. If False, log and continue.
+        allow_python: If False, skip executing Python semantic definition files.
     """
     file = Path(file)
     if not file.is_file():
@@ -1005,6 +1041,7 @@ def load_from_file(
         only_file=file,
         ossie_scope_id=ossie_scope_id,
         ossie_adapter_options=ossie_adapter_options,
+        allow_python=allow_python,
     )
 
 
@@ -1089,8 +1126,11 @@ def _finalize_bsl_join_aliases(all_models: dict) -> None:
     all_models.update(graph.models)
 
 
+_PYTHON_SEMANTIC_CALLS = frozenset({"Model", "SemanticLayer", "SemanticGraph", "Dimension", "Metric"})
+
+
 def _looks_like_python_semantic_definition(file_path: Path) -> bool:
-    """Return True if a Python file appears to contain semantic definitions."""
+    """Return True if a Python file is a sqlctx definition file or imports and calls sqlctx constructors."""
     name = file_path.name.lower()
     if name == "sqlctx.py" or name.endswith(".sqlctx.py"):
         return True
@@ -1099,23 +1139,32 @@ def _looks_like_python_semantic_definition(file_path: Path) -> bool:
         return False
 
     try:
-        content = file_path.read_text()
-    except Exception:
+        content = file_path.read_text(encoding="utf-8")
+        tree = ast.parse(content, filename=str(file_path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
         return False
 
-    if "sqlctx" not in content.lower():
-        return False
+    imports_sqlctx = False
+    calls_semantic_ctor = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "sqlctx" or alias.name.startswith("sqlctx."):
+                    imports_sqlctx = True
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module == "sqlctx" or module.startswith("sqlctx."):
+                imports_sqlctx = True
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in _PYTHON_SEMANTIC_CALLS:
+                calls_semantic_ctor = True
+            elif isinstance(func, ast.Attribute) and func.attr in _PYTHON_SEMANTIC_CALLS:
+                calls_semantic_ctor = True
+        if imports_sqlctx and calls_semantic_ctor:
+            return True
 
-    return any(
-        token in content
-        for token in (
-            "Model(",
-            "SemanticLayer(",
-            "SemanticGraph(",
-            "Dimension(",
-            "Metric(",
-        )
-    )
+    return False
 
 
 def _load_yaml_mapping(content: str) -> dict:
@@ -1856,6 +1905,7 @@ def _try_load_python_file(
     namespace: dict = {}
 
     script_dir = str(file_path.parent)
+    original_count = sys.path.count(script_dir)
     sys.path.insert(0, script_dir)
     try:
         with captured_layer:
@@ -1871,8 +1921,8 @@ def _try_load_python_file(
         _handle_parse_error(file_path, e, strict=strict)
         return False
     finally:
-        if sys.path and sys.path[0] == script_dir:
-            sys.path.pop(0)
+        if sys.path.count(script_dir) > original_count:
+            sys.path.remove(script_dir)
 
     models = _extract_models_from_python_namespace(namespace, captured_layer.graph.models)
     metrics = _extract_metrics_from_python_namespace(namespace, captured_layer.graph.metrics)
@@ -1899,7 +1949,7 @@ def _try_load_sml(
     """Detect and load an AtScale SML repository. Returns True if SML was found."""
     for catalog_name in ("catalog.yml", "catalog.yaml", "atscale.yml", "atscale.yaml"):
         candidate = directory / catalog_name
-        if candidate.exists():
+        if candidate.is_file() and is_within(candidate, directory):
             catalog_text = candidate.read_text()
             if "object_type" in catalog_text and "catalog" in catalog_text:
                 _load_sml_directory(layer, directory, all_models)
