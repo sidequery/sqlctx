@@ -68,6 +68,13 @@ def scalar_sql_expression_error(expression: str, *, sqlglot_dialect: str | None,
             isinstance(node, exp.Where) and is_aggregate_filter(node.parent) and node is node.parent.expression
         ):
             return f"Ossie expressions cannot contain {type(node).__name__}"
-        if row_level and isinstance(node, exp.AggFunc) and node.find_ancestor(exp.Window) is None:
-            return "Ossie dataset fields are row-level expressions and cannot contain aggregates"
+        if row_level and isinstance(node, exp.AggFunc):
+            atom = node
+            while (
+                isinstance(atom.parent, (exp.Filter, exp.WithinGroup, exp.IgnoreNulls, exp.RespectNulls))
+                and atom.parent.this is atom
+            ):
+                atom = atom.parent
+            if not isinstance(atom.parent, exp.Window) or atom.parent.this is not atom:
+                return "Ossie dataset fields are row-level expressions and cannot contain aggregates"
     return None

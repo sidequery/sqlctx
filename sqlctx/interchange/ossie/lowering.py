@@ -388,6 +388,19 @@ def _bind_metric_expression(
             column.set("this", exp.to_identifier(dimension.name, quoted=dimension.name.startswith('"')))
             changed = True
     if dataset_metrics is not None:
+        for filtered in parsed.find_all(exp.Filter):
+            argument_tables = {
+                identifier_key(c.args["table"], expression_dialect)
+                for c in filtered.this.find_all(exp.Column)
+                if isinstance(c.args.get("table"), exp.Identifier)
+            }
+            predicate_tables = {
+                identifier_key(c.args["table"], expression_dialect)
+                for c in filtered.expression.find_all(exp.Column)
+                if isinstance(c.args.get("table"), exp.Identifier)
+            }
+            if len(argument_tables | predicate_tables) > 1:
+                raise ValueError("FILTER predicate and aggregate arguments must refer to the same dataset")
         # Inline only after field binding: local metric SQL already uses runtime
         # aliases, which can differ from the source's quoted identifiers.
         for call in list(parsed.find_all(exp.Func)):

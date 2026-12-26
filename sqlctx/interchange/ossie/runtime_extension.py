@@ -225,10 +225,22 @@ def decode_runtime_extension(semantic_model: Mapping[str, object], *, target_dia
     if payload.format != _READABLE_FORMATS[extension["vendor_name"]] or payload.version != _VERSION:
         raise ValueError("Unsupported sqlctx runtime extension format or version")
     dialect = payload.expression_dialect
-    if dialect not in {"ANSI_SQL", "BIGQUERY", "DATABRICKS", "SNOWFLAKE", "DUCKDB", "POSTGRES"}:
+    if dialect not in {
+        "ANSI_SQL",
+        "OSSIE_SQL_2026",
+        "BIGQUERY",
+        "DATABRICKS",
+        "SNOWFLAKE",
+        "DUCKDB",
+        "POSTGRES",
+        "CLICKHOUSE",
+        "SPARK",
+    }:
         raise ValueError(f"Unsupported runtime expression dialect {dialect!r}")
     target = target_dialect.strip().lower()
-    if dialect != "ANSI_SQL" and dialect.lower() != ("postgres" if target == "postgresql" else target):
+    if dialect not in {"ANSI_SQL", "OSSIE_SQL_2026"} and dialect.lower() != (
+        "postgres" if target == "postgresql" else target
+    ):
         raise ValueError(f"Runtime extension requires target dialect {dialect!r}, received {target_dialect!r}")
     if payload.core_sha256 != _core_hash(semantic_model):
         raise ValueError("sqlctx runtime extension is stale: the Ossie core projection was edited")

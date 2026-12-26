@@ -69,6 +69,12 @@ def _ansi_value_frames(sql: str) -> str:
             if depth == 0:
                 break
         if (
+            cursor + 1 < len(tokens)
+            and tokens[cursor].text.upper() in {"IGNORE", "RESPECT"}
+            and tokens[cursor + 1].text.upper() == "NULLS"
+        ):
+            cursor += 2
+        if (
             cursor + 1 >= len(tokens)
             or tokens[cursor].token_type != TokenType.OVER
             or tokens[cursor + 1].token_type != TokenType.L_PAREN
@@ -249,7 +255,11 @@ def lower_ossie_sql(expression: str, target_dialect: str | None, *, draft: bool 
                     f"DATE_TRUNC('day', {node.this.sql(dialect=target)}))",
                     read=target,
                 )
-        if draft and isinstance(node, exp.DateDiff) and _part(node.args["unit"]) == "WEEK":
+        if isinstance(node, exp.DateDiff):
+            part = _part(node.args["unit"])
+            if part in {"DAYOFWEEK", "DAYOFYEAR"}:
+                raise ValueError(f"Unsupported OSSIE_SQL_2026 DATEDIFF part {part!r}")
+        if isinstance(node, exp.DateDiff) and _part(node.args["unit"]) == "WEEK" and (draft or target in {"postgres", "databricks"}):
             start, end = node.expression.copy(), node.this.copy()
             if target == "bigquery":
                 return _call("DATE_DIFF", end, start, _call("WEEK", exp.Var(this="MONDAY")))
@@ -309,7 +319,7 @@ def lower_ossie_sql(expression: str, target_dialect: str | None, *, draft: bool 
                         expression=exp.Sub(this=extract(end, unit), expression=extract(start, unit)),
                     )
                 )
-            if part in {"DAY", "HOUR", "MINUTE", "SECOND"}:
+            if part in {"DAY", "HOUR", "MINUTE", "SECOND", "MILLISECOND"}:
                 # DATEDIFF counts boundaries, not elapsed whole units. Truncate
                 # both endpoints before subtracting, including for negative spans.
                 def truncate(value: exp.Expression) -> exp.Expression:
@@ -322,6 +332,13 @@ def lower_ossie_sql(expression: str, target_dialect: str | None, *, draft: bool 
                 seconds = exp.Paren(
                     this=exp.Sub(this=extract(truncate(end), "EPOCH"), expression=extract(truncate(start), "EPOCH"))
                 )
+                if part == "MILLISECOND":
+                    return exp.Cast(
+                        this=exp.Round(
+                            this=exp.Mul(this=seconds, expression=exp.Literal.number(1000))
+                        ),
+                        to=exp.DataType.build("BIGINT"),
+                    )
                 return exp.Paren(
                     this=exp.Div(
                         this=seconds,

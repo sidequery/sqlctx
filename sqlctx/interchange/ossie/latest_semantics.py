@@ -33,14 +33,15 @@ def expression_variants(expression):
         return
     if isinstance(expression.get("sql"), str):
         yield "OSSIE_SQL_2026", expression["sql"]
-    for variant in _items(expression.get("dialects")):
-        if not isinstance(variant, Mapping):
-            continue
-        label, text = variant.get("dialect"), variant.get("expression")
-        if label == "OSSIE_SQL_2026" and "sql" in expression:
-            continue
-        if isinstance(label, str) and isinstance(text, str):
-            yield label, text
+    for key in ("dialects", "nonportable_dialects"):
+        for variant in _items(expression.get(key)):
+            if not isinstance(variant, Mapping):
+                continue
+            label, text = variant.get("dialect"), variant.get("expression")
+            if label == "OSSIE_SQL_2026" and "sql" in expression:
+                continue
+            if isinstance(label, str) and isinstance(text, str):
+                yield label.upper(), text
 
 
 def identifier_key(identifier, dialect):
@@ -164,7 +165,9 @@ def validate_latest_scope(validator, model, pointer, scope):
         for label, text in expression_variants(definition.get("expression")):
             if label != "OSSIE_SQL_2026":
                 if label in _DIALECTS:
-                    error = scalar_sql_expression_error(text, sqlglot_dialect=_DIALECTS[label])
+                    error = scalar_sql_expression_error(
+                        text, sqlglot_dialect=_DIALECTS[label], row_level=not metric
+                    )
                     if error:
                         emit(error, location, "ossie.semantic.expression.invalid_sql")
                 continue
