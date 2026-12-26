@@ -70,7 +70,9 @@
 #include <cctype>
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <map>
+#include <new>
 #include <set>
 #include <vector>
 #include <string>
@@ -348,6 +350,129 @@ static char* safe_strdup(const char* s) {
 static char* safe_strdup(const std::string& s) {
     return strdup(s.c_str());
 }
+
+static bool IsUtf8CharBoundary(const std::string& s, size_t pos) {
+    return pos <= s.size() &&
+           (pos == 0 || pos == s.size() || (static_cast<unsigned char>(s[pos]) & 0xC0) != 0x80);
+}
+
+static std::string QuoteSqlIdentifier(const std::string& ident) {
+    std::string out;
+    out.reserve(ident.size() + 2);
+    out.push_back('"');
+    for (char c : ident) {
+        if (c == '"') {
+            out.push_back('"');
+        }
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+template <typename T>
+static T* MakeFfiErrorNoThrow(const char* message) noexcept {
+    auto* result = new (std::nothrow) T {};
+    if (!result) {
+        return nullptr;
+    }
+    result->error = safe_strdup(message ? message : "Unknown C++ error");
+    return result;
+}
+
+struct ScopedTableRefs {
+    std::vector<YardstickTableRef> items;
+    ScopedTableRefs() = default;
+    ScopedTableRefs(const ScopedTableRefs&) = delete;
+    ScopedTableRefs& operator=(const ScopedTableRefs&) = delete;
+    ~ScopedTableRefs() {
+        for (auto& t : items) {
+            free(const_cast<char*>(t.table_name));
+            free(const_cast<char*>(t.alias));
+        }
+    }
+    void ReleaseTo(YardstickTableRef*& dst, size_t& count) {
+        if (items.empty()) return;
+        auto* arr = new YardstickTableRef[items.size()] {};
+        std::copy(items.begin(), items.end(), arr);
+        dst = arr;
+        count = items.size();
+        items.clear();
+    }
+};
+
+struct ScopedMeasureReferences {
+    std::vector<YardstickMeasureReference> items;
+    ScopedMeasureReferences() = default;
+    ScopedMeasureReferences(const ScopedMeasureReferences&) = delete;
+    ScopedMeasureReferences& operator=(const ScopedMeasureReferences&) = delete;
+    ~ScopedMeasureReferences() {
+        for (auto& ref : items) {
+            free(const_cast<char*>(ref.column));
+            free(const_cast<char*>(ref.qualifier));
+            free(const_cast<char*>(ref.replacement));
+        }
+    }
+    void ReleaseTo(YardstickMeasureReference*& dst, size_t& count) {
+        if (items.empty()) return;
+        auto* arr = new YardstickMeasureReference[items.size()] {};
+        std::copy(items.begin(), items.end(), arr);
+        dst = arr;
+        count = items.size();
+        items.clear();
+    }
+};
+
+struct ScopedSelectItems {
+    std::vector<YardstickSelectItem> items;
+    ScopedSelectItems() = default;
+    ScopedSelectItems(const ScopedSelectItems&) = delete;
+    ScopedSelectItems& operator=(const ScopedSelectItems&) = delete;
+    ~ScopedSelectItems() {
+        for (auto& item : items) {
+            free(const_cast<char*>(item.expression_sql));
+            free(const_cast<char*>(item.alias));
+            free(const_cast<char*>(item.reference_column));
+            free(const_cast<char*>(item.reference_qualifier));
+            if (item.subquery_dimensions) {
+                for (size_t j = 0; j < item.subquery_dimension_count; j++) {
+                    free(const_cast<char*>(item.subquery_dimensions[j]));
+                }
+                delete[] item.subquery_dimensions;
+            }
+        }
+    }
+    void ReleaseTo(YardstickSelectItem*& dst, size_t& count) {
+        if (items.empty()) return;
+        auto* arr = new YardstickSelectItem[items.size()] {};
+        std::copy(items.begin(), items.end(), arr);
+        dst = arr;
+        count = items.size();
+        items.clear();
+    }
+};
+
+struct ScopedJoinEqualities {
+    std::vector<YardstickJoinEquality> items;
+    ScopedJoinEqualities() = default;
+    ScopedJoinEqualities(const ScopedJoinEqualities&) = delete;
+    ScopedJoinEqualities& operator=(const ScopedJoinEqualities&) = delete;
+    ~ScopedJoinEqualities() {
+        for (auto& eq : items) {
+            free(const_cast<char*>(eq.source));
+            free(const_cast<char*>(eq.outer_key));
+            free(const_cast<char*>(eq.inner_key));
+        }
+    }
+    void ReleaseTo(YardstickJoinEquality*& dst, size_t& count) {
+        if (items.empty()) return;
+        auto* arr = new YardstickJoinEquality[items.size()] {};
+        std::copy(items.begin(), items.end(), arr);
+        dst = arr;
+        count = items.size();
+        items.clear();
+    }
+};
 
 static bool IsBoundaryChar(char c) {
     return !std::isalnum(static_cast<unsigned char>(c)) && c != '_';
@@ -801,12 +926,29 @@ static bool IsStandardAggregate(const std::string& name) {
 // Forward declarations for recursive AST walking
 //=============================================================================
 
+struct OwnedAtModifier {
+    YardstickAtType type = YARDSTICK_AT_NONE;
+    std::string dimension;
+    bool has_dimension = false;
+    std::string value;
+    bool has_value = false;
+};
+
 struct AggregateCallInfo {
     std::string measure_name;
-    uint32_t start_pos;
-    uint32_t end_pos;
-    std::vector<YardstickAtModifier> modifiers;
+    uint32_t start_pos = 0;
+    uint32_t end_pos = 0;
+    std::vector<OwnedAtModifier> modifiers;
 };
+
+static std::string TrimAsciiWhitespace(const std::string& input) {
+    size_t first = input.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    size_t last = input.find_last_not_of(" \t\r\n");
+    return input.substr(first, last - first + 1);
+}
 
 static void FindAggregateCalls(ParsedExpression* expr, std::vector<AggregateCallInfo>& results,
                                const std::string& sql);
@@ -846,16 +988,19 @@ static void FindAggregateCalls(ParsedExpression* expr, std::vector<AggregateCall
                 // Get position from query_location
                 optional_idx query_location = expr->GetQueryLocation();
                 if (query_location.IsValid()) {
-                    info.start_pos = static_cast<uint32_t>(query_location.GetIndex());
+                    idx_t idx = query_location.GetIndex();
+                    info.start_pos = idx <= std::numeric_limits<uint32_t>::max()
+                                         ? static_cast<uint32_t>(idx)
+                                         : 0;
                 } else {
                     info.start_pos = 0;
                 }
                 size_t end_pos = FindAggregateCallEnd(sql, info.start_pos);
-                info.end_pos = static_cast<uint32_t>(end_pos);
+                info.end_pos = end_pos <= std::numeric_limits<uint32_t>::max()
+                                   ? static_cast<uint32_t>(end_pos)
+                                   : info.start_pos;
 
                 // Parse AT modifiers from remaining arguments
-                // AT syntax in DuckDB typically appears as special function arguments
-                // For now, we look for patterns like AT(ALL), AT(dimension), etc.
                 for (size_t i = 1; i < args.size(); i++) {
                     auto* arg = args[i];
 
@@ -865,9 +1010,7 @@ static void FindAggregateCalls(ParsedExpression* expr, std::vector<AggregateCall
                         std::string at_name = StringUtil::Lower(YsFuncName(*at_func));
 
                         if (at_name == "at") {
-                            YardstickAtModifier mod;
-                            mod.dimension = nullptr;
-                            mod.value = nullptr;
+                            OwnedAtModifier mod {};
 
                             auto at_args = YsArgs(*at_func);
                             if (!at_args.empty()) {
@@ -875,43 +1018,44 @@ static void FindAggregateCalls(ParsedExpression* expr, std::vector<AggregateCall
                                 std::string at_arg_str = at_arg->ToString();
                                 std::string at_arg_lower = StringUtil::Lower(at_arg_str);
 
-                                if (at_arg_lower == "all" || at_arg_lower == "(all)") {
-                                    mod.type = YARDSTICK_AT_ALL_GLOBAL;
-                                } else if (at_arg_lower == "visible" || at_arg_lower == "(visible)") {
-                                    mod.type = YARDSTICK_AT_VISIBLE;
-                                } else if (at_arg_str.find("=") != std::string::npos) {
-                                    // SET modifier: dimension = value
-                                    mod.type = YARDSTICK_AT_SET;
-                                    size_t eq_pos = at_arg_str.find("=");
-                                    std::string dim = at_arg_str.substr(0, eq_pos);
-                                    std::string val = at_arg_str.substr(eq_pos + 1);
-                                    // Trim whitespace
-                                    dim.erase(0, dim.find_first_not_of(" \t"));
-                                    dim.erase(dim.find_last_not_of(" \t") + 1);
-                                    val.erase(0, val.find_first_not_of(" \t"));
-                                    val.erase(val.find_last_not_of(" \t") + 1);
-                                    mod.dimension = safe_strdup(dim);
-                                    mod.value = safe_strdup(val);
-                                } else if (at_args.size() >= 2) {
-                                    // WHERE modifier or ALL dimension
+                                // Check 2+ arg forms (e.g. AT(all, region), AT(where, cond))
+                                // BEFORE 1-arg AT(all) so AT(all, dim) is not misclassified.
+                                if (at_args.size() >= 2) {
                                     auto* second = at_args[1];
                                     if (at_arg_lower == "all") {
                                         mod.type = YARDSTICK_AT_ALL_DIM;
-                                        mod.dimension = safe_strdup(second->ToString());
+                                        mod.dimension = second->ToString();
+                                        mod.has_dimension = true;
                                     } else if (at_arg_lower == "where") {
                                         mod.type = YARDSTICK_AT_WHERE;
-                                        mod.value = safe_strdup(second->ToString());
+                                        mod.value = second->ToString();
+                                        mod.has_value = true;
+                                    } else {
+                                        mod.type = YARDSTICK_AT_NONE;
                                     }
+                                } else if (at_arg_lower == "all" || at_arg_lower == "(all)") {
+                                    mod.type = YARDSTICK_AT_ALL_GLOBAL;
+                                } else if (at_arg_lower == "visible" || at_arg_lower == "(visible)") {
+                                    mod.type = YARDSTICK_AT_VISIBLE;
+                                } else if (at_arg_str.find('=') != std::string::npos) {
+                                    // SET modifier: dimension = value
+                                    mod.type = YARDSTICK_AT_SET;
+                                    size_t eq_pos = at_arg_str.find('=');
+                                    mod.dimension = TrimAsciiWhitespace(at_arg_str.substr(0, eq_pos));
+                                    mod.value = TrimAsciiWhitespace(at_arg_str.substr(eq_pos + 1));
+                                    mod.has_dimension = true;
+                                    mod.has_value = true;
                                 } else {
                                     // Assume it's ALL dimension with single arg
                                     mod.type = YARDSTICK_AT_ALL_DIM;
-                                    mod.dimension = safe_strdup(at_arg_str);
+                                    mod.dimension = at_arg_str;
+                                    mod.has_dimension = true;
                                 }
                             } else {
                                 mod.type = YARDSTICK_AT_NONE;
                             }
 
-                            info.modifiers.push_back(mod);
+                            info.modifiers.push_back(std::move(mod));
                         }
                     }
                 }
@@ -1290,33 +1434,53 @@ static void QualifyColumnRefs(ParsedExpression* expr, const std::string& qualifi
 //=============================================================================
 
 extern "C" YardstickCurrentReferenceList* yardstick_find_current_references(const char* expression) {
+    try {
+        if (!expression) {
+            return nullptr;
+        }
 #if SQLCTX_GRAMMAR_EXTENSION
-    return FindNativeYardstickCurrentReferences(expression);
+        return FindNativeYardstickCurrentReferences(expression);
 #else
-    return nullptr;
+        return nullptr;
 #endif
+    } catch (const std::exception& e) {
+        return MakeFfiErrorNoThrow<YardstickCurrentReferenceList>(e.what());
+    } catch (...) {
+        return MakeFfiErrorNoThrow<YardstickCurrentReferenceList>("Unknown C++ exception");
+    }
 }
 
 extern "C" YardstickQueryScopeList* yardstick_find_query_scopes(const char* sql) {
+    try {
+        if (!sql) {
+            return nullptr;
+        }
 #if SQLCTX_GRAMMAR_EXTENSION
-    return FindNativeYardstickQueryScopes(sql);
+        return FindNativeYardstickQueryScopes(sql);
 #else
-    return nullptr;
+        return nullptr;
 #endif
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 extern "C" void yardstick_free_query_scopes(YardstickQueryScopeList* list) {
     if (!list) {
         return;
     }
-    for (size_t i = 0; i < list->count; i++) {
-        for (size_t j = 0; j < list->scopes[i].visible_cte_count; j++) {
-            free(const_cast<char*>(list->scopes[i].visible_ctes[j]));
+    if (list->scopes) {
+        for (size_t i = 0; i < list->count; i++) {
+            if (list->scopes[i].visible_ctes) {
+                for (size_t j = 0; j < list->scopes[i].visible_cte_count; j++) {
+                    free(const_cast<char*>(list->scopes[i].visible_ctes[j]));
+                }
+                delete[] list->scopes[i].visible_ctes;
+            }
+            delete[] list->scopes[i].cte_definitions;
         }
-        delete[] list->scopes[i].visible_ctes;
-        delete[] list->scopes[i].cte_definitions;
+        delete[] list->scopes;
     }
-    delete[] list->scopes;
     delete list;
 }
 
@@ -1324,37 +1488,41 @@ extern "C" void yardstick_free_current_reference_list(YardstickCurrentReferenceL
     if (!list) {
         return;
     }
-    for (size_t i = 0; i < list->count; i++) {
-        free(const_cast<char*>(list->references[i].dimension));
+    if (list->references) {
+        for (size_t i = 0; i < list->count; i++) {
+            free(const_cast<char*>(list->references[i].dimension));
+        }
+        delete[] list->references;
     }
-    delete[] list->references;
     free(const_cast<char*>(list->error));
     delete list;
 }
 
 extern "C" YardstickAggregateCallList* yardstick_find_aggregates(const char* sql) {
-#if SQLCTX_GRAMMAR_EXTENSION
-    if (auto *native = FindNativeYardstickAggregates(sql)) {
-        return native;
-    }
-#endif
-    auto* result = new YardstickAggregateCallList();
-    result->native_parsed = false;
-    result->calls = nullptr;
-    result->count = 0;
-    result->error = nullptr;
-
-    if (!sql) {
-        result->error = safe_strdup("NULL SQL input");
-        return result;
-    }
-
     try {
+#if SQLCTX_GRAMMAR_EXTENSION
+        if (auto *native = FindNativeYardstickAggregates(sql)) {
+            return native;
+        }
+#endif
+        if (!sql) {
+            return MakeFfiErrorNoThrow<YardstickAggregateCallList>("NULL SQL input");
+        }
+        size_t sql_len = std::strlen(sql);
+        if (sql_len > std::numeric_limits<uint32_t>::max()) {
+            return MakeFfiErrorNoThrow<YardstickAggregateCallList>("SQL input exceeds 4 GiB span limit");
+        }
+
+        std::unique_ptr<YardstickAggregateCallList, decltype(&yardstick_free_aggregate_list)> result(
+            new YardstickAggregateCallList {}, yardstick_free_aggregate_list);
+        result->native_parsed = false;
+
+        std::string sql_str(sql, sql_len);
         Parser parser(YardstickParserOptions());
-        parser.ParseQuery(sql);
+        parser.ParseQuery(sql_str);
 
         if (parser.statements.empty()) {
-            return result;
+            return result.release();
         }
 
         std::vector<AggregateCallInfo> aggregates;
@@ -1373,29 +1541,29 @@ extern "C" YardstickAggregateCallList* yardstick_find_aggregates(const char* sql
 
             // Search in SELECT list
             for (auto& expr : select_node->select_list) {
-                FindAggregateCalls(expr.get(), aggregates, sql);
+                FindAggregateCalls(expr.get(), aggregates, sql_str);
             }
 
             // Search in WHERE clause
             if (select_node->where_clause) {
-                FindAggregateCalls(select_node->where_clause.get(), aggregates, sql);
+                FindAggregateCalls(select_node->where_clause.get(), aggregates, sql_str);
             }
 
             // Search in HAVING clause
             if (select_node->having) {
-                FindAggregateCalls(select_node->having.get(), aggregates, sql);
+                FindAggregateCalls(select_node->having.get(), aggregates, sql_str);
             }
 
             // Search in GROUP BY expressions
             for (auto& expr : select_node->groups.group_expressions) {
-                FindAggregateCalls(expr.get(), aggregates, sql);
+                FindAggregateCalls(expr.get(), aggregates, sql_str);
             }
         }
 
-        // Convert to C structs
+        // Convert to C structs (allocate arrays BEFORE setting counts so OOM cannot cause NULL deref in free)
         if (!aggregates.empty()) {
+            result->calls = new YardstickAggregateCall[aggregates.size()] {};
             result->count = aggregates.size();
-            result->calls = new YardstickAggregateCall[result->count] {};
 
             for (size_t i = 0; i < aggregates.size(); i++) {
                 auto& info = aggregates[i];
@@ -1409,7 +1577,11 @@ extern "C" YardstickAggregateCallList* yardstick_find_aggregates(const char* sql
                     call.modifiers = new YardstickAtModifier[info.modifiers.size()] {};
                     call.modifier_count = info.modifiers.size();
                     for (size_t j = 0; j < info.modifiers.size(); j++) {
-                        call.modifiers[j] = info.modifiers[j];
+                        auto& src = info.modifiers[j];
+                        auto& dst = call.modifiers[j];
+                        dst.type = src.type;
+                        dst.dimension = src.has_dimension ? safe_strdup(src.dimension) : nullptr;
+                        dst.value = src.has_value ? safe_strdup(src.value) : nullptr;
                     }
                 } else {
                     call.modifiers = nullptr;
@@ -1418,11 +1590,12 @@ extern "C" YardstickAggregateCallList* yardstick_find_aggregates(const char* sql
             }
         }
 
+        return result.release();
     } catch (const std::exception& e) {
-        result->error = safe_strdup(e.what());
+        return MakeFfiErrorNoThrow<YardstickAggregateCallList>(e.what());
+    } catch (...) {
+        return MakeFfiErrorNoThrow<YardstickAggregateCallList>("Unknown C++ exception");
     }
-
-    return result;
 }
 
 //=============================================================================
@@ -1432,17 +1605,21 @@ extern "C" YardstickAggregateCallList* yardstick_find_aggregates(const char* sql
 extern "C" void yardstick_free_aggregate_list(YardstickAggregateCallList* list) {
     if (!list) return;
 
-    for (size_t i = 0; i < list->count; i++) {
-        auto& call = list->calls[i];
-        free(const_cast<char*>(call.measure_name));
-        free(const_cast<char*>(call.call_sql));
-        for (size_t j = 0; j < call.modifier_count; j++) {
-            free(const_cast<char*>(call.modifiers[j].dimension));
-            free(const_cast<char*>(call.modifiers[j].value));
+    if (list->calls) {
+        for (size_t i = 0; i < list->count; i++) {
+            auto& call = list->calls[i];
+            free(const_cast<char*>(call.measure_name));
+            free(const_cast<char*>(call.call_sql));
+            if (call.modifiers) {
+                for (size_t j = 0; j < call.modifier_count; j++) {
+                    free(const_cast<char*>(call.modifiers[j].dimension));
+                    free(const_cast<char*>(call.modifiers[j].value));
+                }
+                delete[] call.modifiers;
+            }
         }
-        delete[] call.modifiers;
+        delete[] list->calls;
     }
-    delete[] list->calls;
     free(const_cast<char*>(list->error));
     delete list;
 }
@@ -1452,18 +1629,44 @@ extern "C" char* yardstick_decorate_measure(
     const char* const* dimension_expressions, size_t dimension_count,
     const char* const* qualifiers, size_t qualifier_count,
     const char* const* binding_ctes, size_t binding_cte_count, char** error) {
-    if (error) *error = nullptr;
-#if SQLCTX_GRAMMAR_EXTENSION
     try {
+        if (error) *error = nullptr;
+        if (!expression || !call_sql ||
+            (dimension_count > 0 && (!dimension_names || !dimension_expressions)) ||
+            (qualifier_count > 0 && !qualifiers) ||
+            (binding_cte_count > 0 && !binding_ctes)) {
+            if (error) *error = safe_strdup("NULL input pointer in yardstick_decorate_measure");
+            return nullptr;
+        }
+#if SQLCTX_GRAMMAR_EXTENSION
         vector<pair<string, string>> dimensions;
+        dimensions.reserve(dimension_count);
         for (size_t i = 0; i < dimension_count; i++) {
+            if (!dimension_names[i] || !dimension_expressions[i]) {
+                if (error) *error = safe_strdup("NULL dimension entry in yardstick_decorate_measure");
+                return nullptr;
+            }
             dimensions.emplace_back(dimension_names[i], dimension_expressions[i]);
         }
         vector<string> local_qualifiers;
-        for (size_t i = 0; i < qualifier_count; i++) local_qualifiers.emplace_back(qualifiers[i]);
+        local_qualifiers.reserve(qualifier_count);
+        for (size_t i = 0; i < qualifier_count; i++) {
+            if (!qualifiers[i]) {
+                if (error) *error = safe_strdup("NULL qualifier entry in yardstick_decorate_measure");
+                return nullptr;
+            }
+            local_qualifiers.emplace_back(qualifiers[i]);
+        }
         auto options = YardstickParserOptions();
         vector<string> cte_queries;
-        for (size_t i = 0; i < binding_cte_count; i++) cte_queries.emplace_back(binding_ctes[i]);
+        cte_queries.reserve(binding_cte_count);
+        for (size_t i = 0; i < binding_cte_count; i++) {
+            if (!binding_ctes[i]) {
+                if (error) *error = safe_strdup("NULL binding CTE entry in yardstick_decorate_measure");
+                return nullptr;
+            }
+            cte_queries.emplace_back(binding_ctes[i]);
+        }
         NativeYardstickCteBindScope binding_scope(cte_queries, options);
         auto calls = YardstickParseExpressionList(call_sql, options);
         if (calls.size() != 1) throw ParserException("Expected one AGGREGATE call");
@@ -1483,11 +1686,16 @@ extern "C" char* yardstick_decorate_measure(
         }
         return safe_strdup(DecorateYardstickMeasureExpression(
             expression, calls[0]->ToString(), dimensions, local_qualifiers, options, is_window, split_formula));
+#else
+        return nullptr;
+#endif
     } catch (const std::exception &exception) {
         if (error) *error = safe_strdup(exception.what());
+        return nullptr;
+    } catch (...) {
+        if (error) *error = safe_strdup("Unknown C++ exception");
+        return nullptr;
     }
-#endif
-    return nullptr;
 }
 
 #if !SQLCTX_GRAMMAR_EXTENSION
@@ -1500,9 +1708,13 @@ extern "C" char* yardstick_resolve_measure_reference(const char*, const char*, c
 #endif
 
 extern "C" char* yardstick_window_marker(const char* call_sql, const char* marker_name, bool split_formula, char** error) {
-    if (error) *error = nullptr;
-#if SQLCTX_GRAMMAR_EXTENSION
     try {
+        if (error) *error = nullptr;
+        if (!call_sql || !marker_name) {
+            if (error) *error = safe_strdup("NULL input pointer in yardstick_window_marker");
+            return nullptr;
+        }
+#if SQLCTX_GRAMMAR_EXTENSION
         auto expressions = YardstickParseExpressionList(call_sql, YardstickParserOptions());
         if (expressions.size() != 1 || expressions[0]->GetExpressionClass() != ExpressionClass::WINDOW) {
             throw ParserException("Expected one windowed AGGREGATE call");
@@ -1516,11 +1728,16 @@ extern "C" char* yardstick_window_marker(const char* call_sql, const char* marke
         window.GetArgumentsMutable().emplace_back(ConstantExpression::FromValue(Value::INTEGER(0)));
         window.DistinctMutable() = false;
         return safe_strdup(window.ToString());
+#else
+        return nullptr;
+#endif
     } catch (const std::exception &exception) {
         if (error) *error = safe_strdup(exception.what());
+        return nullptr;
+    } catch (...) {
+        if (error) *error = safe_strdup("Unknown C++ exception");
+        return nullptr;
     }
-#endif
-    return nullptr;
 }
 
 extern "C" char* yardstick_rewrite_measure_windows(
@@ -1528,22 +1745,46 @@ extern "C" char* yardstick_rewrite_measure_windows(
     const YardstickWindowCall* calls, size_t call_count,
     const char* const* visible_ctes, size_t visible_cte_count,
     const char* const* binding_ctes, size_t binding_cte_count, char** error) {
-    if (error) *error = nullptr;
-#if SQLCTX_GRAMMAR_EXTENSION
     try {
+        if (error) *error = nullptr;
+        if (!sql ||
+            (source_count > 0 && !sources) ||
+            (call_count > 0 && !calls) ||
+            (visible_cte_count > 0 && !visible_ctes) ||
+            (binding_cte_count > 0 && !binding_ctes)) {
+            if (error) *error = safe_strdup("NULL input pointer in yardstick_rewrite_measure_windows");
+            return nullptr;
+        }
+#if SQLCTX_GRAMMAR_EXTENSION
         vector<MeasureWindowSource> source_info;
+        source_info.reserve(source_count);
         for (size_t i = 0; i < source_count; i++) {
             auto &source = sources[i];
+            if (!source.key || !source.relation_name || !source.alias || !source.clean_select_sql ||
+                (source.dimension_count > 0 && (!source.dimension_names || !source.dimension_expressions))) {
+                if (error) *error = safe_strdup("NULL window source field in yardstick_rewrite_measure_windows");
+                return nullptr;
+            }
             MeasureWindowSource info {source.key, source.relation_name, source.alias, source.clean_select_sql,
                                       source.grouped, {}};
             for (size_t j = 0; j < source.dimension_count; j++) {
+                if (!source.dimension_names[j] || !source.dimension_expressions[j]) {
+                    if (error) *error = safe_strdup("NULL window source dimension entry");
+                    return nullptr;
+                }
                 info.dimensions.emplace_back(source.dimension_names[j], source.dimension_expressions[j]);
             }
             source_info.push_back(std::move(info));
         }
         vector<MeasureWindowCall> call_info;
+        call_info.reserve(call_count);
         for (size_t i = 0; i < call_count; i++) {
             auto &call = calls[i];
+            if (!call.marker_name || !call.source_key || !call.expression_sql ||
+                (call.modifier_count > 0 && !call.modifiers)) {
+                if (error) *error = safe_strdup("NULL window call field in yardstick_rewrite_measure_windows");
+                return nullptr;
+            }
             MeasureWindowCall info {call.marker_name, call.source_key, call.expression_sql, {}};
             for (size_t j = 0; j < call.modifier_count; j++) {
                 auto &modifier = call.modifiers[j];
@@ -1563,20 +1804,35 @@ extern "C" char* yardstick_rewrite_measure_windows(
             call_info.push_back(std::move(info));
         }
         vector<string> cte_names;
+        cte_names.reserve(visible_cte_count);
         for (size_t i = 0; i < visible_cte_count; i++) {
+            if (!visible_ctes[i]) {
+                if (error) *error = safe_strdup("NULL visible CTE entry");
+                return nullptr;
+            }
             cte_names.push_back(visible_ctes[i]);
         }
         vector<string> cte_queries;
+        cte_queries.reserve(binding_cte_count);
         for (size_t i = 0; i < binding_cte_count; i++) {
+            if (!binding_ctes[i]) {
+                if (error) *error = safe_strdup("NULL binding CTE entry");
+                return nullptr;
+            }
             cte_queries.push_back(binding_ctes[i]);
         }
         return safe_strdup(RewriteNativeMeasureWindows(sql, source_info, call_info, cte_names,
                                                       cte_queries, YardstickParserOptions()));
+#else
+        return nullptr;
+#endif
     } catch (const std::exception &exception) {
         if (error) *error = safe_strdup(exception.what());
+        return nullptr;
+    } catch (...) {
+        if (error) *error = safe_strdup("Unknown C++ exception");
+        return nullptr;
     }
-#endif
-    return nullptr;
 }
 
 //=============================================================================
@@ -2858,7 +3114,8 @@ static string UnsupportedMeasureContext(SelectNode &select, const std::vector<Ya
         }
         // ON sees the original inputs even if SEMI/ANTI or an alias
         // hides those bindings from the projection.
-        std::vector<YardstickTableRef> inputs;
+        ScopedTableRefs inputs_guard;
+        auto &inputs = inputs_guard.items;
         if (&input != select.from_table.get() || join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
             CollectTablesFromTableRef(join.left.get(), inputs, &cte_names);
             CollectTablesFromTableRef(join.right.get(), inputs, &cte_names);
@@ -2874,10 +3131,6 @@ static string UnsupportedMeasureContext(SelectNode &select, const std::vector<Ya
             }
         }
         visible_sources = &sources;
-        for (auto &input : inputs) {
-            free(const_cast<char *>(input.table_name));
-            free(const_cast<char *>(input.alias));
-        }
     };
     if (select.from_table) check_join(*select.from_table);
     for (auto &expr : select.select_list) {
@@ -3823,30 +4076,18 @@ static bool ReplayPlanIsVolatile(const LogicalOperator &plan);
 #endif
 
 static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_projection) {
-    auto* result = new YardstickSelectInfo();
-    result->items = nullptr;
-    result->item_count = 0;
-    result->tables = nullptr;
-    result->table_count = 0;
-    result->primary_table = nullptr;
-    result->group_by_cols = nullptr;
-    result->group_by_count = 0;
-    result->has_group_by = false;
-    result->group_by_all = false;
-    result->has_aggregate = false;
-    result->where_clause = nullptr;
-    result->error = nullptr;
-    result->native_parsed = false;
-    result->at_references = nullptr;
-    result->at_reference_count = 0;
-    result->measure_binding_error = nullptr;
-
-    if (!sql) {
-        result->error = safe_strdup("NULL SQL input");
-        return result;
-    }
-
     try {
+        if (!sql) {
+            return MakeFfiErrorNoThrow<YardstickSelectInfo>("NULL SQL input");
+        }
+        size_t sql_len = std::strlen(sql);
+        if (sql_len > std::numeric_limits<uint32_t>::max()) {
+            return MakeFfiErrorNoThrow<YardstickSelectInfo>("SQL input exceeds 4 GiB span limit");
+        }
+
+        std::unique_ptr<YardstickSelectInfo, decltype(&yardstick_free_select_info)> result(
+            new YardstickSelectInfo {}, yardstick_free_select_info);
+
         Parser parser(YardstickParserOptions());
 #if SQLCTX_GRAMMAR_EXTENSION
         vector<unique_ptr<ParsedExpression>> modifier_values, modifier_dimensions;
@@ -3858,7 +4099,7 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
 
         if (parser.statements.empty()) {
             result->error = safe_strdup("No statements parsed");
-            return result;
+            return result.release();
         }
 
         auto& stmt = parser.statements[0];
@@ -3887,23 +4128,24 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
 #endif
         if (!select_stmt) {
             if (result->native_parsed) {
-                return result; // No root SELECT references to lower.
+                return result.release(); // No root SELECT references to lower.
             }
             result->error = safe_strdup("Not a SELECT statement");
-            return result;
+            return result.release();
         }
 
         if (!select_stmt->node || select_stmt->node->type != QueryNodeType::SELECT_NODE) {
             if (result->native_parsed) {
-                return result; // Set operations have separate SELECT scopes.
+                return result.release(); // Set operations have separate SELECT scopes.
             }
             result->error = safe_strdup("Not a simple SELECT node");
-            return result;
+            return result.release();
         }
 
         auto* select_node = static_cast<SelectNode*>(select_stmt->node.get());
         // Process FROM clause
-        std::vector<YardstickTableRef> tables;
+        ScopedTableRefs tables_guard;
+        auto &tables = tables_guard.items;
         auto cte_names = std::move(enclosing_cte_names);
 #if SQLCTX_GRAMMAR_EXTENSION
         if (result->native_parsed) {
@@ -3925,15 +4167,13 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                                       result->native_parsed ? &cte_names : nullptr);
         }
         if (!tables.empty()) {
-            result->tables = new YardstickTableRef[tables.size()] {};
-            result->table_count = tables.size();
-            std::copy(tables.begin(), tables.end(), result->tables);
             result->primary_table = safe_strdup(tables[0].table_name);
         }
 
         std::unordered_set<string> input_columns;
-        vector<YardstickMeasureReference> references;
-        string source_sql(sql);
+        ScopedMeasureReferences references_guard;
+        auto &references = references_guard.items;
+        string source_sql(sql, sql_len);
 #if SQLCTX_GRAMMAR_EXTENSION
         MeasureInputBindings bindings;
         std::unordered_set<string> grouped_inputs;
@@ -4151,7 +4391,8 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
         }
 
         // Process SELECT list
-        std::vector<YardstickSelectItem> items;
+        ScopedSelectItems items_guard;
+        auto &items = items_guard.items;
         std::unordered_map<string, string> joined;
         vector<unique_ptr<ParsedExpression>> join_group_keys;
         std::unordered_set<std::string> measure_aliases;
@@ -4220,7 +4461,8 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
             if (result->native_parsed && (star || filtered_star || HasProjectionColumns(*expr)) &&
                 CurrentNativeYardstickClientContext() && MeasureExpressionSpan(*expr, source_sql.size()).IsValid() &&
                 select_node->from_table && select_node->from_table->type != TableReferenceType::EMPTY_FROM) {
-                vector<YardstickSelectItem> columns;
+                ScopedSelectItems columns_guard;
+                auto &columns = columns_guard.items;
                 try {
                     auto probe = select_node->Copy();
                     auto &layout = probe->Cast<SelectNode>();
@@ -4263,7 +4505,8 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                         });
                         ExpandComputedColumns(layout, *select_node, *expr);
                     }
-                    std::vector<YardstickTableRef> sources;
+                    ScopedTableRefs sources_guard;
+                    auto &sources = sources_guard.items;
                     CollectTablesFromTableRef(select_node->from_table.get(), sources, nullptr);
                     auto location = BalancedExpressionSpan(*expr, source_sql, true);
                     auto append_slot = [&]() -> YardstickMeasureReference & {
@@ -4328,20 +4571,17 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                         if (measure_column) continue;
                         // Still a star item, now naming one of its columns.
                         // Only callers that ask for star columns read it.
-                        YardstickSelectItem column_item {};
+                        columns.emplace_back();
+                        auto &column_item = columns.back();
                         // The name belongs to the output. A grouping key must
                         // retain the bound input, including its qualifier.
                         column_item.expression_sql = safe_strdup(input.ToString());
                         column_item.parameter_scalar = depends_on_locals_only(input);
                         column_item.reference_column = safe_strdup(column);
                         column_item.is_star = true;
-                        columns.push_back(column_item);
-                    }
-                    for (auto &source : sources) {
-                        free(const_cast<char *>(source.table_name));
-                        free(const_cast<char *>(source.alias));
                     }
                     items.insert(items.end(), columns.begin(), columns.end());
+                    columns.clear();
                     continue;
                 } catch (const std::exception &error) {
                     // Letting DuckDB bind an unexpanded selector against a
@@ -4350,7 +4590,8 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                 }
             }
 #endif
-            YardstickSelectItem item {};
+            items.emplace_back();
+            auto &item = items.back();
             item.expression_sql = safe_strdup(expr->ToString());
             item.alias = expr->HasAlias() ? safe_strdup(YsName(expr->GetAlias())) : nullptr;
 #if !SQLCTX_GRAMMAR_EXTENSION
@@ -4383,9 +4624,9 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                     // column leaves. Add only the nested correlations here.
                     auto dimensions = NativeSubqueryDimensions(*expr, *select_node, {},
                                                                ExpressionContainsMeasureRef(expr.get()), true);
-                    item.subquery_dimension_count = dimensions.size();
                     if (!dimensions.empty()) {
                         item.subquery_dimensions = new const char *[dimensions.size()] {};
+                        item.subquery_dimension_count = dimensions.size();
                         for (idx_t i = 0; i < dimensions.size(); i++) {
                             item.subquery_dimensions[i] = safe_strdup(dimensions[i]);
                         }
@@ -4434,22 +4675,10 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
             if (expr->HasAlias() && (item.is_measure_ref || item.is_aggregate)) {
                 measure_aliases.insert(StringUtil::Lower(YsName(expr->GetAlias())));
             }
-
-            items.push_back(item);
         }
 
-        if (!references.empty()) {
-            result->at_references = new YardstickMeasureReference[references.size()] {};
-            result->at_reference_count = references.size();
-            std::copy(references.begin(), references.end(), result->at_references);
-        }
-        if (!items.empty()) {
-            result->items = new YardstickSelectItem[items.size()] {};
-            result->item_count = items.size();
-            for (size_t i = 0; i < items.size(); i++) {
-                result->items[i] = items[i];
-            }
-        }
+        references_guard.ReleaseTo(result->at_references, result->at_reference_count);
+        items_guard.ReleaseTo(result->items, result->item_count);
 
         if (result->has_join) {
             if (joined.empty() && tables.size() == 2) {
@@ -4484,6 +4713,7 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
             if (!message.empty()) result->measure_binding_error = safe_strdup(message);
         }
 #endif
+        tables_guard.ReleaseTo(result->tables, result->table_count);
 
         // ORDER BY, HAVING and QUALIFY can introduce an ordinary aggregate
         // even when all projected expressions are constants or windows.
@@ -4530,13 +4760,9 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
             keys.types = bindings.column_types;
             keys.Visit(*select_node->from_table, *select_node, bindings);
             if (select_node->where_clause) keys.BoundPredicate(*select_node->where_clause, bindings);
-            vector<YardstickJoinEquality> mappings;
-            for (auto &key : join_group_keys) keys.Map(*key, mappings);
-            if (!mappings.empty()) {
-                result->join_equalities = new YardstickJoinEquality[mappings.size()] {};
-                result->join_equality_count = mappings.size();
-                std::copy(mappings.begin(), mappings.end(), result->join_equalities);
-            }
+            ScopedJoinEqualities mappings_guard;
+            for (auto &key : join_group_keys) keys.Map(*key, mappings_guard.items);
+            mappings_guard.ReleaseTo(result->join_equalities, result->join_equality_count);
         }
 #endif
         // Check for GROUP BY ALL via aggregate_handling
@@ -4561,14 +4787,14 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
                 // PREPARE can defer overload selection (e.g. ? % 3). Let the
                 // enclosing binder request a rebind at EXECUTE. Propagating
                 // this through the string FFI would make it a permanent error.
-                return result;
+                return result.release();
             }
             // Retaining the complete input struct can bring unreferenced
             // columns back into scope beside the generated payload fields.
             for (auto &name : input_columns) {
                 if (!StringUtil::StartsWith(name, "__yardstick_")) continue;
                 if (!result->replay_reserved_names) {
-                    result->replay_reserved_names = new const char*[input_columns.size()];
+                    result->replay_reserved_names = new const char*[input_columns.size()] {};
                 }
                 result->replay_reserved_names[result->replay_reserved_count++] = safe_strdup(name);
             }
@@ -4592,11 +4818,12 @@ static YardstickSelectInfo* ParseYardstickSelect(const char* sql, bool fact_proj
         }
 #endif
 
+        return result.release();
     } catch (const std::exception& e) {
-        result->error = safe_strdup(e.what());
+        return MakeFfiErrorNoThrow<YardstickSelectInfo>(e.what());
+    } catch (...) {
+        return MakeFfiErrorNoThrow<YardstickSelectInfo>("Unknown C++ exception");
     }
-
-    return result;
 }
 
 extern "C" YardstickSelectInfo* yardstick_parse_select(const char* sql) {
@@ -4605,21 +4832,30 @@ extern "C" YardstickSelectInfo* yardstick_parse_select(const char* sql) {
 
 extern "C" YardstickSelectInfo* yardstick_parse_select_with_ctes(
     const char* sql, const char* const* binding_ctes, size_t binding_cte_count, bool fact_projection) {
-    if (binding_cte_count == 0) return ParseYardstickSelect(sql, fact_projection);
-#if SQLCTX_GRAMMAR_EXTENSION
     try {
+        if (binding_cte_count == 0) return ParseYardstickSelect(sql, fact_projection);
+        if (!binding_ctes) {
+            return MakeFfiErrorNoThrow<YardstickSelectInfo>("NULL binding_ctes pointer with nonzero count");
+        }
+#if SQLCTX_GRAMMAR_EXTENSION
         vector<string> queries;
-        for (size_t i = 0; i < binding_cte_count; i++) queries.emplace_back(binding_ctes[i]);
+        queries.reserve(binding_cte_count);
+        for (size_t i = 0; i < binding_cte_count; i++) {
+            if (!binding_ctes[i]) {
+                return MakeFfiErrorNoThrow<YardstickSelectInfo>("NULL binding CTE entry");
+            }
+            queries.emplace_back(binding_ctes[i]);
+        }
         NativeYardstickCteBindScope scope(queries, YardstickParserOptions());
         return ParseYardstickSelect(sql, fact_projection);
-    } catch (const std::exception &error) {
-        auto *result = new YardstickSelectInfo {};
-        result->error = safe_strdup(error.what());
-        return result;
-    }
 #else
-    return yardstick_parse_select(sql);
+        return ParseYardstickSelect(sql, fact_projection);
 #endif
+    } catch (const std::exception &error) {
+        return MakeFfiErrorNoThrow<YardstickSelectInfo>(error.what());
+    } catch (...) {
+        return MakeFfiErrorNoThrow<YardstickSelectInfo>("Unknown C++ exception");
+    }
 }
 
 //=============================================================================
@@ -4630,54 +4866,74 @@ extern "C" void yardstick_free_select_info(YardstickSelectInfo* info) {
     if (!info) return;
     free(const_cast<char*>(info->replay_query_sql));
     free(const_cast<char*>(info->join_alias_sql));
-    for (size_t i = 0; i < info->replay_reserved_count; ++i) {
-        free(const_cast<char*>(info->replay_reserved_names[i]));
+    if (info->replay_reserved_names) {
+        for (size_t i = 0; i < info->replay_reserved_count; ++i) {
+            free(const_cast<char*>(info->replay_reserved_names[i]));
+        }
+        delete[] info->replay_reserved_names;
     }
-    delete[] info->replay_reserved_names;
     free(const_cast<char*>(info->expanded_group_sql));
 
-    for (size_t i = 0; i < info->at_reference_count; i++) {
-        free(const_cast<char*>(info->at_references[i].column));
-        free(const_cast<char*>(info->at_references[i].qualifier));
-        free(const_cast<char*>(info->at_references[i].replacement));
-    }
-    delete[] info->at_references;
-
-    for (size_t i = 0; i < info->item_count; i++) {
-        free(const_cast<char*>(info->items[i].expression_sql));
-        free(const_cast<char*>(info->items[i].alias));
-        free(const_cast<char*>(info->items[i].reference_column));
-        free(const_cast<char*>(info->items[i].reference_qualifier));
-        for (size_t j = 0; j < info->items[i].subquery_dimension_count; j++) {
-            free(const_cast<char*>(info->items[i].subquery_dimensions[j]));
+    if (info->at_references) {
+        for (size_t i = 0; i < info->at_reference_count; i++) {
+            free(const_cast<char*>(info->at_references[i].column));
+            free(const_cast<char*>(info->at_references[i].qualifier));
+            free(const_cast<char*>(info->at_references[i].replacement));
         }
-        delete[] info->items[i].subquery_dimensions;
+        delete[] info->at_references;
     }
-    delete[] info->items;
 
-    for (size_t i = 0; i < info->table_count; i++) {
-        free(const_cast<char*>(info->tables[i].table_name));
-        free(const_cast<char*>(info->tables[i].alias));
+    if (info->items) {
+        for (size_t i = 0; i < info->item_count; i++) {
+            free(const_cast<char*>(info->items[i].expression_sql));
+            free(const_cast<char*>(info->items[i].alias));
+            free(const_cast<char*>(info->items[i].reference_column));
+            free(const_cast<char*>(info->items[i].reference_qualifier));
+            if (info->items[i].subquery_dimensions) {
+                for (size_t j = 0; j < info->items[i].subquery_dimension_count; j++) {
+                    free(const_cast<char*>(info->items[i].subquery_dimensions[j]));
+                }
+                delete[] info->items[i].subquery_dimensions;
+            }
+        }
+        delete[] info->items;
     }
-    delete[] info->tables;
-    for (idx_t i = 0; i < info->join_name_count; i++) {
-        free(const_cast<char*>(info->join_names[i]));
-        free(const_cast<char*>(info->join_expressions[i]));
+
+    if (info->tables) {
+        for (size_t i = 0; i < info->table_count; i++) {
+            free(const_cast<char*>(info->tables[i].table_name));
+            free(const_cast<char*>(info->tables[i].alias));
+        }
+        delete[] info->tables;
     }
-    delete[] info->join_names;
-    delete[] info->join_expressions;
-    for (idx_t i = 0; i < info->join_equality_count; ++i) {
-        free(const_cast<char*>(info->join_equalities[i].source));
-        free(const_cast<char*>(info->join_equalities[i].outer_key));
-        free(const_cast<char*>(info->join_equalities[i].inner_key));
+    if (info->join_names) {
+        for (idx_t i = 0; i < info->join_name_count; i++) {
+            free(const_cast<char*>(info->join_names[i]));
+        }
+        delete[] info->join_names;
     }
-    delete[] info->join_equalities;
+    if (info->join_expressions) {
+        for (idx_t i = 0; i < info->join_name_count; i++) {
+            free(const_cast<char*>(info->join_expressions[i]));
+        }
+        delete[] info->join_expressions;
+    }
+    if (info->join_equalities) {
+        for (idx_t i = 0; i < info->join_equality_count; ++i) {
+            free(const_cast<char*>(info->join_equalities[i].source));
+            free(const_cast<char*>(info->join_equalities[i].outer_key));
+            free(const_cast<char*>(info->join_equalities[i].inner_key));
+        }
+        delete[] info->join_equalities;
+    }
     free(const_cast<char*>(info->primary_table));
 
-    for (size_t i = 0; i < info->group_by_count; i++) {
-        free(const_cast<char*>(info->group_by_cols[i]));
+    if (info->group_by_cols) {
+        for (size_t i = 0; i < info->group_by_count; i++) {
+            free(const_cast<char*>(info->group_by_cols[i]));
+        }
+        delete[] info->group_by_cols;
     }
-    delete[] info->group_by_cols;
 
     free(const_cast<char*>(info->where_clause));
     free(const_cast<char*>(info->measure_binding_error));
@@ -4851,12 +5107,13 @@ static bool InlineSelectAliases(
 extern "C" bool yardstick_requires_select_alias_binding(const char* sql) {
 #if SQLCTX_GRAMMAR_EXTENSION
     try {
+        if (!sql) return false;
         Parser parser(YardstickParserOptions());
         if (!ParseNativeYardstickQuery(sql, parser)) return false;
         if (parser.statements.size() != 1 ||
             parser.statements[0]->type != StatementType::SELECT_STATEMENT) return false;
         auto &statement = parser.statements[0]->Cast<SelectStatement>();
-        if (statement.node->type != QueryNodeType::SELECT_NODE) return false;
+        if (!statement.node || statement.node->type != QueryNodeType::SELECT_NODE) return false;
         auto &select = statement.node->Cast<SelectNode>();
         TableQualifierSet qualifiers;
         CollectTableQualifiers(select.from_table.get(), qualifiers);
@@ -4886,7 +5143,7 @@ extern "C" bool yardstick_requires_select_alias_binding(const char* sql) {
         }
         return (select.having && references_alias(*select.having)) ||
                (select.qualify && references_alias(*select.qualify));
-    } catch (const std::exception &) {
+    } catch (...) {
         return false;
     }
 #endif
@@ -5247,19 +5504,25 @@ extern "C" char* yardstick_inline_order_by_subquery_aliases(const char* sql) {
 
 extern "C" char* yardstick_inline_order_by_subquery_aliases_with_ctes(
     const char* sql, const char* const* binding_ctes, size_t binding_cte_count) {
-    if (binding_cte_count == 0) return yardstick_inline_order_by_subquery_aliases(sql);
-#if SQLCTX_GRAMMAR_EXTENSION
     try {
+        if (!sql) return nullptr;
+        if (binding_cte_count == 0) return yardstick_inline_order_by_subquery_aliases(sql);
+        if (!binding_ctes) return nullptr;
+#if SQLCTX_GRAMMAR_EXTENSION
         vector<string> queries;
-        for (size_t i = 0; i < binding_cte_count; i++) queries.emplace_back(binding_ctes[i]);
+        queries.reserve(binding_cte_count);
+        for (size_t i = 0; i < binding_cte_count; i++) {
+            if (!binding_ctes[i]) return nullptr;
+            queries.emplace_back(binding_ctes[i]);
+        }
         NativeYardstickCteBindScope scope(queries, YardstickParserOptions());
         return yardstick_inline_order_by_subquery_aliases(sql);
-    } catch (const std::exception &) {
+#else
+        return yardstick_inline_order_by_subquery_aliases(sql);
+#endif
+    } catch (...) {
         return nullptr;
     }
-#else
-    return yardstick_inline_order_by_subquery_aliases(sql);
-#endif
 }
 
 //=============================================================================
@@ -5271,26 +5534,19 @@ bool duckdb::IsYardstickStandardAggregate(const string &name) {
 }
 
 extern "C" YardstickExpressionInfo* yardstick_parse_expression(const char* expr_str) {
-    auto* result = new YardstickExpressionInfo();
-    result->sql = nullptr;
-    result->aggregate_func = nullptr;
-    result->inner_expr = nullptr;
-    result->is_aggregate = false;
-    result->is_identifier = false;
-    result->is_scalar = false;
-    result->error = nullptr;
-
-    if (!expr_str) {
-        result->error = safe_strdup("NULL expression input");
-        return result;
-    }
-
     try {
+        if (!expr_str) {
+            return MakeFfiErrorNoThrow<YardstickExpressionInfo>("NULL expression input");
+        }
+
+        std::unique_ptr<YardstickExpressionInfo, decltype(&yardstick_free_expression_info)> result(
+            new YardstickExpressionInfo {}, yardstick_free_expression_info);
+
         auto expressions = YardstickParseExpressionList(expr_str, YardstickParserOptions());
 
         if (expressions.empty()) {
             result->error = safe_strdup("No expressions parsed");
-            return result;
+            return result.release();
         }
 
         auto& expr = expressions[0];
@@ -5313,18 +5569,19 @@ extern "C" YardstickExpressionInfo* yardstick_parse_expression(const char* expr_
             }
         }
 
+        return result.release();
     } catch (const std::exception& e) {
-        result->error = safe_strdup(e.what());
+        return MakeFfiErrorNoThrow<YardstickExpressionInfo>(e.what());
+    } catch (...) {
+        return MakeFfiErrorNoThrow<YardstickExpressionInfo>("Unknown C++ exception");
     }
-
-    return result;
 }
 
 extern "C" int32_t yardstick_expressions_equal(const char* left, const char* right) {
-    if (!left || !right) {
-        return 0;
-    }
     try {
+        if (!left || !right) {
+            return 0;
+        }
         auto options = YardstickParserOptions();
         auto left_expressions = YardstickParseExpressionList(left, options);
         auto right_expressions = YardstickParseExpressionList(right, options);
@@ -5332,7 +5589,7 @@ extern "C" int32_t yardstick_expressions_equal(const char* left, const char* rig
             return 0;
         }
         return ParsedExpression::Equals(left_expressions[0], right_expressions[0]) ? 1 : 0;
-    } catch (const std::exception &) {
+    } catch (...) {
         return 0;
     }
 }
@@ -6084,7 +6341,14 @@ string duckdb::CurrentSingletonSQL(const string &domain) {
 }
 
 extern "C" char* yardstick_current_domain(const char* values, const char* type_reference, bool null_safe) {
-    return safe_strdup(CurrentDomainSQL(values, type_reference, null_safe));
+    try {
+        if (!values || !type_reference) {
+            return nullptr;
+        }
+        return safe_strdup(CurrentDomainSQL(values, type_reference, null_safe));
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 static bool FrozenWindowChoice(const ParsedExpression &value) {
@@ -6241,22 +6505,26 @@ static string CurrentChoices(ParsedExpression &predicate, const ParsedExpression
 
 extern "C" char* yardstick_current_choices(const char *predicate, const char *dimension,
                                            const char *qualifier, const char *type_reference, char **residual) {
-    if (residual) *residual = nullptr;
     try {
+        if (residual) *residual = nullptr;
+        if (!predicate || !dimension || !type_reference) {
+            return nullptr;
+        }
+        const char *safe_qualifier = qualifier ? qualifier : "";
         auto options = YardstickParserOptions();
         auto predicates = YardstickParseExpressionList(predicate, options);
         auto dimensions = YardstickParseExpressionList(dimension, options);
         if (predicates.size() != 1 || dimensions.size() != 1) return nullptr;
-        auto target = ContextDimensionReference(*dimensions[0], qualifier);
+        auto target = ContextDimensionReference(*dimensions[0], safe_qualifier);
         vector<string> filters;
-        auto choices = CurrentChoices(*predicates[0], *target, qualifier, type_reference, &filters);
+        auto choices = CurrentChoices(*predicates[0], *target, safe_qualifier, type_reference, &filters);
         if (residual && (choices.empty() || !filters.empty())) {
-            auto filter = filters.empty() ? CurrentChoiceFilter(*predicates[0], *target, qualifier)
+            auto filter = filters.empty() ? CurrentChoiceFilter(*predicates[0], *target, safe_qualifier)
                                           : StringUtil::Join(filters, " AND ");
             if (!filter.empty()) *residual = safe_strdup(("(" + filter + ")").c_str());
         }
         return choices.empty() ? nullptr : safe_strdup(choices);
-    } catch (const std::exception &) {
+    } catch (...) {
         return nullptr;
     }
 }
@@ -6404,18 +6672,37 @@ extern "C" char* yardstick_rewrite_visible_filter(const char* expression, const 
                                                   size_t excluded_count, const char* const* binding_ctes,
                                                   size_t binding_count, const char* const* outer_queries,
                                                   size_t outer_count, char** outer_expression, char** error) {
-    if (error) *error = nullptr;
-    if (outer_expression) *outer_expression = nullptr;
-    if (!expression) return nullptr;
-#if SQLCTX_GRAMMAR_EXTENSION
-    auto *native_options = CurrentNativeYardstickParserOptions();
-    if (!native_options) return nullptr;
-    auto parser_options = *native_options;
-#else
-    auto parser_options = YardstickParserOptions();
-#endif
-    auto *options = &parser_options;
     try {
+        if (error) *error = nullptr;
+        if (outer_expression) *outer_expression = nullptr;
+        if (!expression ||
+            (dimension_count > 0 && (!dimension_names || !dimension_expressions)) ||
+            (excluded_count > 0 && !excluded_dimensions) ||
+            (binding_count > 0 && !binding_ctes) ||
+            (outer_count > 0 && !outer_queries)) {
+            if (error) *error = safe_strdup("NULL input pointer in yardstick_rewrite_visible_filter");
+            return nullptr;
+        }
+        for (size_t i = 0; i < binding_count; i++) {
+            if (!binding_ctes[i]) {
+                if (error) *error = safe_strdup("NULL binding CTE entry in yardstick_rewrite_visible_filter");
+                return nullptr;
+            }
+        }
+        for (size_t i = 0; i < outer_count; i++) {
+            if (!outer_queries[i]) {
+                if (error) *error = safe_strdup("NULL outer query entry in yardstick_rewrite_visible_filter");
+                return nullptr;
+            }
+        }
+#if SQLCTX_GRAMMAR_EXTENSION
+        auto *native_options = CurrentNativeYardstickParserOptions();
+        if (!native_options) return nullptr;
+        auto parser_options = *native_options;
+#else
+        auto parser_options = YardstickParserOptions();
+#endif
+        auto *options = &parser_options;
         auto expressions = YardstickParseExpressionList(expression, *options);
         if (expressions.size() != 1) throw ParserException("Expected one expression in visible filter");
         string visible_source;
@@ -6440,7 +6727,13 @@ extern "C" char* yardstick_rewrite_visible_filter(const char* expression, const 
             }
         }
         VisibleFilterRewriter rewriter(local_alias ? local_alias : "", *options);
-        for (size_t i = 0; i < dimension_count; i++) rewriter.AddDimension(dimension_names[i], dimension_expressions[i]);
+        for (size_t i = 0; i < dimension_count; i++) {
+            if (!dimension_names[i] || !dimension_expressions[i]) {
+                if (error) *error = safe_strdup("NULL dimension entry in yardstick_rewrite_visible_filter");
+                return nullptr;
+            }
+            rewriter.AddDimension(dimension_names[i], dimension_expressions[i]);
+        }
         if (outer_expression && local_alias && *local_alias) {
             auto outer = expressions[0]->Copy();
             VisibleFilterScope outer_scope;
@@ -6457,6 +6750,10 @@ extern "C" char* yardstick_rewrite_visible_filter(const char* expression, const 
         rewriter.Expression(expressions[0], scope);
         vector<unique_ptr<ParsedExpression>> excluded;
         for (size_t i = 0; i < excluded_count; i++) {
+            if (!excluded_dimensions[i]) {
+                if (error) *error = safe_strdup("NULL excluded dimension entry in yardstick_rewrite_visible_filter");
+                return nullptr;
+            }
             auto dimensions = YardstickParseExpressionList(excluded_dimensions[i], *options);
             if (dimensions.size() != 1) throw ParserException("Expected one context dimension");
             excluded.push_back(ContextDimensionReference(*dimensions[0], local_alias ? local_alias : ""));
@@ -6637,8 +6934,10 @@ extern "C" char* yardstick_rewrite_visible_filter(const char* expression, const 
     } catch (const std::exception &exception) {
         if (error) *error = safe_strdup(exception.what());
         return nullptr;
+    } catch (...) {
+        if (error) *error = safe_strdup("Unknown C++ exception");
+        return nullptr;
     }
-    return nullptr;
 }
 
 //=============================================================================
@@ -6661,62 +6960,47 @@ extern "C" void yardstick_free_expression_info(YardstickExpressionInfo* info) {
 //=============================================================================
 
 extern "C" YardstickCreateViewInfo* yardstick_parse_create_view(const char* sql) {
-#if SQLCTX_GRAMMAR_EXTENSION
-    if (auto *native = FindNativeYardstickMeasures(sql)) {
-        return native;
-    }
-#endif
-    auto* result = new YardstickCreateViewInfo();
-    result->native_parsed = false;
-    result->metadata_query_sql = nullptr;
-    result->inherited_query_sql = nullptr;
-    result->inherited_fact_id = nullptr;
-    result->requires_binding = false;
-    result->is_measure_view = false;
-    result->view_name = nullptr;
-    result->clean_sql = nullptr;
-    result->measures = nullptr;
-    result->measure_count = 0;
-    result->error = nullptr;
-
-    if (!sql) {
-        result->error = safe_strdup("NULL SQL input");
-        return result;
-    }
-
     try {
+#if SQLCTX_GRAMMAR_EXTENSION
+        if (auto *native = FindNativeYardstickMeasures(sql)) {
+            return native;
+        }
+#endif
+        if (!sql) {
+            return MakeFfiErrorNoThrow<YardstickCreateViewInfo>("NULL SQL input");
+        }
+        size_t sql_len = std::strlen(sql);
+        if (sql_len > std::numeric_limits<uint32_t>::max()) {
+            return MakeFfiErrorNoThrow<YardstickCreateViewInfo>("SQL input exceeds 4 GiB span limit");
+        }
+
+        std::unique_ptr<YardstickCreateViewInfo, decltype(&yardstick_free_create_view_info)> result(
+            new YardstickCreateViewInfo {}, yardstick_free_create_view_info);
+
         // Parse the CREATE VIEW statement
         Parser parser(YardstickParserOptions());
         parser.ParseQuery(sql);
 
         if (parser.statements.empty()) {
             result->error = safe_strdup("No statements parsed");
-            return result;
+            return result.release();
         }
 
-        // For now, we just check if it's a CREATE VIEW
-        // The AS MEASURE detection will need custom logic since DuckDB
-        // doesn't natively support this syntax
         auto& stmt = parser.statements[0];
 
-        // Check if statement type is CREATE_VIEW
         if (stmt->type == StatementType::CREATE_STATEMENT) {
-            // This is a basic implementation - the full AS MEASURE parsing
-            // would need to be done by preprocessing the SQL string
-            // or using a custom parser extension
-
-            // For now, signal that this might need preprocessing
             result->is_measure_view = false;
             result->clean_sql = safe_strdup(sql);
         } else {
             result->error = safe_strdup("Not a CREATE VIEW statement");
         }
 
+        return result.release();
     } catch (const std::exception& e) {
-        result->error = safe_strdup(e.what());
+        return MakeFfiErrorNoThrow<YardstickCreateViewInfo>(e.what());
+    } catch (...) {
+        return MakeFfiErrorNoThrow<YardstickCreateViewInfo>("Unknown C++ exception");
     }
-
-    return result;
 }
 
 //=============================================================================
@@ -6732,13 +7016,15 @@ extern "C" void yardstick_free_create_view_info(YardstickCreateViewInfo* info) {
     free(const_cast<char*>(info->inherited_fact_id));
     free(const_cast<char*>(info->clean_sql));
 
-    for (size_t i = 0; i < info->measure_count; i++) {
-        free(const_cast<char*>(info->measures[i].column_name));
-        free(const_cast<char*>(info->measures[i].alias_sql));
-        free(const_cast<char*>(info->measures[i].expression));
-        free(const_cast<char*>(info->measures[i].aggregate_func));
+    if (info->measures) {
+        for (size_t i = 0; i < info->measure_count; i++) {
+            free(const_cast<char*>(info->measures[i].column_name));
+            free(const_cast<char*>(info->measures[i].alias_sql));
+            free(const_cast<char*>(info->measures[i].expression));
+            free(const_cast<char*>(info->measures[i].aggregate_func));
+        }
+        delete[] info->measures;
     }
-    delete[] info->measures;
 
     free(const_cast<char*>(info->error));
 
@@ -6754,34 +7040,62 @@ extern "C" char* yardstick_apply_replacements(
     const YardstickReplacement* replacements,
     size_t count
 ) {
-    if (!sql) return nullptr;
-    if (count == 0 || !replacements) return safe_strdup(sql);
+    try {
+        if (!sql) return nullptr;
+        if (count == 0) return safe_strdup(sql);
+        if (!replacements) return nullptr;
 
-    std::string result(sql);
+        size_t orig_len = std::strlen(sql);
+        if (orig_len > std::numeric_limits<uint32_t>::max()) {
+            return nullptr;
+        }
+        std::string result(sql, orig_len);
 
-    // Sort replacements by start position (descending) to apply from end to start
-    std::vector<const YardstickReplacement*> sorted;
-    for (size_t i = 0; i < count; i++) {
-        sorted.push_back(&replacements[i]);
-    }
-    std::sort(sorted.begin(), sorted.end(),
-        [](const YardstickReplacement* a, const YardstickReplacement* b) {
-            // Apply an operand replacement before inserting a wrapper at
-            // that same offset, otherwise the replacement eats the wrapper.
-            if (a->start_pos == b->start_pos) return a->end_pos > b->end_pos;
-            return a->start_pos > b->start_pos;
-        });
+        // Validate every span against original length and UTF-8 char boundaries before mutating.
+        std::vector<const YardstickReplacement*> sorted;
+        sorted.reserve(count);
+        for (size_t i = 0; i < count; i++) {
+            const auto& rep = replacements[i];
+            if (rep.start_pos > rep.end_pos || rep.end_pos > orig_len ||
+                !IsUtf8CharBoundary(result, rep.start_pos) ||
+                !IsUtf8CharBoundary(result, rep.end_pos)) {
+                return nullptr;
+            }
+            sorted.push_back(&rep);
+        }
 
-    // Apply replacements from end to start (so positions don't shift)
-    for (auto* rep : sorted) {
-        if (rep->start_pos <= result.size() && rep->end_pos <= result.size() &&
-            rep->start_pos <= rep->end_pos) {
+        // Sort stably by start_pos descending; for equal start_pos apply wider replacement
+        // before zero-width wrapper insertions at the same offset.
+        std::stable_sort(sorted.begin(), sorted.end(),
+            [](const YardstickReplacement* a, const YardstickReplacement* b) {
+                if (a->start_pos == b->start_pos) return a->end_pos > b->end_pos;
+                return a->start_pos > b->start_pos;
+            });
+
+        // Reject overlapping spans instead of silently corrupting SQL.
+        for (size_t i = 1; i < sorted.size(); i++) {
+            const auto* prev = sorted[i - 1];
+            const auto* curr = sorted[i];
+            if (curr->start_pos == prev->start_pos) {
+                // Both non-empty at the same start offset overlap; zero-width insertions are allowed.
+                if (curr->end_pos > curr->start_pos && prev->end_pos > prev->start_pos) {
+                    return nullptr;
+                }
+            } else if (curr->end_pos > prev->start_pos) {
+                return nullptr;
+            }
+        }
+
+        // Apply replacements from end to start (original positions remain valid).
+        for (auto* rep : sorted) {
             result.replace(rep->start_pos, rep->end_pos - rep->start_pos,
                            rep->replacement ? rep->replacement : "");
         }
-    }
 
-    return safe_strdup(result);
+        return safe_strdup(result);
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 //=============================================================================
@@ -6794,22 +7108,33 @@ extern "C" char* yardstick_replace_range(
     uint32_t end,
     const char* replacement
 ) {
-    if (!sql) return nullptr;
+    try {
+        if (!sql) return nullptr;
 
-    std::string result(sql);
+        size_t orig_len = std::strlen(sql);
+        if (orig_len > std::numeric_limits<uint32_t>::max()) {
+            return nullptr;
+        }
+        std::string result(sql, orig_len);
 
-    if (start <= result.size() && end <= result.size() && start <= end) {
+        if (start > end || end > orig_len ||
+            !IsUtf8CharBoundary(result, start) ||
+            !IsUtf8CharBoundary(result, end)) {
+            return nullptr;
+        }
+
         result.replace(start, end - start, replacement ? replacement : "");
+        return safe_strdup(result);
+    } catch (...) {
+        return nullptr;
     }
-
-    return safe_strdup(result);
 }
 
 extern "C" char* yardstick_qualify_expression(const char* expr_str, const char* qualifier,
                                              const char* dimension) {
-    if (!expr_str || !qualifier) return nullptr;
-
     try {
+        if (!expr_str || !qualifier) return nullptr;
+
         if (dimension) {
 #if SQLCTX_GRAMMAR_EXTENSION
             if (!CurrentNativeYardstickParserOptions()) return nullptr;
@@ -6830,7 +7155,7 @@ extern "C" char* yardstick_qualify_expression(const char* expr_str, const char* 
                 return nullptr;
             }
             auto &query = parser.statements[0]->Cast<SelectStatement>().node;
-            if (query->type != QueryNodeType::SELECT_NODE) return nullptr;
+            if (!query || query->type != QueryNodeType::SELECT_NODE) return nullptr;
             auto &select = query->Cast<SelectNode>();
             if (select.select_list.size() != 1) return nullptr;
             NativeSubqueryDimensions(*select.select_list[0], select, [&](ParsedExpression &expr, const NestedExpressionScope &) {
@@ -6863,7 +7188,7 @@ extern "C" char* yardstick_qualify_expression(const char* expr_str, const char* 
             result += expressions[i]->ToString();
         }
         return safe_strdup(result);
-    } catch (const std::exception&) {
+    } catch (...) {
         return nullptr;
     }
 }
@@ -6891,97 +7216,125 @@ extern "C" char* yardstick_expand_aggregate_call(
     const char* const* group_by_cols,
     size_t group_by_count
 ) {
-    if (!measure_name || !agg_func || !table_name) {
+    try {
+        if (!measure_name || !agg_func || !table_name) {
+            return nullptr;
+        }
+        if ((modifier_count > 0 && !modifiers) || (group_by_count > 0 && !group_by_cols)) {
+            return nullptr;
+        }
+
+        std::string outer_ref_name = (outer_alias && outer_alias[0] != '\0')
+                                         ? std::string(outer_alias)
+                                         : std::string(table_name);
+        std::string inner_alias = StringUtil::CIEquals(outer_ref_name, "_inner")
+                                      ? "_ys_inner"
+                                      : "_inner";
+        std::string quoted_inner = QuoteSqlIdentifier(inner_alias);
+        std::string quoted_outer = QuoteSqlIdentifier(outer_ref_name);
+        std::string quoted_table = QuoteSqlIdentifier(table_name);
+        std::string quoted_measure = QuoteSqlIdentifier(measure_name);
+
+        // Build the subquery for the aggregate with a distinct inner alias
+        // so outer_alias == nullptr never self-correlates tautologically.
+        std::string result = "(SELECT ";
+        result += agg_func;
+        result += "(";
+        result += quoted_inner + "." + quoted_measure;
+        result += ") FROM ";
+        result += quoted_table;
+        result += " AS ";
+        result += quoted_inner;
+
+        // Apply AT modifiers to build WHERE clause and track suppressed correlations.
+        std::vector<std::string> where_conditions;
+        bool suppress_all_correlations = false;
+        std::unordered_set<std::string> suppressed_dims;
+
+        for (size_t i = 0; i < modifier_count; i++) {
+            const auto& mod = modifiers[i];
+
+            switch (mod.type) {
+                case YARDSTICK_AT_SET_IN:
+                    if (mod.dimension && mod.value) {
+                        suppressed_dims.insert(StringUtil::Lower(mod.dimension));
+                        std::string val_trimmed = TrimAsciiWhitespace(mod.value);
+                        std::string in_rhs = (!val_trimmed.empty() && val_trimmed.front() == '(')
+                                                 ? val_trimmed
+                                                 : ("(" + val_trimmed + ")");
+                        where_conditions.push_back(
+                            quoted_inner + "." + QuoteSqlIdentifier(mod.dimension) + " IN " + in_rhs
+                        );
+                    }
+                    break;
+                case YARDSTICK_AT_SET:
+                    if (mod.dimension && mod.value) {
+                        suppressed_dims.insert(StringUtil::Lower(mod.dimension));
+                        where_conditions.push_back(
+                            quoted_inner + "." + QuoteSqlIdentifier(mod.dimension) + " = (" +
+                            std::string(mod.value) + ")"
+                        );
+                    }
+                    break;
+
+                case YARDSTICK_AT_WHERE:
+                    if (mod.value && mod.value[0] != '\0') {
+                        where_conditions.push_back(std::string(mod.value));
+                    }
+                    break;
+
+                case YARDSTICK_AT_ALL_GLOBAL:
+                    suppress_all_correlations = true;
+                    break;
+
+                case YARDSTICK_AT_ALL_DIM:
+                    if (mod.dimension) {
+                        suppressed_dims.insert(StringUtil::Lower(mod.dimension));
+                    }
+                    break;
+
+                case YARDSTICK_AT_VISIBLE:
+                    if (outer_where && outer_where[0] != '\0') {
+                        where_conditions.push_back(std::string(outer_where));
+                    }
+                    break;
+
+                case YARDSTICK_AT_NONE:
+                default:
+                    break;
+            }
+        }
+
+        // Add correlation with outer query for unsuppressed GROUP BY columns.
+        if (!suppress_all_correlations) {
+            for (size_t i = 0; i < group_by_count; i++) {
+                if (!group_by_cols[i]) {
+                    continue;
+                }
+                std::string col = group_by_cols[i];
+                if (suppressed_dims.count(StringUtil::Lower(col))) {
+                    continue;
+                }
+                std::string quoted_col = QuoteSqlIdentifier(col);
+                where_conditions.push_back(
+                    quoted_inner + "." + quoted_col + " IS NOT DISTINCT FROM " +
+                    quoted_outer + "." + quoted_col
+                );
+            }
+        }
+
+        if (!where_conditions.empty()) {
+            result += " WHERE ";
+            for (size_t i = 0; i < where_conditions.size(); i++) {
+                if (i > 0) result += " AND ";
+                result += "(" + where_conditions[i] + ")";
+            }
+        }
+
+        result += ")";
+
+        return safe_strdup(result);
+    } catch (...) {
         return nullptr;
     }
-
-    std::string result;
-
-    // Build the subquery for the aggregate
-    // Basic form: (SELECT AGG_FUNC(measure) FROM table WHERE ...)
-
-    result = "(SELECT ";
-    result += agg_func;
-    result += "(";
-    result += measure_name;
-    result += ") FROM ";
-    result += table_name;
-
-    // Apply AT modifiers to build WHERE clause
-    std::vector<std::string> where_conditions;
-
-    for (size_t i = 0; i < modifier_count; i++) {
-        const auto& mod = modifiers[i];
-
-        switch (mod.type) {
-            case YARDSTICK_AT_SET_IN:
-                if (mod.dimension && mod.value) {
-                    where_conditions.push_back(std::string(mod.dimension) + " IN " + mod.value);
-                }
-                break;
-            case YARDSTICK_AT_SET:
-                if (mod.dimension && mod.value) {
-                    where_conditions.push_back(
-                        std::string(mod.dimension) + " = " + std::string(mod.value)
-                    );
-                }
-                break;
-
-            case YARDSTICK_AT_WHERE:
-                if (mod.value) {
-                    where_conditions.push_back(std::string(mod.value));
-                }
-                break;
-
-            case YARDSTICK_AT_ALL_GLOBAL:
-                // No additional filter for global total
-                break;
-
-            case YARDSTICK_AT_ALL_DIM:
-                // Remove this dimension from grouping
-                // This affects the outer GROUP BY, not the WHERE clause
-                break;
-
-            case YARDSTICK_AT_VISIBLE:
-                // Apply same filters as outer query
-                if (outer_where) {
-                    where_conditions.push_back(std::string(outer_where));
-                }
-                break;
-
-            case YARDSTICK_AT_NONE:
-            default:
-                break;
-        }
-    }
-
-    // Add correlation with outer query if we have group by columns
-    for (size_t i = 0; i < group_by_count; i++) {
-        if (group_by_cols[i]) {
-            std::string col = group_by_cols[i];
-            std::string correlation;
-
-            if (outer_alias) {
-                correlation = std::string(table_name) + "." + col + " IS NOT DISTINCT FROM " +
-                              std::string(outer_alias) + "." + col;
-            } else {
-                // Use the column directly for correlation
-                correlation = std::string(table_name) + "." + col + " IS NOT DISTINCT FROM " + col;
-            }
-
-            where_conditions.push_back(correlation);
-        }
-    }
-
-    if (!where_conditions.empty()) {
-        result += " WHERE ";
-        for (size_t i = 0; i < where_conditions.size(); i++) {
-            if (i > 0) result += " AND ";
-            result += where_conditions[i];
-        }
-    }
-
-    result += ")";
-
-    return safe_strdup(result);
 }

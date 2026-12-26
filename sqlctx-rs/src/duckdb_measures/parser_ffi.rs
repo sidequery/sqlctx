@@ -14,14 +14,16 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::OnceLock;
 
 // =============================================================================
 // C-compatible types matching yardstick_ffi.h
 // =============================================================================
 
 /// AT modifier type enum matching C definition
-#[repr(C)]
+#[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YardstickAtType {
     None = 0,
@@ -33,11 +35,29 @@ pub enum YardstickAtType {
     SetIn = 6,
 }
 
-/// Single AT modifier matching C definition
+impl TryFrom<u32> for YardstickAtType {
+    type Error = u32;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::AllGlobal),
+            2 => Ok(Self::AllDim),
+            3 => Ok(Self::Set),
+            4 => Ok(Self::Where),
+            5 => Ok(Self::Visible),
+            6 => Ok(Self::SetIn),
+            other => Err(other),
+        }
+    }
+}
+
+/// Single AT modifier matching C definition.
+/// Stores raw `u32` across the C ABI to avoid UB on unvalidated enum discriminants.
 #[repr(C)]
 #[derive(Debug)]
 pub struct YardstickAtModifier {
-    pub at_type: YardstickAtType,
+    pub at_type: u32,
     pub dimension: *const c_char,
     pub value: *const c_char,
 }
@@ -45,7 +65,7 @@ pub struct YardstickAtModifier {
 impl Default for YardstickAtModifier {
     fn default() -> Self {
         Self {
-            at_type: YardstickAtType::None,
+            at_type: YardstickAtType::None as u32,
             dimension: ptr::null(),
             value: ptr::null(),
         }
@@ -230,6 +250,17 @@ impl Drop for QueryScopeGuard {
     }
 }
 
+/// Returns true if any enclosing correlated parent query contains `needle` (ASCII case-insensitive).
+pub fn any_parent_query_contains_ascii_icase(needle: &str) -> bool {
+    let lower_needle = needle.to_ascii_lowercase();
+    QUERY_PARENTS.with(|parents| {
+        parents
+            .borrow()
+            .iter()
+            .any(|parent| parent.to_ascii_lowercase().contains(&lower_needle))
+    })
+}
+
 /// Native shorthand operand and its exact source span.
 #[repr(C)]
 #[derive(Debug)]
@@ -347,58 +378,6 @@ pub struct YardstickReplacement {
     pub replacement: *const c_char,
 }
 
-// =============================================================================
-// Function pointer types for C++ functions (set at runtime to avoid link errors)
-// =============================================================================
-
-use std::sync::atomic::{AtomicPtr, Ordering};
-
-type FnFindQueryScopes = unsafe extern "C" fn(*const c_char) -> *mut YardstickQueryScopeList;
-type FnFreeQueryScopes = unsafe extern "C" fn(*mut YardstickQueryScopeList);
-static FN_FIND_QUERY_SCOPES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_FREE_QUERY_SCOPES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-
-/// None preserves the compatibility frontend when the native grammar is unavailable.
-pub fn find_query_scopes(sql: &str) -> Option<Vec<QueryScope>> {
-    let find = FN_FIND_QUERY_SCOPES.load(Ordering::SeqCst);
-    let free = FN_FREE_QUERY_SCOPES.load(Ordering::SeqCst);
-    if find.is_null() || free.is_null() {
-        return None;
-    }
-    let sql = CString::new(sql).ok()?;
-    unsafe {
-        let find: FnFindQueryScopes = std::mem::transmute(find);
-        let free: FnFreeQueryScopes = std::mem::transmute(free);
-        let list = find(sql.as_ptr());
-        if list.is_null() {
-            return None;
-        }
-        let mut scopes = Vec::with_capacity((*list).count);
-        for index in 0..(*list).count {
-            let scope = &*(*list).scopes.add(index);
-            let mut visible_ctes = Vec::with_capacity(scope.visible_cte_count);
-            for cte in 0..scope.visible_cte_count {
-                visible_ctes.push(
-                    CStr::from_ptr(*scope.visible_ctes.add(cte))
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            scopes.push(QueryScope {
-                relation_input: scope.relation_input,
-                start: scope.start_pos as usize,
-                end: scope.end_pos as usize,
-                visible_ctes,
-                cte_definitions: (0..scope.visible_cte_count)
-                    .map(|cte| *scope.cte_definitions.add(cte))
-                    .collect(),
-            });
-        }
-        free(list);
-        Some(scopes)
-    }
-}
-
 #[repr(C)]
 pub struct YardstickCurrentReference {
     pub dimension: *const c_char,
@@ -413,11 +392,15 @@ pub struct YardstickCurrentReferenceList {
     pub error: *const c_char,
 }
 
+// =============================================================================
+// Typed C++ callback vtable (initialized once atomically via OnceLock)
+// =============================================================================
+
+type FnFindQueryScopes = unsafe extern "C" fn(*const c_char) -> *mut YardstickQueryScopeList;
+type FnFreeQueryScopes = unsafe extern "C" fn(*mut YardstickQueryScopeList);
 type FnFindCurrentReferences =
     unsafe extern "C" fn(*const c_char) -> *mut YardstickCurrentReferenceList;
 type FnFreeCurrentReferences = unsafe extern "C" fn(*mut YardstickCurrentReferenceList);
-static FN_FIND_CURRENT_REFERENCES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_FREE_CURRENT_REFERENCES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 type FnCurrentChoices = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
@@ -425,11 +408,8 @@ type FnCurrentChoices = unsafe extern "C" fn(
     *const c_char,
     *mut *mut c_char,
 ) -> *mut c_char;
-static FN_CURRENT_CHOICES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 type FnCurrentDomain = unsafe extern "C" fn(*const c_char, *const c_char, bool) -> *mut c_char;
-static FN_CURRENT_DOMAIN: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 type FnExpressionsEqual = unsafe extern "C" fn(*const c_char, *const c_char) -> i32;
-static FN_EXPRESSIONS_EQUAL: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 type FnRewriteVisibleFilter = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
@@ -445,222 +425,6 @@ type FnRewriteVisibleFilter = unsafe extern "C" fn(
     *mut *mut c_char,
     *mut *mut c_char,
 ) -> *mut c_char;
-static FN_REWRITE_VISIBLE_FILTER: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-
-/// Rebind the measure relation while retaining nested and ancestor references.
-/// None keeps the compatibility frontend when native parsing is unavailable.
-pub fn rewrite_visible_filter(
-    expression: &str,
-    local_alias: Option<&str>,
-    dimension_expressions: &std::collections::HashMap<String, String>,
-    excluded_dimensions: &[String],
-    outer_expression: Option<&mut String>,
-) -> Option<Result<String, String>> {
-    let function = FN_REWRITE_VISIBLE_FILTER.load(Ordering::SeqCst);
-    if function.is_null() || FN_FREE_STRING.load(Ordering::SeqCst).is_null() {
-        return None;
-    }
-    let expression = CString::new(expression).ok()?;
-    let local_alias = CString::new(local_alias.unwrap_or("")).ok()?;
-    let entries = dimension_expressions
-        .iter()
-        .map(|(name, expression)| {
-            Some((
-                CString::new(name.as_str()).ok()?,
-                CString::new(expression.as_str()).ok()?,
-            ))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let names: Vec<_> = entries.iter().map(|(name, _)| name.as_ptr()).collect();
-    let expressions: Vec<_> = entries
-        .iter()
-        .map(|(_, expression)| expression.as_ptr())
-        .collect();
-    let excluded = excluded_dimensions
-        .iter()
-        .map(|dimension| CString::new(dimension.as_str()).ok())
-        .collect::<Option<Vec<_>>>()?;
-    let excluded_pointers: Vec<_> = excluded
-        .iter()
-        .map(|dimension| dimension.as_ptr())
-        .collect();
-    let bindings = QUERY_BINDING_CTES.with(|ctes| {
-        ctes.borrow()
-            .iter()
-            .map(|sql| CString::new(sql.as_str()).ok())
-            .collect::<Option<Vec<_>>>()
-    })?;
-    let binding_ptrs: Vec<_> = bindings.iter().map(|sql| sql.as_ptr()).collect();
-    let parents = QUERY_PARENTS.with(|queries| {
-        queries
-            .borrow()
-            .iter()
-            .map(|sql| CString::new(sql.as_str()).ok())
-            .collect::<Option<Vec<_>>>()
-    })?;
-    let parent_ptrs: Vec<_> = parents.iter().map(|sql| sql.as_ptr()).collect();
-    unsafe {
-        let function: FnRewriteVisibleFilter = std::mem::transmute(function);
-        let mut error = ptr::null_mut();
-        let mut outer = ptr::null_mut();
-        let result = function(
-            expression.as_ptr(),
-            local_alias.as_ptr(),
-            names.as_ptr(),
-            expressions.as_ptr(),
-            names.len(),
-            excluded_pointers.as_ptr(),
-            excluded_pointers.len(),
-            binding_ptrs.as_ptr(),
-            binding_ptrs.len(),
-            parent_ptrs.as_ptr(),
-            parent_ptrs.len(),
-            if outer_expression.is_some() {
-                &mut outer
-            } else {
-                ptr::null_mut()
-            },
-            &mut error,
-        );
-        if !outer.is_null() {
-            if let Some(sql) = outer_expression {
-                *sql = CStr::from_ptr(outer).to_string_lossy().into_owned();
-            }
-            yardstick_free_string(outer);
-        }
-        if !error.is_null() {
-            let text = CStr::from_ptr(error).to_string_lossy().into_owned();
-            yardstick_free_string(error);
-            if !result.is_null() {
-                yardstick_free_string(result);
-            }
-            return Some(Err(text));
-        }
-        if result.is_null() {
-            return None;
-        }
-        let text = CStr::from_ptr(result).to_string_lossy().into_owned();
-        yardstick_free_string(result);
-        Some(Ok(text))
-    }
-}
-
-pub fn expressions_equal(left: &str, right: &str) -> Option<bool> {
-    let function = FN_EXPRESSIONS_EQUAL.load(Ordering::SeqCst);
-    if function.is_null() {
-        return None;
-    }
-    let (Ok(left), Ok(right)) = (CString::new(left), CString::new(right)) else {
-        return Some(false);
-    };
-    let result = unsafe {
-        let function: FnExpressionsEqual = std::mem::transmute(function);
-        function(left.as_ptr(), right.as_ptr())
-    };
-    (result >= 0).then_some(result == 1)
-}
-
-pub fn current_domain(values: &str, type_reference: &str, null_safe: bool) -> Option<String> {
-    let function = FN_CURRENT_DOMAIN.load(Ordering::SeqCst);
-    if function.is_null() || FN_FREE_STRING.load(Ordering::SeqCst).is_null() {
-        return None;
-    }
-    let values = CString::new(values).ok()?;
-    let type_reference = CString::new(type_reference).ok()?;
-    unsafe {
-        let function: FnCurrentDomain = std::mem::transmute(function);
-        let result = function(values.as_ptr(), type_reference.as_ptr(), null_safe);
-        let domain = c_str_to_string(result);
-        if !result.is_null() {
-            yardstick_free_string(result);
-        }
-        domain
-    }
-}
-
-pub fn current_choices(
-    predicate: &str,
-    dimension: &str,
-    qualifier: Option<&str>,
-    type_reference: &str,
-    filters: &mut Vec<String>,
-) -> Option<String> {
-    let function = FN_CURRENT_CHOICES.load(Ordering::SeqCst);
-    if function.is_null() || FN_FREE_STRING.load(Ordering::SeqCst).is_null() {
-        return None;
-    }
-    let predicate = CString::new(predicate).ok()?;
-    let dimension = CString::new(dimension).ok()?;
-    let qualifier = CString::new(qualifier.unwrap_or("")).ok()?;
-    let type_reference = CString::new(type_reference).ok()?;
-    unsafe {
-        let function: FnCurrentChoices = std::mem::transmute(function);
-        let mut residual = ptr::null_mut();
-        let result = function(
-            predicate.as_ptr(),
-            dimension.as_ptr(),
-            qualifier.as_ptr(),
-            type_reference.as_ptr(),
-            &mut residual,
-        );
-        if !residual.is_null() {
-            filters.push(CStr::from_ptr(residual).to_string_lossy().into_owned());
-            yardstick_free_string(residual);
-        }
-        let choices = c_str_to_string(result);
-        if !result.is_null() {
-            yardstick_free_string(result);
-        }
-        choices
-    }
-}
-
-pub struct CurrentReference {
-    pub dimension: String,
-    pub start_pos: usize,
-    pub end_pos: usize,
-}
-
-/// None means the native grammar is unavailable. Native parse errors remain
-/// errors instead of being reinterpreted by the compatibility scanner.
-pub fn find_current_references(expression: &str) -> Option<Result<Vec<CurrentReference>, String>> {
-    let find = FN_FIND_CURRENT_REFERENCES.load(Ordering::SeqCst);
-    let free = FN_FREE_CURRENT_REFERENCES.load(Ordering::SeqCst);
-    if find.is_null() || free.is_null() {
-        return None;
-    }
-    let expression_c = match CString::new(expression) {
-        Ok(expression) => expression,
-        Err(error) => return Some(Err(error.to_string())),
-    };
-    unsafe {
-        let find: FnFindCurrentReferences = std::mem::transmute(find);
-        let free: FnFreeCurrentReferences = std::mem::transmute(free);
-        let list = find(expression_c.as_ptr());
-        if list.is_null() {
-            return None;
-        }
-        let result = if !(*list).error.is_null() {
-            Err(CStr::from_ptr((*list).error).to_string_lossy().into_owned())
-        } else {
-            let mut references = Vec::with_capacity((*list).count);
-            for index in 0..(*list).count {
-                let reference = &*(*list).references.add(index);
-                references.push(CurrentReference {
-                    dimension: CStr::from_ptr(reference.dimension)
-                        .to_string_lossy()
-                        .into_owned(),
-                    start_pos: reference.start_pos as usize,
-                    end_pos: reference.end_pos as usize,
-                });
-            }
-            Ok(references)
-        };
-        free(list);
-        Some(result)
-    }
-}
-
 type FnFindAggregates = unsafe extern "C" fn(*const c_char) -> *mut YardstickAggregateCallList;
 type FnFreeAggregateList = unsafe extern "C" fn(*mut YardstickAggregateCallList);
 type FnParseSelect = unsafe extern "C" fn(
@@ -716,10 +480,6 @@ type FnResolveMeasureReference = unsafe extern "C" fn(
     usize,
     *mut *mut c_char,
 ) -> *mut c_char;
-static FN_DECORATE_MEASURE: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_WINDOW_MARKER: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_REWRITE_MEASURE_WINDOWS: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_RESOLVE_MEASURE_REFERENCE: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 type FnExpandAggregateCall = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
@@ -732,25 +492,7 @@ type FnExpandAggregateCall = unsafe extern "C" fn(
     usize,
 ) -> *mut c_char;
 
-// Static function pointers - set by C++ at init time
-static FN_FIND_AGGREGATES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_FREE_AGGREGATE_LIST: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_PARSE_SELECT: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_FREE_SELECT_INFO: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_PARSE_EXPRESSION: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_FREE_EXPRESSION_INFO: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_PARSE_CREATE_VIEW: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_FREE_CREATE_VIEW_INFO: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_REPLACE_RANGE: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_APPLY_REPLACEMENTS: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_QUALIFY_EXPRESSION: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_INLINE_ORDER_BY_SUBQUERY_ALIASES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_FREE_STRING: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static FN_EXPAND_AGGREGATE_CALL: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-
-/// Initialize function pointers - called by C++ at extension load time
-#[no_mangle]
-pub extern "C" fn yardstick_init_parser_ffi(
+struct ParserFfiVtable {
     find_aggregates: FnFindAggregates,
     free_aggregate_list: FnFreeAggregateList,
     parse_select: FnParseSelect,
@@ -777,36 +519,461 @@ pub extern "C" fn yardstick_init_parser_ffi(
     window_marker: FnWindowMarker,
     rewrite_measure_windows: FnRewriteMeasureWindows,
     resolve_measure_reference: FnResolveMeasureReference,
+}
+
+static PARSER_FFI: OnceLock<ParserFfiVtable> = OnceLock::new();
+
+#[inline]
+fn parser_ffi() -> Option<&'static ParserFfiVtable> {
+    PARSER_FFI.get()
+}
+
+/// Returns true once the DuckDB C++ parser FFI callback vtable has been registered.
+#[inline]
+pub fn is_initialized() -> bool {
+    parser_ffi().is_some()
+}
+
+#[inline]
+fn slice_ptr_or_null<T>(slice: &[T]) -> *const T {
+    if slice.is_empty() {
+        ptr::null()
+    } else {
+        slice.as_ptr()
+    }
+}
+
+#[inline]
+fn check_u32_len(sql: &str) -> Result<(), String> {
+    if sql.len() > u32::MAX as usize {
+        Err("SQL input exceeds 4 GiB FFI span limit".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Initialize function pointers - called by C++ at extension load time.
+/// All 26 callbacks are published atomically via `OnceLock<ParserFfiVtable>`.
+/// Any null callback is rejected without partial initialization.
+#[no_mangle]
+pub extern "C" fn yardstick_init_parser_ffi(
+    find_aggregates: Option<FnFindAggregates>,
+    free_aggregate_list: Option<FnFreeAggregateList>,
+    parse_select: Option<FnParseSelect>,
+    free_select_info: Option<FnFreeSelectInfo>,
+    parse_expression: Option<FnParseExpression>,
+    free_expression_info: Option<FnFreeExpressionInfo>,
+    parse_create_view: Option<FnParseCreateView>,
+    free_create_view_info: Option<FnFreeCreateViewInfo>,
+    replace_range: Option<FnReplaceRange>,
+    apply_replacements: Option<FnApplyReplacements>,
+    qualify_expression: Option<FnQualifyExpression>,
+    inline_order_by_subquery_aliases: Option<FnInlineOrderBySubqueryAliases>,
+    free_string: Option<FnFreeString>,
+    expand_aggregate_call: Option<FnExpandAggregateCall>,
+    find_current_references: Option<FnFindCurrentReferences>,
+    free_current_references: Option<FnFreeCurrentReferences>,
+    current_choices: Option<FnCurrentChoices>,
+    current_domain: Option<FnCurrentDomain>,
+    expressions_equal: Option<FnExpressionsEqual>,
+    find_query_scopes: Option<FnFindQueryScopes>,
+    free_query_scopes: Option<FnFreeQueryScopes>,
+    rewrite_visible_filter: Option<FnRewriteVisibleFilter>,
+    decorate_measure: Option<FnDecorateMeasure>,
+    window_marker: Option<FnWindowMarker>,
+    rewrite_measure_windows: Option<FnRewriteMeasureWindows>,
+    resolve_measure_reference: Option<FnResolveMeasureReference>,
 ) {
-    FN_FIND_AGGREGATES.store(find_aggregates as *mut (), Ordering::SeqCst);
-    FN_FREE_AGGREGATE_LIST.store(free_aggregate_list as *mut (), Ordering::SeqCst);
-    FN_PARSE_SELECT.store(parse_select as *mut (), Ordering::SeqCst);
-    FN_FREE_SELECT_INFO.store(free_select_info as *mut (), Ordering::SeqCst);
-    FN_PARSE_EXPRESSION.store(parse_expression as *mut (), Ordering::SeqCst);
-    FN_FREE_EXPRESSION_INFO.store(free_expression_info as *mut (), Ordering::SeqCst);
-    FN_PARSE_CREATE_VIEW.store(parse_create_view as *mut (), Ordering::SeqCst);
-    FN_FREE_CREATE_VIEW_INFO.store(free_create_view_info as *mut (), Ordering::SeqCst);
-    FN_REPLACE_RANGE.store(replace_range as *mut (), Ordering::SeqCst);
-    FN_APPLY_REPLACEMENTS.store(apply_replacements as *mut (), Ordering::SeqCst);
-    FN_QUALIFY_EXPRESSION.store(qualify_expression as *mut (), Ordering::SeqCst);
-    FN_INLINE_ORDER_BY_SUBQUERY_ALIASES.store(
-        inline_order_by_subquery_aliases as *mut (),
-        Ordering::SeqCst,
-    );
-    FN_FREE_STRING.store(free_string as *mut (), Ordering::SeqCst);
-    FN_EXPAND_AGGREGATE_CALL.store(expand_aggregate_call as *mut (), Ordering::SeqCst);
-    FN_FIND_CURRENT_REFERENCES.store(find_current_references as *mut (), Ordering::SeqCst);
-    FN_FREE_CURRENT_REFERENCES.store(free_current_references as *mut (), Ordering::SeqCst);
-    FN_CURRENT_CHOICES.store(current_choices as *mut (), Ordering::SeqCst);
-    FN_CURRENT_DOMAIN.store(current_domain as *mut (), Ordering::SeqCst);
-    FN_EXPRESSIONS_EQUAL.store(expressions_equal as *mut (), Ordering::SeqCst);
-    FN_FIND_QUERY_SCOPES.store(find_query_scopes as *mut (), Ordering::SeqCst);
-    FN_FREE_QUERY_SCOPES.store(free_query_scopes as *mut (), Ordering::SeqCst);
-    FN_REWRITE_VISIBLE_FILTER.store(rewrite_visible_filter as *mut (), Ordering::SeqCst);
-    FN_DECORATE_MEASURE.store(decorate_measure as *mut (), Ordering::SeqCst);
-    FN_WINDOW_MARKER.store(window_marker as *mut (), Ordering::SeqCst);
-    FN_REWRITE_MEASURE_WINDOWS.store(rewrite_measure_windows as *mut (), Ordering::SeqCst);
-    FN_RESOLVE_MEASURE_REFERENCE.store(resolve_measure_reference as *mut (), Ordering::SeqCst);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let (
+            Some(find_aggregates),
+            Some(free_aggregate_list),
+            Some(parse_select),
+            Some(free_select_info),
+            Some(parse_expression),
+            Some(free_expression_info),
+            Some(parse_create_view),
+            Some(free_create_view_info),
+            Some(replace_range),
+            Some(apply_replacements),
+            Some(qualify_expression),
+            Some(inline_order_by_subquery_aliases),
+            Some(free_string),
+            Some(expand_aggregate_call),
+            Some(find_current_references),
+            Some(free_current_references),
+            Some(current_choices),
+            Some(current_domain),
+            Some(expressions_equal),
+            Some(find_query_scopes),
+            Some(free_query_scopes),
+            Some(rewrite_visible_filter),
+            Some(decorate_measure),
+            Some(window_marker),
+            Some(rewrite_measure_windows),
+            Some(resolve_measure_reference),
+        ) = (
+            find_aggregates,
+            free_aggregate_list,
+            parse_select,
+            free_select_info,
+            parse_expression,
+            free_expression_info,
+            parse_create_view,
+            free_create_view_info,
+            replace_range,
+            apply_replacements,
+            qualify_expression,
+            inline_order_by_subquery_aliases,
+            free_string,
+            expand_aggregate_call,
+            find_current_references,
+            free_current_references,
+            current_choices,
+            current_domain,
+            expressions_equal,
+            find_query_scopes,
+            free_query_scopes,
+            rewrite_visible_filter,
+            decorate_measure,
+            window_marker,
+            rewrite_measure_windows,
+            resolve_measure_reference,
+        )
+        else {
+            return;
+        };
+        let _ = PARSER_FFI.set(ParserFfiVtable {
+            find_aggregates,
+            free_aggregate_list,
+            parse_select,
+            free_select_info,
+            parse_expression,
+            free_expression_info,
+            parse_create_view,
+            free_create_view_info,
+            replace_range,
+            apply_replacements,
+            qualify_expression,
+            inline_order_by_subquery_aliases,
+            free_string,
+            expand_aggregate_call,
+            find_current_references,
+            free_current_references,
+            current_choices,
+            current_domain,
+            expressions_equal,
+            find_query_scopes,
+            free_query_scopes,
+            rewrite_visible_filter,
+            decorate_measure,
+            window_marker,
+            rewrite_measure_windows,
+            resolve_measure_reference,
+        });
+    }));
+}
+
+/// None preserves the compatibility frontend when the native grammar is unavailable.
+pub fn find_query_scopes(sql: &str) -> Option<Vec<QueryScope>> {
+    let ffi = parser_ffi()?;
+    check_u32_len(sql).ok()?;
+    let sql = CString::new(sql).ok()?;
+    unsafe {
+        let list = (ffi.find_query_scopes)(sql.as_ptr());
+        if list.is_null() {
+            return None;
+        }
+        let count = (*list).count;
+        if count > 0 && (*list).scopes.is_null() {
+            (ffi.free_query_scopes)(list);
+            return None;
+        }
+        let mut scopes = Vec::with_capacity(count);
+        for index in 0..count {
+            let scope = &*(*list).scopes.add(index);
+            if scope.visible_cte_count > 0
+                && (scope.visible_ctes.is_null() || scope.cte_definitions.is_null())
+            {
+                (ffi.free_query_scopes)(list);
+                return None;
+            }
+            let mut visible_ctes = Vec::with_capacity(scope.visible_cte_count);
+            for cte in 0..scope.visible_cte_count {
+                let cte_ptr = *scope.visible_ctes.add(cte);
+                let Some(name) = c_str_to_string(cte_ptr) else {
+                    (ffi.free_query_scopes)(list);
+                    return None;
+                };
+                visible_ctes.push(name);
+            }
+            scopes.push(QueryScope {
+                relation_input: scope.relation_input,
+                start: scope.start_pos as usize,
+                end: scope.end_pos as usize,
+                visible_ctes,
+                cte_definitions: (0..scope.visible_cte_count)
+                    .map(|cte| *scope.cte_definitions.add(cte))
+                    .collect(),
+            });
+        }
+        (ffi.free_query_scopes)(list);
+        Some(scopes)
+    }
+}
+
+/// Rebind the measure relation while retaining nested and ancestor references.
+/// None keeps the compatibility frontend when native parsing is unavailable.
+pub fn rewrite_visible_filter(
+    expression: &str,
+    local_alias: Option<&str>,
+    dimension_expressions: &std::collections::HashMap<String, String>,
+    excluded_dimensions: &[String],
+    outer_expression: Option<&mut String>,
+) -> Option<Result<String, String>> {
+    let ffi = parser_ffi()?;
+    let expression = match CString::new(expression) {
+        Ok(value) => value,
+        Err(error) => return Some(Err(format!("Invalid visible filter string: {error}"))),
+    };
+    let local_alias = match CString::new(local_alias.unwrap_or("")) {
+        Ok(value) => value,
+        Err(error) => return Some(Err(format!("Invalid local alias string: {error}"))),
+    };
+    let entries = match dimension_expressions
+        .iter()
+        .map(|(name, expression)| {
+            Ok((
+                CString::new(name.as_str()).map_err(|e| format!("Invalid dimension name: {e}"))?,
+                CString::new(expression.as_str())
+                    .map_err(|e| format!("Invalid dimension expression: {e}"))?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()
+    {
+        Ok(entries) => entries,
+        Err(error) => return Some(Err(error)),
+    };
+    let names: Vec<_> = entries.iter().map(|(name, _)| name.as_ptr()).collect();
+    let expressions: Vec<_> = entries
+        .iter()
+        .map(|(_, expression)| expression.as_ptr())
+        .collect();
+    let excluded = match excluded_dimensions
+        .iter()
+        .map(|dimension| {
+            CString::new(dimension.as_str())
+                .map_err(|e| format!("Invalid excluded dimension: {e}"))
+        })
+        .collect::<Result<Vec<_>, String>>()
+    {
+        Ok(excluded) => excluded,
+        Err(error) => return Some(Err(error)),
+    };
+    let excluded_pointers: Vec<_> = excluded
+        .iter()
+        .map(|dimension| dimension.as_ptr())
+        .collect();
+    let bindings = match QUERY_BINDING_CTES.with(|ctes| {
+        ctes.borrow()
+            .iter()
+            .map(|sql| {
+                CString::new(sql.as_str()).map_err(|e| format!("Invalid binding CTE SQL: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    }) {
+        Ok(bindings) => bindings,
+        Err(error) => return Some(Err(error)),
+    };
+    let binding_ptrs: Vec<_> = bindings.iter().map(|sql| sql.as_ptr()).collect();
+    let parents = match QUERY_PARENTS.with(|queries| {
+        queries
+            .borrow()
+            .iter()
+            .map(|sql| {
+                CString::new(sql.as_str()).map_err(|e| format!("Invalid parent query SQL: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    }) {
+        Ok(parents) => parents,
+        Err(error) => return Some(Err(error)),
+    };
+    let parent_ptrs: Vec<_> = parents.iter().map(|sql| sql.as_ptr()).collect();
+    unsafe {
+        let mut error = ptr::null_mut();
+        let mut outer = ptr::null_mut();
+        let result = (ffi.rewrite_visible_filter)(
+            expression.as_ptr(),
+            local_alias.as_ptr(),
+            slice_ptr_or_null(&names),
+            slice_ptr_or_null(&expressions),
+            names.len(),
+            slice_ptr_or_null(&excluded_pointers),
+            excluded_pointers.len(),
+            slice_ptr_or_null(&binding_ptrs),
+            binding_ptrs.len(),
+            slice_ptr_or_null(&parent_ptrs),
+            parent_ptrs.len(),
+            if outer_expression.is_some() {
+                &mut outer
+            } else {
+                ptr::null_mut()
+            },
+            &mut error,
+        );
+        let mut outer_err: Option<String> = None;
+        if !outer.is_null() {
+            match c_str_to_string_strict(outer) {
+                Ok(Some(text)) => {
+                    if let Some(sql) = outer_expression {
+                        *sql = text;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => outer_err = Some(err),
+            }
+            (ffi.free_string)(outer);
+        }
+        if !error.is_null() {
+            let text = CStr::from_ptr(error).to_string_lossy().into_owned();
+            (ffi.free_string)(error);
+            if !result.is_null() {
+                (ffi.free_string)(result);
+            }
+            return Some(Err(text));
+        }
+        if let Some(err) = outer_err {
+            if !result.is_null() {
+                (ffi.free_string)(result);
+            }
+            return Some(Err(err));
+        }
+        if result.is_null() {
+            return None;
+        }
+        let parsed = c_str_to_string_strict(result);
+        (ffi.free_string)(result);
+        match parsed {
+            Ok(Some(text)) => Some(Ok(text)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+}
+
+pub fn expressions_equal(left: &str, right: &str) -> Option<bool> {
+    let ffi = parser_ffi()?;
+    let (Ok(left), Ok(right)) = (CString::new(left), CString::new(right)) else {
+        return Some(false);
+    };
+    let result = unsafe { (ffi.expressions_equal)(left.as_ptr(), right.as_ptr()) };
+    (result >= 0).then_some(result == 1)
+}
+
+pub fn current_domain(values: &str, type_reference: &str, null_safe: bool) -> Option<String> {
+    let ffi = parser_ffi()?;
+    let values = CString::new(values).ok()?;
+    let type_reference = CString::new(type_reference).ok()?;
+    unsafe {
+        let result = (ffi.current_domain)(values.as_ptr(), type_reference.as_ptr(), null_safe);
+        let domain = c_str_to_string(result);
+        if !result.is_null() {
+            (ffi.free_string)(result);
+        }
+        domain
+    }
+}
+
+pub fn current_choices(
+    predicate: &str,
+    dimension: &str,
+    qualifier: Option<&str>,
+    type_reference: &str,
+    filters: &mut Vec<String>,
+) -> Option<String> {
+    let ffi = parser_ffi()?;
+    let predicate = CString::new(predicate).ok()?;
+    let dimension = CString::new(dimension).ok()?;
+    let qualifier = CString::new(qualifier.unwrap_or("")).ok()?;
+    let type_reference = CString::new(type_reference).ok()?;
+    unsafe {
+        let mut residual = ptr::null_mut();
+        let result = (ffi.current_choices)(
+            predicate.as_ptr(),
+            dimension.as_ptr(),
+            qualifier.as_ptr(),
+            type_reference.as_ptr(),
+            &mut residual,
+        );
+        if !residual.is_null() {
+            if let Some(text) = c_str_to_string(residual) {
+                filters.push(text);
+            }
+            (ffi.free_string)(residual);
+        }
+        let choices = c_str_to_string(result);
+        if !result.is_null() {
+            (ffi.free_string)(result);
+        }
+        choices
+    }
+}
+
+pub struct CurrentReference {
+    pub dimension: String,
+    pub start_pos: usize,
+    pub end_pos: usize,
+}
+
+/// None means the native grammar is unavailable. Native parse errors remain
+/// errors instead of being reinterpreted by the compatibility scanner.
+pub fn find_current_references(expression: &str) -> Option<Result<Vec<CurrentReference>, String>> {
+    let ffi = parser_ffi()?;
+    if let Err(err) = check_u32_len(expression) {
+        return Some(Err(err));
+    }
+    let expression_c = match CString::new(expression) {
+        Ok(expression) => expression,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    unsafe {
+        let list = (ffi.find_current_references)(expression_c.as_ptr());
+        if list.is_null() {
+            return None;
+        }
+        let result = if !(*list).error.is_null() {
+            Err(CStr::from_ptr((*list).error).to_string_lossy().into_owned())
+        } else if (*list).count > 0 && (*list).references.is_null() {
+            Err("Parser FFI returned null current references array with nonzero count".to_string())
+        } else {
+            let mut references = Vec::with_capacity((*list).count);
+            let mut parse_err = None;
+            for index in 0..(*list).count {
+                let reference = &*(*list).references.add(index);
+                match c_str_to_string_strict(reference.dimension) {
+                    Ok(Some(dimension)) => references.push(CurrentReference {
+                        dimension,
+                        start_pos: reference.start_pos as usize,
+                        end_pos: reference.end_pos as usize,
+                    }),
+                    Ok(None) => {
+                        parse_err = Some("Parser FFI returned null CURRENT dimension".to_string());
+                        break;
+                    }
+                    Err(err) => {
+                        parse_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            match parse_err {
+                Some(err) => Err(err),
+                None => Ok(references),
+            }
+        };
+        (ffi.free_current_references)(list);
+        Some(result)
+    }
 }
 
 /// A measure's defining view column, reached through CTEs or derived tables.
@@ -822,26 +989,33 @@ pub fn resolve_measure_reference(
     relation: &str,
     column: &str,
 ) -> Option<Result<MeasureOrigin, String>> {
-    let function = FN_RESOLVE_MEASURE_REFERENCE.load(Ordering::SeqCst);
-    if function.is_null() {
-        return None;
-    }
-    let relation = CString::new(relation).ok()?;
-    let column = CString::new(column).ok()?;
-    let bindings = QUERY_BINDING_CTES.with(|ctes| {
+    let ffi = parser_ffi()?;
+    let relation = match CString::new(relation) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(format!("Invalid relation name: {e}"))),
+    };
+    let column = match CString::new(column) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(format!("Invalid column name: {e}"))),
+    };
+    let bindings = match QUERY_BINDING_CTES.with(|ctes| {
         ctes.borrow()
             .iter()
-            .map(|query| CString::new(query.as_str()).ok())
-            .collect::<Option<Vec<_>>>()
-    })?;
+            .map(|query| {
+                CString::new(query.as_str()).map_err(|e| format!("Invalid binding CTE SQL: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    }) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
     let queries: Vec<_> = bindings.iter().map(|query| query.as_ptr()).collect();
     unsafe {
-        let function: FnResolveMeasureReference = std::mem::transmute(function);
         let mut error = ptr::null_mut();
-        let result = function(
+        let result = (ffi.resolve_measure_reference)(
             relation.as_ptr(),
             column.as_ptr(),
-            queries.as_ptr(),
+            slice_ptr_or_null(&queries),
             queries.len(),
             &mut error,
         );
@@ -849,17 +1023,20 @@ pub fn resolve_measure_reference(
             return None;
         }
         if !result.is_null() && !error.is_null() {
-            let reference = CStr::from_ptr(result).to_string_lossy().into_owned();
+            let reference = c_str_to_string_strict(result);
             let row_loss = CStr::from_ptr(error).to_string_lossy().into_owned();
-            yardstick_free_string(result);
-            yardstick_free_string(error);
-            return Some(Ok(MeasureOrigin {
-                reference,
-                row_loss: Some(row_loss),
+            (ffi.free_string)(result);
+            (ffi.free_string)(error);
+            return Some(reference.and_then(|opt| {
+                opt.ok_or_else(|| "Empty measure reference".to_string())
+                    .map(|reference| MeasureOrigin {
+                        reference,
+                        row_loss: Some(row_loss),
+                    })
             }));
         }
         Some(
-            owned_rewrite_result(result, error).map(|reference| MeasureOrigin {
+            owned_rewrite_result(ffi, result, error).map(|reference| MeasureOrigin {
                 reference,
                 row_loss: None,
             }),
@@ -867,21 +1044,29 @@ pub fn resolve_measure_reference(
     }
 }
 
-unsafe fn owned_rewrite_result(result: *mut c_char, error: *mut c_char) -> Result<String, String> {
+unsafe fn owned_rewrite_result(
+    ffi: &ParserFfiVtable,
+    result: *mut c_char,
+    error: *mut c_char,
+) -> Result<String, String> {
     if !error.is_null() {
         let message = CStr::from_ptr(error).to_string_lossy().into_owned();
-        yardstick_free_string(error);
+        (ffi.free_string)(error);
         if !result.is_null() {
-            yardstick_free_string(result);
+            (ffi.free_string)(result);
         }
         return Err(message);
     }
     if result.is_null() {
         return Err("Native aggregate rewrite is unavailable".to_string());
     }
-    let sql = CStr::from_ptr(result).to_string_lossy().into_owned();
-    yardstick_free_string(result);
-    Ok(sql)
+    let sql = c_str_to_string_strict(result);
+    (ffi.free_string)(result);
+    match sql {
+        Ok(Some(sql)) => Ok(sql),
+        Ok(None) => Err("Native aggregate rewrite returned null".to_string()),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn decorate_measure(
@@ -891,10 +1076,9 @@ pub fn decorate_measure(
     qualifiers: &[String],
     split_formula: bool,
 ) -> Result<String, String> {
-    let function = FN_DECORATE_MEASURE.load(Ordering::SeqCst);
-    if function.is_null() {
+    let Some(ffi) = parser_ffi() else {
         return Err("Native aggregate rewrite is unavailable".to_string());
-    }
+    };
     let string = |value: &str| CString::new(value).map_err(|error| error.to_string());
     let expression = string(expression)?;
     let call_sql = string(call_sql)?;
@@ -922,42 +1106,39 @@ pub fn decorate_measure(
     })?;
     let binding_queries: Vec<_> = binding_strings.iter().map(|query| query.as_ptr()).collect();
     unsafe {
-        let function: FnDecorateMeasure = std::mem::transmute(function);
         let mut error = ptr::null_mut();
-        let result = function(
+        let result = (ffi.decorate_measure)(
             expression.as_ptr(),
             call_sql.as_ptr(),
             split_formula,
-            names.as_ptr(),
-            values.as_ptr(),
+            slice_ptr_or_null(&names),
+            slice_ptr_or_null(&values),
             names.len(),
-            qualifier_ptrs.as_ptr(),
+            slice_ptr_or_null(&qualifier_ptrs),
             qualifier_ptrs.len(),
-            binding_queries.as_ptr(),
+            slice_ptr_or_null(&binding_queries),
             binding_queries.len(),
             &mut error,
         );
-        owned_rewrite_result(result, error)
+        owned_rewrite_result(ffi, result, error)
     }
 }
 
 pub fn window_marker(call_sql: &str, marker: &str, split_formula: bool) -> Result<String, String> {
-    let function = FN_WINDOW_MARKER.load(Ordering::SeqCst);
-    if function.is_null() {
+    let Some(ffi) = parser_ffi() else {
         return Err("Native window rewrite is unavailable".to_string());
-    }
+    };
     let call_sql = CString::new(call_sql).map_err(|error| error.to_string())?;
     let marker = CString::new(marker).map_err(|error| error.to_string())?;
     unsafe {
-        let function: FnWindowMarker = std::mem::transmute(function);
         let mut error = ptr::null_mut();
-        let result = function(
+        let result = (ffi.window_marker)(
             call_sql.as_ptr(),
             marker.as_ptr(),
             split_formula,
             &mut error,
         );
-        owned_rewrite_result(result, error)
+        owned_rewrite_result(ffi, result, error)
     }
 }
 
@@ -966,10 +1147,9 @@ pub fn rewrite_measure_windows(
     sources: &[WindowSource],
     calls: &[WindowCall],
 ) -> Result<String, String> {
-    let function = FN_REWRITE_MEASURE_WINDOWS.load(Ordering::SeqCst);
-    if function.is_null() {
+    let Some(ffi) = parser_ffi() else {
         return Err("Native window rewrite is unavailable".to_string());
-    }
+    };
     let string = |value: &str| CString::new(value).map_err(|error| error.to_string());
     let sql = string(sql)?;
     struct SourceStrings {
@@ -1035,8 +1215,8 @@ pub fn rewrite_measure_windows(
             alias: source.alias.as_ptr(),
             clean_select_sql: source.query.as_ptr(),
             grouped: sources[index].grouped,
-            dimension_names: dimension_names[index].as_ptr(),
-            dimension_expressions: dimension_expressions[index].as_ptr(),
+            dimension_names: slice_ptr_or_null(&dimension_names[index]),
+            dimension_expressions: slice_ptr_or_null(&dimension_expressions[index]),
             dimension_count: source.names.len(),
         })
         .collect();
@@ -1073,7 +1253,7 @@ pub fn rewrite_measure_windows(
                 .iter()
                 .enumerate()
                 .map(|(index, modifier)| YardstickAtModifier {
-                    at_type: modifier.modifier_type.clone().into(),
+                    at_type: YardstickAtType::from(modifier.modifier_type.clone()) as u32,
                     dimension: strings.dimensions[index].as_ptr(),
                     value: strings.values[index].as_ptr(),
                 })
@@ -1087,175 +1267,26 @@ pub fn rewrite_measure_windows(
             marker_name: call.marker.as_ptr(),
             source_key: call.source.as_ptr(),
             expression_sql: call.expression.as_ptr(),
-            modifiers: modifiers[index].as_ptr(),
+            modifiers: slice_ptr_or_null(&modifiers[index]),
             modifier_count: modifiers[index].len(),
         })
         .collect();
     unsafe {
-        let function: FnRewriteMeasureWindows = std::mem::transmute(function);
         let mut error = ptr::null_mut();
-        let result = function(
+        let result = (ffi.rewrite_measure_windows)(
             sql.as_ptr(),
-            source_info.as_ptr(),
+            slice_ptr_or_null(&source_info),
             source_info.len(),
-            call_info.as_ptr(),
+            slice_ptr_or_null(&call_info),
             call_info.len(),
-            cte_names.as_ptr(),
+            slice_ptr_or_null(&cte_names),
             cte_names.len(),
-            binding_queries.as_ptr(),
+            slice_ptr_or_null(&binding_queries),
             binding_queries.len(),
             &mut error,
         );
-        owned_rewrite_result(result, error)
+        owned_rewrite_result(ffi, result, error)
     }
-}
-
-// Helper macros to call function pointers
-macro_rules! call_ffi {
-    ($ptr:expr, $type:ty, $($arg:expr),*) => {{
-        let p = $ptr.load(Ordering::SeqCst);
-        if p.is_null() {
-            panic!("Parser FFI not initialized - call yardstick_init_parser_ffi first");
-        }
-        let f: $type = std::mem::transmute(p);
-        f($($arg),*)
-    }};
-}
-
-unsafe fn yardstick_find_aggregates(sql: *const c_char) -> *mut YardstickAggregateCallList {
-    call_ffi!(FN_FIND_AGGREGATES, FnFindAggregates, sql)
-}
-
-unsafe fn yardstick_free_aggregate_list(list: *mut YardstickAggregateCallList) {
-    call_ffi!(FN_FREE_AGGREGATE_LIST, FnFreeAggregateList, list)
-}
-
-unsafe fn yardstick_parse_select(
-    sql: *const c_char,
-    fact_projection: bool,
-) -> *mut YardstickSelectInfo {
-    let bindings = QUERY_BINDING_CTES.with(|ctes| {
-        ctes.borrow()
-            .iter()
-            .map(|query| CString::new(query.as_str()).ok())
-            .collect::<Option<Vec<_>>>()
-    });
-    let Some(bindings) = bindings else {
-        return ptr::null_mut();
-    };
-    let queries: Vec<_> = bindings.iter().map(|query| query.as_ptr()).collect();
-    call_ffi!(
-        FN_PARSE_SELECT,
-        FnParseSelect,
-        sql,
-        queries.as_ptr(),
-        queries.len(),
-        fact_projection
-    )
-}
-
-unsafe fn yardstick_free_select_info(info: *mut YardstickSelectInfo) {
-    call_ffi!(FN_FREE_SELECT_INFO, FnFreeSelectInfo, info)
-}
-
-unsafe fn yardstick_parse_expression(expr: *const c_char) -> *mut YardstickExpressionInfo {
-    call_ffi!(FN_PARSE_EXPRESSION, FnParseExpression, expr)
-}
-
-unsafe fn yardstick_free_expression_info(info: *mut YardstickExpressionInfo) {
-    call_ffi!(FN_FREE_EXPRESSION_INFO, FnFreeExpressionInfo, info)
-}
-
-unsafe fn yardstick_parse_create_view(sql: *const c_char) -> *mut YardstickCreateViewInfo {
-    call_ffi!(FN_PARSE_CREATE_VIEW, FnParseCreateView, sql)
-}
-
-unsafe fn yardstick_free_create_view_info(info: *mut YardstickCreateViewInfo) {
-    call_ffi!(FN_FREE_CREATE_VIEW_INFO, FnFreeCreateViewInfo, info)
-}
-
-unsafe fn yardstick_replace_range(
-    sql: *const c_char,
-    start: u32,
-    end: u32,
-    replacement: *const c_char,
-) -> *mut c_char {
-    call_ffi!(
-        FN_REPLACE_RANGE,
-        FnReplaceRange,
-        sql,
-        start,
-        end,
-        replacement
-    )
-}
-
-unsafe fn yardstick_apply_replacements(
-    sql: *const c_char,
-    replacements: *const YardstickReplacement,
-    count: usize,
-) -> *mut c_char {
-    call_ffi!(
-        FN_APPLY_REPLACEMENTS,
-        FnApplyReplacements,
-        sql,
-        replacements,
-        count
-    )
-}
-
-unsafe fn yardstick_free_string(ptr: *mut c_char) {
-    call_ffi!(FN_FREE_STRING, FnFreeString, ptr)
-}
-
-unsafe fn yardstick_inline_order_by_subquery_aliases(sql: *const c_char) -> *mut c_char {
-    let bindings = QUERY_BINDING_CTES.with(|ctes| {
-        ctes.borrow()
-            .iter()
-            .map(|query| CString::new(query.as_str()).ok())
-            .collect::<Option<Vec<_>>>()
-    });
-    let Some(bindings) = bindings else {
-        return ptr::null_mut();
-    };
-    let queries: Vec<_> = bindings.iter().map(|query| query.as_ptr()).collect();
-    call_ffi!(
-        FN_INLINE_ORDER_BY_SUBQUERY_ALIASES,
-        FnInlineOrderBySubqueryAliases,
-        sql,
-        queries.as_ptr(),
-        queries.len()
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Matches the FnExpandAggregateCall C callback"
-)]
-unsafe fn yardstick_expand_aggregate_call(
-    measure_name: *const c_char,
-    agg_func: *const c_char,
-    modifiers: *const YardstickAtModifier,
-    modifier_count: usize,
-    table_name: *const c_char,
-    outer_alias: *const c_char,
-    outer_where: *const c_char,
-    group_by_cols: *const *const c_char,
-    group_by_count: usize,
-) -> *mut c_char {
-    call_ffi!(
-        FN_EXPAND_AGGREGATE_CALL,
-        FnExpandAggregateCall,
-        measure_name,
-        agg_func,
-        modifiers,
-        modifier_count,
-        table_name,
-        outer_alias,
-        outer_where,
-        group_by_cols,
-        group_by_count
-    )
 }
 
 // =============================================================================
@@ -1505,6 +1536,29 @@ unsafe fn c_str_to_string(ptr: *const c_char) -> Option<String> {
     }
 }
 
+/// Convert C string to Rust Result<Option<String>, String>, failing on invalid UTF-8.
+///
+/// # Safety
+/// Caller must ensure ptr is valid or null
+unsafe fn c_str_to_string_strict(ptr: *const c_char) -> Result<Option<String>, String> {
+    if ptr.is_null() {
+        Ok(None)
+    } else {
+        CStr::from_ptr(ptr)
+            .to_str()
+            .map(|s| Some(s.to_string()))
+            .map_err(|e| format!("Invalid UTF-8 returned by parser FFI: {e}"))
+    }
+}
+
+/// Convert C error string to Rust String (lossy so error diagnostics are never dropped).
+///
+/// # Safety
+/// Caller must ensure ptr is valid and non-null
+unsafe fn c_err_to_string(ptr: *const c_char) -> String {
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+}
+
 // =============================================================================
 // Safe wrapper functions that call C++ via FFI
 // =============================================================================
@@ -1544,16 +1598,17 @@ impl AggregateParseError {
 pub(crate) fn find_aggregates_with_source(
     sql: &str,
 ) -> Result<(Vec<AggregateCall>, bool), AggregateParseError> {
-    if FN_FIND_AGGREGATES.load(Ordering::SeqCst).is_null() {
+    let Some(ffi) = parser_ffi() else {
         return Err(AggregateParseError::compatibility(
             "Parser FFI not initialized",
         ));
-    }
+    };
+    check_u32_len(sql).map_err(AggregateParseError::compatibility)?;
     let c_sql = CString::new(sql)
         .map_err(|e| AggregateParseError::compatibility(format!("Invalid SQL string: {e}")))?;
 
     unsafe {
-        let list_ptr = yardstick_find_aggregates(c_sql.as_ptr());
+        let list_ptr = (ffi.find_aggregates)(c_sql.as_ptr());
         if list_ptr.is_null() {
             return Err(AggregateParseError::compatibility("Failed to parse SQL"));
         }
@@ -1563,40 +1618,110 @@ pub(crate) fn find_aggregates_with_source(
         // Check for error
         if !list.error.is_null() {
             let error = AggregateParseError {
-                message: c_str_to_string(list.error).unwrap_or_else(|| "Unknown error".to_string()),
+                message: c_err_to_string(list.error),
                 native_parsed: list.native_parsed,
             };
-            yardstick_free_aggregate_list(list_ptr);
+            (ffi.free_aggregate_list)(list_ptr);
             return Err(error);
+        }
+
+        if list.count > 0 && list.calls.is_null() {
+            let native_parsed = list.native_parsed;
+            (ffi.free_aggregate_list)(list_ptr);
+            return Err(AggregateParseError {
+                message: "Parser FFI returned null aggregate calls array with nonzero count"
+                    .to_string(),
+                native_parsed,
+            });
         }
 
         // Convert calls to Rust types
         let mut result = Vec::with_capacity(list.count);
+        let native_parsed = list.native_parsed;
 
         for i in 0..list.count {
             let call = &*list.calls.add(i);
 
-            let measure_name = c_str_to_string(call.measure_name).unwrap_or_default();
+            let measure_name = match c_str_to_string_strict(call.measure_name) {
+                Ok(opt) => opt.unwrap_or_default(),
+                Err(message) => {
+                    (ffi.free_aggregate_list)(list_ptr);
+                    return Err(AggregateParseError {
+                        message,
+                        native_parsed,
+                    });
+                }
+            };
 
-            // Convert modifiers
+            if call.modifier_count > 0 && call.modifiers.is_null() {
+                (ffi.free_aggregate_list)(list_ptr);
+                return Err(AggregateParseError {
+                    message: "Parser FFI returned null modifiers array with nonzero count"
+                        .to_string(),
+                    native_parsed,
+                });
+            }
+
+            // Convert modifiers with validated discriminant conversion (no UB on invalid enum values)
             let mut modifiers = Vec::with_capacity(call.modifier_count);
             for j in 0..call.modifier_count {
                 let mod_ptr = call.modifiers.add(j);
                 let modifier = &*mod_ptr;
+                let at_type = match YardstickAtType::try_from(modifier.at_type) {
+                    Ok(t) => t,
+                    Err(raw) => {
+                        (ffi.free_aggregate_list)(list_ptr);
+                        return Err(AggregateParseError {
+                            message: format!("Parser FFI returned invalid AT modifier type: {raw}"),
+                            native_parsed,
+                        });
+                    }
+                };
+                let dimension = match c_str_to_string_strict(modifier.dimension) {
+                    Ok(v) => v,
+                    Err(message) => {
+                        (ffi.free_aggregate_list)(list_ptr);
+                        return Err(AggregateParseError {
+                            message,
+                            native_parsed,
+                        });
+                    }
+                };
+                let value = match c_str_to_string_strict(modifier.value) {
+                    Ok(v) => v,
+                    Err(message) => {
+                        (ffi.free_aggregate_list)(list_ptr);
+                        return Err(AggregateParseError {
+                            message,
+                            native_parsed,
+                        });
+                    }
+                };
 
                 modifiers.push(AtModifier {
-                    modifier_type: modifier.at_type.into(),
-                    dimension: c_str_to_string(modifier.dimension),
-                    value: c_str_to_string(modifier.value),
+                    modifier_type: at_type.into(),
+                    dimension,
+                    value,
                 });
             }
+
+            let call_sql = match c_str_to_string_strict(call.call_sql) {
+                Ok(v) => v,
+                Err(message) => {
+                    (ffi.free_aggregate_list)(list_ptr);
+                    return Err(AggregateParseError {
+                        message,
+                        native_parsed,
+                    });
+                }
+            };
 
             result.push(AggregateCall {
                 measure_name,
                 start_pos: call.start_pos,
                 end_pos: call.end_pos,
                 modifiers,
-                call_sql: c_str_to_string(call.call_sql),
+                call_sql,
                 is_window: call.is_window,
                 has_decorations: call.has_decorations,
                 export_state: call.export_state,
@@ -1604,8 +1729,7 @@ pub(crate) fn find_aggregates_with_source(
             });
         }
 
-        let native_parsed = list.native_parsed;
-        yardstick_free_aggregate_list(list_ptr);
+        (ffi.free_aggregate_list)(list_ptr);
         Ok((result, native_parsed))
     }
 }
@@ -1625,34 +1749,103 @@ pub fn parse_select(sql: &str) -> Result<SelectInfo, String> {
 }
 
 pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo, String> {
-    if FN_PARSE_SELECT.load(Ordering::SeqCst).is_null() {
+    let Some(ffi) = parser_ffi() else {
         return Err("Parser FFI not initialized".to_string());
-    }
+    };
+    check_u32_len(sql)?;
     let c_sql = CString::new(sql).map_err(|e| format!("Invalid SQL string: {e}"))?;
+    let bindings = QUERY_BINDING_CTES.with(|ctes| {
+        ctes.borrow()
+            .iter()
+            .map(|query| {
+                CString::new(query.as_str()).map_err(|e| format!("Invalid binding CTE SQL: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })?;
+    let queries: Vec<_> = bindings.iter().map(|query| query.as_ptr()).collect();
 
     unsafe {
-        let info_ptr = yardstick_parse_select(c_sql.as_ptr(), fact_projection);
+        let info_ptr = (ffi.parse_select)(
+            c_sql.as_ptr(),
+            slice_ptr_or_null(&queries),
+            queries.len(),
+            fact_projection,
+        );
         if info_ptr.is_null() {
             return Err("Failed to parse SELECT".to_string());
         }
 
+        struct SelectInfoGuard<'a>(&'a ParserFfiVtable, *mut YardstickSelectInfo);
+        impl Drop for SelectInfoGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.0.free_select_info)(self.1);
+                }
+            }
+        }
+        let _guard = SelectInfoGuard(ffi, info_ptr);
         let info = &*info_ptr;
 
         // Check for error
         if !info.error.is_null() {
-            let error_msg =
-                c_str_to_string(info.error).unwrap_or_else(|| "Unknown error".to_string());
-            yardstick_free_select_info(info_ptr);
-            return Err(error_msg);
+            return Err(c_err_to_string(info.error));
+        }
+
+        if info.item_count > 0 && info.items.is_null() {
+            return Err("Parser FFI returned null items array with nonzero count".to_string());
+        }
+        if info.table_count > 0 && info.tables.is_null() {
+            return Err("Parser FFI returned null tables array with nonzero count".to_string());
+        }
+        if info.group_by_count > 0 && info.group_by_cols.is_null() {
+            return Err(
+                "Parser FFI returned null group_by_cols array with nonzero count".to_string(),
+            );
+        }
+        if info.at_reference_count > 0 && info.at_references.is_null() {
+            return Err(
+                "Parser FFI returned null at_references array with nonzero count".to_string(),
+            );
+        }
+        if info.replay_reserved_count > 0 && info.replay_reserved_names.is_null() {
+            return Err(
+                "Parser FFI returned null replay_reserved_names array with nonzero count"
+                    .to_string(),
+            );
+        }
+        if info.join_name_count > 0
+            && (info.join_names.is_null() || info.join_expressions.is_null())
+        {
+            return Err(
+                "Parser FFI returned null join_names/join_expressions array with nonzero count"
+                    .to_string(),
+            );
+        }
+        if info.join_equality_count > 0 && info.join_equalities.is_null() {
+            return Err(
+                "Parser FFI returned null join_equalities array with nonzero count".to_string(),
+            );
         }
 
         // Convert items
         let mut items = Vec::with_capacity(info.item_count);
         for i in 0..info.item_count {
             let item = &*info.items.add(i);
+            if item.subquery_dimension_count > 0 && item.subquery_dimensions.is_null() {
+                return Err(
+                    "Parser FFI returned null subquery_dimensions array with nonzero count"
+                        .to_string(),
+                );
+            }
+            let mut subquery_dimensions = Vec::with_capacity(item.subquery_dimension_count);
+            for j in 0..item.subquery_dimension_count {
+                if let Some(dim) = c_str_to_string_strict(*item.subquery_dimensions.add(j))? {
+                    subquery_dimensions.push(dim);
+                }
+            }
             items.push(SelectItem {
-                expression_sql: c_str_to_string(item.expression_sql).unwrap_or_default(),
-                alias: c_str_to_string(item.alias),
+                expression_sql: c_str_to_string_strict(item.expression_sql)?.unwrap_or_default(),
+                alias: c_str_to_string_strict(item.alias)?,
                 start_pos: item.start_pos,
                 end_pos: item.end_pos,
                 is_aggregate: item.is_aggregate,
@@ -1661,11 +1854,9 @@ pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo,
                 parameter_scalar: item.parameter_scalar,
                 contains_subquery: item.contains_subquery,
                 contains_window: item.contains_window,
-                reference_column: c_str_to_string(item.reference_column),
-                reference_qualifier: c_str_to_string(item.reference_qualifier),
-                subquery_dimensions: (0..item.subquery_dimension_count)
-                    .filter_map(|i| c_str_to_string(*item.subquery_dimensions.add(i)))
-                    .collect(),
+                reference_column: c_str_to_string_strict(item.reference_column)?,
+                reference_qualifier: c_str_to_string_strict(item.reference_qualifier)?,
+                subquery_dimensions,
             });
         }
 
@@ -1673,7 +1864,7 @@ pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo,
         let mut tables = Vec::with_capacity(info.table_count);
         for i in 0..info.table_count {
             let table = &*info.tables.add(i);
-            let table_name = c_str_to_string(table.table_name).unwrap_or_default();
+            let table_name = c_str_to_string_strict(table.table_name)?.unwrap_or_default();
             let inherited_cte = info.native_parsed
                 && !table.schema_qualified
                 && QUERY_CTES.with(|ctes| {
@@ -1683,7 +1874,7 @@ pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo,
                 });
             tables.push(TableRef {
                 table_name,
-                alias: c_str_to_string(table.alias),
+                alias: c_str_to_string_strict(table.alias)?,
                 is_subquery: table.is_subquery || inherited_cte,
             });
         }
@@ -1692,7 +1883,7 @@ pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo,
         let mut group_by_cols = Vec::with_capacity(info.group_by_count);
         for i in 0..info.group_by_count {
             let col_ptr = *info.group_by_cols.add(i);
-            if let Some(col) = c_str_to_string(col_ptr) {
+            if let Some(col) = c_str_to_string_strict(col_ptr)? {
                 group_by_cols.push(col);
             }
         }
@@ -1701,11 +1892,11 @@ pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo,
         for i in 0..info.at_reference_count {
             let reference = &*info.at_references.add(i);
             at_references.push(MeasureReference {
-                column: c_str_to_string(reference.column).unwrap_or_default(),
-                qualifier: c_str_to_string(reference.qualifier),
+                column: c_str_to_string_strict(reference.column)?.unwrap_or_default(),
+                qualifier: c_str_to_string_strict(reference.qualifier)?,
                 start_pos: reference.start_pos,
                 end_pos: reference.end_pos,
-                replacement: c_str_to_string(reference.replacement),
+                replacement: c_str_to_string_strict(reference.replacement)?,
                 in_where: reference.in_where,
                 star: reference.star,
                 expand_alias: reference.expand_alias,
@@ -1717,52 +1908,65 @@ pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo,
             });
         }
 
+        let mut replay_reserved_names = Vec::with_capacity(info.replay_reserved_count);
+        for i in 0..info.replay_reserved_count {
+            if let Some(name) = c_str_to_string_strict(*info.replay_reserved_names.add(i))? {
+                replay_reserved_names.push(name);
+            }
+        }
+
+        let mut join_columns = std::collections::HashMap::with_capacity(info.join_name_count);
+        for i in 0..info.join_name_count {
+            if let (Some(name), Some(expr)) = (
+                c_str_to_string_strict(*info.join_names.add(i))?,
+                c_str_to_string_strict(*info.join_expressions.add(i))?,
+            ) {
+                join_columns.insert(name, expr);
+            }
+        }
+
+        let mut join_equalities =
+            std::collections::HashMap::with_capacity(info.join_equality_count);
+        for i in 0..info.join_equality_count {
+            let pair = &*info.join_equalities.add(i);
+            if let (Some(source), Some(outer_key)) = (
+                c_str_to_string_strict(pair.source)?,
+                c_str_to_string_strict(pair.outer_key)?,
+            ) {
+                let inner_key = c_str_to_string_strict(pair.inner_key)?;
+                join_equalities.insert((source, outer_key), inner_key);
+            }
+        }
+
         let result = SelectInfo {
             items,
             tables,
-            primary_table: c_str_to_string(info.primary_table),
+            primary_table: c_str_to_string_strict(info.primary_table)?,
             group_by_cols,
             has_group_by: info.has_group_by,
             group_by_all: info.group_by_all,
             has_aggregate: info.has_aggregate,
-            where_clause: c_str_to_string(info.where_clause),
+            where_clause: c_str_to_string_strict(info.where_clause)?,
             native_parsed: info.native_parsed,
             at_references,
-            measure_binding_error: c_str_to_string(info.measure_binding_error),
+            measure_binding_error: if info.measure_binding_error.is_null() {
+                None
+            } else {
+                Some(c_err_to_string(info.measure_binding_error))
+            },
             has_join: info.has_join,
-            join_alias_sql: c_str_to_string(info.join_alias_sql),
+            join_alias_sql: c_str_to_string_strict(info.join_alias_sql)?,
             has_sample: info.has_sample,
             expands_rows: info.expands_rows,
             needs_projection: info.needs_projection,
             volatile_projection: info.volatile_projection,
-            replay_query_sql: c_str_to_string(info.replay_query_sql),
-            expanded_group_sql: c_str_to_string(info.expanded_group_sql),
-            replay_reserved_names: (0..info.replay_reserved_count)
-                .filter_map(|i| c_str_to_string(*info.replay_reserved_names.add(i)))
-                .collect(),
-            join_columns: (0..info.join_name_count)
-                .filter_map(|i| {
-                    Some((
-                        c_str_to_string(*info.join_names.add(i))?,
-                        c_str_to_string(*info.join_expressions.add(i))?,
-                    ))
-                })
-                .collect(),
-            join_equalities: (0..info.join_equality_count)
-                .filter_map(|i| {
-                    let pair = &*info.join_equalities.add(i);
-                    Some((
-                        (
-                            c_str_to_string(pair.source)?,
-                            c_str_to_string(pair.outer_key)?,
-                        ),
-                        c_str_to_string(pair.inner_key),
-                    ))
-                })
-                .collect(),
+            replay_query_sql: c_str_to_string_strict(info.replay_query_sql)?,
+            expanded_group_sql: c_str_to_string_strict(info.expanded_group_sql)?,
+            replay_reserved_names,
+            join_columns,
+            join_equalities,
         };
 
-        yardstick_free_select_info(info_ptr);
         Ok(result)
     }
 }
@@ -1776,38 +1980,43 @@ pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo,
 /// assert_eq!(info.aggregate_func, Some("SUM".to_string()));
 /// ```
 pub fn parse_expression(expr: &str) -> Result<ExpressionInfo, String> {
-    if FN_PARSE_EXPRESSION.load(Ordering::SeqCst).is_null() {
+    let Some(ffi) = parser_ffi() else {
         return Err("Parser FFI not initialized".to_string());
-    }
+    };
     let c_expr = CString::new(expr).map_err(|e| format!("Invalid expression string: {e}"))?;
 
     unsafe {
-        let info_ptr = yardstick_parse_expression(c_expr.as_ptr());
+        let info_ptr = (ffi.parse_expression)(c_expr.as_ptr());
         if info_ptr.is_null() {
             return Err("Failed to parse expression".to_string());
         }
 
+        struct ExprInfoGuard<'a>(&'a ParserFfiVtable, *mut YardstickExpressionInfo);
+        impl Drop for ExprInfoGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.0.free_expression_info)(self.1);
+                }
+            }
+        }
+        let _guard = ExprInfoGuard(ffi, info_ptr);
         let info = &*info_ptr;
 
         // Check for error
         if !info.error.is_null() {
-            let error_msg =
-                c_str_to_string(info.error).unwrap_or_else(|| "Unknown error".to_string());
-            yardstick_free_expression_info(info_ptr);
-            return Err(error_msg);
+            return Err(c_err_to_string(info.error));
         }
 
         let result = ExpressionInfo {
-            sql: c_str_to_string(info.sql).unwrap_or_default(),
-            aggregate_func: c_str_to_string(info.aggregate_func),
-            inner_expr: c_str_to_string(info.inner_expr),
+            sql: c_str_to_string_strict(info.sql)?.unwrap_or_default(),
+            aggregate_func: c_str_to_string_strict(info.aggregate_func)?,
+            inner_expr: c_str_to_string_strict(info.inner_expr)?,
             is_aggregate: info.is_aggregate,
             is_identifier: info.is_identifier,
             is_scalar: info.is_scalar,
             argument_count: info.argument_count,
         };
 
-        yardstick_free_expression_info(info_ptr);
         Ok(result)
     }
 }
@@ -1819,25 +2028,36 @@ pub fn parse_expression(expr: &str) -> Result<ExpressionInfo, String> {
 /// let info = parse_create_view("CREATE VIEW metrics AS SELECT SUM(amount) AS MEASURE revenue FROM sales")?;
 /// ```
 pub fn parse_create_view(sql: &str) -> Result<CreateViewInfo, String> {
-    if FN_PARSE_CREATE_VIEW.load(Ordering::SeqCst).is_null() {
+    let Some(ffi) = parser_ffi() else {
         return Err("Parser FFI not initialized".to_string());
-    }
+    };
+    check_u32_len(sql)?;
     let c_sql = CString::new(sql).map_err(|e| format!("Invalid SQL string: {e}"))?;
 
     unsafe {
-        let info_ptr = yardstick_parse_create_view(c_sql.as_ptr());
+        let info_ptr = (ffi.parse_create_view)(c_sql.as_ptr());
         if info_ptr.is_null() {
             return Err("Failed to parse CREATE VIEW".to_string());
         }
 
+        struct CreateViewGuard<'a>(&'a ParserFfiVtable, *mut YardstickCreateViewInfo);
+        impl Drop for CreateViewGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.0.free_create_view_info)(self.1);
+                }
+            }
+        }
+        let _guard = CreateViewGuard(ffi, info_ptr);
         let info = &*info_ptr;
 
         // Check for error
         if !info.error.is_null() && !info.native_parsed {
-            let error_msg =
-                c_str_to_string(info.error).unwrap_or_else(|| "Unknown error".to_string());
-            yardstick_free_create_view_info(info_ptr);
-            return Err(error_msg);
+            return Err(c_err_to_string(info.error));
+        }
+
+        if info.measure_count > 0 && info.measures.is_null() {
+            return Err("Parser FFI returned null measures array with nonzero count".to_string());
         }
 
         // Convert measures
@@ -1845,29 +2065,32 @@ pub fn parse_create_view(sql: &str) -> Result<CreateViewInfo, String> {
         for i in 0..info.measure_count {
             let measure = &*info.measures.add(i);
             measures.push(MeasureDef {
-                column_name: c_str_to_string(measure.column_name).unwrap_or_default(),
-                expression: c_str_to_string(measure.expression).unwrap_or_default(),
-                aggregate_func: c_str_to_string(measure.aggregate_func),
+                column_name: c_str_to_string_strict(measure.column_name)?.unwrap_or_default(),
+                expression: c_str_to_string_strict(measure.expression)?.unwrap_or_default(),
+                aggregate_func: c_str_to_string_strict(measure.aggregate_func)?,
                 is_derived: measure.is_derived,
                 expr_start: measure.expr_start,
                 name_end: measure.name_end,
-                alias_sql: c_str_to_string(measure.alias_sql).unwrap_or_default(),
+                alias_sql: c_str_to_string_strict(measure.alias_sql)?.unwrap_or_default(),
             });
         }
 
         let result = CreateViewInfo {
             is_measure_view: info.is_measure_view,
-            view_name: c_str_to_string(info.view_name),
-            clean_sql: c_str_to_string(info.clean_sql),
+            view_name: c_str_to_string_strict(info.view_name)?,
+            clean_sql: c_str_to_string_strict(info.clean_sql)?,
             measures,
             native_parsed: info.native_parsed,
-            error: c_str_to_string(info.error),
-            metadata_query_sql: c_str_to_string(info.metadata_query_sql),
-            inherited_query_sql: c_str_to_string(info.inherited_query_sql),
-            inherited_fact_id: c_str_to_string(info.inherited_fact_id),
+            error: if info.error.is_null() {
+                None
+            } else {
+                Some(c_err_to_string(info.error))
+            },
+            metadata_query_sql: c_str_to_string_strict(info.metadata_query_sql)?,
+            inherited_query_sql: c_str_to_string_strict(info.inherited_query_sql)?,
+            inherited_fact_id: c_str_to_string_strict(info.inherited_fact_id)?,
         };
 
-        yardstick_free_create_view_info(info_ptr);
         Ok(result)
     }
 }
@@ -1880,20 +2103,27 @@ pub fn parse_create_view(sql: &str) -> Result<CreateViewInfo, String> {
 /// assert_eq!(result, "SELECT baz FROM bar");
 /// ```
 pub fn replace_range(sql: &str, start: u32, end: u32, replacement: &str) -> Result<String, String> {
+    let Some(ffi) = parser_ffi() else {
+        return Err("Parser FFI not initialized".to_string());
+    };
+    check_u32_len(sql)?;
     let c_sql = CString::new(sql).map_err(|e| format!("Invalid SQL string: {e}"))?;
     let c_replacement =
         CString::new(replacement).map_err(|e| format!("Invalid replacement string: {e}"))?;
 
     unsafe {
         let result_ptr =
-            yardstick_replace_range(c_sql.as_ptr(), start, end, c_replacement.as_ptr());
+            (ffi.replace_range)(c_sql.as_ptr(), start, end, c_replacement.as_ptr());
         if result_ptr.is_null() {
             return Err("Failed to replace range".to_string());
         }
 
-        let result = c_str_to_string(result_ptr).unwrap_or_default();
-        yardstick_free_string(result_ptr);
-        Ok(result)
+        let result = c_str_to_string_strict(result_ptr);
+        (ffi.free_string)(result_ptr);
+        match result? {
+            Some(s) => Ok(s),
+            None => Err("Failed to replace range".to_string()),
+        }
     }
 }
 
@@ -1911,18 +2141,24 @@ pub fn replace_range(sql: &str, start: u32, end: u32, replacement: &str) -> Resu
 /// assert_eq!(result, "SELECT baz FROM qux");
 /// ```
 pub fn apply_replacements(sql: &str, replacements: &[Replacement]) -> Result<String, String> {
+    let Some(ffi) = parser_ffi() else {
+        return Err("Parser FFI not initialized".to_string());
+    };
+    check_u32_len(sql)?;
     let c_sql = CString::new(sql).map_err(|e| format!("Invalid SQL string: {e}"))?;
 
     if replacements.is_empty() {
         return Ok(sql.to_string());
     }
 
-    // Convert replacements to C structs
-    // We need to keep CStrings alive for the duration of the call
+    // Convert replacements to C structs, rejecting interior NUL bytes instead of silently emptying.
     let c_replacement_strings: Vec<CString> = replacements
         .iter()
-        .map(|r| CString::new(r.replacement.as_str()).unwrap_or_default())
-        .collect();
+        .map(|r| {
+            CString::new(r.replacement.as_str())
+                .map_err(|e| format!("Invalid replacement string: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let c_replacements: Vec<YardstickReplacement> = replacements
         .iter()
@@ -1935,7 +2171,7 @@ pub fn apply_replacements(sql: &str, replacements: &[Replacement]) -> Result<Str
         .collect();
 
     unsafe {
-        let result_ptr = yardstick_apply_replacements(
+        let result_ptr = (ffi.apply_replacements)(
             c_sql.as_ptr(),
             c_replacements.as_ptr(),
             c_replacements.len(),
@@ -1945,69 +2181,77 @@ pub fn apply_replacements(sql: &str, replacements: &[Replacement]) -> Result<Str
             return Err("Failed to apply replacements".to_string());
         }
 
-        let result = c_str_to_string(result_ptr).unwrap_or_default();
-        yardstick_free_string(result_ptr);
-        Ok(result)
+        let result = c_str_to_string_strict(result_ptr);
+        (ffi.free_string)(result_ptr);
+        match result? {
+            Some(s) => Ok(s),
+            None => Err("Failed to apply replacements".to_string()),
+        }
     }
 }
 
 pub fn qualify_expression(expr: &str, qualifier: &str) -> Result<String, String> {
+    let Some(ffi) = parser_ffi() else {
+        return Err("Parser FFI not initialized".to_string());
+    };
     let expr_ptr = CString::new(expr).map_err(|e| format!("Invalid expression string: {e}"))?;
     let qualifier_ptr = CString::new(qualifier).map_err(|e| format!("Invalid qualifier: {e}"))?;
 
-    let fn_ptr = FN_QUALIFY_EXPRESSION.load(Ordering::SeqCst);
-    if fn_ptr.is_null() {
-        return Err("Parser FFI not initialized".to_string());
-    }
-
     unsafe {
-        let f: FnQualifyExpression = std::mem::transmute(fn_ptr);
-        let result_ptr = f(expr_ptr.as_ptr(), qualifier_ptr.as_ptr(), ptr::null());
+        let result_ptr =
+            (ffi.qualify_expression)(expr_ptr.as_ptr(), qualifier_ptr.as_ptr(), ptr::null());
         if result_ptr.is_null() {
             return Err("Failed to qualify expression".to_string());
         }
-        let result = c_str_to_string(result_ptr).unwrap_or_default();
-        yardstick_free_string(result_ptr);
-        Ok(result)
+        let result = c_str_to_string_strict(result_ptr);
+        (ffi.free_string)(result_ptr);
+        match result? {
+            Some(s) => Ok(s),
+            None => Err("Failed to qualify expression".to_string()),
+        }
     }
 }
 
 pub fn qualify_outer_dimension(expr: &str, qualifier: &str, dimension: &str) -> Option<String> {
-    let function = FN_QUALIFY_EXPRESSION.load(Ordering::SeqCst);
-    if function.is_null() {
-        return None;
-    }
+    let ffi = parser_ffi()?;
     let expr = CString::new(expr).ok()?;
     let qualifier = CString::new(qualifier).ok()?;
     let dimension = CString::new(dimension).ok()?;
     unsafe {
-        let function: FnQualifyExpression = std::mem::transmute(function);
-        let result = function(expr.as_ptr(), qualifier.as_ptr(), dimension.as_ptr());
+        let result =
+            (ffi.qualify_expression)(expr.as_ptr(), qualifier.as_ptr(), dimension.as_ptr());
         if result.is_null() {
             return None;
         }
         let rewritten = c_str_to_string(result);
-        yardstick_free_string(result);
+        (ffi.free_string)(result);
         rewritten
     }
 }
 
 pub fn inline_order_by_subquery_aliases(sql: &str) -> Option<String> {
-    let fn_ptr = FN_INLINE_ORDER_BY_SUBQUERY_ALIASES.load(Ordering::SeqCst);
-    if fn_ptr.is_null() {
-        return None;
-    }
-
+    let ffi = parser_ffi()?;
     let c_sql = CString::new(sql).ok()?;
+    let bindings = QUERY_BINDING_CTES.with(|ctes| {
+        ctes.borrow()
+            .iter()
+            .map(|query| CString::new(query.as_str()).ok())
+            .collect::<Option<Vec<_>>>()
+    })?;
+    let queries: Vec<_> = bindings.iter().map(|query| query.as_ptr()).collect();
     unsafe {
-        let result_ptr = yardstick_inline_order_by_subquery_aliases(c_sql.as_ptr());
+        let result_ptr = (ffi.inline_order_by_subquery_aliases)(
+            c_sql.as_ptr(),
+            slice_ptr_or_null(&queries),
+            queries.len(),
+        );
         if result_ptr.is_null() {
             return None;
         }
 
-        let result = c_str_to_string(result_ptr).unwrap_or_default();
-        yardstick_free_string(result_ptr);
-        Some(result)
+        let result = c_str_to_string(result_ptr);
+        (ffi.free_string)(result_ptr);
+        result
     }
 }
 
@@ -2033,18 +2277,25 @@ pub fn expand_aggregate_call(
     outer_where: Option<&str>,
     group_by_cols: &[String],
 ) -> Result<String, String> {
+    let Some(ffi) = parser_ffi() else {
+        return Err("Parser FFI not initialized".to_string());
+    };
     let c_measure = CString::new(measure_name).map_err(|e| format!("Invalid measure name: {e}"))?;
     let c_agg = CString::new(agg_func).map_err(|e| format!("Invalid agg function: {e}"))?;
     let c_table = CString::new(table_name).map_err(|e| format!("Invalid table name: {e}"))?;
 
-    let c_outer_alias = outer_alias.and_then(|s| CString::new(s).ok());
-    let c_outer_where = outer_where.and_then(|s| CString::new(s).ok());
+    let c_outer_alias = outer_alias
+        .map(|s| CString::new(s).map_err(|e| format!("Invalid outer alias: {e}")))
+        .transpose()?;
+    let c_outer_where = outer_where
+        .map(|s| CString::new(s).map_err(|e| format!("Invalid outer WHERE clause: {e}")))
+        .transpose()?;
 
-    // Convert group by columns
+    // Convert group by columns, rejecting interior NUL bytes instead of silently dropping them.
     let c_group_by: Vec<CString> = group_by_cols
         .iter()
-        .filter_map(|s| CString::new(s.as_str()).ok())
-        .collect();
+        .map(|s| CString::new(s.as_str()).map_err(|e| format!("Invalid GROUP BY column: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
     let c_group_by_ptrs: Vec<*const c_char> = c_group_by.iter().map(|cs| cs.as_ptr()).collect();
 
     // Convert modifiers - need to keep dimension/value CStrings alive
@@ -2055,16 +2306,22 @@ pub fn expand_aggregate_call(
         mod_dims.push(
             m.dimension
                 .as_ref()
-                .and_then(|s| CString::new(s.as_str()).ok()),
+                .map(|s| CString::new(s.as_str()).map_err(|e| format!("Invalid modifier dimension: {e}")))
+                .transpose()?,
         );
-        mod_vals.push(m.value.as_ref().and_then(|s| CString::new(s.as_str()).ok()));
+        mod_vals.push(
+            m.value
+                .as_ref()
+                .map(|s| CString::new(s.as_str()).map_err(|e| format!("Invalid modifier value: {e}")))
+                .transpose()?,
+        );
     }
 
     let c_modifiers: Vec<YardstickAtModifier> = modifiers
         .iter()
         .enumerate()
         .map(|(i, m)| YardstickAtModifier {
-            at_type: m.modifier_type.clone().into(),
+            at_type: YardstickAtType::from(m.modifier_type.clone()) as u32,
             dimension: mod_dims[i]
                 .as_ref()
                 .map(|cs| cs.as_ptr())
@@ -2077,14 +2334,10 @@ pub fn expand_aggregate_call(
         .collect();
 
     unsafe {
-        let result_ptr = yardstick_expand_aggregate_call(
+        let result_ptr = (ffi.expand_aggregate_call)(
             c_measure.as_ptr(),
             c_agg.as_ptr(),
-            if c_modifiers.is_empty() {
-                ptr::null()
-            } else {
-                c_modifiers.as_ptr()
-            },
+            slice_ptr_or_null(&c_modifiers),
             c_modifiers.len(),
             c_table.as_ptr(),
             c_outer_alias
@@ -2095,11 +2348,7 @@ pub fn expand_aggregate_call(
                 .as_ref()
                 .map(|cs| cs.as_ptr())
                 .unwrap_or(ptr::null()),
-            if c_group_by_ptrs.is_empty() {
-                ptr::null()
-            } else {
-                c_group_by_ptrs.as_ptr()
-            },
+            slice_ptr_or_null(&c_group_by_ptrs),
             c_group_by_ptrs.len(),
         );
 
@@ -2107,9 +2356,12 @@ pub fn expand_aggregate_call(
             return Err("Failed to expand aggregate call".to_string());
         }
 
-        let result = c_str_to_string(result_ptr).unwrap_or_default();
-        yardstick_free_string(result_ptr);
-        Ok(result)
+        let result = c_str_to_string_strict(result_ptr);
+        (ffi.free_string)(result_ptr);
+        match result? {
+            Some(s) => Ok(s),
+            None => Err("Failed to expand aggregate call".to_string()),
+        }
     }
 }
 
@@ -2172,6 +2424,41 @@ mod tests {
         assert_eq!(replacement.start_pos, 7);
         assert_eq!(replacement.end_pos, 10);
         assert_eq!(replacement.replacement, "baz");
+    }
+
+    #[test]
+    fn test_at_type_try_from_validates_raw_discriminants() {
+        assert_eq!(YardstickAtType::try_from(0), Ok(YardstickAtType::None));
+        assert_eq!(YardstickAtType::try_from(1), Ok(YardstickAtType::AllGlobal));
+        assert_eq!(YardstickAtType::try_from(2), Ok(YardstickAtType::AllDim));
+        assert_eq!(YardstickAtType::try_from(3), Ok(YardstickAtType::Set));
+        assert_eq!(YardstickAtType::try_from(4), Ok(YardstickAtType::Where));
+        assert_eq!(YardstickAtType::try_from(5), Ok(YardstickAtType::Visible));
+        assert_eq!(YardstickAtType::try_from(6), Ok(YardstickAtType::SetIn));
+        assert_eq!(YardstickAtType::try_from(7), Err(7));
+        assert_eq!(YardstickAtType::try_from(0xdead_beef), Err(0xdead_beef));
+        assert_eq!(YardstickAtType::try_from(u32::MAX), Err(u32::MAX));
+    }
+
+    #[test]
+    fn test_slice_ptr_or_null_avoids_dangling_empty_pointers() {
+        let empty: &[u8] = &[];
+        assert!(slice_ptr_or_null(empty).is_null());
+        let nonempty: &[u8] = &[1, 2, 3];
+        assert_eq!(slice_ptr_or_null(nonempty), nonempty.as_ptr());
+    }
+
+    #[test]
+    fn test_init_parser_ffi_rejects_partial_or_null_callbacks() {
+        yardstick_init_parser_ffi(
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None,
+        );
+        assert!(!is_initialized());
+        assert!(find_aggregates("SELECT 1").is_err());
+        assert!(parse_select("SELECT 1").is_err());
+        assert!(parse_expression("1").is_err());
+        assert!(check_u32_len("SELECT 1").is_ok());
     }
 
     // Note: The following tests require the C++ library to be linked.
