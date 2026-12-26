@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
+import threading
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime, tzinfo
@@ -26,6 +30,98 @@ from sqlctx.rust_bridge import PreparedGraph, get_rust_module
 from sqlctx.rust_parity import is_strict_for
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 from sqlctx.sql.time_patterns import uses_current_time
+
+_ADAPTER_INSTANCE_COUNTER = itertools.count(1)
+_ADAPTER_INSTANCE_IDS: weakref.WeakKeyDictionary[object, int] = weakref.WeakKeyDictionary()
+_ADAPTER_ID_LOCK = threading.Lock()
+
+_LIVE_LAYERS: weakref.WeakSet[SemanticLayer] = weakref.WeakSet()
+_LIVE_LAYERS_LOCK = threading.Lock()
+
+
+def _adapter_instance_id(adapter: object) -> str:
+    """Return a monotonic process-unique identity token for an adapter instance."""
+    with _ADAPTER_ID_LOCK:
+        try:
+            instance_id = _ADAPTER_INSTANCE_IDS.get(adapter)
+            if instance_id is None:
+                instance_id = next(_ADAPTER_INSTANCE_COUNTER)
+                _ADAPTER_INSTANCE_IDS[adapter] = instance_id
+            return f"adapter:{instance_id}"
+        except TypeError:
+            return f"adapter-id:{id(adapter)}"
+
+
+def _is_memory_connection_string(connection_string: str | None) -> bool:
+    if not connection_string:
+        return False
+    lowered = connection_string.strip().lower()
+    return ":memory:" in lowered or lowered.endswith("://memory")
+
+
+_UNFROZEN_TIME_HINT_RE = re.compile(
+    r"\b(?:current_date|current_timestamp|current_time|localtimestamp|localtime|"
+    r"now|today|getdate|getutcdate|sysdate|clock_timestamp|transaction_timestamp|"
+    r"statement_timestamp|get_current_timestamp)\b",
+    re.IGNORECASE,
+)
+_UNFROZEN_TIME_FUNC_NAMES = frozenset(
+    {
+        "current_date",
+        "current_timestamp",
+        "current_time",
+        "localtimestamp",
+        "localtime",
+        "now",
+        "today",
+        "getdate",
+        "getutcdate",
+        "sysdate",
+        "clock_timestamp",
+        "transaction_timestamp",
+        "statement_timestamp",
+        "get_current_timestamp",
+    }
+)
+
+
+def _has_unfrozen_current_time(sql: str, dialect: str | None = None) -> bool:
+    """Return True when compiled SQL still invokes a wall-clock/current-date function."""
+    if not uses_current_time(sql) and not _UNFROZEN_TIME_HINT_RE.search(sql or ""):
+        return False
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        parsed = sqlglot.parse_one(sql, read=dialect or "duckdb")
+        for node in parsed.walk():
+            if isinstance(node, (exp.CurrentDate, exp.CurrentTimestamp, exp.CurrentTime)):
+                return True
+            if isinstance(node, exp.Func):
+                sql_name = (node.sql_name() or "").lower()
+                raw_name = (getattr(node, "name", "") or "").lower()
+                if sql_name in _UNFROZEN_TIME_FUNC_NAMES or raw_name in _UNFROZEN_TIME_FUNC_NAMES:
+                    return True
+        return False
+    except Exception:
+        # Fail closed when a candidate current-time token is present and SQL fails to parse.
+        return True
+
+
+def notify_connection_mutated(connection: Any) -> None:
+    """Bump result generation on any live SemanticLayer sharing ``connection`` (e.g. after preagg refresh)."""
+    if connection is None:
+        return
+    raw = getattr(connection, "raw_connection", None)
+    with _LIVE_LAYERS_LOCK:
+        layers = list(_LIVE_LAYERS)
+    for layer in layers:
+        adapter = getattr(layer, "_adapter", None)
+        if adapter is None:
+            continue
+        adapter_raw = getattr(adapter, "raw_connection", None)
+        if adapter is connection or (adapter_raw is not None and (adapter_raw is connection or adapter_raw is raw)):
+            layer.bump_generation()
 
 
 class PreaggregationStrictError(RuntimeError):
@@ -160,17 +256,23 @@ class SemanticLayer:
             if engine not in {"python", "rust", "auto"}:
                 raise ValueError("engine must be one of: python, rust, auto")
 
-        self.graph = SemanticGraph()
-        # Populated by ``from_catalog`` when this layer is bound to one explicit
-        # compiled semantic scope. Ordinary/native layers remain catalog-free.
-        self.catalog = None
-        self.compiled_scope = None
-        self._sql_rewrite_cache: dict[tuple[object, ...], tuple[str, dict[str, str | None] | None]] = {}
+        self._sql_rewrite_cache_lock = threading.Lock()
+        self._sql_rewrite_cache: OrderedDict[tuple[object, ...], tuple[str, dict[str, str | None] | None]] = (
+            OrderedDict()
+        )
         self._sql_rewrite_cache_limit = 256
+        self._duckdb_tz_lock = threading.Lock()
+        self._conn_revision = 0
         # Monotonic counter bumped whenever the model/metric graph or query-affecting
         # config mutates. Included in result-cache keys so cached Arrow results are
         # invalidated the moment the layer definition changes.
         self._generation = 0
+        self._prepared_rust_input: PreparedGraph | None = None
+        self._graph = SemanticGraph()
+        # Populated by ``from_catalog`` when this layer is bound to one explicit
+        # compiled semantic scope. Ordinary/native layers remain catalog-free.
+        self.catalog = None
+        self.compiled_scope = None
         self.use_preaggregations = use_preaggregations
         self.preagg_strict = preagg_strict
         self.preagg_database = preagg_database
@@ -225,7 +327,6 @@ class SemanticLayer:
         )
         self._rust_unavailable_reason: str | None = None
         self._rust_module = None
-        self._prepared_rust_input: PreparedGraph | None = None
         if self._use_rust_sql_generator:
             try:
                 self._rust_module = get_rust_module()
@@ -243,7 +344,7 @@ class SemanticLayer:
         if isinstance(connection, BaseDatabaseAdapter):
             self.adapter = connection
             self.dialect = dialect or connection.dialect
-            self.connection_string = f"{connection.dialect}://custom"
+            self.connection_string = None
         elif isinstance(connection, str):
             self.connection_string = connection
 
@@ -322,10 +423,34 @@ class SemanticLayer:
         self._context_registration_tokens: ContextVar[tuple[Token, ...]] = ContextVar(
             f"semantic_layer_registration_tokens_{id(self)}", default=()
         )
+        with _LIVE_LAYERS_LOCK:
+            _LIVE_LAYERS.add(self)
         if auto_register:
             from .registry import set_current_layer
 
             self._registration_token = set_current_layer(self)
+
+    def _clear_sql_rewrite_cache(self) -> None:
+        with self._sql_rewrite_cache_lock:
+            self._sql_rewrite_cache.clear()
+
+    def bump_generation(self) -> None:
+        """Increment the layer generation counter and clear cached SQL rewrites."""
+        self._generation += 1
+        self._clear_sql_rewrite_cache()
+
+    @property
+    def graph(self) -> SemanticGraph:
+        """Semantic graph backing this layer."""
+        return self._graph
+
+    @graph.setter
+    def graph(self, value: SemanticGraph) -> None:
+        replacing = hasattr(self, "_graph") and self._graph is not value
+        self._graph = value
+        if replacing:
+            self._prepared_rust_input = None
+            self.bump_generation()
 
     @property
     def last_engine_selection(self) -> dict[str, str | None] | None:
@@ -385,11 +510,14 @@ class SemanticLayer:
 
     @adapter.setter
     def adapter(self, value):
-        replacing = getattr(self, "_adapter", value) is not value
+        replacing = hasattr(self, "_adapter") and self._adapter is not value
         self._adapter = value
         if replacing:
-            self._generation += 1
-            self._sql_rewrite_cache.clear()
+            self.connection_string = None
+            adapter_dialect = getattr(value, "dialect", None)
+            if adapter_dialect:
+                self.dialect = adapter_dialect
+            self.bump_generation()
 
     @property
     def conn(self):
@@ -404,20 +532,28 @@ class SemanticLayer:
         Used by tests that directly assign connections.
         """
         self.adapter.conn = value
-        self._generation += 1
-        self._sql_rewrite_cache.clear()
+        self._conn_revision += 1
+        self.bump_generation()
 
     @property
     def connection_fingerprint(self) -> str:
         """Stable string identifying which database this layer talks to.
 
         Included in result-cache keys so identical SQL against different
-        databases (or different connection strings) never shares a cached
-        Arrow result. Uses the adapter dialect plus the connection string when
-        available; falls back to the adapter's identity for custom adapters.
+        databases, separate ``:memory:`` instances, or distinct custom adapters
+        never shares a cached Arrow result.
         """
-        connection_string = getattr(self, "connection_string", None) or f"custom:{id(self.adapter)}"
-        return f"{self.dialect}|{connection_string}"
+        connection_string = getattr(self, "connection_string", None)
+        adapter_id = _adapter_instance_id(self.adapter)
+        if not connection_string:
+            base = f"custom:{adapter_id}"
+        elif _is_memory_connection_string(connection_string):
+            base = f"{connection_string}#{adapter_id}"
+        else:
+            base = connection_string
+        if self._conn_revision:
+            base = f"{base}#conn:{self._conn_revision}"
+        return f"{self.dialect}|{base}"
 
     @property
     def result_generation(self) -> int:
@@ -430,27 +566,32 @@ class SemanticLayer:
         user_attributes: dict | None = None,
         *,
         generation: int | None = None,
-    ) -> str:
+        dialect: str | None = None,
+    ) -> str | None:
         """Build a content-addressed result-cache key for a compiled query.
 
-        Servers call this to key cached Arrow results. The key covers the
-        compiled (post pre-agg-routing) SQL, the dialect + connection
-        fingerprint, the layer generation counter (bumped on model/metric/config
-        mutations), and the caller's security-scoped ``user_attributes`` (may be
-        None today; A2 will populate it) so results never collide across users.
+        Returns ``None`` when ``compiled_sql`` still contains unfrozen current-time
+        functions (``CURRENT_DATE``, ``NOW()``, etc.) so callers skip caching
+        time-dependent results.
         """
         from sqlctx.core.result_cache import build_result_key
+
+        effective_dialect = dialect or self.dialect
+        if _has_unfrozen_current_time(compiled_sql, effective_dialect):
+            return None
 
         # Combine the layer-level generation with the graph's own mutation
         # counter so any direct graph mutation also invalidates cached results.
         if generation is None:
             generation = self.result_generation
+        scope_key = self.compiled_scope.cache_key if self.compiled_scope is not None else None
         return build_result_key(
             compiled_sql=compiled_sql,
-            dialect=self.dialect,
+            dialect=effective_dialect,
             connection_fingerprint=self.connection_fingerprint,
             generation=generation,
             user_attributes=user_attributes,
+            scope_key=scope_key,
         )
 
     def add_model(self, model: Model) -> None:
@@ -504,8 +645,7 @@ class SemanticLayer:
             )
 
         self.graph.add_model(model)
-        self._sql_rewrite_cache.clear()
-        self._generation += 1
+        self.bump_generation()
 
     def _normalize_model_table(self, model: Model) -> None:
         """Normalize model.table for the active dialect when needed."""
@@ -765,8 +905,7 @@ class SemanticLayer:
             )
 
         self.graph.add_metric(measure)
-        self._sql_rewrite_cache.clear()
-        self._generation += 1
+        self.bump_generation()
 
     def _validate_consumption_definition(self, validate: Callable, definition: Explore | SavedQuery) -> list[str]:
         # Native catalog validation decodes the entire graph. An unrelated
@@ -1472,7 +1611,14 @@ class SemanticLayer:
         if (
             use_preaggs
             and not self._native_active
-            and self._query_has_active_row_filters(metrics, dimensions, filters, user_attributes)
+            and self._query_has_active_row_filters(
+                metrics,
+                dimensions,
+                filters,
+                user_attributes,
+                segments=segments,
+                base_model=consumption_base_model,
+            )
         ):
             use_preaggs = False
 
@@ -1650,12 +1796,14 @@ class SemanticLayer:
         """Return the ``TimeZone`` of this layer's DuckDB connection, or None if it cannot be read.
 
         The setting is session-scoped, so it must be read on the layer's own connection rather
-        than a cursor.
+        than a cursor. Guard access with a lock so concurrent threads never race on the shared
+        DuckDB connection handle.
         """
         if getattr(self.adapter, "dialect", None) != "duckdb":
             return None
         try:
-            row = self.adapter.raw_connection.execute("SELECT current_setting('TimeZone')").fetchone()
+            with self._duckdb_tz_lock:
+                row = self.adapter.raw_connection.execute("SELECT current_setting('TimeZone')").fetchone()
             return ZoneInfo(row[0])
         except Exception:
             return None
@@ -1737,7 +1885,12 @@ class SemanticLayer:
             if self.enforce_visibility:
                 self._enforce_visibility_for_query(metrics, dimensions, filters, order_by, segments)
             if use_preaggregations and self._query_has_active_row_filters(
-                metrics, dimensions, filters, user_attributes
+                metrics,
+                dimensions,
+                filters,
+                user_attributes,
+                segments=segments,
+                base_model=base_model,
             ):
                 use_preaggregations = False
 
@@ -1774,6 +1927,7 @@ class SemanticLayer:
         dimensions: list[str] | None,
         filters: list[str] | None,
         segments: list[str] | None = None,
+        base_model: str | None = None,
     ) -> set[str]:
         """Resolve the full participating-model set (base + joined + intermediate) for a query.
 
@@ -1783,14 +1937,24 @@ class SemanticLayer:
         """
         from sqlctx.sql.generator import SQLGenerator
 
-        generator = SQLGenerator(self.graph, dialect=self.dialect)
+        generator = SQLGenerator(self.graph, dialect=self.dialect, base_model=base_model)
         model_names = list(generator._find_required_models(metrics or [], dimensions or [], filters or []))
+        if base_model and base_model not in model_names:
+            model_names.append(base_model)
         for segment_ref in segments or []:
             if "." in segment_ref:
-                model_names.append(segment_ref.split(".", 1)[0])
+                seg_model = segment_ref.split(".", 1)[0]
+                if seg_model not in model_names:
+                    model_names.append(seg_model)
         if not model_names:
             return set()
         return generator._participating_models(model_names)
+
+    def _resolve_model_for_policy(self, model_name: str) -> Model | None:
+        try:
+            return self.graph.get_model(model_name)
+        except (KeyError, ValueError):
+            return None
 
     def _query_touches_secured_model(
         self,
@@ -1798,10 +1962,13 @@ class SemanticLayer:
         dimensions: list[str] | None,
         filters: list[str] | None,
         segments: list[str] | None = None,
+        base_model: str | None = None,
     ) -> bool:
         """Whether any participating model declares a security policy."""
-        for model_name in self._security_participating_models(metrics, dimensions, filters, segments):
-            model = self.graph.models.get(model_name)
+        for model_name in self._security_participating_models(
+            metrics, dimensions, filters, segments=segments, base_model=base_model
+        ):
+            model = self._resolve_model_for_policy(model_name)
             if model is not None and model.security is not None:
                 return True
         return False
@@ -1812,13 +1979,16 @@ class SemanticLayer:
         dimensions: list[str] | None,
         filters: list[str] | None,
         segments: list[str] | None = None,
+        base_model: str | None = None,
     ) -> bool:
         """Whether any participating model declares an invariant row scope."""
-        return any(
-            bool(self.graph.models[model_name].invariant_filters)
-            for model_name in self._security_participating_models(metrics, dimensions, filters, segments)
-            if model_name in self.graph.models
-        )
+        for model_name in self._security_participating_models(
+            metrics, dimensions, filters, segments=segments, base_model=base_model
+        ):
+            model = self._resolve_model_for_policy(model_name)
+            if model is not None and model.invariant_filters:
+                return True
+        return False
 
     def _query_has_active_row_filters(
         self,
@@ -1826,6 +1996,8 @@ class SemanticLayer:
         dimensions: list[str] | None,
         filters: list[str] | None,
         user_attributes: dict | None,
+        segments: list[str] | None = None,
+        base_model: str | None = None,
     ) -> bool:
         """Whether any participating model contributes at least one row filter for this query.
 
@@ -1836,8 +2008,10 @@ class SemanticLayer:
             # Deny-by-default handles the secured-model case; without attributes there is no
             # rendered row filter to worry about here.
             return False
-        for model_name in self._security_participating_models(metrics, dimensions, filters):
-            model = self.graph.models.get(model_name)
+        for model_name in self._security_participating_models(
+            metrics, dimensions, filters, segments=segments, base_model=base_model
+        ):
+            model = self._resolve_model_for_policy(model_name)
             if model is not None and model.security is not None and model.security.row_filters:
                 return True
         return False
@@ -2149,7 +2323,7 @@ class SemanticLayer:
             )
 
         # Run the matcher explanation
-        matcher = PreAggregationMatcher(model)
+        matcher = PreAggregationMatcher(model, dialect=query["dialect"] or self.dialect)
         candidates = matcher.explain_matching(
             metrics=bare_metrics,
             dimensions=bare_dims,
@@ -2624,14 +2798,40 @@ class SemanticLayer:
         use_cache = user_attributes is None and not yardstick_warnings_may_apply(self.graph, query)
         cache_key = (
             getattr(self.graph, "_version", 0),
-            # Policy lists can be assigned or mutated without a graph version
+            self._generation,
+            # Policy/rollup lists can be assigned or mutated without a graph version
             # change. A cached rewrite must still satisfy the current obligations.
             tuple(
-                (name, tuple(model.required_filters), tuple(model.required_filters_or_groups))
+                (
+                    name,
+                    tuple(model.required_filters),
+                    tuple(model.required_filters_or_groups),
+                    tuple(model.invariant_filters),
+                    (model.security.access, tuple(model.security.row_filters)) if model.security is not None else None,
+                    tuple(
+                        (
+                            p.name,
+                            p.type,
+                            tuple(p.measures or ()),
+                            tuple(p.dimensions or ()),
+                            p.time_dimension,
+                            p.granularity,
+                            p.build_range_start,
+                            p.build_range_end,
+                            p.union_with_source_data,
+                        )
+                        for p in model.pre_aggregations
+                    ),
+                )
                 for name, model in self.graph.models.items()
             ),
             self.dialect,
             self.use_preaggregations,
+            self.preagg_strict,
+            self.preagg_database,
+            self.preagg_schema,
+            self.default_limit,
+            self.max_limit,
             self.enforce_visibility,
             self.allow_non_additive_unsafe,
             self._explicit_engine,
@@ -2641,7 +2841,12 @@ class SemanticLayer:
             os.getenv("SQLCTX_RS_NO_FALLBACK", "0"),
             query,
         )
-        cached = self._sql_rewrite_cache.get(cache_key) if use_cache else None
+        cached = None
+        if use_cache:
+            with self._sql_rewrite_cache_lock:
+                cached = self._sql_rewrite_cache.get(cache_key)
+                if cached is not None:
+                    self._sql_rewrite_cache.move_to_end(cache_key)
         if cached is not None:
             rewritten_sql, selection = cached
             self.last_engine_selection = dict(selection) if selection is not None else None
@@ -2654,10 +2859,12 @@ class SemanticLayer:
                 freeze_current_time=False,
             )
             if use_cache:
-                if len(self._sql_rewrite_cache) >= self._sql_rewrite_cache_limit:
-                    self._sql_rewrite_cache.pop(next(iter(self._sql_rewrite_cache)))
                 selection = dict(self.last_engine_selection) if self.last_engine_selection is not None else None
-                self._sql_rewrite_cache[cache_key] = (rewritten_sql, selection)
+                with self._sql_rewrite_cache_lock:
+                    self._sql_rewrite_cache[cache_key] = (rewritten_sql, selection)
+                    self._sql_rewrite_cache.move_to_end(cache_key)
+                    while len(self._sql_rewrite_cache) > self._sql_rewrite_cache_limit:
+                        self._sql_rewrite_cache.popitem(last=False)
         # The cache holds unfrozen SQL; each execution freezes its own instant.
         rewritten_sql = self._freeze_current_time_sql(rewritten_sql)
 
