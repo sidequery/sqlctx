@@ -5,7 +5,31 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from sqlctx.db._deadline import cancel_after, submission_budget
-from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier, validate_query_history_params
+from sqlctx.db.base import (
+    BaseDatabaseAdapter,
+    redact_url,
+    rows_to_arrow_reader,
+    validate_identifier,
+    validate_query_history_params,
+)
+
+
+def _filter_describe_columns(rows: list[tuple]) -> list[dict]:
+    """Extract column definitions from Databricks/Spark DESCRIBE output.
+
+    DESCRIBE appends blank rows and `#`-prefixed metadata sections
+    (e.g. `# Partition Information`, `# Detailed Table Information`)
+    after the table columns.
+    """
+    columns: list[dict] = []
+    for row in rows:
+        if not row or len(row) < 2:
+            break
+        col_name = str(row[0]).strip() if row[0] is not None else ""
+        if not col_name or col_name.startswith("#"):
+            break
+        columns.append({"column_name": row[0], "data_type": row[1]})
+    return columns
 
 
 class DatabricksResult:
@@ -28,6 +52,15 @@ class DatabricksResult:
         """Fetch all remaining rows."""
         return self.cursor.fetchall()
 
+    def close(self) -> None:
+        """Close the underlying cursor if supported."""
+        close_fn = getattr(self.cursor, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
     def fetch_record_batch(self) -> Any:
         """Convert result to PyArrow RecordBatchReader.
 
@@ -39,19 +72,16 @@ class DatabricksResult:
         # Try native Arrow fetching first (databricks-sql-connector supports this)
         try:
             arrow_table = self.cursor.fetchall_arrow()
-            if arrow_table is None or arrow_table.num_rows == 0:
-                schema = pa.schema([(desc[0], pa.string()) for desc in self._description])
-                return pa.RecordBatchReader.from_batches(schema, [])
-            return pa.RecordBatchReader.from_batches(arrow_table.schema, arrow_table.to_batches())
-        except (AttributeError, Exception):
-            # Fallback for connections without Arrow support (e.g., PyArrow not installed)
+        except (AttributeError, NotImplementedError):
+            # Fallback for connections without native Arrow support
             rows = self.cursor.fetchall()
-            if not rows:
-                schema = pa.schema([(desc[0], pa.string()) for desc in self._description])
-                return pa.RecordBatchReader.from_batches(schema, [])
-            columns = {desc[0]: [row[i] for row in rows] for i, desc in enumerate(self._description)}
-            table = pa.table(columns)
-            return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+            return rows_to_arrow_reader(rows, self._description)
+
+        if arrow_table is None:
+            return rows_to_arrow_reader([], self._description)
+        if arrow_table.num_rows == 0:
+            return pa.RecordBatchReader.from_batches(arrow_table.schema, [])
+        return pa.RecordBatchReader.from_batches(arrow_table.schema, arrow_table.to_batches())
 
     @property
     def description(self):
@@ -122,21 +152,45 @@ class DatabricksAdapter(BaseDatabaseAdapter):
 
     def execute(self, sql: str) -> DatabricksResult:
         """Execute SQL query."""
-        cursor = self.conn.cursor()
-        cursor.execute(sql)
-        return DatabricksResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(sql)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return DatabricksResult(cursor)
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
-        with closing(self.conn.cursor()) as cursor, cancel_after(submission_budget(timeout_seconds), cursor.cancel):
+        with (
+            self._connection_lock(),
+            closing(self.conn.cursor()) as cursor,
+            cancel_after(submission_budget(timeout_seconds), cursor.cancel),
+        ):
             cursor.execute(sql)
             yield DatabricksResult(cursor)
 
     def executemany(self, sql: str, params: list) -> DatabricksResult:
         """Execute SQL with multiple parameter sets."""
-        cursor = self.conn.cursor()
-        cursor.executemany(sql, params)
-        return DatabricksResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.executemany(sql, params)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return DatabricksResult(cursor)
 
     def fetchone(self, result: DatabricksResult) -> tuple | None:
         """Fetch one row from result."""
@@ -148,35 +202,64 @@ class DatabricksAdapter(BaseDatabaseAdapter):
 
     def get_tables(self) -> list[dict]:
         """List all tables in the catalog/schema."""
-        if self.schema:
+        catalog = getattr(self, "catalog", None)
+        if catalog and self.schema:
+            validate_identifier(catalog, "catalog")
+            validate_identifier(self.schema, "schema")
+            sql = f"SHOW TABLES IN {catalog}.{self.schema}"
+        elif self.schema:
             # Validate schema to prevent SQL injection
             validate_identifier(self.schema, "schema")
             sql = f"SHOW TABLES IN {self.schema}"
-        elif self.catalog:
-            # Validate catalog to prevent SQL injection
-            validate_identifier(self.catalog, "catalog")
-            sql = f"SHOW TABLES IN {self.catalog}"
+        elif catalog:
+            # Unity Catalog: SHOW TABLES IN expects a schema, not a bare catalog.
+            validate_identifier(catalog, "catalog")
+            sql = (
+                f"SELECT table_schema, table_name "
+                f"FROM {catalog}.information_schema.tables "
+                f"WHERE table_schema != 'information_schema'"
+            )
         else:
             sql = "SHOW TABLES"
 
-        result = self.execute(sql)
-        rows = result.fetchall()
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
         return [{"table_name": row[1], "schema": row[0]} for row in rows]
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
         """Get column information for a table."""
         # Validate identifiers to prevent SQL injection
         validate_identifier(table_name, "table name")
+        catalog = getattr(self, "catalog", None)
         schema = schema or self.schema
+        if catalog:
+            validate_identifier(catalog, "catalog")
         if schema:
             validate_identifier(schema, "schema")
 
-        table_ref = f"{schema}.{table_name}" if schema else table_name
+        if catalog and schema:
+            table_ref = f"{catalog}.{schema}.{table_name}"
+        elif schema:
+            table_ref = f"{schema}.{table_name}"
+        else:
+            table_ref = table_name
 
         sql = f"DESCRIBE {table_ref}"
-        result = self.execute(sql)
-        rows = result.fetchall()
-        return [{"column_name": row[0], "data_type": row[1]} for row in rows]
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        return _filter_describe_columns(rows)
 
     def get_query_history(self, days_back: int = 7, limit: int = 1000, *, instrumented_only: bool = True) -> list[str]:
         """Fetch query history from Databricks.
@@ -207,13 +290,20 @@ class DatabricksAdapter(BaseDatabaseAdapter):
         LIMIT {limit}
         """
 
-        result = self.execute(sql)
-        rows = result.fetchall()
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
         return [row[0] for row in rows if row[0]]
 
     def close(self) -> None:
         """Close the Databricks connection."""
-        self.conn.close()
+        with self._connection_lock():
+            self.conn.close()
 
     @property
     def dialect(self) -> str:
@@ -230,6 +320,7 @@ class DatabricksAdapter(BaseDatabaseAdapter):
         """Create adapter from connection URL.
 
         URL format: databricks://token@server-hostname/http-path?catalog=x&schema=y
+        or: databricks://token:dapi123@server-hostname/http-path?catalog=x&schema=y
         Example: databricks://dapi123@my-workspace.cloud.databricks.com/sql/1.0/warehouses/abc?catalog=main&schema=default
 
         Args:
@@ -239,7 +330,7 @@ class DatabricksAdapter(BaseDatabaseAdapter):
             DatabricksAdapter instance
         """
         if not url.startswith("databricks://"):
-            raise ValueError(f"Invalid Databricks URL: {url}")
+            raise ValueError(f"Invalid Databricks URL: {redact_url(url)}")
 
         parsed = urlparse(url)
 
@@ -249,10 +340,16 @@ class DatabricksAdapter(BaseDatabaseAdapter):
             raise ValueError("Databricks URL must include server hostname")
 
         # Parse path as http_path (everything after hostname)
-        http_path = parsed.path or ""
+        http_path = unquote(parsed.path) if parsed.path else ""
 
-        # Parse token from username (password is ignored)
-        access_token = unquote(parsed.username) if parsed.username else None
+        # Parse token from password (e.g. databricks://token:dapi...@host/path)
+        # or fall back to username (databricks://dapi...@host/path).
+        if parsed.password is not None:
+            access_token = unquote(parsed.password) or None
+        elif parsed.username:
+            access_token = unquote(parsed.username)
+        else:
+            access_token = None
 
         # Parse query parameters for catalog and schema
         params = {}

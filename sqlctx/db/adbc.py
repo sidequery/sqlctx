@@ -20,10 +20,10 @@ Example usage:
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from sqlctx.db._deadline import cancel_after, submission_budget
-from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier
+from sqlctx.db.base import BaseDatabaseAdapter, redact_url, validate_identifier
 
 
 class ADBCResult:
@@ -40,20 +40,24 @@ class ADBCResult:
         self._description = cursor.description
 
     def fetchone(self) -> tuple | None:
-        """Fetch one row and close cursor.
-
-        Note: Unlike typical DB-API behavior, this closes the cursor after
-        fetching to prevent resource leaks with ADBC connections.
-        """
-        row = self.cursor.fetchone()
-        self.close()
+        """Fetch one row from the result, closing the cursor on exhaustion."""
+        try:
+            row = self.cursor.fetchone()
+        except BaseException:
+            if self._close_after_fetch:
+                self.close()
+            raise
+        if row is None and self._close_after_fetch:
+            self.close()
         return row
 
     def fetchall(self) -> list[tuple]:
         """Fetch all rows."""
-        rows = self.cursor.fetchall()
-        self.close()
-        return rows
+        try:
+            return self.cursor.fetchall()
+        finally:
+            if self._close_after_fetch:
+                self.close()
 
     @property
     def description(self):
@@ -72,10 +76,12 @@ class ADBCResult:
 
         Uses ADBC's native Arrow support for efficient data transfer.
         """
-        # ADBC cursors have native Arrow support
-        table = self.cursor.fetch_arrow_table()
-        if self._close_after_fetch:
-            self.close()
+        try:
+            # ADBC cursors have native Arrow support
+            table = self.cursor.fetch_arrow_table()
+        finally:
+            if self._close_after_fetch:
+                self.close()
         import pyarrow as pa
 
         return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
@@ -96,6 +102,31 @@ DRIVER_DIALECT_MAP = {
     "sqlite": "sqlite",
     "trino": "trino",
 }
+
+_ALLOWED_DRIVER_PACKAGES = frozenset(
+    f"adbc_driver_{'postgresql' if name == 'postgres' else name}" for name in DRIVER_DIALECT_MAP
+)
+_ALLOWED_DRIVER_NAMES = frozenset(DRIVER_DIALECT_MAP) | _ALLOWED_DRIVER_PACKAGES
+_FORBIDDEN_URL_DB_KWARGS = frozenset({"driver", "entrypoint", "additional_search_paths"})
+
+
+def _normalize_allowed_driver(driver: str) -> tuple[str, str]:
+    """Validate an ADBC driver identifier against the allowlist.
+
+    Returns ``(normalized_driver_name, python_package_name)``.
+    """
+    normalized = driver.strip().lower()
+    if not normalized or normalized not in _ALLOWED_DRIVER_NAMES:
+        allowed = ", ".join(sorted(DRIVER_DIALECT_MAP))
+        raise ValueError(
+            f"Unsupported or disallowed ADBC driver {driver!r}. Supported drivers: {allowed}"
+        )
+    if normalized.startswith("adbc_driver_"):
+        package_name = normalized
+    else:
+        canonical = "postgresql" if normalized == "postgres" else normalized
+        package_name = f"adbc_driver_{canonical}"
+    return normalized, package_name
 
 
 class ADBCAdapter(BaseDatabaseAdapter):
@@ -118,18 +149,22 @@ class ADBCAdapter(BaseDatabaseAdapter):
         db_kwargs: dict[str, Any] | None = None,
         conn_kwargs: dict[str, Any] | None = None,
         autocommit: bool = True,
+        allow_custom_driver: bool = False,
     ):
         """Initialize ADBC adapter.
 
         Args:
             driver: Driver name (e.g., "postgresql", "snowflake"), manifest name
-                (e.g., "adbc_driver_postgresql"), or path to a shared library.
+                (e.g., "adbc_driver_postgresql"), or path to a shared library
+                (requires ``allow_custom_driver=True``).
             uri: Database connection URI. If provided, takes precedence over
                 values in db_kwargs.
             entrypoint: Driver-specific entry point function name (optional).
             db_kwargs: Key-value options for database initialization.
             conn_kwargs: Key-value options for connection initialization.
             autocommit: Whether to enable autocommit mode (default: True).
+            allow_custom_driver: Allow loading arbitrary driver paths outside the
+                built-in driver allowlist (default: False).
 
         Example:
             # Using a connection URI
@@ -145,6 +180,22 @@ class ADBCAdapter(BaseDatabaseAdapter):
                 }
             )
         """
+        package_name: str | None = None
+        if isinstance(driver, str) and driver.strip().lower() in _ALLOWED_DRIVER_NAMES:
+            self._driver_name, package_name = _normalize_allowed_driver(driver)
+            driver = self._driver_name
+        elif allow_custom_driver:
+            self._driver_name = str(driver).lower()
+        else:
+            allowed = ", ".join(sorted(DRIVER_DIALECT_MAP))
+            raise ValueError(
+                f"Unsupported or disallowed ADBC driver {driver!r}. "
+                f"Supported drivers: {allowed}. Pass allow_custom_driver=True to load a custom library path."
+            )
+
+        if entrypoint is not None and not allow_custom_driver:
+            raise ValueError("Custom ADBC entrypoint requires allow_custom_driver=True")
+
         try:
             import adbc_driver_manager.dbapi as adbc
         except ImportError:
@@ -153,14 +204,7 @@ class ADBCAdapter(BaseDatabaseAdapter):
                 "Install with: pip install 'sqlctx[adbc] @ git+https://github.com/sidequery/sqlctx' or pip install adbc-driver-manager"
             )
 
-        self._driver_name = str(driver).lower()
-        package_name = None
-        if isinstance(driver, str) and driver.isidentifier():
-            if driver.startswith("adbc_driver_"):
-                package_name = driver
-            elif driver in DRIVER_DIALECT_MAP:
-                package_name = f"adbc_driver_{'postgresql' if driver == 'postgres' else driver}"
-        if package_name is not None:
+        if package_name is not None and package_name in _ALLOWED_DRIVER_PACKAGES:
             # Python wheels locate their bundled library themselves; the driver
             # manager searches manifests and system library paths, not site-packages.
             from importlib import import_module
@@ -185,22 +229,42 @@ class ADBCAdapter(BaseDatabaseAdapter):
 
     def execute(self, sql: str) -> ADBCResult:
         """Execute SQL and return wrapped cursor."""
-        cursor = self.conn.cursor()
-        cursor.execute(_ensure_trailing_newline(sql))
-        return ADBCResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(_ensure_trailing_newline(sql))
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return ADBCResult(cursor)
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
-        with closing(self.conn.cursor()) as cursor:
+        with self._connection_lock(), closing(self.conn.cursor()) as cursor:
             with cancel_after(submission_budget(timeout_seconds), getattr(cursor, "adbc_cancel", None)):
                 cursor.execute(_ensure_trailing_newline(sql))
                 yield ADBCResult(cursor, close_after_fetch=False)
 
     def executemany(self, sql: str, params: list) -> ADBCResult:
         """Execute SQL with multiple parameter sets."""
-        cursor = self.conn.cursor()
-        cursor.executemany(sql, params)
-        return ADBCResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.executemany(sql, params)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return ADBCResult(cursor)
 
     def fetchone(self, result: ADBCResult) -> tuple | None:
         """Fetch one row from result."""
@@ -216,43 +280,49 @@ class ADBCAdapter(BaseDatabaseAdapter):
         Uses ADBC's metadata retrieval capabilities when available,
         falling back to information_schema queries.
         """
-        try:
-            # Try to use ADBC's native metadata retrieval
-            reader = self.conn.adbc_get_objects()
-            arrow_table = reader.read_all()
-            data = arrow_table.to_pydict()
+        with self._connection_lock():
+            try:
+                # Try to use ADBC's native metadata retrieval
+                reader = self.conn.adbc_get_objects()
+                arrow_table = reader.read_all()
+                data = arrow_table.to_pydict()
 
-            tables = []
-            catalog_schemas = data.get("catalog_db_schemas", [])
-            for db_schemas in catalog_schemas:
-                if db_schemas is None:
-                    continue
-                for schema in db_schemas:
-                    schema_name = schema.get("db_schema_name", "")
-                    db_tables = schema.get("db_schema_tables") or []
-                    for table in db_tables:
-                        tables.append(
-                            {
-                                "table_name": table.get("table_name"),
-                                "schema": schema_name or None,
-                            }
-                        )
-            if tables:
-                return tables
-        except Exception:
-            pass  # Fall back to SQL query
+                tables = []
+                catalog_schemas = data.get("catalog_db_schemas", [])
+                for db_schemas in catalog_schemas:
+                    if db_schemas is None:
+                        continue
+                    for schema in db_schemas:
+                        schema_name = schema.get("db_schema_name", "")
+                        db_tables = schema.get("db_schema_tables") or []
+                        for table in db_tables:
+                            tables.append(
+                                {
+                                    "table_name": table.get("table_name"),
+                                    "schema": schema_name or None,
+                                }
+                            )
+                if tables:
+                    return tables
+            except Exception:
+                pass  # Fall back to SQL query
 
-        # Fall back to information_schema query
-        result = self.execute(
+            # Fall back to information_schema query
+            result = self.execute(
+                """
+                SELECT table_name, table_schema as schema
+                FROM information_schema.tables
+                WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+                    AND table_type = 'BASE TABLE'
             """
-            SELECT table_name, table_schema as schema
-            FROM information_schema.tables
-            WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
-                AND table_type = 'BASE TABLE'
-        """
-        )
-        rows = result.fetchall()
-        return [{"table_name": row[0], "schema": row[1]} for row in rows]
+            )
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            return [{"table_name": row[0], "schema": row[1]} for row in rows]
 
     def _snowflake_case_variants(self, name: str) -> list[str]:
         """Return case variants to try for Snowflake identifier matching.
@@ -276,87 +346,94 @@ class ADBCAdapter(BaseDatabaseAdapter):
         table_variants = self._snowflake_case_variants(table_name) if is_snowflake else [table_name]
         schema_variants = self._snowflake_case_variants(schema) if is_snowflake and schema else [schema]
 
-        for t_name in table_variants:
-            for s_name in schema_variants:
-                try:
-                    arrow_schema = self.conn.adbc_get_table_schema(
-                        table_name=t_name,
-                        db_schema=s_name,
-                    )
-                    return [{"column_name": field.name, "data_type": str(field.type)} for field in arrow_schema]
-                except Exception:
-                    pass
+        with self._connection_lock():
+            for t_name in table_variants:
+                for s_name in schema_variants:
+                    try:
+                        arrow_schema = self.conn.adbc_get_table_schema(
+                            table_name=t_name,
+                            db_schema_filter=s_name,
+                        )
+                        return [{"column_name": field.name, "data_type": str(field.type)} for field in arrow_schema]
+                    except Exception:
+                        pass
 
-                try:
-                    reader = self.conn.adbc_get_objects(
-                        db_schema_filter=s_name,
-                        table_name_filter=t_name,
-                    )
-                    arrow_table = reader.read_all()
-                    data = arrow_table.to_pydict()
+                    try:
+                        reader = self.conn.adbc_get_objects(
+                            db_schema_filter=s_name,
+                            table_name_filter=t_name,
+                        )
+                        arrow_table = reader.read_all()
+                        data = arrow_table.to_pydict()
 
-                    for db_schemas in data.get("catalog_db_schemas", []):
-                        if db_schemas is None:
-                            continue
-                        for db_schema in db_schemas:
-                            for table in db_schema.get("db_schema_tables") or []:
-                                if table.get("table_name") == t_name:
-                                    columns = []
-                                    for col in table.get("table_columns") or []:
-                                        columns.append(
-                                            {
-                                                "column_name": col.get("column_name"),
-                                                "data_type": col.get("xdbc_type_name", "unknown"),
-                                            }
-                                        )
-                                    if columns:
-                                        return columns
-                except Exception:
-                    pass
+                        for db_schemas in data.get("catalog_db_schemas", []):
+                            if db_schemas is None:
+                                continue
+                            for db_schema in db_schemas:
+                                for table in db_schema.get("db_schema_tables") or []:
+                                    if table.get("table_name") == t_name:
+                                        columns = []
+                                        for col in table.get("table_columns") or []:
+                                            columns.append(
+                                                {
+                                                    "column_name": col.get("column_name"),
+                                                    "data_type": col.get("xdbc_type_name", "unknown"),
+                                                }
+                                            )
+                                        if columns:
+                                            return columns
+                    except Exception:
+                        pass
 
-        # SQL fallback: use IN clause to check both cases in one query
-        lookup_table = table_variants[0]
-        lookup_schema = schema_variants[0]
-        if is_snowflake and len(table_variants) > 1:
-            table_filter = f"table_name IN ('{table_variants[0]}', '{table_variants[1]}')"
-        else:
-            table_filter = f"table_name = '{lookup_table}'"
-
-        if lookup_schema:
-            if is_snowflake and len(schema_variants) > 1:
-                schema_filter = f"AND table_schema IN ('{schema_variants[0]}', '{schema_variants[1]}')"
+            # SQL fallback: use IN clause to check both cases in one query
+            lookup_table = table_variants[0]
+            lookup_schema = schema_variants[0]
+            if is_snowflake and len(table_variants) > 1:
+                table_filter = f"table_name IN ('{table_variants[0]}', '{table_variants[1]}')"
             else:
-                schema_filter = f"AND table_schema = '{lookup_schema}'"
-        else:
-            schema_filter = ""
+                table_filter = f"table_name = '{lookup_table}'"
 
-        result = self.execute(
-            f"""
-            SELECT column_name, data_type
-            FROM information_schema.columns
-            WHERE {table_filter} {schema_filter}
-        """
-        )
-        rows = result.fetchall()
-        return [{"column_name": row[0], "data_type": row[1]} for row in rows]
+            if lookup_schema:
+                if is_snowflake and len(schema_variants) > 1:
+                    schema_filter = f"AND table_schema IN ('{schema_variants[0]}', '{schema_variants[1]}')"
+                else:
+                    schema_filter = f"AND table_schema = '{lookup_schema}'"
+            else:
+                schema_filter = ""
+
+            result = self.execute(
+                f"""
+                SELECT column_name, data_type
+                FROM information_schema.columns
+                WHERE {table_filter} {schema_filter}
+            """
+            )
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            return [{"column_name": row[0], "data_type": row[1]} for row in rows]
 
     def close(self) -> None:
         """Close database connection."""
-        self.conn.close()
+        with self._connection_lock():
+            self.conn.close()
 
     @property
     def dialect(self) -> str:
         """Get SQLGlot dialect name.
 
         Maps the ADBC driver name to the corresponding SQLGlot dialect.
-        Returns None for drivers without a specific dialect mapping.
+        Returns an empty string for drivers without a specific dialect mapping.
         """
         # Normalize driver name by removing common prefixes
         driver = self._driver_name
         if driver.startswith("adbc_driver_"):
             driver = driver[len("adbc_driver_") :]
 
-        return DRIVER_DIALECT_MAP.get(driver, "")
+        return DRIVER_DIALECT_MAP.get(driver) or ""
 
     @property
     def raw_connection(self) -> Any:
@@ -391,34 +468,57 @@ class ADBCAdapter(BaseDatabaseAdapter):
         Returns:
             ADBCAdapter instance
         """
-        from urllib.parse import parse_qs
-
         parsed = urlparse(url)
         scheme = parsed.scheme.lower()
 
         # Handle adbc:// scheme
         if scheme == "adbc":
             # Driver name is in the netloc (host) part
-            driver = parsed.netloc or parsed.path.lstrip("/").split("/")[0]
-            if not driver:
+            raw_driver = parsed.netloc
+            raw_path = parsed.path
+            if not raw_driver and raw_path:
+                # Reject path-only adbc:///path/to/lib.so or extract first segment
+                stripped = raw_path.lstrip("/")
+                if "/" in stripped:
+                    raise ValueError(
+                        f"Unsupported or disallowed ADBC driver in URL: {redact_url(url)}"
+                    )
+                raw_driver = stripped
+                raw_path = ""
+            if not raw_driver:
                 raise ValueError(
                     "adbc:// URL must specify a driver name. Example: adbc://postgresql?uri=postgresql://localhost/mydb"
                 )
 
+            driver, _ = _normalize_allowed_driver(raw_driver)
+
             # Parse query parameters
             params = parse_qs(parsed.query)
 
-            # Extract uri: prefer query param, then fall back to path
+            # Extract uri: prefer query param, then fall back to path.
             # Supports both: adbc://driver?uri=... and adbc://driver/uri
             uri = params.pop("uri", [None])[0]
-            if uri is None and parsed.path:
-                # Path after driver name becomes URI (e.g., adbc://postgresql/postgresql://host/db)
-                path_uri = parsed.path.lstrip("/")
+            if uri is None and raw_path:
+                # Strip only the single path separator after the driver name so
+                # absolute paths (adbc://sqlite//tmp/db.sqlite) keep their leading '/'.
+                path_uri = raw_path[1:] if raw_path.startswith("/") else raw_path
                 if path_uri:
-                    uri = path_uri
+                    # Preserve query string belonging to a nested URI
+                    # (e.g. adbc://postgresql/postgresql://host/db?sslmode=require).
+                    if "://" in path_uri and parsed.query:
+                        uri = f"{path_uri}?{parsed.query}"
+                        params = {}
+                    else:
+                        uri = path_uri
+
+            # Block driver/entrypoint overrides from URL query parameters.
+            for key in list(params):
+                if key.lower() in _FORBIDDEN_URL_DB_KWARGS:
+                    raise ValueError(f"ADBC URL parameter {key!r} is not allowed")
 
             # SQLite defaults to :memory: if no uri specified
-            if driver == "sqlite" and uri is None:
+            canonical_driver = driver[len("adbc_driver_") :] if driver.startswith("adbc_driver_") else driver
+            if canonical_driver == "sqlite" and uri is None:
                 uri = ":memory:"
 
             # Remaining params become db_kwargs (flatten single-value lists)
@@ -442,14 +542,22 @@ class ADBCAdapter(BaseDatabaseAdapter):
 
         driver = scheme_to_driver.get(scheme)
         if not driver:
-            raise ValueError(f"Unknown URL scheme: {scheme}. Supported: adbc://, {', '.join(scheme_to_driver.keys())}")
+            raise ValueError(
+                f"Unknown URL scheme: {scheme} (url: {redact_url(url)}). "
+                f"Supported: adbc://, {', '.join(scheme_to_driver.keys())}"
+            )
 
         # SQLite driver expects just the path, not a full URL
         if driver == "sqlite":
-            # Extract path from URL (e.g., sqlite:///:memory: -> :memory:)
-            uri = parsed.path.lstrip("/") or ":memory:"
-            if uri == "":
+            raw_path = unquote(parsed.path or "")
+            if parsed.netloc:
+                uri = f"{unquote(parsed.netloc)}{raw_path}"
+            elif raw_path in ("", "/", "/:memory:", ":memory:"):
                 uri = ":memory:"
+            elif raw_path.startswith("//"):
+                uri = raw_path[1:]
+            else:
+                uri = raw_path
             return cls(driver=driver, uri=uri)
 
         return cls(driver=driver, uri=url)

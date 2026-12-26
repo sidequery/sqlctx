@@ -1,10 +1,17 @@
 """ClickHouse database adapter."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import math
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from sqlctx.db.base import BaseDatabaseAdapter, validate_query_history_params
+from sqlctx.db._deadline import submission_budget
+from sqlctx.db.base import (
+    BaseDatabaseAdapter,
+    redact_url,
+    rows_to_arrow_reader,
+    validate_query_history_params,
+)
 
 
 class ClickHouseResult:
@@ -24,20 +31,25 @@ class ClickHouseResult:
         # Extract column names from either source
         if arrow_table is not None:
             self._column_names = list(arrow_table.column_names)
+        elif result is not None:
+            self._column_names = list(result.column_names)
         else:
-            self._column_names = result.column_names
+            self._column_names = []
 
     def fetchone(self) -> tuple | None:
         """Fetch one row from the result."""
         if self._arrow_table is not None:
-            # Convert from Arrow on demand
+            # Convert from Arrow positionally so duplicate column names are preserved.
             if self._row_index >= self._arrow_table.num_rows:
                 return None
-            row = tuple(self._arrow_table.column(col)[self._row_index].as_py() for col in self._column_names)
+            row = tuple(
+                self._arrow_table.column(i)[self._row_index].as_py()
+                for i in range(self._arrow_table.num_columns)
+            )
             self._row_index += 1
             return row
 
-        if self._row_index >= self._result.row_count:
+        if self._result is None or self._row_index >= self._result.row_count:
             return None
         row = self._result.result_rows[self._row_index]
         self._row_index += 1
@@ -48,13 +60,26 @@ class ClickHouseResult:
         if self._arrow_table is not None:
             remaining = self._arrow_table.slice(self._row_index)
             self._row_index = self._arrow_table.num_rows
-            # Convert Arrow to list of tuples
-            data = remaining.to_pydict()
-            return [tuple(data[col][i] for col in self._column_names) for i in range(remaining.num_rows)]
+            if remaining.num_rows == 0:
+                return []
+            # Convert positionally so duplicate column names are never collapsed.
+            cols = [remaining.column(i).to_pylist() for i in range(remaining.num_columns)]
+            return [tuple(col[row_idx] for col in cols) for row_idx in range(remaining.num_rows)]
 
+        if self._result is None:
+            return []
         remaining = self._result.result_rows[self._row_index :]
         self._row_index = self._result.row_count
         return remaining
+
+    def close(self) -> None:
+        """Release result resources if supported."""
+        close_fn = getattr(self._result, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
     def fetch_record_batch(self) -> Any:
         """Convert result to PyArrow RecordBatchReader.
@@ -69,15 +94,10 @@ class ClickHouseResult:
                 return pa.RecordBatchReader.from_batches(self._arrow_table.schema, [])
             return pa.RecordBatchReader.from_batches(self._arrow_table.schema, self._arrow_table.to_batches())
 
-        # Fallback: convert from row-based result
-        rows = self._result.result_rows
-        if not rows:
-            schema = pa.schema([(name, pa.string()) for name in self._column_names])
-            return pa.RecordBatchReader.from_batches(schema, [])
-
-        columns = {name: [row[i] for row in rows] for i, name in enumerate(self._column_names)}
-        table = pa.table(columns)
-        return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+        # Fallback: convert from row-based result positionally
+        rows = self._result.result_rows if self._result is not None else []
+        description = [(name, None) for name in self._column_names]
+        return rows_to_arrow_reader(rows, description)
 
     @property
     def description(self):
@@ -168,9 +188,16 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
         )
         self.database = database
 
+    def _has_explicit_session(self) -> bool:
+        params = getattr(self.client, "params", None)
+        return bool(params.get("session_id")) if isinstance(params, dict) else False
+
+    def _session_lock(self):
+        return self._connection_lock() if self._has_explicit_session() else nullcontext()
+
     def cursor(self) -> Any:
         """Borrow a concurrent handle, or serialize an explicitly configured session."""
-        if self.client.params.get("session_id"):
+        if self._has_explicit_session():
             return super().cursor()
         return _ClickHouseCursor(self)
 
@@ -181,7 +208,12 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
     def executemany(self, sql: str, params: list) -> ClickHouseResult:
         """Execute parameter sets sequentially and return the last result."""
         if not params:
-            return self.execute("SELECT 1")
+            try:
+                import pyarrow as pa
+
+                return ClickHouseResult(result=None, arrow_table=pa.table({}))
+            except ImportError:
+                return ClickHouseResult(result=None, arrow_table=None)
         for param_set in params:
             result = self._execute(sql, parameters=param_set)
         return result
@@ -195,10 +227,12 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
 
         options = {}
         if timeout_seconds is not None:
-            configured = float(self.client.params.get("max_execution_time") or 0)
+            budget = submission_budget(timeout_seconds)
+            client_params = getattr(self.client, "params", None)
+            configured = float((client_params or {}).get("max_execution_time") or 0) if isinstance(client_params, dict) else 0.0
             if configured > 0:
-                timeout_seconds = min(timeout_seconds, configured)
-            options["settings"] = {"max_execution_time": timeout_seconds}
+                budget = min(budget, configured)
+            options["settings"] = {"max_execution_time": max(1, math.ceil(budget))}
 
         # Only fall back before submitting SQL: a request or decode failure can
         # occur after a mutation has already committed on the server.
@@ -209,16 +243,17 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
         except ImportError:
             raw_query = None
 
-        if raw_query is None:
-            if parameters is None:
-                return ClickHouseResult(self.client.query(sql, **options))
-            return ClickHouseResult(self.client.query(sql, parameters=parameters, **options))
+        with self._session_lock():
+            if raw_query is None:
+                if parameters is None:
+                    return ClickHouseResult(self.client.query(sql, **options))
+                return ClickHouseResult(self.client.query(sql, parameters=parameters, **options))
 
-        data = raw_query(sql, parameters=parameters, fmt="Parquet", **options)
-        # Successful commands such as CREATE TABLE AS and INSERT SELECT have
-        # no result body. They must not be decoded or submitted a second time.
-        table = pq.read_table(BytesIO(data)) if data else pa.table({})
-        return ClickHouseResult(result=None, arrow_table=table)
+            data = raw_query(sql, parameters=parameters, fmt="Parquet", **options)
+            # Successful commands such as CREATE TABLE AS and INSERT SELECT have
+            # no result body. They must not be decoded or submitted a second time.
+            table = pq.read_table(BytesIO(data)) if data else pa.table({})
+            return ClickHouseResult(result=None, arrow_table=table)
 
     def fetchone(self, result: ClickHouseResult) -> tuple | None:
         """Fetch one row from result."""
@@ -236,7 +271,8 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
             WHERE database = %(database)s
                 AND engine NOT LIKE '%View%'
         """
-        result = self.client.query(sql, parameters={"database": self.database})
+        with self._session_lock():
+            result = self.client.query(sql, parameters={"database": self.database})
         return [{"table_name": row[0], "schema": row[1]} for row in result.result_rows]
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
@@ -249,7 +285,8 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
             WHERE database = %(schema)s
                 AND table = %(table)s
         """
-        result = self.client.query(sql, parameters={"schema": schema, "table": table_name})
+        with self._session_lock():
+            result = self.client.query(sql, parameters={"schema": schema, "table": table_name})
         return [{"column_name": row[0], "data_type": row[1]} for row in result.result_rows]
 
     def get_query_history(self, days_back: int = 7, limit: int = 1000, *, instrumented_only: bool = True) -> list[str]:
@@ -280,12 +317,14 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
         LIMIT {limit}
         """
 
-        result = self.client.query(sql)
+        with self._session_lock():
+            result = self.client.query(sql)
         return [row[0] for row in result.result_rows if row[0]]
 
     def close(self) -> None:
         """Close the ClickHouse client."""
-        self.client.close()
+        with self._session_lock():
+            self.client.close()
 
     @property
     def dialect(self) -> str:
@@ -311,20 +350,25 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
             ClickHouseAdapter instance
         """
         if not url.startswith("clickhouse://"):
-            raise ValueError(f"Invalid ClickHouse URL: {url}")
+            raise ValueError(f"Invalid ClickHouse URL: {redact_url(url)}")
 
         parsed = urlparse(url)
 
         # Parse path: /database
-        database = parsed.path.lstrip("/") if parsed.path else "default"
+        database = unquote(parsed.path.lstrip("/")) if parsed.path else "default"
+        if not database:
+            database = "default"
 
         # Parse query parameters
         params = {}
         if parsed.query:
             params = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()}
 
-        # Check for secure parameter
-        secure = params.pop("secure", "false").lower() in ("true", "1", "yes")
+        # Check for secure parameter (handle duplicate ?secure= values gracefully)
+        raw_secure = params.pop("secure", "false")
+        if isinstance(raw_secure, list):
+            raw_secure = raw_secure[-1]
+        secure = str(raw_secure).lower() in ("true", "1", "yes")
 
         return cls(
             host=parsed.hostname or "localhost",

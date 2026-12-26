@@ -450,10 +450,12 @@ class _FakeCursor:
         self.closed = False
 
     def fetchone(self):
-        return self.rows[0] if self.rows else None
+        return self.rows.pop(0) if self.rows else None
 
     def fetchall(self):
-        return list(self.rows)
+        rows = list(self.rows)
+        self.rows.clear()
+        return rows
 
     def close(self):
         self.closed = True
@@ -469,10 +471,14 @@ def test_adbc_result_fetch_helpers_close_cursor():
 
     from sqlctx.db.adbc import ADBCResult
 
-    cursor = _FakeCursor(rows=[(1,)], description=[("x",)], arrow_table=pa.table({"x": [1]}))
+    cursor = _FakeCursor(rows=[(1,), (2,)], description=[("x",)], arrow_table=pa.table({"x": [1, 2]}))
     result = ADBCResult(cursor)
     assert result.description == [("x",)]
     assert result.fetchone() == (1,)
+    assert cursor.closed is False
+    assert result.fetchone() == (2,)
+    assert cursor.closed is False
+    assert result.fetchone() is None
     assert cursor.closed is True
 
     cursor2 = _FakeCursor(rows=[(1,), (2,)])

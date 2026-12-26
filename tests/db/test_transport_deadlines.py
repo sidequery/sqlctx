@@ -34,7 +34,7 @@ def test_deadline_cancels_only_the_active_statement(adapter_type, limits, monkey
         cancelled.set()
         assert allow_cleanup.wait(3)
 
-    def wait_for_cancel():
+    def wait_for_cancel(timeout=None):
         assert cancelled.wait(3)
         raise RuntimeError("statement cancelled")
 

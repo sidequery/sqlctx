@@ -1,11 +1,18 @@
 """Snowflake database adapter."""
 
 from contextlib import closing, contextmanager
+import math
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from sqlctx.db._deadline import submission_budget
-from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier, validate_query_history_params
+from sqlctx.db.base import (
+    BaseDatabaseAdapter,
+    redact_url,
+    rows_to_arrow_reader,
+    validate_identifier,
+    validate_query_history_params,
+)
 
 
 class SnowflakeResult:
@@ -28,6 +35,15 @@ class SnowflakeResult:
         """Fetch all remaining rows."""
         return self.cursor.fetchall()
 
+    def close(self) -> None:
+        """Close the underlying cursor if supported."""
+        close_fn = getattr(self.cursor, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
     def fetch_record_batch(self) -> Any:
         """Convert result to PyArrow RecordBatchReader.
 
@@ -39,19 +55,16 @@ class SnowflakeResult:
         # Try native Arrow fetching first (available since snowflake-connector-python 2.4.0)
         try:
             arrow_table = self.cursor.fetch_arrow_all()
-            if arrow_table is None or arrow_table.num_rows == 0:
-                schema = pa.schema([(desc[0], pa.string()) for desc in self._description])
-                return pa.RecordBatchReader.from_batches(schema, [])
-            return pa.RecordBatchReader.from_batches(arrow_table.schema, arrow_table.to_batches())
-        except Exception:
-            # Fallback for older connector versions or unsupported result types
+        except (AttributeError, NotImplementedError):
+            # Fallback for older connector versions without native Arrow support
             rows = self.cursor.fetchall()
-            if not rows:
-                schema = pa.schema([(desc[0], pa.string()) for desc in self._description])
-                return pa.RecordBatchReader.from_batches(schema, [])
-            columns = {desc[0]: [row[i] for row in rows] for i, desc in enumerate(self._description)}
-            table = pa.table(columns)
-            return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+            return rows_to_arrow_reader(rows, self._description)
+
+        if arrow_table is None:
+            return rows_to_arrow_reader([], self._description)
+        if arrow_table.num_rows == 0:
+            return pa.RecordBatchReader.from_batches(arrow_table.schema, [])
+        return pa.RecordBatchReader.from_batches(arrow_table.schema, arrow_table.to_batches())
 
     @property
     def description(self):
@@ -130,21 +143,42 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
 
     def execute(self, sql: str) -> SnowflakeResult:
         """Execute SQL query."""
-        cursor = self.conn.cursor()
-        cursor.execute(sql)
-        return SnowflakeResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(sql)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return SnowflakeResult(cursor)
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
-        with closing(self.conn.cursor()) as cursor:
-            cursor.execute(sql, timeout=submission_budget(timeout_seconds))
+        timeout = max(1, math.ceil(submission_budget(timeout_seconds)))
+        with self._connection_lock(), closing(self.conn.cursor()) as cursor:
+            cursor.execute(sql, timeout=timeout)
             yield SnowflakeResult(cursor)
 
     def executemany(self, sql: str, params: list) -> SnowflakeResult:
         """Execute SQL with multiple parameter sets."""
-        cursor = self.conn.cursor()
-        cursor.executemany(sql, params)
-        return SnowflakeResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.executemany(sql, params)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return SnowflakeResult(cursor)
 
     def fetchone(self, result: SnowflakeResult) -> tuple | None:
         """Fetch one row from result."""
@@ -184,8 +218,14 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
                 WHERE table_type = 'BASE TABLE'
             """
 
-        result = self.execute(sql)
-        rows = result.fetchall()
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
         return [{"table_name": row[0], "schema": row[1]} for row in rows]
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
@@ -224,8 +264,14 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
             FROM {db_prefix}information_schema.columns
             WHERE {table_match} {schema_filter}
         """
-        result = self.execute(sql)
-        rows = result.fetchall()
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
         return [{"column_name": row[0], "data_type": row[1]} for row in rows]
 
     def get_query_history(self, days_back: int = 7, limit: int = 1000, *, instrumented_only: bool = True) -> list[str]:
@@ -259,13 +305,20 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
         LIMIT {limit}
         """
 
-        result = self.execute(sql)
-        rows = result.fetchall()
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
         return [row[0] for row in rows if row[0]]
 
     def close(self) -> None:
         """Close the Snowflake connection."""
-        self.conn.close()
+        with self._connection_lock():
+            self.conn.close()
 
     @property
     def dialect(self) -> str:
@@ -291,12 +344,12 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
             SnowflakeAdapter instance
         """
         if not url.startswith("snowflake://"):
-            raise ValueError(f"Invalid Snowflake URL: {url}")
+            raise ValueError(f"Invalid Snowflake URL: {redact_url(url)}")
 
         parsed = urlparse(url)
 
         # Parse path: /database/schema
-        path_parts = [p for p in parsed.path.split("/") if p]
+        path_parts = [unquote(p) for p in parsed.path.split("/") if p]
         database = path_parts[0] if len(path_parts) > 0 else None
         schema = path_parts[1] if len(path_parts) > 1 else None
 

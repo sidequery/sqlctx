@@ -107,26 +107,22 @@ def test_clickhouse_executemany_and_get_tables_sql():
     assert "system.tables" in calls[-1][0]
 
 
-def test_clickhouse_executemany_empty_params_uses_select_1():
+def test_clickhouse_executemany_empty_params_does_not_execute_select_1():
     calls = []
-
-    class FakeQueryResult:
-        def __init__(self):
-            self.result_rows = [(1,)]
-            self.column_names = ["ok"]
-            self.row_count = 1
 
     class FakeClient:
         def query(self, sql, parameters=None):
             calls.append((sql, parameters))
-            return FakeQueryResult()
+            raise AssertionError("Empty executemany must not submit a query")
 
     adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
     adapter.client = FakeClient()
     adapter.database = "default"
 
-    adapter.executemany("SELECT 1", [])
-    assert calls[-1][0] == "SELECT 1"
+    result = adapter.executemany("INSERT INTO t VALUES (%(id)s)", [])
+    assert calls == []
+    assert result.fetchall() == []
+    assert result.fetchone() is None
 
 
 def test_clickhouse_executemany_returns_last_result():

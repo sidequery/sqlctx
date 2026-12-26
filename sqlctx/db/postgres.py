@@ -5,8 +5,13 @@ from math import ceil
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from sqlctx.db._deadline import submission_budget
-from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier
+from sqlctx.db._deadline import cancel_after, submission_budget
+from sqlctx.db.base import (
+    BaseDatabaseAdapter,
+    redact_url,
+    rows_to_arrow_reader,
+    validate_identifier,
+)
 
 
 class PostgresResult:
@@ -29,32 +34,29 @@ class PostgresResult:
         """Fetch all rows."""
         return self.cursor.fetchall()
 
+    def close(self) -> None:
+        """Close underlying cursor."""
+        close_fn = getattr(self.cursor, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
     @property
     def description(self):
         """Get column descriptions."""
         return self._description
 
     def fetch_record_batch(self) -> Any:
-        """Fetch result as Arrow RecordBatch.
-
-        Note: Requires psycopg[binary] with Arrow support.
-        """
+        """Fetch result as Arrow RecordBatch."""
         try:
-            import pyarrow as pa
-
-            # Fetch all rows and convert to Arrow
-            rows = self.cursor.fetchall()
-            if not rows:
-                # Empty result
-                schema = pa.schema([(desc.name, pa.string()) for desc in self._description])
-                return pa.RecordBatchReader.from_batches(schema, [])
-
-            # Build Arrow table from rows
-            columns = {desc.name: [row[i] for row in rows] for i, desc in enumerate(self._description)}
-            table = pa.table(columns)
-            return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+            import pyarrow  # noqa: F401
         except ImportError:
             raise ImportError("PyArrow is required for Arrow support. Install with: pip install pyarrow")
+
+        rows = self.cursor.fetchall()
+        return rows_to_arrow_reader(rows, self._description)
 
 
 class PostgreSQLAdapter(BaseDatabaseAdapter):
@@ -103,34 +105,55 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
                 "Install with: pip install 'sqlctx[postgres] @ git+https://github.com/sidequery/sqlctx' or pip install psycopg[binary]"
             )
 
-        conninfo = f"host={host} port={port} dbname={database}"
-        if user:
-            conninfo += f" user={user}"
-        if password:
-            conninfo += f" password={password}"
+        # Pass connection parameters as explicit keyword arguments so special
+        # characters (spaces, quotes, backslashes) in passwords or database names
+        # can never inject libpq conninfo parameters.
+        connect_kwargs: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "dbname": database,
+        }
+        if user is not None:
+            connect_kwargs["user"] = user
+        if password is not None:
+            connect_kwargs["password"] = password
+        connect_kwargs.update(kwargs)
 
-        self.conn = psycopg.connect(conninfo, **kwargs)
+        self.conn = psycopg.connect(**connect_kwargs)
         self.conn.autocommit = True  # Auto-commit for ease of use
 
     def execute(self, sql: str) -> PostgresResult:
         """Execute SQL and return wrapped cursor."""
-        cursor = self.conn.cursor()
-        cursor.execute(sql)
-        return PostgresResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(sql)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return PostgresResult(cursor)
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
-        """Limit the statement on the server without relaxing an existing timeout."""
-        with self.conn.transaction(), self.conn.cursor() as cursor:
+        """Limit the statement on the server and cancel on local deadline."""
+        with self._connection_lock(), self.conn.transaction(), self.conn.cursor() as cursor:
             cursor.execute("select setting::int from pg_settings where name = 'statement_timeout'")
             previous = cursor.fetchone()[0]
-            milliseconds = min(2_147_483_647, max(1, ceil(submission_budget(timeout_seconds) * 1000)))
+            budget = submission_budget(timeout_seconds)
+            milliseconds = min(2_147_483_647, max(1, ceil(budget * 1000)))
             change = not previous or previous > milliseconds
             if change:
                 cursor.execute("select set_config('statement_timeout', %s, true)", (str(milliseconds),))
-            submission_budget(timeout_seconds)
-            cursor.execute(sql)
-            yield PostgresResult(cursor)
+            remaining = submission_budget(timeout_seconds)
+            cancel_fn = getattr(self.conn, "cancel", None)
+            with cancel_after(remaining, cancel_fn if callable(cancel_fn) else None):
+                cursor.execute(sql)
+                yield PostgresResult(cursor)
             # A savepoint release leaves local settings in an outer transaction.
             # On error the transaction context rolls back the change for us.
             if change:
@@ -138,9 +161,19 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
 
     def executemany(self, sql: str, params: list) -> PostgresResult:
         """Execute SQL with multiple parameter sets."""
-        cursor = self.conn.cursor()
-        cursor.executemany(sql, params)
-        return PostgresResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.executemany(sql, params)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return PostgresResult(cursor)
 
     def fetchone(self, result: PostgresResult) -> tuple | None:
         """Fetch one row from result."""
@@ -152,15 +185,19 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
 
     def get_tables(self) -> list[dict]:
         """Get list of tables in database."""
-        result = self.execute(
+        with self._connection_lock():
+            result = self.execute(
+                """
+                SELECT table_name, table_schema as schema
+                FROM information_schema.tables
+                WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+                    AND table_type = 'BASE TABLE'
             """
-            SELECT table_name, table_schema as schema
-            FROM information_schema.tables
-            WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
-                AND table_type = 'BASE TABLE'
-        """
-        )
-        rows = result.fetchall()
+            )
+            try:
+                rows = result.fetchall()
+            finally:
+                result.close()
         return [{"table_name": row[0], "schema": row[1]} for row in rows]
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
@@ -171,19 +208,24 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
             validate_identifier(schema, "schema")
 
         schema_filter = f"AND table_schema = '{schema}'" if schema else ""
-        result = self.execute(
-            f"""
-            SELECT column_name, data_type
-            FROM information_schema.columns
-            WHERE table_name = '{table_name}' {schema_filter}
-        """
-        )
-        rows = result.fetchall()
+        with self._connection_lock():
+            result = self.execute(
+                f"""
+                SELECT column_name, data_type
+                FROM information_schema.columns
+                WHERE table_name = '{table_name}' {schema_filter}
+            """
+            )
+            try:
+                rows = result.fetchall()
+            finally:
+                result.close()
         return [{"column_name": row[0], "data_type": row[1]} for row in rows]
 
     def close(self) -> None:
         """Close database connection."""
-        self.conn.close()
+        with self._connection_lock():
+            self.conn.close()
 
     @property
     def dialect(self) -> str:
@@ -206,7 +248,7 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
             PostgreSQLAdapter instance
         """
         if not url.startswith(("postgres://", "postgresql://")):
-            raise ValueError(f"Invalid PostgreSQL URL: {url}")
+            raise ValueError(f"Invalid PostgreSQL URL: {redact_url(url)}")
 
         parsed = urlparse(url)
 
@@ -215,10 +257,12 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
         if parsed.query:
             params = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()}
 
+        database = unquote(parsed.path.lstrip("/")) if parsed.path else "postgres"
+
         return cls(
             host=parsed.hostname or "localhost",
             port=parsed.port or 5432,
-            database=parsed.path.lstrip("/") if parsed.path else "postgres",
+            database=database,
             user=unquote(parsed.username) if parsed.username is not None else None,
             password=unquote(parsed.password) if parsed.password is not None else None,
             **params,

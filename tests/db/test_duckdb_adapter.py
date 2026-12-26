@@ -288,8 +288,12 @@ def test_duckdb_adapter_from_url_with_init_sql():
 
 
 def test_duckdb_adapter_from_url_init_sql_in_query_params():
-    """Test init_sql can be passed via URL query parameters."""
-    adapter = DuckDBAdapter.from_url("duckdb:///:memory:?init_sql=CREATE+TABLE+qs_test+(id+INT)")
+    """Test init_sql in URL query parameters is gated behind allow_url_init_sql=True."""
+    url = "duckdb:///:memory:?init_sql=CREATE+TABLE+qs_test+(id+INT)"
+    with pytest.raises(ValueError, match="init_sql"):
+        DuckDBAdapter.from_url(url)
+
+    adapter = DuckDBAdapter.from_url(url, allow_url_init_sql=True)
     result = adapter.execute("SELECT COUNT(*) FROM qs_test")
     assert result.fetchone()[0] == 0
 

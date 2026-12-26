@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from threading import Timer
+from threading import Event, Thread
 
 
 def submission_budget(timeout_seconds: float) -> float:
@@ -15,26 +15,47 @@ def submission_budget(timeout_seconds: float) -> float:
 
 
 @contextmanager
-def cancel_after(seconds: float, cancel: Callable[[], object] | None) -> Iterator[None]:
-    """Keep a late cancel from racing cursor close or the next statement."""
+def cancel_after(
+    seconds: float,
+    cancel: Callable[[], object] | None,
+    *,
+    retry_interval: float = 0.05,
+    join_timeout: float = 5.0,
+) -> Iterator[None]:
+    """Cancel an active statement after ``seconds`` and retry until completion.
+
+    Retries cancel calls while the statement is still active so a cancel that
+    races before ``execute()`` enters the driver is not lost, and bounds the
+    watchdog join so a wedged remote cancel RPC cannot block cleanup forever.
+    """
     if cancel is None:
         # Some ADBC driver managers do not expose statement cancellation.
         yield
         return
 
-    def request_cancel() -> None:
-        try:
-            cancel()
-        except Exception as exc:
-            # A driver can reject cancellation, including after a concurrent
-            # completion. Only the execution thread can release this connection.
-            logging.getLogger(__name__).warning("Driver cancellation failed (%s)", type(exc).__name__)
+    finished = Event()
 
-    timer = Timer(seconds, request_cancel)
-    timer.daemon = True
-    timer.start()
+    def request_cancel() -> None:
+        if finished.wait(max(0.0, seconds)):
+            return
+        warned = False
+        while not finished.is_set():
+            try:
+                cancel()
+            except Exception as exc:
+                # A driver can reject cancellation, including after a concurrent
+                # completion or before execution begins. Only the execution
+                # thread can release this connection.
+                if not warned:
+                    logging.getLogger(__name__).warning("Driver cancellation failed (%s)", type(exc).__name__)
+                    warned = True
+            if finished.wait(retry_interval):
+                return
+
+    watchdog = Thread(target=request_cancel, name="sqlctx-cancel-watchdog", daemon=True)
+    watchdog.start()
     try:
         yield
     finally:
-        timer.cancel()
-        timer.join()
+        finished.set()
+        watchdog.join(timeout=join_timeout)

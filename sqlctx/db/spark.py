@@ -6,7 +6,30 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from sqlctx.db._deadline import submission_budget
-from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier
+from sqlctx.db.base import (
+    BaseDatabaseAdapter,
+    redact_url,
+    rows_to_arrow_reader,
+    validate_identifier,
+)
+
+
+def _filter_describe_columns(rows: list[tuple]) -> list[dict]:
+    """Extract column definitions from Spark/Hive DESCRIBE output.
+
+    DESCRIBE appends blank rows and `#`-prefixed metadata sections
+    (e.g. `# Partition Information`, `# Detailed Table Information`)
+    after the table columns.
+    """
+    columns: list[dict] = []
+    for row in rows:
+        if not row or len(row) < 2:
+            break
+        col_name = str(row[0]).strip() if row[0] is not None else ""
+        if not col_name or col_name.startswith("#"):
+            break
+        columns.append({"column_name": row[0], "data_type": row[1]})
+    return columns
 
 
 class SparkResult:
@@ -29,20 +52,19 @@ class SparkResult:
         """Fetch all remaining rows."""
         return self.cursor.fetchall()
 
+    def close(self) -> None:
+        """Close the underlying cursor if supported."""
+        close_fn = getattr(self.cursor, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
     def fetch_record_batch(self) -> Any:
         """Convert result to PyArrow RecordBatchReader."""
-        import pyarrow as pa
-
         rows = self.cursor.fetchall()
-        if not rows:
-            # Empty result
-            schema = pa.schema([(desc[0], pa.string()) for desc in self._description])
-            return pa.RecordBatchReader.from_batches(schema, [])
-
-        # Build Arrow table from rows
-        columns = {desc[0]: [row[i] for row in rows] for i, desc in enumerate(self._description)}
-        table = pa.table(columns)
-        return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+        return rows_to_arrow_reader(rows, self._description)
 
     @property
     def description(self):
@@ -122,9 +144,19 @@ class SparkAdapter(BaseDatabaseAdapter):
 
     def execute(self, sql: str) -> SparkResult:
         """Execute SQL query."""
-        cursor = self.conn.cursor()
-        cursor.execute(sql)
-        return SparkResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.execute(sql)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return SparkResult(cursor)
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
@@ -132,31 +164,55 @@ class SparkAdapter(BaseDatabaseAdapter):
         # never from a timer that might interleave two RPCs on that transport.
         from TCLIService.ttypes import TOperationState
 
-        with closing(self.conn.cursor()) as cursor:
+        with self._connection_lock(), closing(self.conn.cursor()) as cursor:
             deadline = monotonic() + submission_budget(timeout_seconds)
             cursor.execute(sql, async_=True)
-            while True:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    cursor.cancel()
-                    raise ValueError("Query exceeded server execution deadline")
-                status = cursor.poll()
-                if status.operationState == TOperationState.FINISHED_STATE:
-                    break
-                if status.operationState not in (
-                    TOperationState.INITIALIZED_STATE,
-                    TOperationState.PENDING_STATE,
-                    TOperationState.RUNNING_STATE,
-                ):
-                    raise RuntimeError(status.errorMessage or "Spark query did not complete")
-                sleep(min(0.05, remaining))
-            yield SparkResult(cursor)
+            finished = False
+            try:
+                while True:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise ValueError("Query exceeded server execution deadline")
+                    status = cursor.poll()
+                    if status.operationState == TOperationState.FINISHED_STATE:
+                        finished = True
+                        break
+                    if status.operationState not in (
+                        TOperationState.INITIALIZED_STATE,
+                        TOperationState.PENDING_STATE,
+                        TOperationState.RUNNING_STATE,
+                    ):
+                        finished = True
+                        raise RuntimeError(status.errorMessage or "Spark query did not complete")
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise ValueError("Query exceeded server execution deadline")
+                    sleep(min(0.05, remaining))
+                yield SparkResult(cursor)
+            finally:
+                if not finished:
+                    cancel_fn = getattr(cursor, "cancel", None)
+                    if callable(cancel_fn):
+                        try:
+                            cancel_fn()
+                        except Exception:
+                            pass
 
     def executemany(self, sql: str, params: list) -> SparkResult:
         """Execute SQL with multiple parameter sets."""
-        cursor = self.conn.cursor()
-        cursor.executemany(sql, params)
-        return SparkResult(cursor)
+        with self._connection_lock():
+            cursor = self.conn.cursor()
+            try:
+                cursor.executemany(sql, params)
+            except BaseException:
+                close_fn = getattr(cursor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                raise
+            return SparkResult(cursor)
 
     def fetchone(self, result: SparkResult) -> tuple | None:
         """Fetch one row from result."""
@@ -171,8 +227,14 @@ class SparkAdapter(BaseDatabaseAdapter):
         # Validate database to prevent SQL injection
         validate_identifier(self.database, "database")
         sql = f"SHOW TABLES IN {self.database}"
-        result = self.execute(sql)
-        rows = result.fetchall()
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
         return [{"table_name": row[1], "schema": row[0]} for row in rows]
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
@@ -186,13 +248,20 @@ class SparkAdapter(BaseDatabaseAdapter):
         table_ref = f"{schema}.{table_name}" if schema else table_name
 
         sql = f"DESCRIBE {table_ref}"
-        result = self.execute(sql)
-        rows = result.fetchall()
-        return [{"column_name": row[0], "data_type": row[1]} for row in rows]
+        with self._connection_lock():
+            result = self.execute(sql)
+            try:
+                rows = result.fetchall()
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        return _filter_describe_columns(rows)
 
     def close(self) -> None:
         """Close the Spark connection."""
-        self.conn.close()
+        with self._connection_lock():
+            self.conn.close()
 
     @property
     def dialect(self) -> str:
@@ -218,7 +287,7 @@ class SparkAdapter(BaseDatabaseAdapter):
             SparkAdapter instance
         """
         if not url.startswith("spark://"):
-            raise ValueError(f"Invalid Spark URL: {url}")
+            raise ValueError(f"Invalid Spark URL: {redact_url(url)}")
 
         parsed = urlparse(url)
 
@@ -227,7 +296,9 @@ class SparkAdapter(BaseDatabaseAdapter):
         port = parsed.port or 10000
 
         # Parse database from path
-        database = parsed.path.lstrip("/") if parsed.path else "default"
+        database = unquote(parsed.path.lstrip("/")) if parsed.path else "default"
+        if not database:
+            database = "default"
 
         # Parse username
         username = unquote(parsed.username) if parsed.username else None

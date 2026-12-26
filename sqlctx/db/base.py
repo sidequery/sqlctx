@@ -7,12 +7,98 @@ from typing import Any
 
 # Pattern for valid SQL identifiers: starts with letter or underscore,
 # followed by letters, digits, or underscores. Also allows dots for
-# qualified names (schema.table).
-_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$")
+# qualified names (schema.table). Anchored with \A/\Z so trailing newlines fail.
+_IDENTIFIER_PATTERN = re.compile(r"\A[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*\Z")
 
 # Guards lazy creation of each adapter's shared-connection lock so two threads
 # calling cursor() concurrently cannot end up with two different locks.
 _SHARED_LOCK_INIT_GUARD = threading.Lock()
+
+_SENSITIVE_URL_PARAMS = frozenset(
+    {
+        "password",
+        "pass",
+        "pwd",
+        "token",
+        "access_token",
+        "motherduck_token",
+        "secret",
+        "api_key",
+        "apikey",
+        "auth",
+        "jwt",
+        "sig",
+        "signature",
+        "key",
+        "private_key",
+        "private_key_file_pwd",
+        "client_secret",
+    }
+)
+
+
+def redact_url(url: str) -> str:
+    """Redact credentials and sensitive query parameters from a database URL for error messages."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<redacted-url>"
+    netloc = parts.netloc
+    if "@" in netloc:
+        userinfo, hostpart = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            netloc = f"{user}:***@{hostpart}"
+        else:
+            netloc = f"***@{hostpart}"
+    query = parts.query
+    if query:
+        redacted_pairs = [
+            (k, "***" if k.lower() in _SENSITIVE_URL_PARAMS else v)
+            for k, v in parse_qsl(query, keep_blank_values=True)
+        ]
+        query = urlencode(redacted_pairs)
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+def rows_to_arrow_reader(rows: list[tuple] | list[Any], description: Any) -> Any:
+    """Build a PyArrow RecordBatchReader positionally, preserving duplicate columns and exotic types.
+
+    - Handles ``description is None`` (e.g. DDL/DML statements with no result set).
+    - Preserves duplicate column names via ``pa.Table.from_arrays(arrays, names=...)``.
+    - Falls back to string arrays per column when values contain types PyArrow cannot
+      infer directly (e.g. UUID, IP address, psycopg Range, mixed types, or Decimal('NaN')).
+    """
+    import pyarrow as pa
+
+    if not description:
+        return pa.RecordBatchReader.from_batches(pa.schema([]), [])
+
+    col_names: list[str] = []
+    for desc in description:
+        if isinstance(desc, str):
+            col_names.append(desc)
+        elif hasattr(desc, "name"):
+            col_names.append(str(desc.name))
+        else:
+            col_names.append(str(desc[0]))
+
+    if not rows:
+        schema = pa.schema([(name, pa.string()) for name in col_names])
+        return pa.RecordBatchReader.from_batches(schema, [])
+
+    arrays = []
+    for idx in range(len(col_names)):
+        col_values = [row[idx] for row in rows]
+        try:
+            arrays.append(pa.array(col_values))
+        except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError, TypeError, ValueError, OverflowError):
+            arrays.append(pa.array([None if v is None else str(v) for v in col_values], type=pa.string()))
+
+    table = pa.Table.from_arrays(arrays, names=col_names)
+    return pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
 
 
 def validate_identifier(value: str, name: str = "identifier") -> str:
@@ -94,11 +180,11 @@ class _MaterializedResult:
     from the in-memory Arrow table and never touch the shared connection concurrently.
     """
 
-    __slots__ = ("_table", "_rows", "_pos")
+    __slots__ = ("_table", "_columns", "_pos")
 
     def __init__(self, table: Any):
         self._table = table
-        self._rows: list | None = None
+        self._columns: list[list[Any]] | None = None
         self._pos = 0
 
     def fetch_record_batch(self) -> Any:
@@ -112,14 +198,31 @@ class _MaterializedResult:
     def description(self):
         return [(name,) for name in self._table.column_names]
 
+    def _ensure_columns(self) -> list[list[Any]]:
+        if self._columns is None:
+            # Extract positionally per column so duplicate column names are never collapsed.
+            self._columns = [self._table.column(i).to_pylist() for i in range(self._table.num_columns)]
+        return self._columns
+
     def fetchone(self) -> tuple | None:
-        if self._rows is None:
-            self._rows = self._table.to_pylist()
-        if self._pos >= len(self._rows):
+        if self._pos >= self._table.num_rows:
             return None
-        row = self._rows[self._pos]
+        cols = self._ensure_columns()
+        idx = self._pos
         self._pos += 1
-        return tuple(row.values())
+        return tuple(col[idx] for col in cols)
+
+    def fetchall(self) -> list[tuple]:
+        if self._pos >= self._table.num_rows:
+            return []
+        cols = self._ensure_columns()
+        start = self._pos
+        self._pos = self._table.num_rows
+        return [tuple(col[i] for col in cols) for i in range(start, self._table.num_rows)]
+
+    def close(self) -> None:
+        """No-op: data is already materialized in memory."""
+        return None
 
 
 class _SerializedCursor:
@@ -133,7 +236,7 @@ class _SerializedCursor:
     materialized so no connection access happens after the lock is released.
     """
 
-    def __init__(self, adapter: "BaseDatabaseAdapter", lock: threading.Lock):
+    def __init__(self, adapter: "BaseDatabaseAdapter", lock: Any):
         self._adapter = adapter
         self._lock = lock
 
@@ -141,11 +244,16 @@ class _SerializedCursor:
         """Execute SQL and fully materialize the result under the shared-connection lock."""
         with self._lock:
             result = self._adapter.execute(sql)
-            # Drain to an in-memory Arrow table WHILE the lock is held so a concurrent
-            # request's execute cannot interleave with this result's fetch on the shared
-            # connection (which would corrupt driver state / stale the cursor).
-            reader = self._adapter.fetch_record_batch(result)
-            table = reader.read_all()
+            try:
+                # Drain to an in-memory Arrow table WHILE the lock is held so a concurrent
+                # request's execute cannot interleave with this result's fetch on the shared
+                # connection (which would corrupt driver state / stale the cursor).
+                reader = self._adapter.fetch_record_batch(result)
+                table = reader.read_all()
+            finally:
+                close_result = getattr(result, "close", None)
+                if callable(close_result):
+                    close_result()
         return _MaterializedResult(table)
 
     def execute_bounded(self, sql: str) -> Any:
@@ -162,15 +270,18 @@ class _SerializedCursor:
             # work that starts when the previous statement eventually returns.
             remaining = remaining_execution_time()
             bounded = getattr(self._adapter, "bounded_execution", None)
-            execution = (
-                bounded(sql, remaining)
-                if remaining is not None and callable(bounded)
-                else nullcontext(self._adapter.execute(sql))
-            )
+            use_bounded = remaining is not None and callable(bounded)
+            execution = bounded(sql, remaining) if use_bounded else nullcontext(self._adapter.execute(sql))
             with execution as result:
-                remaining_execution_time()
-                reader = self._adapter.fetch_record_batch(result)
-                return _MaterializedResult(bounded_table(reader))
+                try:
+                    remaining_execution_time()
+                    reader = self._adapter.fetch_record_batch(result)
+                    return _MaterializedResult(bounded_table(reader))
+                finally:
+                    if not use_bounded:
+                        close_result = getattr(result, "close", None)
+                        if callable(close_result):
+                            close_result()
         finally:
             self._lock.release()
 
@@ -197,6 +308,20 @@ class BaseDatabaseAdapter(ABC):
     allowing sqlctx to work with DuckDB, PostgreSQL, and other databases.
     """
 
+    def _connection_lock(self) -> threading.RLock:
+        """Return a reentrant lock guarding this adapter's shared connection."""
+        lock = getattr(self, "_shared_connection_lock", None)
+        if lock is None:
+            # Double-checked under a global init guard so concurrent first calls
+            # settle on a single lock instance for this adapter.
+            with _SHARED_LOCK_INIT_GUARD:
+                lock = getattr(self, "_shared_connection_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    # Store so all direct calls and fallback cursors share one lock.
+                    self._shared_connection_lock = lock
+        return lock
+
     def cursor(self) -> Any:
         """Return a per-call handle for executing a query.
 
@@ -210,17 +335,7 @@ class BaseDatabaseAdapter(ABC):
         override this to return a truly independent cursor so concurrent reads
         do not serialize.
         """
-        lock = getattr(self, "_shared_connection_lock", None)
-        if lock is None:
-            # Double-checked under a global init guard so concurrent first calls
-            # settle on a single lock instance for this adapter.
-            with _SHARED_LOCK_INIT_GUARD:
-                lock = getattr(self, "_shared_connection_lock", None)
-                if lock is None:
-                    lock = threading.Lock()
-                    # Store so all fallback cursors for this adapter share one lock.
-                    self._shared_connection_lock = lock
-        return _SerializedCursor(self, lock)
+        return _SerializedCursor(self, BaseDatabaseAdapter._connection_lock(self))
 
     @abstractmethod
     def execute(self, sql: str) -> Any:
