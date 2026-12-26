@@ -6,33 +6,33 @@ import pytest
 
 from sqlctx import Dimension, Metric, Model, SecurityPolicy, SemanticLayer
 from sqlctx.core.semantic_layer import SecurityError
-from tests.optional_dep_stubs import ensure_fake_riffq
+from tests.optional_dep_stubs import scoped_fake_riffq
 
 pytest.importorskip("sqlctx_rs")
 
 
 @pytest.fixture
 def wire():
-    ensure_fake_riffq()
-    from sqlctx.server.connection import SemanticLayerConnection
+    with scoped_fake_riffq():
+        from sqlctx.server.connection import SemanticLayerConnection
 
-    with SemanticLayer(engine="rust", fallback=False, auto_register=False) as layer:
-        layer.adapter.execute(
-            "create table sales as select * from (values (1, 'it''s;', 10),(2,'ok',20)) t(id, label, amount)"
-        )
-        layer.add_model(
-            Model(
-                name="orders",
-                table="sales",
-                primary_key="id",
-                dimensions=[Dimension(name="label", type="categorical")],
-                metrics=[Metric(name="total", agg="sum", sql="amount")],
+        with SemanticLayer(engine="rust", fallback=False, auto_register=False) as layer:
+            layer.adapter.execute(
+                "create table sales as select * from (values (1, 'it''s;', 10),(2,'ok',20)) t(id, label, amount)"
             )
-        )
-        connection = SemanticLayerConnection(1, None, layer, user_attrs_map={"alice": {"tenant": 1}})
-        rows = []
-        connection.send_reader = lambda reader, callback: rows.extend(reader.read_all().to_pylist())
-        yield connection, rows
+            layer.add_model(
+                Model(
+                    name="orders",
+                    table="sales",
+                    primary_key="id",
+                    dimensions=[Dimension(name="label", type="categorical")],
+                    metrics=[Metric(name="total", agg="sum", sql="amount")],
+                )
+            )
+            connection = SemanticLayerConnection(1, None, layer, user_attrs_map={"alice": {"tenant": 1}})
+            rows = []
+            connection.send_reader = lambda reader, callback: rows.extend(reader.read_all().to_pylist())
+            yield connection, rows
 
 
 def test_wire_binding_preserves_types_quoting_and_placeholders(wire):
