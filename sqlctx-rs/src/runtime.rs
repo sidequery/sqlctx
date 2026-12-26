@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::config::{
     load_from_directory_with_metadata, load_from_file_with_metadata,
-    load_from_sql_string_with_metadata, load_from_string_with_metadata,
+    load_from_sql_string_with_metadata, load_literal_yaml_with_metadata,
     parse_sql_definitions as parse_sql_definitions_config,
     parse_sql_graph_definitions_extended as parse_sql_graph_definitions_extended_config,
     parse_sql_model as parse_sql_model_config,
@@ -202,34 +202,6 @@ struct MetricDependencyPayload {
     denominator: Option<String>,
     #[serde(default)]
     base_metric: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RuntimeQueryPayload {
-    #[serde(default)]
-    metrics: Vec<String>,
-    #[serde(default)]
-    dimensions: Vec<String>,
-    #[serde(default)]
-    filters: Vec<String>,
-    #[serde(default)]
-    segments: Vec<String>,
-    #[serde(default)]
-    order_by: Vec<String>,
-    #[serde(default)]
-    table_calculations: Vec<String>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    #[serde(default)]
-    ungrouped: bool,
-    #[serde(default)]
-    use_preaggregations: bool,
-    #[serde(default)]
-    skip_default_time_dimensions: bool,
-    preagg_database: Option<String>,
-    preagg_schema: Option<String>,
-    #[serde(default)]
-    parameter_values: HashMap<String, serde_yaml::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -761,14 +733,81 @@ fn format_parameter_value(
     parameter: &Parameter,
     value: &serde_yaml::Value,
 ) -> std::result::Result<String, String> {
-    match parameter.parameter_type {
-        ParameterType::String => {
-            let escaped = yaml_value_to_python_str(value).replace('\'', "''");
-            Ok(format!("'{escaped}'"))
+    format_parameter_value_in_dialect(parameter, value, DialectType::DuckDB)
+}
+
+fn is_valid_unquoted_identifier(rendered: &str) -> bool {
+    !rendered.is_empty()
+        && rendered.split('.').all(|segment| {
+            let mut chars = segment.chars();
+            chars
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+}
+
+fn parameter_value_matches_allowed(
+    value: &serde_yaml::Value,
+    allowed: &[serde_json::Value],
+) -> bool {
+    let actual_json = yaml_to_json_value(value);
+    let actual_str = yaml_value_to_python_str(value);
+    allowed.iter().any(|candidate| {
+        if *candidate == actual_json {
+            return true;
         }
-        ParameterType::Date => Ok(format!("'{}'", yaml_value_to_python_str(value))),
+        if let (Some(a), Some(b)) = (actual_json.as_f64(), candidate.as_f64()) {
+            if a.is_finite() && b.is_finite() && (a - b).abs() == 0.0 {
+                return true;
+            }
+        }
+        candidate
+            .as_str()
+            .is_some_and(|s| s == actual_str && actual_json.is_string())
+    })
+}
+
+fn format_parameter_value_in_dialect(
+    parameter: &Parameter,
+    value: &serde_yaml::Value,
+    dialect: DialectType,
+) -> std::result::Result<String, String> {
+    if let serde_yaml::Value::Tagged(tagged) = value {
+        return format_parameter_value_in_dialect(parameter, &tagged.value, dialect);
+    }
+
+    if matches!(value, serde_yaml::Value::Null) {
+        return Ok("NULL".to_string());
+    }
+
+    if let Some(allowed) = parameter
+        .allowed_values
+        .as_deref()
+        .filter(|list| !list.is_empty())
+    {
+        if !parameter_value_matches_allowed(value, allowed) {
+            return Err(format!(
+                "Value {} is not in allowed_values for parameter '{}'",
+                yaml_value_to_python_str(value),
+                parameter.name
+            ));
+        }
+    }
+
+    match parameter.parameter_type {
+        ParameterType::String | ParameterType::Date => Ok(
+            crate::semantic_input::dialects::string_literal(&yaml_value_to_python_str(value), dialect),
+        ),
         ParameterType::Number => match value {
-            serde_yaml::Value::Number(v) => Ok(v.to_string()),
+            serde_yaml::Value::Number(v) => {
+                if let Some(f) = v.as_f64() {
+                    if !f.is_finite() {
+                        return Err(format!("Invalid numeric parameter value: {v}"));
+                    }
+                }
+                Ok(v.to_string())
+            }
             serde_yaml::Value::String(v) => {
                 let parsed = v
                     .parse::<f64>()
@@ -778,7 +817,6 @@ fn format_parameter_value(
                 }
                 Ok(format_float_like_python(parsed))
             }
-            serde_yaml::Value::Tagged(v) => format_parameter_value(parameter, &v.value),
             other => Err(format!(
                 "Numeric parameter must be int, float, or numeric string, got {}",
                 yaml_value_type_name(other)
@@ -786,42 +824,31 @@ fn format_parameter_value(
         },
         ParameterType::Unquoted => {
             let rendered = yaml_value_to_python_str(value);
-            let is_safe = rendered
-                .chars()
-                .filter(|c| *c != '_' && *c != '.')
-                .all(char::is_alphanumeric);
-            if !is_safe {
+            if !is_valid_unquoted_identifier(&rendered) {
                 return Err(format!(
-                    "Unquoted parameter must be alphanumeric with underscores/dots only: {}",
-                    yaml_value_to_python_str(value)
+                    "Unquoted parameter must be a valid SQL identifier: {rendered}"
                 ));
             }
             Ok(rendered)
         }
         ParameterType::Yesno => {
-            if value_is_truthy(value) {
+            let truthy = match value {
+                serde_yaml::Value::String(text) => {
+                    let lower = text.trim().to_ascii_lowercase();
+                    match lower.as_str() {
+                        "false" | "0" | "no" | "off" | "" => false,
+                        "true" | "1" | "yes" | "on" => true,
+                        _ => value_is_truthy(value),
+                    }
+                }
+                _ => value_is_truthy(value),
+            };
+            if truthy {
                 Ok("TRUE".to_string())
             } else {
                 Ok("FALSE".to_string())
             }
         }
-    }
-}
-
-fn format_parameter_value_in_dialect(
-    parameter: &Parameter,
-    value: &serde_yaml::Value,
-    dialect: DialectType,
-) -> std::result::Result<String, String> {
-    if matches!(
-        parameter.parameter_type,
-        ParameterType::String | ParameterType::Date
-    ) {
-        let literal = polyglot_sql::Expression::string(yaml_value_to_python_str(value));
-        crate::semantic_input::dialects::emit(literal, DialectType::DuckDB, dialect)
-            .map_err(|error| error.to_string())
-    } else {
-        format_parameter_value(parameter, value)
     }
 }
 
@@ -895,6 +922,9 @@ fn build_runtime_context(
     parameter_values: &HashMap<String, serde_yaml::Value>,
 ) -> HashMap<String, serde_yaml::Value> {
     let mut context = HashMap::new();
+    for (name, value) in parameter_values {
+        context.insert(name.clone(), value.clone());
+    }
     for (name, parameter) in parameters_by_name {
         context.insert(
             name.clone(),
@@ -904,11 +934,24 @@ fn build_runtime_context(
     context
 }
 
+fn rewrite_items_in_jinja_tags(template_str: &str) -> String {
+    let tag_re =
+        Regex::new(r"(\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\})").expect("valid jinja tag regex");
+    let items_re = Regex::new(r"([A-Za-z_][A-Za-z0-9_\.]*)\.items\(\)")
+        .expect("valid template items() compatibility regex");
+    tag_re
+        .replace_all(template_str, |caps: &regex::Captures<'_>| {
+            items_re.replace_all(&caps[0], "$1|items").into_owned()
+        })
+        .into_owned()
+}
+
 fn render_template_with_context(
     template_str: &str,
     context: &HashMap<String, serde_yaml::Value>,
 ) -> std::result::Result<String, String> {
-    let env = Environment::new();
+    let mut env = Environment::new();
+    env.set_fuel(Some(100_000));
     let render_context = context
         .iter()
         .map(|(key, value)| (key.clone(), yaml_to_json_value(value)))
@@ -925,9 +968,7 @@ fn render_template_with_context(
     match render_once(template_str) {
         Ok(rendered) => Ok(rendered),
         Err(err) if err.contains("method named items") => {
-            let re = Regex::new(r"([A-Za-z_][A-Za-z0-9_\.]*)\.items\(\)")
-                .expect("valid template items() compatibility regex");
-            let rewritten = re.replace_all(template_str, "$1|items").into_owned();
+            let rewritten = rewrite_items_in_jinja_tags(template_str);
             if rewritten == template_str {
                 return Err(err);
             }
@@ -1021,52 +1062,7 @@ pub fn interpolate_sql_with_parameters_with_yaml(
 fn parse_yaml_query(runtime: &SqlctxRuntime, query_yaml: &str) -> Result<SemanticQuery> {
     let raw: serde_json::Value = serde_yaml::from_str(query_yaml)
         .map_err(|e| SqlctxError::Validation(format!("failed to parse query payload: {e}")))?;
-    if !raw["explore"].is_null()
-        || !raw["saved_query"].is_null()
-        || !raw["user_attributes"].is_null()
-        || !raw["enforce_visibility"].is_null()
-        || !raw["aliases"].is_null()
-        || !raw["timezone"].is_null()
-        || !raw["with_totals"].is_null()
-        || !raw["allow_non_additive_unsafe"].is_null()
-        || !raw["consumption_base_model"].is_null()
-    {
-        return runtime.resolve_query(raw);
-    }
-    let payload: RuntimeQueryPayload = serde_json::from_value(raw)
-        .map_err(|e| SqlctxError::Validation(format!("failed to parse query payload: {e}")))?;
-    let filters =
-        interpolate_query_filters(runtime.graph(), payload.filters, &payload.parameter_values)
-            .map_err(|e| {
-                SqlctxError::Validation(format!("failed to interpolate query parameters: {e}"))
-            })?;
-
-    let mut query = SemanticQuery::new()
-        .with_metrics(payload.metrics)
-        .with_dimensions(payload.dimensions)
-        .with_filters(filters)
-        .with_segments(payload.segments)
-        .with_parameter_values(payload.parameter_values)
-        .with_order_by(payload.order_by)
-        .with_ungrouped(payload.ungrouped)
-        .with_use_preaggregations(payload.use_preaggregations)
-        .with_skip_default_time_dimensions(payload.skip_default_time_dimensions)
-        .with_preaggregation_qualifiers(payload.preagg_database, payload.preagg_schema);
-
-    if let Some(limit) = payload.limit {
-        query = query.with_limit(limit);
-    }
-    if let Some(offset) = payload.offset {
-        query = query.with_offset(offset);
-    }
-    for name in payload.table_calculations {
-        let calculation = runtime
-            .graph()
-            .get_table_calculation(&name)
-            .ok_or_else(|| SqlctxError::Validation(format!("unknown table calculation: {name}")))?;
-        query.table_calculations.push(calculation.clone());
-    }
-    Ok(query)
+    runtime.resolve_query(raw)
 }
 
 /// Compile a semantic query by loading graph YAML and parsing query YAML payload.
@@ -1083,7 +1079,13 @@ pub fn result_schema_with_yaml_query(yaml: &str, query_yaml: &str) -> Result<Str
     let runtime = SqlctxRuntime::from_yaml(yaml)
         .map_err(|e| SqlctxError::Validation(format!("failed to load YAML models: {e}")))?;
     let query = parse_yaml_query(&runtime, query_yaml)?;
-    if !query.table_calculations.is_empty() {
+    if !query.table_calculations.is_empty()
+        || query.consumption_base_model.is_some()
+        || query.enforce_visibility
+        || query.user_attributes.is_some()
+        || crate::semantic_input::policies::active(runtime.graph())
+        || crate::semantic_input::required_filters::active(runtime.graph())
+    {
         runtime.compile_resolved_query(&query)?;
     }
     let columns = SqlGenerator::new(runtime.graph())
@@ -2212,7 +2214,11 @@ pub fn model_get_hierarchy_path_with_yaml(
     };
 
     let mut path = vec![dimension_name.to_string()];
+    let mut visited = HashSet::from([dimension_name.to_string()]);
     while let Some(parent) = current.parent.as_deref() {
+        if !visited.insert(parent.to_string()) {
+            break;
+        }
         path.insert(0, parent.to_string());
         let Some(next) = model_dimension_by_name(&model.dimensions, parent) else {
             break;
@@ -3220,21 +3226,19 @@ pub fn needs_symmetric_aggregate(relationship: &str, is_base_model: bool) -> boo
 
 /// Format chart axis/legend labels using Python-compatible naming rules.
 pub fn chart_format_label(column: &str) -> String {
-    if let Some((base, granularity)) = column.rsplit_once("__") {
-        return format!(
-            "{} ({})",
-            chart_format_label(base),
-            chart_capitalize_word(granularity)
-        );
-    }
-
-    let field = column.rsplit('.').next().unwrap_or(column);
-    field
+    let mut parts = column.split("__");
+    let base = parts.next().unwrap_or(column);
+    let field = base.rsplit('.').next().unwrap_or(base);
+    let mut label = field
         .replace('_', " ")
         .split_whitespace()
         .map(chart_capitalize_word)
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    for granularity in parts {
+        label = format!("{label} ({})", chart_capitalize_word(granularity));
+    }
+    label
 }
 
 /// Validate model payload shape.
@@ -3255,6 +3259,7 @@ pub fn validate_metric_payload(metric_yaml: &str) -> Result<bool> {
     let metric_type = payload_optional_string(mapping, "type");
     if let Some(metric_type) = metric_type.as_deref() {
         match metric_type {
+            "simple" => {}
             "ratio" => {
                 if !payload_has_non_empty_string(mapping, "numerator") {
                     return Err(SqlctxError::Validation(
@@ -3363,7 +3368,21 @@ pub fn validate_metric_payload(metric_yaml: &str) -> Result<bool> {
     if let Some(agg) = payload_optional_string(mapping, "agg") {
         let valid = matches!(
             agg.as_str(),
-            "sum" | "count" | "count_distinct" | "avg" | "min" | "max" | "median"
+            "sum"
+                | "count"
+                | "count_distinct"
+                | "approx_count_distinct"
+                | "avg"
+                | "min"
+                | "max"
+                | "median"
+                | "stddev"
+                | "stddev_pop"
+                | "stddev_samp"
+                | "variance"
+                | "variance_pop"
+                | "var_pop"
+                | "var_samp"
         );
         if !valid {
             return Err(SqlctxError::Validation(format!(
@@ -3858,7 +3877,7 @@ pub fn build_preaggregation_refresh_statements(
             let create_if_missing = format!(
                 "CREATE TABLE IF NOT EXISTS {table_name} AS SELECT * FROM ({refresh_sql}) AS sqlctx_preagg_seed WHERE 1 = 0"
             );
-            let temp_table = format!("{table_name}__refresh_tmp");
+            let temp_table = append_table_suffix(table_name, "__refresh_tmp");
             Ok(vec![
                 create_if_missing,
                 format!("DROP TABLE IF EXISTS {temp_table}"),
@@ -3893,6 +3912,19 @@ pub fn build_preaggregation_refresh_statements(
     }
 }
 
+fn append_table_suffix(table_name: &str, suffix: &str) -> String {
+    let trimmed = table_name.trim();
+    if let Some(stem) = trimmed.strip_suffix('"') {
+        format!("{stem}{suffix}\"")
+    } else if let Some(stem) = trimmed.strip_suffix('`') {
+        format!("{stem}{suffix}`")
+    } else if let Some(stem) = trimmed.strip_suffix(']') {
+        format!("{stem}{suffix}]")
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
 fn resolve_incremental_refresh_source_sql(
     source_sql: &str,
     watermark_column: &str,
@@ -3915,16 +3947,22 @@ fn build_engine_refresh_ddl(
 ) -> Result<String> {
     match dialect {
         "snowflake" => {
-            let refresh_interval = refresh_every
-                .unwrap_or("1 HOUR")
+            let raw_interval = refresh_every.unwrap_or("1 HOUR");
+            if raw_interval.contains('\0') || raw_interval.contains('\n') || raw_interval.contains('\r') {
+                return Err(SqlctxError::Validation(
+                    "invalid refresh interval: control characters are not allowed".to_string(),
+                ));
+            }
+            let refresh_interval = raw_interval
                 .to_uppercase()
+                .replace('\\', "\\\\")
                 .replace('\'', "''");
             Ok(format!(
                 "CREATE OR REPLACE DYNAMIC TABLE {table_name}\nTARGET_LAG = '{refresh_interval}'\nWAREHOUSE = 'COMPUTE_WH'\nAS\n{source_sql}"
             ))
         }
         "clickhouse" => {
-            let target_table = format!("{table_name}_data");
+            let target_table = append_table_suffix(table_name, "_data");
             Ok(format!(
                 "CREATE MATERIALIZED VIEW IF NOT EXISTS {table_name}\nTO {target_table}\nAS\n{source_sql}"
             ))
@@ -3965,9 +4003,13 @@ fn parse_refresh_interval_minutes(refresh_every: Option<&str>) -> Result<i64> {
     if unit.contains("minute") {
         Ok(amount)
     } else if unit.contains("hour") {
-        Ok(amount * 60)
+        amount
+            .checked_mul(60)
+            .ok_or_else(|| SqlctxError::Validation(format!("refresh interval overflow: '{value}'")))
     } else if unit.contains("day") {
-        Ok(amount * 60 * 24)
+        amount
+            .checked_mul(60 * 24)
+            .ok_or_else(|| SqlctxError::Validation(format!("refresh interval overflow: '{value}'")))
     } else {
         Err(SqlctxError::Validation(format!(
             "unsupported refresh interval unit '{unit}'. Use minute(s), hour(s), or day(s)"
@@ -4634,7 +4676,8 @@ fn parse_relative_date_expr(expr: &str, dialect: &str) -> Option<String> {
     let last_weeks_re = Regex::new(r"^last (\d+) week(?:s)?$").expect("valid relative date regex");
     if let Some(captures) = last_weeks_re.captures(normalized) {
         if let Ok(weeks) = captures[1].parse::<i64>() {
-            return Some(format!("CURRENT_DATE - {}", weeks * 7));
+            let days = weeks.checked_mul(7)?;
+            return Some(format!("CURRENT_DATE - {days}"));
         }
     }
 
@@ -4672,6 +4715,39 @@ pub fn relative_date_to_range(expr: &str, column: &str, dialect: &str) -> Option
     let normalized = expr.to_lowercase();
     let normalized = normalized.trim();
 
+    if ["today", "yesterday", "tomorrow"].contains(&normalized) {
+        if let Some(sql_expr) = parse_relative_date_expr(normalized, dialect) {
+            return Some(format!("{column} = {sql_expr}"));
+        }
+    }
+
+    if ["this week", "last week", "next week"].contains(&normalized) {
+        if let Some(start_sql) = parse_relative_date_expr(normalized, dialect) {
+            return Some(format!(
+                "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '1 week'"
+            ));
+        }
+    }
+
+    let last_months_re =
+        Regex::new(r"^last (\d+) month(?:s)?$").expect("valid relative date regex");
+    if let Some(captures) = last_months_re.captures(normalized) {
+        let months = captures[1].parse::<i64>().ok()?;
+        let start_sql = parse_relative_date_expr(normalized, dialect)?;
+        return Some(format!(
+            "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '{months} months'"
+        ));
+    }
+
+    let last_years_re = Regex::new(r"^last (\d+) year(?:s)?$").expect("valid relative date regex");
+    if let Some(captures) = last_years_re.captures(normalized) {
+        let years = captures[1].parse::<i64>().ok()?;
+        let start_sql = parse_relative_date_expr(normalized, dialect)?;
+        return Some(format!(
+            "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '{years} years'"
+        ));
+    }
+
     if normalized.starts_with("last ")
         && (normalized.contains("day") || normalized.contains("week"))
     {
@@ -4692,23 +4768,13 @@ pub fn relative_date_to_range(expr: &str, column: &str, dialect: &str) -> Option
                 "1 month"
             } else if normalized.contains("quarter") {
                 "3 months"
-            } else if normalized.contains("year") {
-                "1 year"
-            } else if normalized.contains("week") {
-                "1 week"
             } else {
-                "1 day"
+                "1 year"
             };
 
             return Some(format!(
                 "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '{interval}'"
             ));
-        }
-    }
-
-    if ["today", "yesterday", "tomorrow"].contains(&normalized) {
-        if let Some(sql_expr) = parse_relative_date_expr(normalized, dialect) {
-            return Some(format!("{column} = {sql_expr}"));
         }
     }
 
@@ -4999,7 +5065,7 @@ impl SqlctxRuntime {
     }
 
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        let loaded = load_from_string_with_metadata(yaml)?;
+        let loaded = load_literal_yaml_with_metadata(yaml)?;
         let query_validation =
             QueryValidationContext::from_top_level_metrics(&loaded.top_level_metrics);
         Ok(Self {
@@ -5108,6 +5174,20 @@ impl SqlctxRuntime {
     /// Reference-only checks cannot validate caller filters, visibility,
     /// named selections or calculations against the final result columns.
     pub fn validate_resolved_query(&self, query: &SemanticQuery) -> Result<Vec<String>> {
+        let policies_active = crate::semantic_input::policies::active(self.graph());
+        if query.enforce_visibility || query.user_attributes.is_some() || policies_active {
+            // Evaluate security/visibility policies BEFORE returning reference-existence
+            // errors so callers cannot enumerate private models or hidden fields.
+            let native_policies = crate::semantic_input::policies::native(self.graph());
+            crate::semantic_input::policies::prepare(
+                self.graph(),
+                &native_policies,
+                query,
+                query.user_attributes.as_ref(),
+                query.enforce_visibility,
+                DialectType::DuckDB,
+            )?;
+        }
         let errors = self.validate_query_references(&query.metrics, &query.dimensions);
         if errors.is_empty()
             && (query.consumption_base_model.is_some()
@@ -5115,7 +5195,7 @@ impl SqlctxRuntime {
                 || query.enforce_visibility
                 || query.user_attributes.is_some()
                 || crate::semantic_input::required_filters::active(self.graph())
-                || crate::semantic_input::policies::active(self.graph()))
+                || policies_active)
         {
             self.compile_resolved_query(query)?;
         }
@@ -5404,7 +5484,7 @@ impl SqlctxRuntime {
                 }
 
                 let foreign_key_columns = relationship.foreign_key_columns();
-                let referenced_table = relationship.name.clone();
+                let referenced_table = relationship.related_model().to_string();
                 let referenced_model =
                     self.graph.get_model(&referenced_table).ok_or_else(|| {
                         SqlctxError::Validation(format!(
@@ -5523,6 +5603,81 @@ fn strip_dimension_granularity_suffix(reference: &str) -> &str {
     reference
 }
 
+fn collect_metric_models(
+    graph: &SemanticGraph,
+    context: &QueryValidationContext,
+    metric_ref: &str,
+    models: &mut BTreeSet<String>,
+    visited: &mut HashSet<String>,
+) {
+    if !visited.insert(metric_ref.to_string()) {
+        return;
+    }
+    if let Some(metric) = graph.get_metric(metric_ref) {
+        if let Some(sql_ref) = context.top_level_metric_sql_refs.get(metric_ref) {
+            if let Some((model_name, _)) = sql_ref.split_once('.') {
+                if !model_name.is_empty() && graph.get_model(model_name).is_some() {
+                    models.insert(model_name.to_string());
+                }
+            }
+        }
+        let mut refs: Vec<String> = Vec::new();
+        if let Some(num) = &metric.numerator {
+            refs.push(num.clone());
+        }
+        if let Some(den) = &metric.denominator {
+            refs.push(den.clone());
+        }
+        if let Some(base) = &metric.base_metric {
+            refs.push(base.clone());
+        }
+        if let Some(sql) = &metric.sql {
+            if let Some((model_name, _)) = sql.trim().split_once('.') {
+                if graph.get_model(model_name).is_some() {
+                    models.insert(model_name.to_string());
+                }
+            }
+            for col in extract_column_references_from_expr(sql) {
+                refs.push(col);
+            }
+        }
+        for dep in extract_dependencies_with_context(metric, Some(graph), None) {
+            refs.push(dep);
+        }
+        for dep in refs {
+            if let Some((model_name, _)) = dep.split_once('.') {
+                if graph.get_model(model_name).is_some() {
+                    models.insert(model_name.to_string());
+                }
+            } else {
+                collect_metric_models(graph, context, &dep, models, visited);
+            }
+        }
+        return;
+    }
+    if let Some(sql_ref) = context.top_level_metric_sql_refs.get(metric_ref) {
+        if let Some((model_name, _)) = sql_ref.split_once('.') {
+            if !model_name.is_empty() {
+                models.insert(model_name.to_string());
+            }
+        }
+    }
+    if let Some((model_name, name)) = metric_ref.split_once('.') {
+        if graph
+            .get_model(model_name)
+            .is_some_and(|model| model.get_metric(name).is_some())
+        {
+            models.insert(model_name.to_string());
+        }
+        return;
+    }
+    for model in graph.models() {
+        if model.get_metric(metric_ref).is_some() {
+            models.insert(model.name.clone());
+        }
+    }
+}
+
 /// Discover model names referenced by dimensions/measures using graph context.
 pub fn find_models_for_query_with_context(
     graph: &SemanticGraph,
@@ -5544,24 +5699,9 @@ pub fn find_models_for_query_with_context(
         }
     }
 
+    let mut visited = HashSet::new();
     for measure in measures {
-        if measure.contains('.') {
-            continue;
-        }
-
-        if let Some(sql_ref) = context.top_level_metric_sql_refs.get(measure) {
-            if let Some((model_name, _)) = sql_ref.split_once('.') {
-                if !model_name.is_empty() {
-                    models.insert(model_name.to_string());
-                }
-            }
-        }
-
-        for model in graph.models() {
-            if model.get_metric(measure).is_some() {
-                models.insert(model.name.clone());
-            }
-        }
+        collect_metric_models(graph, context, measure, &mut models, &mut visited);
     }
 
     models
@@ -5944,15 +6084,12 @@ pub fn validate_query_references(
     }
 
     let mut model_names: BTreeSet<String> = BTreeSet::new();
+    let mut visited = HashSet::new();
     for metric_ref in metrics {
         if graph.get_metric(metric_ref).is_some()
             || context.top_level_metric_names.contains(metric_ref)
         {
-            if let Some(sql_ref) = context.top_level_metric_sql_refs.get(metric_ref) {
-                if let Some((model_name, _)) = sql_ref.split_once('.') {
-                    model_names.insert(model_name.to_string());
-                }
-            }
+            collect_metric_models(graph, context, metric_ref, &mut model_names, &mut visited);
             continue;
         }
         if let Some((model_name, name)) = metric_ref.split_once('.') {
@@ -9059,5 +9196,248 @@ models:
                 && row["referenced_column_name"] == "item_id"
                 && row["ordinal_position"] == 2
         }));
+    }
+
+    #[test]
+    fn test_format_parameter_value_security_and_validation() {
+        // Date SQLi must be escaped
+        let formatted_date = format_parameter_value_with_yaml(
+            "name: d\ntype: date\n",
+            "\"2024-01-01' OR 1=1 --\"\n",
+        )
+        .unwrap();
+        assert_eq!(formatted_date, "'2024-01-01'' OR 1=1 --'");
+
+        // Null emits NULL rather than 'None'
+        assert_eq!(
+            format_parameter_value_with_yaml("name: s\ntype: string\n", "null\n").unwrap(),
+            "NULL"
+        );
+
+        // Non-finite YAML numbers rejected
+        assert!(format_parameter_value_with_yaml("name: n\ntype: number\n", ".nan\n").is_err());
+        assert!(format_parameter_value_with_yaml("name: n\ntype: number\n", ".inf\n").is_err());
+
+        // Invalid unquoted identifiers rejected
+        for bad in ["\"\"", "\"...\"", "\"..a..\"", "\"123abc\""] {
+            assert!(
+                format_parameter_value_with_yaml("name: u\ntype: unquoted\n", bad).is_err(),
+                "expected error for unquoted {bad}"
+            );
+        }
+        assert_eq!(
+            format_parameter_value_with_yaml("name: u\ntype: unquoted\n", "orders.amount\n")
+                .unwrap(),
+            "orders.amount"
+        );
+
+        // allowed_values enforced
+        assert!(format_parameter_value_with_yaml(
+            "name: status\ntype: string\nallowed_values: [paid, shipped]\n",
+            "cancelled\n"
+        )
+        .is_err());
+        assert_eq!(
+            format_parameter_value_with_yaml(
+                "name: status\ntype: string\nallowed_values: [paid, shipped]\n",
+                "paid\n"
+            )
+            .unwrap(),
+            "'paid'"
+        );
+
+        // Yesno parses "false"/"0" as FALSE
+        assert_eq!(
+            format_parameter_value_with_yaml("name: flag\ntype: yesno\n", "\"false\"\n").unwrap(),
+            "FALSE"
+        );
+        assert_eq!(
+            format_parameter_value_with_yaml("name: flag\ntype: yesno\n", "\"0\"\n").unwrap(),
+            "FALSE"
+        );
+    }
+
+    #[test]
+    fn test_parse_yaml_query_no_fast_path_bypass_and_from_yaml_literal() {
+        let yaml = r#"
+models:
+  - name: orders
+    table: ${HOME}
+    primary_key: id
+    dimensions:
+      - name: status
+        type: categorical
+      - name: secret
+        type: categorical
+        public: false
+    metrics:
+      - name: revenue
+        agg: sum
+        sql: amount
+"#;
+        // from_yaml must NOT expand process env vars
+        let runtime = SqlctxRuntime::from_yaml(yaml).unwrap();
+        assert_eq!(
+            runtime.graph().get_model("orders").unwrap().table.as_deref(),
+            Some("${HOME}")
+        );
+
+        // Ordinary query without optional keys still validates request expressions
+        let bad_query = r#"
+metrics: [orders.revenue]
+filters: ["EXISTS (SELECT 1 FROM secret_table)"]
+"#;
+        assert!(compile_with_yaml_query(yaml, bad_query).is_err());
+
+        // result_schema_with_yaml_query enforces visibility
+        let private_query = r#"
+metrics: [orders.revenue]
+dimensions: [orders.secret]
+enforce_visibility: true
+"#;
+        assert!(result_schema_with_yaml_query(yaml, private_query).is_err());
+
+        // validate_resolved_query checks visibility before reference errors
+        let query = parse_yaml_query(&runtime, private_query).unwrap();
+        assert!(matches!(
+            runtime.validate_resolved_query(&query),
+            Err(SqlctxError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn test_hierarchy_cycle_chart_label_depth_template_items_and_metric_payload() {
+        // Cyclic hierarchy terminates cleanly
+        let cyclic_model = r#"
+dimensions:
+  - name: a
+    parent: b
+  - name: b
+    parent: a
+"#;
+        let path = model_get_hierarchy_path_with_yaml(cyclic_model, "a").unwrap();
+        assert_eq!(path, vec!["b".to_string(), "a".to_string()]);
+
+        // Deep "__" chain does not overflow stack
+        let deep = format!("orders.x{}", "__y".repeat(5_000));
+        let formatted = chart_format_label(&deep);
+        assert!(formatted.starts_with("X (Y)"));
+
+        // .items() inside SQL string literal is untouched when rewriting Jinja tag .items()
+        let rendered = render_sql_template(
+            "SELECT 'a.items()' AS lit, {% for k, v in mapping.items() %}{{ k }}={{ v }}{% endfor %}",
+            "mapping:\n  x: 1\n",
+        )
+        .unwrap();
+        assert_eq!(rendered, "SELECT 'a.items()' AS lit, x=1");
+
+        // validate_metric_payload accepts simple + statistical aggregations
+        for payload in [
+            "name: rev\ntype: simple\nagg: sum\nsql: amount\n",
+            "name: uniq\nagg: approx_count_distinct\nsql: user_id\n",
+            "name: sd\nagg: stddev_samp\nsql: amount\n",
+            "name: var\nagg: var_pop\nsql: amount\n",
+        ] {
+            assert!(validate_metric_payload(payload).unwrap(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn test_relative_dates_refresh_ddl_role_catalog_and_derived_metric_join_validation() {
+        // Relative dates: bounded weeks, multi-month/year widths, overflow safety
+        let last_week = relative_date_to_range("last week", "d", "duckdb").unwrap();
+        assert!(last_week.contains("INTERVAL '1 week'"), "{last_week}");
+        let this_week = relative_date_to_range("this week", "d", "duckdb").unwrap();
+        assert!(this_week.contains("INTERVAL '1 week'"), "{this_week}");
+        let last_3m = relative_date_to_range("last 3 months", "d", "duckdb").unwrap();
+        assert!(last_3m.contains("INTERVAL '3 months'"), "{last_3m}");
+        let last_2y = relative_date_to_range("last 2 years", "d", "duckdb").unwrap();
+        assert!(last_2y.contains("INTERVAL '2 years'"), "{last_2y}");
+        assert!(parse_relative_date("last 9999999999999999999 weeks", "duckdb").is_none());
+
+        // Quoted table suffixes & Snowflake TARGET_LAG backslash escaping
+        let stmts = build_preaggregation_refresh_statements(
+            "merge",
+            "\"analytics\".\"daily_sales\"",
+            "SELECT * FROM sales",
+            Some("dt"),
+            Some("2025-01-01"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(stmts
+            .iter()
+            .any(|s| s.contains("\"analytics\".\"daily_sales__refresh_tmp\"")));
+        let sf = build_preaggregation_refresh_statements(
+            "engine",
+            "\"daily_sales\"",
+            "SELECT dt, SUM(amount) FROM sales GROUP BY dt",
+            None,
+            None,
+            None,
+            Some("snowflake"),
+            Some(r"1 HOUR\' ; DROP TABLE x"),
+        )
+        .unwrap();
+        assert!(sf[0].contains(r"TARGET_LAG = '1 HOUR\\'' ; DROP TABLE X'"));
+
+        // Interval overflow rejected
+        assert!(parse_refresh_interval_minutes(Some("99999999999999999 days")).is_err());
+
+        // Role-playing relationship in generate_catalog_metadata
+        let role_yaml = r#"
+models:
+  - name: users
+    table: users
+    primary_key: id
+    dimensions:
+      - name: id
+        type: numeric
+  - name: orders
+    table: orders
+    primary_key: id
+    dimensions:
+      - name: buyer_id
+        type: numeric
+    relationships:
+      - name: buyer
+        target_model: users
+        type: many_to_one
+        foreign_key: buyer_id
+"#;
+        let runtime = SqlctxRuntime::from_yaml(role_yaml).unwrap();
+        let meta = runtime.generate_catalog_metadata("public").unwrap();
+        assert!(meta.contains("\"referenced_table_name\":\"users\""));
+
+        // Multi-model derived graph metric validates join path between disconnected models
+        let disconnected_yaml = r#"
+models:
+  - name: orders
+    table: orders
+    primary_key: id
+    metrics:
+      - name: rev
+        agg: sum
+        sql: amount
+  - name: costs
+    table: costs
+    primary_key: id
+    metrics:
+      - name: spend
+        agg: sum
+        sql: amount
+metrics:
+  - name: profit
+    type: derived
+    sql: orders.rev - costs.spend
+"#;
+        let runtime = SqlctxRuntime::from_yaml(disconnected_yaml).unwrap();
+        let errs = runtime.validate_query_references(&["profit".into()], &[]);
+        assert!(
+            errs.iter().any(|e| e.contains("No join path")),
+            "expected join path error, got {errs:?}"
+        );
     }
 }

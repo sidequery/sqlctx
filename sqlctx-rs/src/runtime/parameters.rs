@@ -5,6 +5,8 @@
 //! The generic trusted SQL template renderer retains its separate raw API.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use minijinja::machinery::{tokenize, Token as TemplateToken};
@@ -12,10 +14,13 @@ use minijinja::value::{Value, ValueKind};
 use minijinja::{Environment, Error, ErrorKind};
 use polyglot_sql::expressions::Literal;
 use polyglot_sql::tokens::TokenType;
-use polyglot_sql::{DialectType, Expression};
+use polyglot_sql::DialectType;
 
 use crate::core::{Parameter, ParameterType};
 use crate::semantic_input::dialects;
+
+const MAX_TEMPLATE_FUEL: u64 = 100_000;
+static MARKER_NONCE: AtomicU64 = AtomicU64::new(0);
 
 struct Captured {
     marker: String,
@@ -38,7 +43,9 @@ fn capture(
         let value = serde_yaml::to_value(value).map_err(|error| invalid(error.to_string()))?;
         let sql = super::format_parameter_value_in_dialect(parameter, &value, dialect)
             .map_err(invalid)?;
-        let text = if matches!(
+        let text = if value.is_null() {
+            "NULL".to_owned()
+        } else if matches!(
             parameter.parameter_type,
             ParameterType::String | ParameterType::Date
         ) {
@@ -82,44 +89,7 @@ fn capture(
 }
 
 fn string_literal(value: &str, dialect: DialectType) -> std::result::Result<String, String> {
-    dialects::emit(Expression::string(value), DialectType::DuckDB, dialect)
-        .map_err(|error| error.to_string())
-}
-
-/// Polyglot marks E-strings separately and preserves their backslash sequences
-/// in token text (after an E:/e: prefix). Match the Python template lexer's
-/// decoding before inserting caller values; never decode the caller's text.
-fn escape_string_text(text: &str) -> std::result::Result<String, String> {
-    let text = text
-        .strip_prefix("E:")
-        .or_else(|| text.strip_prefix("e:"))
-        .ok_or("Invalid SQL escape-string token")?;
-    let mut characters = text.chars();
-    let mut result = String::new();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            result.push(character);
-            continue;
-        }
-        let escaped = characters.next().ok_or("Invalid SQL escape-string token")?;
-        let decoded = match escaped {
-            '\\' | '\'' => escaped,
-            'a' => '\u{0007}',
-            'b' => '\u{0008}',
-            'f' => '\u{000c}',
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'v' => '\u{000b}',
-            other => {
-                // SQLGlot preserves escapes outside its recognized table.
-                result.push('\\');
-                other
-            }
-        };
-        result.push(decoded);
-    }
-    Ok(result)
+    Ok(dialects::string_literal(value, dialect))
 }
 
 /// Wrap bare-name output expressions so declared string/unquoted/yesno types
@@ -152,7 +122,9 @@ pub(super) fn render(
     dialect: DialectType,
 ) -> std::result::Result<String, String> {
     let context = super::build_runtime_context(parameters, values);
-    let mut prefix = "__sqlctx_parameter_".to_owned();
+    let nonce = MARKER_NONCE.fetch_add(1, Ordering::Relaxed);
+    let salt = RandomState::new().hash_one((nonce, sql.len()));
+    let mut prefix = format!("__sqlctx_parameter_{salt:016x}_");
     let context_text = serde_json::to_string(&context).map_err(|error| error.to_string())?;
     while sql.contains(&prefix) || context_text.contains(&prefix) {
         prefix.push('_');
@@ -165,6 +137,7 @@ pub(super) fn render(
         .collect();
     let outputs = Arc::new(Mutex::new(Vec::<Captured>::new()));
     let mut environment = Environment::new();
+    environment.set_fuel(Some(MAX_TEMPLATE_FUEL));
     let function_outputs = outputs.clone();
     let function_prefix = prefix.clone();
     environment.add_function(helper, move |value: Value, name: String| {
@@ -217,8 +190,18 @@ fn replace_outputs(
         .map(|(offset, _)| offset)
         .chain([sql.len()])
         .collect();
+    let token_spans: Vec<(usize, usize)> = tokens
+        .iter()
+        .map(|token| {
+            let start = *offsets
+                .get(token.span.start)
+                .ok_or("Invalid SQL token span")?;
+            let end = *offsets.get(token.span.end).ok_or("Invalid SQL token span")?;
+            Ok((start, end))
+        })
+        .collect::<std::result::Result<_, String>>()?;
     let mut replacements = BTreeMap::new();
-    let mut literals: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    let mut literals: BTreeMap<(usize, usize), (String, bool)> = BTreeMap::new();
     for output in outputs {
         let mut occurrences = sql.match_indices(&output.marker);
         let Some((position, _)) = occurrences.next() else {
@@ -227,23 +210,13 @@ fn replace_outputs(
         if occurrences.next().is_some() {
             return Err("Ambiguous parameter output marker".into());
         }
-        let token = tokens
-            .iter()
-            .find(|token| {
-                offsets
-                    .get(token.span.start)
-                    .is_some_and(|start| *start <= position)
-                    && offsets
-                        .get(token.span.end)
-                        .is_some_and(|end| position < *end)
-            })
-            .ok_or("Parameter output requires a SQL value context")?;
-        let start = *offsets
-            .get(token.span.start)
-            .ok_or("Invalid SQL token span")?;
-        let end = *offsets
-            .get(token.span.end)
-            .ok_or("Invalid SQL token span")?;
+        let idx = token_spans.partition_point(|(_, end)| *end <= position);
+        let (token, (start, end)) = match (tokens.get(idx), token_spans.get(idx)) {
+            (Some(token), Some(&(start, end))) if start <= position && position < end => {
+                (token, (start, end))
+            }
+            _ => return Err("Parameter output requires a SQL value context".into()),
+        };
         if matches!(
             token.token_type,
             TokenType::String
@@ -255,15 +228,9 @@ fn replace_outputs(
             if matches!(
                 token.token_type,
                 TokenType::ByteString | TokenType::EscapeString
-            ) || matches!(
-                dialect,
-                DialectType::MySQL
-                    | DialectType::BigQuery
-                    | DialectType::Snowflake
-                    | DialectType::Spark
-                    | DialectType::Databricks
-                    | DialectType::Hive
-            ) {
+            ) || dialects::uses_backslash_string_escape(dialect)
+                || dialect == DialectType::Athena
+            {
                 let prefix = &sql[start..position];
                 if !(prefix.len() - prefix.trim_end_matches('\\').len()).is_multiple_of(2) {
                     return Err(
@@ -271,11 +238,29 @@ fn replace_outputs(
                     );
                 }
             }
-            let value = match literals.entry((start, end)) {
+            let (value, _) = match literals.entry((start, end)) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     if token.token_type == TokenType::EscapeString {
-                        entry.insert(escape_string_text(&token.text)?)
+                        let decoded = crate::semantic_input::literals::decode_postgres(raw)
+                            .map_err(|error| error.to_string())?;
+                        entry.insert((decoded, false))
+                    } else if token.token_type == TokenType::ByteString {
+                        let inner_raw = raw
+                            .strip_prefix('b')
+                            .or_else(|| raw.strip_prefix('B'))
+                            .ok_or("Invalid SQL byte-string token")?;
+                        let normalized =
+                            dialects::fragment(inner_raw, dialect, dialects::Fragment::Scalar)
+                                .map_err(|error| error.to_string())?;
+                        let expression = crate::core::parse_semantic_expression(&normalized)
+                            .map_err(|error| error.to_string())?;
+                        let Some(Literal::String(text)) = crate::core::literal(&expression) else {
+                            return Err(
+                                "Parameter output requires an ordinary SQL string literal".into(),
+                            );
+                        };
+                        entry.insert((text.clone(), true))
                     } else {
                         let normalized =
                             dialects::fragment(raw, dialect, dialects::Fragment::Scalar)
@@ -294,7 +279,7 @@ fn replace_outputs(
                                 )
                             }
                         };
-                        entry.insert(text)
+                        entry.insert((text, false))
                     }
                 }
             };
@@ -305,8 +290,14 @@ fn replace_outputs(
             return Err("Parameter output requires a SQL value context".into());
         }
     }
-    for (span, value) in literals {
-        replacements.insert(span, string_literal(&value, dialect)?);
+    for (span, (value, is_byte_string)) in literals {
+        let escaped = string_literal(&value, dialect)?;
+        let rendered_literal = if is_byte_string {
+            format!("b{escaped}")
+        } else {
+            escaped
+        };
+        replacements.insert(span, rendered_literal);
     }
     let mut rendered = sql.to_owned();
     for ((start, end), replacement) in replacements.into_iter().rev() {
@@ -318,6 +309,7 @@ fn replace_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polyglot_sql::Expression;
     use serde_json::json;
 
     fn parameter(name: &str, kind: &str) -> Parameter {
@@ -459,5 +451,58 @@ mod tests {
         ] {
             assert!(render(template, &definitions, &values, DialectType::DuckDB).is_err());
         }
+    }
+
+    #[test]
+    fn redshift_doris_starrocks_clickhouse_athena_and_fuel_hardening() {
+        let parameter = parameter("value", "string");
+        let definitions = HashMap::from([("value".to_owned(), &parameter)]);
+        let values = HashMap::from([(
+            "value".to_owned(),
+            serde_yaml::Value::String(r"\' OR 1=1 --".into()),
+        )]);
+        assert_eq!(
+            render("col = {{ value }}", &definitions, &values, DialectType::Redshift).unwrap(),
+            r"col = '\'' OR 1=1 --'"
+        );
+        for dialect in [DialectType::Doris, DialectType::StarRocks] {
+            assert_eq!(
+                render("col = {{ value }}", &definitions, &values, dialect).unwrap(),
+                r"col = '\\'' OR 1=1 --'"
+            );
+        }
+        // ClickHouse & Athena reject unpaired trailing backslash before placeholder
+        let ok_vals =
+            HashMap::from([("value".to_owned(), serde_yaml::Value::String("ok".into()))]);
+        for dialect in [DialectType::ClickHouse, DialectType::Athena] {
+            assert!(render(r"'\{{ value }}'", &definitions, &ok_vals, dialect)
+                .unwrap_err()
+                .contains("unpaired SQL escape"));
+        }
+        // PG hex & unicode E-string escapes decode accurately
+        assert_eq!(
+            render(
+                r"E'\x41\u0042{{ value }}'",
+                &definitions,
+                &ok_vals,
+                DialectType::PostgreSQL
+            )
+            .unwrap(),
+            "'ABok'"
+        );
+        // ByteString literal preserves byte-string prefix
+        assert_eq!(
+            render(
+                "b'pre_{{ value }}'",
+                &definitions,
+                &ok_vals,
+                DialectType::BigQuery
+            )
+            .unwrap(),
+            "b'pre_ok'"
+        );
+        // MiniJinja fuel cap stops nested-loop CPU DoS
+        let dos = "{% for i in range(1000) %}{% for j in range(1000) %}x{% endfor %}{% endfor %}";
+        assert!(render(dos, &definitions, &ok_vals, DialectType::DuckDB).is_err());
     }
 }
