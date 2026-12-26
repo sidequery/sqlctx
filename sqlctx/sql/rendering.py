@@ -69,8 +69,14 @@ def split_instrumentation(sql: str) -> tuple[str, str]:
     return sql, ""
 
 
-def render_sql(expression: exp.Expression, *, dialect: str | sqlglot.Dialect, **options) -> str:
-    """Render window sort items with explicit NULLS FIRST or NULLS LAST.
+def render_sql(
+    expression: exp.Expression,
+    *,
+    dialect: str | sqlglot.Dialect,
+    pin_non_window_order: bool = False,
+    **options,
+) -> str:
+    """Render sort items with explicit NULLS FIRST or NULLS LAST when supported.
 
     SQLGlot ordinarily drops clauses matching its target's nominal default.
     DuckDB and Snowflake allow a session to change that default. Preserve the
@@ -79,14 +85,28 @@ def render_sql(expression: exp.Expression, *, dialect: str | sqlglot.Dialect, **
     The opaque leaves exist only during final emission; the caller's AST stays
     available for subsequent structural transformations.
     """
+    import sqlglot
     from sqlglot import exp
 
-    if not any(True for _ in expression.find_all(exp.Window)):
+    target = sqlglot.Dialect.get_or_raise(dialect)
+    if target.generator_class.NULL_ORDERING_SUPPORTED is not True:
         return expression.sql(dialect=dialect, **options)
+
+    if not pin_non_window_order and not any(True for _ in expression.find_all(exp.Window)):
+        return expression.sql(dialect=dialect, **options)
+    if pin_non_window_order and not any(True for _ in expression.find_all(exp.Ordered)):
+        return expression.sql(dialect=dialect, **options)
+
     rendered_tree = expression.copy()
     for ordered in reversed(list(rendered_tree.find_all(exp.Ordered))):
-        if ordered.find_ancestor(exp.Window) is None:
-            continue
+        parent = ordered.parent
+        grandparent = parent.parent if parent is not None else None
+        if pin_non_window_order:
+            if not isinstance(parent, exp.Order) or isinstance(grandparent, exp.WithinGroup):
+                continue
+        else:
+            if not isinstance(parent, exp.Order) or not isinstance(grandparent, exp.Window):
+                continue
         rendered = ordered.sql(dialect=dialect)
         for suffix in (" NULLS FIRST", " NULLS LAST"):
             if rendered.endswith(suffix):
@@ -108,7 +128,7 @@ def render_ossie_sql(expression: exp.Expression, *, dialect: str | sqlglot.Diale
 
     filters = [node for node in expression.find_all(exp.Filter) if isinstance(node.this, exp.Count)]
     if not filters:
-        return render_sql(expression, dialect=dialect, **options)
+        return render_sql(expression, dialect=dialect, pin_non_window_order=True, **options)
     target = sqlglot.Dialect.get_or_raise(dialect).__class__.__name__.lower()
     tree = expression.copy()
     for filtered in list(tree.find_all(exp.Filter)):
@@ -144,4 +164,4 @@ def render_ossie_sql(expression: exp.Expression, *, dialect: str | sqlglot.Diale
             tree = count.copy()
         else:
             filtered.replace(count.copy())
-    return render_sql(tree, dialect=dialect, **options)
+    return render_sql(tree, dialect=dialect, pin_non_window_order=True, **options)

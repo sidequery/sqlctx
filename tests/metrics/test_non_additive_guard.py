@@ -150,9 +150,11 @@ def test_grouping_by_non_additive_dimension_is_additive():
     layer.add_model(_model(non_additive=True))
     _seed(layer)
 
-    # No snapshot window is needed -- each snapshot_date bucket stands on its own.
+    # Grouping by a time dimension with default granularity still uses the raw
+    # snapshot key so intra-bucket timestamps are never double-counted; each
+    # single-snapshot day evaluates to its exact per-day total.
     sql = layer.compile(metrics=["accounts.balance"], dimensions=["accounts.snapshot_date"])
-    assert "__sqlctx_snapshot_field" not in sql
+    assert "__sqlctx_snapshot_raw_snapshot_date" in sql
 
     rows = layer.query(
         metrics=["accounts.balance"], dimensions=["accounts.snapshot_date"], order_by=["accounts.snapshot_date"]

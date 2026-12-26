@@ -182,7 +182,9 @@ def test_compile_freezes_sqlctx_relative_date_range():
     sql = _compile(layer, metrics=["events.event_count"], filters=["events.timestamp = 'yesterday'"])
 
     yesterday = (NOW.astimezone().date() - timedelta(days=1)).isoformat()
-    assert f"timestamp = CAST('{yesterday}' AS DATE)" in sql
+    today = NOW.astimezone().date().isoformat()
+    assert f"timestamp >= CAST('{yesterday}' AS DATE)" in sql
+    assert f"timestamp < CAST('{today}' AS DATE)" in sql
 
 
 def test_freezing_can_be_disabled_and_is_off_for_other_dialects():

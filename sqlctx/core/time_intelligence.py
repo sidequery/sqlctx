@@ -61,9 +61,6 @@ class TimeComparison(BaseModel):
         Returns:
             (amount, unit) tuple for SQL INTERVAL
         """
-        if self.offset is not None and self.offset_unit is not None:
-            return (self.offset, self.offset_unit)
-
         # Default offsets for standard comparisons
         offsets = {
             "dod": (1, "day"),
@@ -73,11 +70,16 @@ class TimeComparison(BaseModel):
             "yoy": (1, "year"),
             "prior_period": (1, "day"),  # Default, should be overridden
         }
-        return offsets[self.type]
+        default_amount, default_unit = offsets[self.type]
+        amount = self.offset if self.offset is not None else default_amount
+        unit = self.offset_unit if self.offset_unit is not None else default_unit
+        return (amount, unit)
 
     def get_sql_offset(self) -> str:
         """Get SQL INTERVAL expression for this comparison."""
         amount, unit = self.offset_interval
+        if unit == "quarter":
+            amount, unit = amount * 3, "month"
         return f"INTERVAL '{amount} {unit}'"
 
 
@@ -94,13 +96,26 @@ class TrailingPeriod(BaseModel):
 
     def get_sql_interval(self) -> str:
         """Get SQL INTERVAL expression."""
-        return f"INTERVAL '{self.amount} {self.unit}'"
+        amount, unit = self.amount, self.unit
+        if unit == "quarter":
+            amount, unit = amount * 3, "month"
+        return f"INTERVAL '{amount} {unit}'"
+
+
+def _safe_float_divide(numerator: str, denominator: str, dialect: str = "duckdb") -> str:
+    """Emit float-safe division that avoids integer truncation on PostgreSQL / T-SQL."""
+    if dialect == "bigquery":
+        return f"SAFE_DIVIDE(CAST({numerator} AS FLOAT64), NULLIF({denominator}, 0))"
+    float_type = "FLOAT" if dialect in ("tsql", "mssql") else "DOUBLE PRECISION"
+    return f"(CAST({numerator} AS {float_type}) / NULLIF({denominator}, 0))"
 
 
 def generate_time_comparison_sql(
     comparison: TimeComparison,
     current_metric_sql: str,
     time_dimension: str,
+    *,
+    dialect: str = "duckdb",
 ) -> str:
     """Generate SQL for time comparison metric.
 
@@ -108,26 +123,35 @@ def generate_time_comparison_sql(
         comparison: Time comparison configuration
         current_metric_sql: SQL for current period metric
         time_dimension: Time dimension column name
+        dialect: Target SQL dialect (default: duckdb)
 
     Returns:
         SQL expression for the comparison calculation
     """
-    comparison.get_sql_offset()
-
-    # Build SQL for offset metric
-    # This uses a self-join to get the prior period value
-    offset_metric_sql = f"""
-        LAG({current_metric_sql}) OVER (
-            ORDER BY {time_dimension}
-        )
-    """.strip()
+    amount, _unit = comparison.offset_interval
+    if amount < 0:
+        lead_count = abs(amount)
+        fn_args = f"{current_metric_sql}, {lead_count}" if lead_count != 1 else current_metric_sql
+        offset_metric_sql = f"""
+            LEAD({fn_args}) OVER (
+                ORDER BY {time_dimension}
+            )
+        """.strip()
+    else:
+        fn_args = f"{current_metric_sql}, {amount}" if amount != 1 else current_metric_sql
+        offset_metric_sql = f"""
+            LAG({fn_args}) OVER (
+                ORDER BY {time_dimension}
+            )
+        """.strip()
 
     # Calculate based on type
     if comparison.calculation == "difference":
         return f"({current_metric_sql} - {offset_metric_sql})"
     elif comparison.calculation == "percent_change":
-        return f"(({current_metric_sql} - {offset_metric_sql}) / NULLIF({offset_metric_sql}, 0) * 100)"
+        ratio = _safe_float_divide(f"({current_metric_sql} - {offset_metric_sql})", offset_metric_sql, dialect)
+        return f"({ratio} * 100)"
     elif comparison.calculation == "ratio":
-        return f"({current_metric_sql} / NULLIF({offset_metric_sql}, 0))"
+        return _safe_float_divide(current_metric_sql, offset_metric_sql, dialect)
 
     raise ValueError(f"Unknown calculation type: {comparison.calculation}")
