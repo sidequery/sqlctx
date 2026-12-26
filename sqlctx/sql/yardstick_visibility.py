@@ -92,14 +92,44 @@ def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str]
                 table.set("alias", exp.TableAlias(this=exp.to_identifier(reserved)))
     if not replacements:
         return
+    def _is_shadowed_in_subquery(node: exp.Column, qualifier_lower: str) -> bool:
+        scope = node.find_ancestor(exp.Select)
+        while scope is not None and scope is not select:
+            local_rels = []
+            if scope.args.get("from_"):
+                local_rels.append(scope.args["from_"].this)
+            local_rels.extend(j.this for j in scope.args.get("joins") or [])
+            if any(rel.alias_or_name.lower() == qualifier_lower for rel in local_rels):
+                return True
+            scope = scope.parent.find_ancestor(exp.Select) if scope.parent is not None else None
+        return scope is not select
+
     for column in select.find_all(exp.Column):
-        if column.find_ancestor(exp.Select) is select and column.table.lower() in replacements:
-            column.set("table", exp.to_identifier(replacements[column.table.lower()]))
+        if len(column.parts) < 2:
+            continue
+        if column.args.get("catalog"):
+            leading_arg = "catalog"
+        elif column.args.get("db"):
+            leading_arg = "db"
+        else:
+            leading_arg = "table"
+        leading = column.args[leading_arg]
+        leading_lower = leading.name.lower()
+        if leading_lower in replacements and not _is_shadowed_in_subquery(column, leading_lower):
+            column.set(leading_arg, exp.to_identifier(replacements[leading_lower]))
 
     def rename(sql: str) -> str:
         tokens = tokenize(sql, read="duckdb")
-        for token, following in reversed(list(zip(tokens, tokens[1:]))):
-            if following.token_type == TokenType.DOT and token.text.lower() in replacements:
+        for index in range(len(tokens) - 2, -1, -1):
+            token = tokens[index]
+            following = tokens[index + 1]
+            if following.token_type != TokenType.DOT:
+                continue
+            if index > 0 and tokens[index - 1].token_type == TokenType.DOT:
+                continue
+            if token.token_type in (TokenType.STRING, TokenType.NUMBER):
+                continue
+            if token.text.lower() in replacements:
                 sql = sql[: token.start] + replacements[token.text.lower()] + sql[token.end + 1 :]
         return sql
 
@@ -282,19 +312,27 @@ class YardstickVisibility:
                 def outer_column(node: exp.Expression) -> exp.Expression:
                     if not isinstance(node, exp.Column) or node.table:
                         return node
-                    if node.name.lower() not in self.merged_keys:
+                    col_lower = node.name.lower()
+                    if col_lower not in self.merged_keys:
                         return exp.column(node.name, table=self._owner(node) or alias, quoted=True)
-                    left = self.select.args["from_"].this.alias_or_name
-                    key = exp.column(node.name, table=left, quoted=True)
+                    col_owners = self.owners.get(col_lower, set())
+                    from_alias = self.select.args["from_"].this.alias_or_name
+                    key: exp.Expression | None = (
+                        exp.column(node.name, table=from_alias, quoted=True)
+                        if from_alias.lower() in col_owners
+                        else None
+                    )
                     for join in self.joins:
-                        if node.name.lower() not in {item.name.lower() for item in join.args.get("using") or []}:
-                            continue
-                        right = exp.column(node.name, table=join.this.alias_or_name, quoted=True)
-                        if join.side == "RIGHT":
-                            key = right
-                        elif join.side == "FULL":
-                            key = exp.Coalesce(this=key, expressions=[right])
-                    return key
+                        right_alias = join.this.alias_or_name
+                        if col_lower in {item.name.lower() for item in join.args.get("using") or []}:
+                            right = exp.column(node.name, table=right_alias, quoted=True)
+                            if key is None or join.side == "RIGHT":
+                                key = right
+                            elif join.side == "FULL":
+                                key = exp.Coalesce(this=key, expressions=[right])
+                        elif key is None and right_alias.lower() in col_owners:
+                            key = exp.column(node.name, table=right_alias, quoted=True)
+                    return key if key is not None else exp.column(node.name, table=from_alias, quoted=True)
 
                 outer_expr = expr.transform(outer_column)
                 outer = outer_expr.sql(dialect="duckdb")
@@ -349,15 +387,25 @@ class YardstickVisibility:
                 if not kept:
                     result.set("on", exp.true())
             elif on := result.args.get("on"):
-                kept = [
-                    term
-                    for term in self.rewriter._yardstick_conjuncts(on)
-                    if not any(
-                        (not column.table or column.table.lower() == alias.lower())
-                        and self.rewriter._expr_signature_without_tables(column) in excluded
-                        for column in self.rewriter._columns_without_nested_scopes(term)
+                kept = []
+                for term in self.rewriter._yardstick_conjuncts(on):
+                    term_cols = self.rewriter._columns_without_nested_scopes(term)
+                    alias_cols = [
+                        column for column in term_cols if not column.table or column.table.lower() == alias.lower()
+                    ]
+                    touches_excluded = any(
+                        self.rewriter._expr_signature_without_tables(column) in excluded for column in alias_cols
                     )
-                ]
+                    if not touches_excluded:
+                        kept.append(term)
+                        continue
+                    touches_other_alias_col = any(
+                        self.rewriter._expr_signature_without_tables(column) not in excluded for column in alias_cols
+                    )
+                    if term.find(exp.Or) is not None or touches_other_alias_col:
+                        raise YardstickBindingError(
+                            "Cannot release join dimension from a mixed OR or compound JOIN ON predicate"
+                        )
                 result.set("on", exp.and_(*kept) if kept else exp.true())
         return result
 

@@ -115,10 +115,14 @@ def _copy_transform(node: exp.Expression, replace):
 
 
 def _rename_expression(expression: exp.Expression, mapping: dict[str, str]) -> exp.Expression:
-    return _copy_transform(
-        expression,
-        lambda node: exp.column(mapping[node.name]) if isinstance(node, exp.Column) and node.name in mapping else None,
-    )
+    def replace(node: exp.Expression) -> exp.Expression | None:
+        if isinstance(node, (exp.Subquery, exp.Query)):
+            return node.copy()
+        if isinstance(node, exp.Column) and not node.table and node.name in mapping:
+            return exp.column(mapping[node.name])
+        return None
+
+    return _copy_transform(expression, replace)
 
 
 @dataclass
@@ -130,10 +134,15 @@ class Recipe:
 
     def slots(self) -> set[str]:
         predicate_slots = (
-            {column.name for column in self.predicate.find_all(exp.Column)} if self.predicate is not None else set()
+            {node.name for node in _walk_scope(self.predicate) if isinstance(node, exp.Column) and not node.table}
+            if self.predicate is not None
+            else set()
         )
         if self.identity is not None:
-            return {self.identity, *(column.name for column in self.expression.find_all(exp.Column)), *predicate_slots}
+            expr_slots = {
+                node.name for node in _walk_scope(self.expression) if isinstance(node, exp.Column) and not node.table
+            }
+            return {self.identity, *expr_slots, *predicate_slots}
         return predicate_slots | set().union(*(part.slots() for part in self.parts.values()))
 
     def renamed(self, mapping: dict[str, str]) -> Recipe:
@@ -194,29 +203,58 @@ class Source:
 
 def _measure_syntax(sql: str, dialect: str) -> str:
     """Normalize the draft's postfix marker using tokenizer source positions."""
+    from sqlglot.tokens import TokenType
+
     tokens = sqlglot.tokenize(sql, read=dialect)
     depths = []
     depth = 0
     for token in tokens:
-        if token.text == ")":
+        if token.token_type == TokenType.R_PAREN:
             depth -= 1
         depths.append(depth)
-        if token.text == "(":
+        if token.token_type == TokenType.L_PAREN:
             depth += 1
+    non_keyword_types = {TokenType.STRING, TokenType.IDENTIFIER, TokenType.NUMBER}
     edits = []
     for index, token in enumerate(tokens[:-1]):
-        if token.text.upper() != "TO" or tokens[index + 1].text.upper() != "MEASURE":
+        nxt = tokens[index + 1]
+        if (
+            token.token_type in non_keyword_types
+            or nxt.token_type in non_keyword_types
+            or token.text.upper() != "TO"
+            or nxt.text.upper() != "MEASURE"
+        ):
             continue
         level = depths[index]
         start = index - 1
         while start >= 0:
-            if depths[start] == level and (tokens[start].text == "," or tokens[start].text.upper() == "SELECT"):
+            if depths[start] == level and tokens[start].token_type in (TokenType.COMMA, TokenType.SELECT):
                 break
             start -= 1
         if start < 0:
             raise _error("TO MEASURE must appear in a SELECT projection")
-        edits.append((tokens[start + 1].start, tokens[start + 1].start, "TO_MEASURE("))
-        edits.append((token.start, tokens[index + 1].end + 1, ")"))
+        expr_start = start + 1
+        if tokens[start].token_type == TokenType.SELECT and expr_start < index:
+            if tokens[expr_start].token_type in (TokenType.DISTINCT, TokenType.ALL):
+                expr_start += 1
+                # Handle PostgreSQL/DuckDB ``SELECT DISTINCT ON (...) <expr> TO MEASURE``
+                if (
+                    expr_start < index
+                    and tokens[expr_start].token_type == TokenType.ON
+                    and expr_start + 1 < index
+                    and tokens[expr_start + 1].token_type == TokenType.L_PAREN
+                ):
+                    expr_start += 1
+                    on_depth = depths[expr_start]
+                    while expr_start < index and not (
+                        tokens[expr_start].token_type == TokenType.R_PAREN and depths[expr_start] == on_depth
+                    ):
+                        expr_start += 1
+                    expr_start += 1
+        if expr_start >= index:
+            raise _error("TO MEASURE requires an expression")
+        edits.append((tokens[expr_start].start, tokens[expr_start].start, "TO_MEASURE("))
+        edits.append((token.start, nxt.end + 1, ")"))
     for start, end, replacement in sorted(edits, reverse=True):
         sql = sql[:start] + replacement + sql[end:]
     return sql
@@ -810,6 +848,8 @@ class RelationalCompiler:
             if join.args.get("using") or join.args.get("method") == "NATURAL":
                 names = join.args.get("using")
                 if not names:
+                    if any(source.relation.unknown for source in sources if not source.synthetic):
+                        raise _error("NATURAL JOIN over an undeclared physical relation requires its column schema")
                     left_keys = {
                         column.key: column.name
                         for source in sources
@@ -825,7 +865,7 @@ class RelationalCompiler:
                         [],
                     )
                     right_source, right_column = self.resolve(
-                        exp.column(identifier.name, table=right.name.name, quoted=identifier.args.get("quoted", False)),
+                        exp.Column(this=identifier.copy(), table=right.name.copy()),
                         [right],
                         [],
                     )
@@ -984,6 +1024,8 @@ class RelationalCompiler:
     def define(self, expression, sources, ctes, outer, identity):
         if not _has_aggregate(expression):
             raise _error("a measure definition requires an aggregate expression")
+        if any(expression.find_all((exp.Subquery, exp.Select, exp.Exists))):
+            raise _error("measure definitions must be Layer 1 aggregate expressions")
         parts = {}
 
         def visit(node):
@@ -1010,7 +1052,7 @@ class RelationalCompiler:
                 return exp.column(name)
             if isinstance(node, exp.Column):
                 raise _error("a measure definition cannot read an unaggregated field")
-            if isinstance(node, (exp.Subquery, exp.Window)):
+            if isinstance(node, (exp.Subquery, exp.Select, exp.Exists, exp.Window)):
                 raise _error("measure definitions must be Layer 1 aggregate expressions")
             return None
 
@@ -1081,7 +1123,15 @@ class RelationalCompiler:
             order = query.args["order"].copy()
             for ordered in order.expressions:
                 value = ordered.this
-                if isinstance(value, exp.Column) and not value.table and _key(value.this) in aliases:
+                if isinstance(value, exp.Literal) and value.is_int:
+                    pos = int(value.this)
+                    if not 1 <= pos <= len(outputs):
+                        raise _error("ORDER BY ordinal is out of range")
+                    target_col = outputs[pos - 1]
+                    if target_col.physical is None:
+                        raise _error("ORDER BY cannot reference an unevaluated measure")
+                    ordered.set("this", exp.column(target_col.physical))
+                elif isinstance(value, exp.Column) and not value.table and _key(value.this) in aliases:
                     ordered.set("this", aliases[_key(value.this)].copy())
                 else:
                     ordered.set("this", self.bind(value, sources, ctes, outer))
@@ -1139,7 +1189,10 @@ class RelationalCompiler:
                 if isinstance(expression, exp.Alias):
                     expression = expression.this
             if isinstance(expression, exp.Column) and not expression.table and _key(expression.this) in aliases:
-                expression = aliases[_key(expression.this)]
+                try:
+                    return self.bind(expression, sources, ctes, outer)
+                except OssieQueryError:
+                    expression = aliases[_key(expression.this)]
             return self.bind(expression, sources, ctes, outer)
 
         if group is None:
@@ -1378,12 +1431,15 @@ class RelationalCompiler:
 
             values = [render(p) for p in projections]
             having = render(query.args["having"].this, output_alias=True) if query.args.get("having") else None
-            order_values = [
-                render(item.this, output_alias=True)
-                if not isinstance(item.this, exp.Literal) or not item.this.is_int
-                else values[int(item.this.this) - 1].copy()
-                for item in query.args.get("order", exp.Order()).expressions
-            ]
+            order_values = []
+            for item in query.args.get("order", exp.Order()).expressions:
+                if isinstance(item.this, exp.Literal) and item.this.is_int:
+                    pos = int(item.this.this)
+                    if not 1 <= pos <= len(values):
+                        raise _error("ORDER BY ordinal is out of range")
+                    order_values.append(values[pos - 1].copy())
+                else:
+                    order_values.append(render(item.this, output_alias=True))
 
             def group_value(term):
                 if term.sql() in active:

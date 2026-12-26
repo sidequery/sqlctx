@@ -599,10 +599,16 @@ class _Planner:
             for index, (home, branch) in enumerate(zip(self.homes, branches, strict=True)):
                 alias = f"__ow_b{index}"
                 if dimension_keys:
-                    predicate = " AND ".join(
-                        f"{self.col(alias, f'__ow_d{i}')} IS NOT DISTINCT FROM {self.col('__ow_keys', f'__ow_d{i}')}"
-                        for i in range(len(self.dimensions))
-                    )
+                    if self.dialect == "clickhouse":
+                        predicate = " AND ".join(
+                            f"isNotDistinctFrom({self.col(alias, f'__ow_d{i}')}, {self.col('__ow_keys', f'__ow_d{i}')})"
+                            for i in range(len(self.dimensions))
+                        )
+                    else:
+                        predicate = " AND ".join(
+                            f"{self.col(alias, f'__ow_d{i}')} IS NOT DISTINCT FROM {self.col('__ow_keys', f'__ow_d{i}')}"
+                            for i in range(len(self.dimensions))
+                        )
                     joins += f" LEFT JOIN {self.q(branch)} AS {self.q(alias)} ON {predicate}"
                 else:
                     joins += f" CROSS JOIN {self.q(branch)} AS {self.q(alias)}"
@@ -690,9 +696,33 @@ def compile_ossie_wide_extended(
     tree = sqlglot.parse_one(sql, read=dialect)
     orders = []
     for item in order_by or []:
+        if not isinstance(item, str):
+            _fail("E_INVALID_QUERY", "Malformed order_by extension")
         try:
-            parsed = sqlglot.parse_one("SELECT 1 ORDER BY " + item, read=dialect).args["order"].expressions[0]
+            statements = [
+                stmt
+                for stmt in sqlglot.parse("SELECT 1 ORDER BY " + item, read=dialect)
+                if stmt is not None and not isinstance(stmt, exp.Semicolon)
+            ]
         except sqlglot.errors.SqlglotError:
+            _fail("E_INVALID_QUERY", "Malformed order_by extension")
+        if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+            _fail("E_INVALID_QUERY", "Malformed order_by extension")
+        stmt = statements[0]
+        if any(
+            stmt.args.get(clause) is not None
+            for clause in ("limit", "offset", "where", "group", "having", "qualify", "with_", "joins", "from_")
+        ):
+            _fail("E_INVALID_QUERY", "Malformed order_by extension")
+        order_clause = stmt.args.get("order")
+        if order_clause is None or len(order_clause.expressions) != 1:
+            _fail("E_INVALID_QUERY", "Malformed order_by extension")
+        parsed = order_clause.expressions[0]
+        if any(
+            value is not None
+            for key, value in parsed.args.items()
+            if key not in {"this", "desc", "nulls_first"}
+        ):
             _fail("E_INVALID_QUERY", "Malformed order_by extension")
         reference = parsed.this
         if not isinstance(reference, exp.Column):
@@ -704,8 +734,13 @@ def compile_ossie_wide_extended(
             _fail("E_NAME_NOT_FOUND", f"Ordering field {item!r} is not selected")
         if len({outputs[index - 1][0] for index in matches}) > 1:
             _fail("E_NAME_COLLISION", f"Ordering field {item!r} is ambiguous")
-        parsed.set("this", exp.Literal.number(matches[0]))
-        orders.append(parsed)
+        orders.append(
+            exp.Ordered(
+                this=exp.Literal.number(matches[0]),
+                desc=parsed.args.get("desc"),
+                nulls_first=parsed.args.get("nulls_first"),
+            )
+        )
     if orders:
         tree.set("order", exp.Order(expressions=orders))
     if limit is not None:

@@ -327,6 +327,14 @@ def execute_ossie_view_ddl(layer, sql, *, user_attributes=None):
         layer.graph.metadata.setdefault("ossie_views", {})[name] = definition_sql
         layer.graph.metadata.setdefault("ossie_view_columns", {})[name] = columns
         layer.graph.metadata["ossie_view_bindings"] = plan.bindings
+    elif plan.removed:
+        if plan.bindings is not None:
+            layer.graph.metadata["ossie_view_bindings"] = plan.bindings
+        elif layer.graph.metadata and "ossie_view_bindings" in layer.graph.metadata:
+            removed_set = set(plan.removed)
+            layer.graph.metadata["ossie_view_bindings"] = {
+                k: v for k, v in layer.graph.metadata["ossie_view_bindings"].items() if v not in removed_set
+            }
     if plan.removed or plan.recipe is not None:
         layer.graph._version += 1
     return True, result
@@ -359,7 +367,8 @@ def _plan_view_ddl(layer, sql, user_attributes, *, module) -> _ViewDDL | None:
         tables = (tuple(table) if snapshot.native else table for table in ddl["drop"])
         keys = {snapshot.key(snapshot.resolve(table)) for table in tables}
         removed = tuple(name for name in registry if snapshot.key(snapshot.identity(name)) in keys)
-        return _ViewDDL(sql, removed=removed)
+        remaining = {name: defn for name, defn in registry.items() if name not in removed}
+        return _ViewDDL(sql, removed=removed, bindings=snapshot.bindings(remaining) if removed else None)
     table = tuple(ddl["create"]) if snapshot.native else ddl["create"]
     identity = snapshot.resolve(table, create=True, temporary=ddl["temporary"])
     key = snapshot.key(identity)
@@ -399,7 +408,8 @@ def _plan_view_ddl(layer, sql, user_attributes, *, module) -> _ViewDDL | None:
     proposed_views[name] = definition_sql
     removed = (existing,) if existing is not None else ()
     if not relevant:
-        return _ViewDDL(sql, removed=removed)
+        proposed_views.pop(name, None)
+        return _ViewDDL(sql, removed=removed, bindings=snapshot.bindings(proposed_views) if removed else None)
     if module is not None:
         from sqlctx.rust_bridge import compile_ossie_view_semantic_input
 

@@ -56,6 +56,39 @@ def _declare(name: str, declaration: str, dialect: str, cte_renames: dict[str, s
     return model
 
 
+_NON_MEASURE_NAME_TOKENS = frozenset(
+    {
+        TokenType.COMMA,
+        TokenType.L_PAREN,
+        TokenType.R_PAREN,
+        TokenType.SEMICOLON,
+        TokenType.FROM,
+        TokenType.WHERE,
+        TokenType.GROUP_BY,
+        TokenType.HAVING,
+        TokenType.ORDER_BY,
+        TokenType.LIMIT,
+        TokenType.OFFSET,
+        TokenType.UNION,
+        TokenType.EXCEPT,
+        TokenType.INTERSECT,
+        TokenType.STRING,
+        TokenType.NUMBER,
+        TokenType.DOT,
+        TokenType.STAR,
+        TokenType.ALIAS,
+    }
+)
+
+
+def _is_measure_name_token(token: Token) -> bool:
+    if token.token_type in (TokenType.VAR, TokenType.IDENTIFIER):
+        return True
+    if token.token_type in _NON_MEASURE_NAME_TOKENS:
+        return False
+    return bool(token.text) and (token.text[0].isalpha() or token.text[0] == "_") and token.text.replace("_", "").isalnum()
+
+
 def extract_inline_declarations(sql: str, dialect: str) -> tuple[str, dict[str, str]]:
     """Replace each query that declares AS MEASURE with a reference to a temporary measure view.
 
@@ -72,7 +105,7 @@ def extract_inline_declarations(sql: str, dialect: str) -> tuple[str, dict[str, 
                 and keyword.token_type == TokenType.VAR
                 and keyword.text.upper() == "MEASURE"
                 and index + 2 < len(tokens)
-                and tokens[index + 2].token_type in (TokenType.VAR, TokenType.IDENTIFIER)
+                and _is_measure_name_token(tokens[index + 2])
             ),
             None,
         )
@@ -246,7 +279,13 @@ class MeasureLineage:
             for item in query.expressions
             if isinstance(item.unalias(), exp.Column) and not item.is_star
         }
-        has_star = any(item.is_star for item in query.expressions)
+        star_excluded: set[str] = set()
+        has_star = False
+        for item in query.expressions:
+            if item.is_star:
+                has_star = True
+                star = item.this if isinstance(item, exp.Column) else item
+                star_excluded |= {column.name.lower() for column in star.args.get("except_") or []}
         dimensions = next(iter(replaced))
         lifted, kept = [], []
         for condition in where.this.flatten() if isinstance(where and where.this, exp.And) else [where and where.this]:
@@ -260,7 +299,7 @@ class MeasureLineage:
             or any(filters[1:])
             or any(condition.find(exp.Query) for condition in lifted)
             or any(
-                column.name.lower() not in renamed and not has_star
+                column.name.lower() not in renamed and (not has_star or column.name.lower() in star_excluded)
                 for condition in lifted
                 for column in condition.find_all(exp.Column)
             )
@@ -435,10 +474,10 @@ class MeasureLineage:
                 star = item.this if isinstance(item, exp.Column) else item
                 if star.args.get("replace") or star.args.get("rename"):
                     return None
-                excluded = {column.name.lower() for column in star.args.get("except_") or []}
+                excluded = {column.name.lower(): column.name for column in star.args.get("except_") or []}
                 if has_star:
-                    hidden = excluded - metrics.keys()
-                    fields.append(f"* EXCLUDE ({', '.join(sorted(hidden))})" if hidden else "*")
+                    hidden = [orig for low, orig in sorted(excluded.items()) if low not in metrics]
+                    fields.append(f"* EXCLUDE ({', '.join(_quote(name) for name in hidden)})" if hidden else "*")
                 fields += [
                     f"{resolve(exp.column(dimension.name)).sql(dialect=self.dialect)} AS {_quote(dimension.name)}"
                     for name, dimension in dimensions.items()

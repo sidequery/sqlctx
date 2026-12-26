@@ -153,9 +153,14 @@ def compile_ossie_discovery(sql: str, graph, dialect: str = "duckdb") -> str | N
         if table.db.lower() != "information_schema" or kind not in {"columns", "tables"}:
             continue
         names = _COLUMNS if kind == "columns" else _TABLES
+        current_catalog = (
+            exp.Anonymous(this="currentDatabase", expressions=[])
+            if dialect == "clickhouse"
+            else exp.CurrentCatalog()
+        )
         rows = []
         for catalog, scope, relation, columns, _ in relations:
-            catalog = exp.convert(catalog) if catalog is not None else exp.CurrentCatalog()
+            catalog = exp.convert(catalog) if catalog is not None else current_catalog.copy()
             schema, relation = _name(scope), _name(relation)
             if kind == "tables":
                 rows.append((catalog, schema, relation, "VIEW"))
@@ -167,7 +172,7 @@ def compile_ossie_discovery(sql: str, graph, dialect: str = "duckdb") -> str | N
         physical = exp.select(*(["*"] if dialect == "duckdb" else names)).from_(f"information_schema.{kind}")
         exclusions = [
             exp.and_(
-                exp.column("table_catalog").eq(exp.convert(catalog) if catalog is not None else exp.CurrentCatalog()),
+                exp.column("table_catalog").eq(exp.convert(catalog) if catalog is not None else current_catalog.copy()),
                 exp.column("table_schema").eq(_name(scope)),
                 exp.column("table_name").eq(_name(name)),
             )

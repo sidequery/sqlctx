@@ -210,15 +210,31 @@ def rewrite_window_select(
             members = f"SELECT UNNEST({metadata['visible_facts']}) FROM ({metadata['visible_source_sql']}) AS __ys_all"
         else:
             facts: exp.Expression = exp.column(metadata["visible_facts"], table=model_alias)
-            if grouped:
-                facts = exp.func("flatten", exp.ArrayAgg(this=facts))
-            window = parse_fragment(f"SUM(1) OVER {call.window_sql}", "duckdb")
-            collected: exp.Expression = exp.ArrayAgg(this=facts)
+            window = inline_aliases(parse_fragment(f"SUM(1) OVER {call.window_sql}", "duckdb"))
+            window_filter: exp.Expression | None = None
+            row_filter: exp.Expression | None = None
             if call.filter_sql is not None:
-                condition = parse_fragment(call.filter_sql, "duckdb")
-                if expression_has_aggregate(condition) and not grouped:
+                condition = inline_aliases(parse_fragment(call.filter_sql, "duckdb"))
+                has_agg_filter = expression_has_aggregate(condition) or bool(placeholders(condition, placeholder_names))
+                if has_agg_filter and not grouped:
                     raise YardstickBindingError("AGGREGATE FILTER conditions cannot contain aggregate functions")
-                collected = exp.Filter(this=collected, expression=exp.Where(this=condition))
+                if grouped and not has_agg_filter:
+                    row_filter = condition
+                else:
+                    window_filter = condition
+            if grouped:
+                inner_agg: exp.Expression = exp.ArrayAgg(this=facts)
+                if row_filter is not None:
+                    inner_agg = exp.Filter(this=inner_agg, expression=exp.Where(this=row_filter))
+                    facts = exp.Coalesce(
+                        this=exp.func("flatten", inner_agg),
+                        expressions=[exp.Array(expressions=[])],
+                    )
+                else:
+                    facts = exp.func("flatten", inner_agg)
+            collected: exp.Expression = exp.ArrayAgg(this=facts)
+            if window_filter is not None:
+                collected = exp.Filter(this=collected, expression=exp.Where(this=window_filter))
             window.set("this", collected)
             frame = f"__ys_frame_{index}"
             inner_projections.append(exp.alias_(exp.func("flatten", window), frame))
