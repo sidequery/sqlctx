@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   UV_PYTHON: "3.12"
 
@@ -34,10 +37,10 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust compilation
         id: rust-cache
@@ -104,10 +107,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust compilation
         id: rust-cache
@@ -189,10 +192,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust compilation
         id: rust-cache
@@ -259,10 +262,10 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust compilation
         id: rust-cache
@@ -348,10 +351,10 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust for Rust ADBC probe
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust compilation
         id: rust-cache
@@ -382,22 +385,24 @@ jobs:
         run: uv sync --extra dev --extra adbc
 
       - name: Install ADBC driver through dbc
+        env:
+          DB: ${{ matrix.db }}
         run: |
+          set -euo pipefail
           DRIVER_DIR="$HOME/.config/adbc/drivers"
           echo "ADBC_DRIVER_PATH=$DRIVER_DIR" >> "$GITHUB_ENV"
 
-          DB="${{ matrix.db }}"
           DRIVER="$DB"
           if [ "$DB" = "postgres" ]; then
             DRIVER="postgresql"
           fi
           if [ "$DB" = "clickhouse" ]; then
-            uv run --with dbc dbc install --level user --pre clickhouse
-            uv run --with dbc dbc list --level user
+            uv run --with 'dbc==0.3.1' dbc install --level user --pre clickhouse
+            uv run --with 'dbc==0.3.1' dbc list --level user
             exit 0
           fi
-          uv run --with dbc dbc install --level user "$DRIVER"
-          uv run --with dbc dbc list --level user
+          uv run --with 'dbc==0.3.1' dbc install --level user "$DRIVER"
+          uv run --with 'dbc==0.3.1' dbc list --level user
 
       - name: Run Python ADBC smoke tests
         if: matrix.db != 'sqlite' && matrix.db != 'duckdb'
@@ -437,33 +442,48 @@ jobs:
           echo "SQLCTX_TEST_ADBC_REQUIRE=postgres" >> "$GITHUB_ENV"
 
       - name: Export BigQuery ADBC driver for Rust
-        if: matrix.db == 'bigquery'
+        if: matrix.db == 'bigquery' && github.event_name != 'pull_request'
         env:
           BIGQUERY_ADBC_CREDENTIALS_JSON: ${{ secrets.BIGQUERY_ADBC_CREDENTIALS_JSON }}
           BIGQUERY_ADBC_PROJECT: ${{ vars.BIGQUERY_ADBC_PROJECT }}
           BIGQUERY_ADBC_DATASET: ${{ vars.BIGQUERY_ADBC_DATASET }}
         run: |
+          set -euo pipefail
           if [ -z "$BIGQUERY_ADBC_CREDENTIALS_JSON" ] || [ -z "$BIGQUERY_ADBC_PROJECT" ] || [ -z "$BIGQUERY_ADBC_DATASET" ]; then
             echo "Skipping Rust BigQuery ADBC probe; BIGQUERY_ADBC_CREDENTIALS_JSON secret plus BIGQUERY_ADBC_PROJECT/BIGQUERY_ADBC_DATASET vars are required."
             exit 0
           fi
-          CREDENTIALS_FILE="$(mktemp)"
+          while IFS= read -r secret_line; do
+            if [ -n "$secret_line" ]; then
+              echo "::add-mask::$secret_line"
+            fi
+          done <<< "$BIGQUERY_ADBC_CREDENTIALS_JSON"
+          umask 077
+          CREDENTIALS_FILE="$(mktemp "$RUNNER_TEMP/bq-adbc-creds.XXXXXX.json")"
+          trap 'rm -f "$CREDENTIALS_FILE"' ERR
           printf '%s' "$BIGQUERY_ADBC_CREDENTIALS_JSON" > "$CREDENTIALS_FILE"
-          echo "::add-mask::$BIGQUERY_ADBC_CREDENTIALS_JSON"
+          chmod 600 "$CREDENTIALS_FILE"
+          echo "SQLCTX_TEST_ADBC_BIGQUERY_CREDENTIALS_FILE=$CREDENTIALS_FILE" >> "$GITHUB_ENV"
           echo "SQLCTX_TEST_ADBC_BIGQUERY_DRIVER=bigquery" >> "$GITHUB_ENV"
           echo "SQLCTX_TEST_ADBC_BIGQUERY_DBOPTS=adbc.bigquery.sql.project_id=$BIGQUERY_ADBC_PROJECT,adbc.bigquery.sql.dataset_id=$BIGQUERY_ADBC_DATASET,adbc.bigquery.sql.auth_type=adbc.bigquery.sql.auth_type.json_credential_file,adbc.bigquery.sql.auth_credentials=$CREDENTIALS_FILE" >> "$GITHUB_ENV"
           echo "SQLCTX_TEST_ADBC_REQUIRE=bigquery" >> "$GITHUB_ENV"
+          trap - ERR
 
       - name: Export Snowflake ADBC driver for Rust
-        if: matrix.db == 'snowflake'
+        if: matrix.db == 'snowflake' && github.event_name != 'pull_request'
         env:
           SNOWFLAKE_ADBC_URI: ${{ secrets.SNOWFLAKE_ADBC_URI }}
         run: |
+          set -euo pipefail
           if [ -z "$SNOWFLAKE_ADBC_URI" ]; then
             echo "Skipping Rust Snowflake ADBC probe; SNOWFLAKE_ADBC_URI secret is required."
             exit 0
           fi
-          echo "::add-mask::$SNOWFLAKE_ADBC_URI"
+          while IFS= read -r secret_line; do
+            if [ -n "$secret_line" ]; then
+              echo "::add-mask::$secret_line"
+            fi
+          done <<< "$SNOWFLAKE_ADBC_URI"
           echo "SQLCTX_TEST_ADBC_SNOWFLAKE_DRIVER=snowflake" >> "$GITHUB_ENV"
           echo "SQLCTX_TEST_ADBC_SNOWFLAKE_URI=$SNOWFLAKE_ADBC_URI" >> "$GITHUB_ENV"
           echo "SQLCTX_TEST_ADBC_REQUIRE=snowflake" >> "$GITHUB_ENV"
@@ -491,6 +511,10 @@ jobs:
 
       - name: Run Rust ADBC probe
         run: cargo test --manifest-path sqlctx-rs/Cargo.toml --features adbc-exec --test adbc_driver_matrix
+
+      - name: Clean up temporary cloud credentials
+        if: always() && env.SQLCTX_TEST_ADBC_BIGQUERY_CREDENTIALS_FILE != ''
+        run: rm -f "$SQLCTX_TEST_ADBC_BIGQUERY_CREDENTIALS_FILE"
 
       - name: Save completed build caches
         if: ${{ !cancelled() }}

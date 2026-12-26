@@ -39,10 +39,10 @@ jobs:
         working-directory: sqlctx-rs
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust compilation
         if: github.event_name == 'pull_request'
@@ -64,10 +64,40 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_crate == true }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          RELEASE_COMMIT: ${{ github.sha }}
         run: |
+          set -euo pipefail
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
             echo "Skipping cargo publish because CARGO_REGISTRY_TOKEN is not configured."
             exit 0
+          fi
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid crate version in sqlctx-rs/Cargo.toml: $VERSION" >&2
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [[ "$REF_NAME" != "sqlctx-rs-v${VERSION}" && "$REF_NAME" != "rust-runtime-v${VERSION}" ]]; then
+              echo "Tag $REF_NAME does not match crate version $VERSION" >&2
+              exit 1
+            fi
+            git fetch --no-tags --depth=1 origin "refs/tags/$REF_NAME"
+            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$RELEASE_COMMIT" ]; then
+              echo "Tag $REF_NAME does not point to built commit $RELEASE_COMMIT" >&2
+              exit 1
+            fi
+          elif [ "$FULL_REF" = "refs/heads/main" ]; then
+            git fetch --no-tags --depth=1 origin main
+            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$RELEASE_COMMIT" ]; then
+              echo "Commit $RELEASE_COMMIT does not match origin/main" >&2
+              exit 1
+            fi
+          else
+            echo "Crate publish must run from main or a matching release tag (got $FULL_REF)" >&2
+            exit 1
           fi
 
           cargo publish --locked
@@ -99,10 +129,10 @@ jobs:
         working-directory: sqlctx-rs
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust compilation
         if: github.event_name == 'pull_request'
@@ -116,14 +146,17 @@ jobs:
 
       - name: Package CLI artifact
         shell: bash
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
         run: |
+          set -euo pipefail
           mkdir -p dist
 
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp ../target/release/sqlctx.exe "dist/sqlctx-${{ matrix.artifact }}.exe"
+            cp ../target/release/sqlctx.exe "dist/sqlctx-${ARTIFACT}.exe"
           else
-            cp ../target/release/sqlctx "dist/sqlctx-${{ matrix.artifact }}"
-            tar -czf "dist/sqlctx-${{ matrix.artifact }}.tar.gz" -C dist "sqlctx-${{ matrix.artifact }}"
+            cp ../target/release/sqlctx "dist/sqlctx-${ARTIFACT}"
+            tar -czf "dist/sqlctx-${ARTIFACT}.tar.gz" -C dist "sqlctx-${ARTIFACT}"
           fi
 
       - name: Install uv
@@ -135,18 +168,21 @@ jobs:
 
       - name: Smoke packaged CLI
         shell: bash
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
         run: |
+          set -euo pipefail
           if [ "$RUNNER_OS" = "Windows" ]; then
-            uv run --no-project tests/packaged_cli_smoke.py dist/sqlctx-${{ matrix.artifact }}.exe
+            uv run --no-project tests/packaged_cli_smoke.py "dist/sqlctx-${ARTIFACT}.exe"
           else
             mkdir -p dist/smoke
-            tar -xzf dist/sqlctx-${{ matrix.artifact }}.tar.gz -C dist/smoke
-            uv run --no-project tests/packaged_cli_smoke.py dist/smoke/sqlctx-${{ matrix.artifact }}
+            tar -xzf "dist/sqlctx-${ARTIFACT}.tar.gz" -C dist/smoke
+            uv run --no-project tests/packaged_cli_smoke.py "dist/smoke/sqlctx-${ARTIFACT}"
             rm -r dist/smoke
           fi
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sqlctx-cli-${{ matrix.artifact }}
           path: sqlctx-rs/dist/*
@@ -170,22 +206,39 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download CLI artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
 
       - name: Resolve release tag
         id: release
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' sqlctx-rs/Cargo.toml | head -n 1)
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid crate version in sqlctx-rs/Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
           else
-            VERSION=$(grep '^version = ' sqlctx-rs/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
             TAG="sqlctx-rs-v${VERSION}"
+          fi
+
+          if [[ ! "$TAG" =~ ^(sqlctx-rs|rust-runtime)-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          if [[ "$TAG" != "sqlctx-rs-v${VERSION}" && "$TAG" != "rust-runtime-v${VERSION}" ]]; then
+            echo "Release tag $TAG does not match crate version $VERSION" >&2
+            exit 1
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -193,11 +246,21 @@ jobs:
       - name: Create or update GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
         run: |
-          TAG="${{ steps.release.outputs.tag }}"
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$RELEASE_COMMIT" ]; then
+            echo "Release tag $TAG does not point to built commit $RELEASE_COMMIT" >&2
+            exit 1
           fi
+
+          # Avoid --clobber so published artifacts are never overwritten. Create the
+          # release if absent (tolerating concurrent creation by sibling workflows),
+          # then upload only this job's CLI assets.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --target "$RELEASE_COMMIT" --title "$TAG" --generate-notes || \
+              gh release view "$TAG" >/dev/null 2>&1
+          fi
+          gh release upload "$TAG" dist/*

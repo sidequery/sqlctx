@@ -13,7 +13,7 @@ runs:
   steps:
     # Upstream 1.11.0 publishes ARM macOS binaries, but no Intel macOS binary.
     # Bootstrap that host once, then reuse the pinned executable across jobs.
-    - uses: actions/cache/restore@v4
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       if: runner.os == 'macOS' && runner.arch == 'X64'
       id: intel
       with:
@@ -25,7 +25,7 @@ runs:
       shell: bash
       run: cargo install --git https://github.com/jdx/mr-boxington --rev 4ebd2af1eb7e70fee37ec8678c30c0619f5ed5af --locked --root "$RUNNER_TEMP/mbx-intel" mbx
 
-    - uses: actions/cache/save@v4
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       if: runner.os == 'macOS' && runner.arch == 'X64' && steps.intel.outputs.cache-hit != 'true'
       with:
         path: ${{ runner.temp }}/mbx-intel/bin/mbx
