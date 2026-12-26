@@ -16,8 +16,12 @@ silently rendering an empty (and therefore unscoped) predicate.
 
 from __future__ import annotations
 
+import math
 import re
+import uuid
+from collections.abc import Mapping
 from functools import cache
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -30,7 +34,7 @@ class SecurityPolicy(BaseModel):
             boolean expression over ``user`` (rendered as ``{{ (EXPR) }}`` and
             interpreted truthy/falsy). Defaults to ``True`` (no access restriction).
         row_filters: SQL filter templates rendered per-request over ``user`` and
-            AND-ed into the model's CTE (row-level security). Defaults to empty.
+            AND-ed into the model CTE (row-level security). Defaults to empty.
     """
 
     access: str | bool = Field(default=True, description="Access gate: bool or Jinja boolean expression over `user`")
@@ -43,6 +47,65 @@ class SecurityPolicy(BaseModel):
         return hash((self.access, tuple(self.row_filters)))
 
 
+class _UserNamespace:
+    """Key-only read proxy over ``user_attributes`` for Jinja policy templates.
+
+    Does not inherit from ``dict`` or ``Mapping`` so Python mapping methods like
+    ``items``, ``get``, ``keys``, and ``values`` never shadow missing attributes
+    or evaluate as truthy on ``{}``.
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Mapping[str, Any]):
+        object.__setattr__(self, "_data", dict(data))
+
+    def __getattr__(self, name: str) -> Any:
+        data = object.__getattribute__(self, "_data")
+        if name in data:
+            return _wrap_user_value(data[name])
+        raise AttributeError(name)
+
+    def __getitem__(self, key: str) -> Any:
+        data = object.__getattribute__(self, "_data")
+        if isinstance(key, str) and key in data:
+            return _wrap_user_value(data[key])
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in object.__getattribute__(self, "_data")
+
+    def __iter__(self):
+        return iter(object.__getattribute__(self, "_data"))
+
+    def __len__(self) -> int:
+        return len(object.__getattribute__(self, "_data"))
+
+    def __bool__(self) -> bool:
+        return bool(object.__getattribute__(self, "_data"))
+
+
+def _wrap_user_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _UserNamespace(value)
+    if isinstance(value, list):
+        return [_wrap_user_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_wrap_user_value(item) for item in value)
+    return value
+
+
+def _find_case_insensitive_field(items: list[Any], name: str) -> Any | None:
+    for item in items:
+        if item.name == name:
+            return item
+    lowered = name.lower()
+    for item in items:
+        if item.name.lower() == lowered:
+            return item
+    return None
+
+
 def enforce_field_visibility(
     graph,
     metrics: list[str] | None,
@@ -50,114 +113,312 @@ def enforce_field_visibility(
     filters: list[str] | None = None,
     order_by: list[str] | None = None,
     segments: list[str] | None = None,
+    *,
+    dialect: str | None = None,
+    parameters: dict[str, Any] | None = None,
 ) -> None:
-    """Reject every reference to a non-public semantic field.
+    """Reject every reference to a non-public or undeclared semantic field.
 
     This is shared by structured compilation and SQL-rewrite transports so
-    ``public: false`` cannot be bypassed by switching protocols or by using a
-    hidden field only as a filter/order oracle.
+    ``public: false`` and undeclared physical columns cannot be bypassed by
+    switching protocols, changing identifier case, using role aliases, or using
+    a hidden column as a filter/order/subquery oracle.
     """
     from sqlctx.core.semantic_layer import SecurityError
 
-    def check_field_visibility(model_name: str, field_name: str) -> None:
-        model = graph.models.get(model_name)
-        if model is None:
-            return
-        field = model.get_dimension(field_name) or model.get_metric(field_name)
-        if field is not None:
-            if not field.public:
-                raise SecurityError(f"Field '{model_name}.{field_name}' is not public")
-            return
-        # Declared names (including names containing __) take precedence over
-        # time-granularity notation, just as they do during filter compilation.
+    if getattr(graph, "_adjacency_dirty", False):
+        graph.build_adjacency()
+
+    model_lookup: dict[str, tuple[str, Any]] = {}
+    table_lookup: dict[str, tuple[str, Any]] = {}
+    for name, model in graph.models.items():
+        model_lookup[name.lower()] = (name, model)
+        table_name = getattr(model, "table", None)
+        if isinstance(table_name, str) and table_name:
+            bare_table = table_name.rsplit(".", 1)[-1].strip('"`[]').lower()
+            table_lookup.setdefault(bare_table, (name, model))
+    for role_name, canonical_name in getattr(graph, "_role_models", {}).items():
+        if canonical_name in graph.models and role_name.lower() not in model_lookup:
+            model_lookup[role_name.lower()] = (role_name, graph.models[canonical_name])
+
+    graph_metric_lookup = {name.lower(): (name, metric) for name, metric in graph.metrics.items()}
+    table_calc_names = {name.lower() for name in getattr(graph, "table_calculations", {})}
+
+    def resolve_model(model_name: str, *, allow_physical_table: bool = False) -> tuple[str, Any] | None:
+        try:
+            return model_name, graph.get_model(model_name)
+        except KeyError:
+            pass
+        lowered = model_name.lower()
+        found = model_lookup.get(lowered)
+        if found is not None:
+            return found
+        if lowered.endswith("_cte"):
+            stripped = lowered.removesuffix("_cte")
+            found = model_lookup.get(stripped)
+            if found is not None:
+                return found
+        if allow_physical_table:
+            return table_lookup.get(lowered)
+        return None
+
+    def find_declared_field(model: Any, field_name: str) -> tuple[Any | None, Any | None, bool]:
+        """Return (exact_field, base_time_dim, granularity_matched)."""
+        exact = _find_case_insensitive_field(model.dimensions, field_name) or _find_case_insensitive_field(
+            model.metrics, field_name
+        )
+        base_dim = None
+        granularity_matched = False
         if "__" in field_name:
             base_name, granularity = field_name.rsplit("__", 1)
-            dimension = model.get_dimension(base_name)
-            if dimension is not None and dimension.type == "time":
+            base_dim = _find_case_insensitive_field(model.dimensions, base_name)
+            if base_dim is not None and base_dim.type == "time":
                 try:
-                    dimension.with_granularity(granularity)
+                    base_dim.with_granularity(granularity)
+                    granularity_matched = True
                 except ValueError:
-                    return
-                check_field_visibility(model_name, base_name)
+                    pass
+        return exact, base_dim, granularity_matched
+
+    def check_field_visibility(model_name: str, field_name: str, *, require_declared: bool = True) -> None:
+        resolved = resolve_model(model_name)
+        if resolved is None:
+            return
+        canonical_model_name, model = resolved
+        exact, base_dim, granularity_matched = find_declared_field(model, field_name)
+        if exact is not None and not getattr(exact, "public", True):
+            raise SecurityError(f"Field '{canonical_model_name}.{exact.name}' is not public")
+        # Projection parsing treats a trailing __<granularity> as a grain even
+        # when an exact field name exists; check the base dimension too so a
+        # public created__day cannot expose a private created timestamp.
+        if base_dim is not None and not getattr(base_dim, "public", True):
+            raise SecurityError(f"Field '{canonical_model_name}.{base_dim.name}' is not public")
+        if require_declared and exact is None and not granularity_matched:
+            raise SecurityError(f"Field '{canonical_model_name}.{field_name}' is not public (undeclared)")
+
+    def is_declared_public_on_model(model_name: str, field_name: str) -> bool:
+        resolved = resolve_model(model_name)
+        if resolved is None:
+            return False
+        _canonical_name, model = resolved
+        exact, base_dim, granularity_matched = find_declared_field(model, field_name)
+        if exact is not None:
+            if not getattr(exact, "public", True):
+                return False
+            if base_dim is not None and not getattr(base_dim, "public", True):
+                return False
+            return True
+        if granularity_matched and base_dim is not None:
+            return bool(getattr(base_dim, "public", True))
+        return False
+
+    candidate_models: set[str] = set()
+    ref_pattern = re.compile(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b")
+
+    def add_candidate_model(name: str) -> None:
+        resolved = resolve_model(name)
+        if resolved is not None:
+            candidate_models.add(resolved[0])
+
+    def collect_graph_metric_models(metric_name: str, seen: set[str]) -> None:
+        lowered = metric_name.lower()
+        if lowered in seen:
+            return
+        seen.add(lowered)
+        entry = graph_metric_lookup.get(lowered)
+        if entry is None:
+            return
+        canonical_name, metric = entry
+        owner = getattr(graph, "metric_owners", {}).get(canonical_name)
+        if owner:
+            add_candidate_model(owner)
+        for text in (
+            getattr(metric, "sql", None),
+            getattr(metric, "numerator", None),
+            getattr(metric, "denominator", None),
+            getattr(metric, "base_metric", None),
+            *(getattr(metric, "filters", None) or ()),
+        ):
+            if not isinstance(text, str):
+                continue
+            for m_name, _f_name in ref_pattern.findall(text):
+                add_candidate_model(m_name)
+            if text.lower() in graph_metric_lookup:
+                collect_graph_metric_models(text, seen)
+        extract_deps = getattr(graph, "extract_metric_dependencies", None)
+        if callable(extract_deps):
+            try:
+                for dep in extract_deps(metric):
+                    if "." in dep:
+                        add_candidate_model(dep.split(".", 1)[0])
+                    elif dep.lower() in graph_metric_lookup:
+                        collect_graph_metric_models(dep, seen)
+            except Exception:
+                pass
+
+    selected_order_aliases: set[str] = set()
 
     for ref in dimensions or []:
         if "." not in ref:
+            selected_order_aliases.add(ref.lower())
             continue
         model_name, field_name = ref.split(".", 1)
-        check_field_visibility(model_name, field_name)
-        # Projection parsing treats the final __ suffix as a granularity even
-        # when a field with that exact name exists. Check the actual input too:
-        # a public created__day must not expose a private created timestamp.
-        # Keep the exact-name check above, since a declared private field must
-        # not become selectable merely because its base dimension is public.
-        if "__" in field_name:
-            base_name = field_name.rsplit("__", 1)[0]
-            model = graph.models.get(model_name)
-            dimension = model.get_dimension(base_name) if model is not None else None
-            if dimension is not None and not dimension.public:
-                raise SecurityError(f"Field '{model_name}.{base_name}' is not public")
+        add_candidate_model(model_name)
+        selected_order_aliases.add(field_name.lower())
+        selected_order_aliases.add(f"{model_name}__{field_name}".lower())
+        check_field_visibility(model_name, field_name, require_declared=True)
 
     for metric_ref in metrics or []:
+        gm_entry = graph_metric_lookup.get(metric_ref.lower())
+        if gm_entry is not None:
+            gm_name, gm = gm_entry
+            if not getattr(gm, "public", True):
+                raise SecurityError(f"Field '{gm_name}' is not public")
+            selected_order_aliases.add(gm_name.lower())
+            collect_graph_metric_models(gm_name, set())
+            continue
         if "." not in metric_ref:
-            metric = graph.metrics.get(metric_ref)
-            if metric is not None and not getattr(metric, "public", True):
-                raise SecurityError(f"Field '{metric_ref}' is not public")
+            selected_order_aliases.add(metric_ref.lower())
+            for m_name, model in graph.models.items():
+                found_metric = _find_case_insensitive_field(model.metrics, metric_ref)
+                if found_metric is not None:
+                    add_candidate_model(m_name)
+                    if not getattr(found_metric, "public", True):
+                        raise SecurityError(f"Field '{m_name}.{found_metric.name}' is not public")
             continue
         model_name, field_name = metric_ref.split(".", 1)
-        check_field_visibility(model_name, field_name)
+        add_candidate_model(model_name)
+        selected_order_aliases.add(field_name.lower())
+        selected_order_aliases.add(f"{model_name}__{field_name}".lower())
+        check_field_visibility(model_name, field_name, require_declared=True)
 
     for segment_ref in segments or []:
         if "." not in segment_ref:
             continue
         model_name, segment_name = segment_ref.split(".", 1)
-        model = graph.models.get(model_name)
-        if model is None:
+        add_candidate_model(model_name)
+        resolved = resolve_model(model_name)
+        if resolved is None:
             continue
-        segment = model.get_segment(segment_name) if hasattr(model, "get_segment") else None
+        canonical_model_name, model = resolved
+        segment = _find_case_insensitive_field(getattr(model, "segments", []), segment_name)
         if segment is not None and not getattr(segment, "public", True):
-            raise SecurityError(f"Segment '{model_name}.{segment_name}' is not public")
+            raise SecurityError(f"Segment '{canonical_model_name}.{segment.name}' is not public")
 
     if not filters and not order_by:
         return
-    from sqlglot import exp, parse_one
 
-    ref_pattern = re.compile(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b")
-    expression_refs = [*(filters or []), *(order_by or [])]
-    candidate_models = {
-        ref.split(".", 1)[0]
-        for ref in [*(metrics or []), *(dimensions or []), *(segments or [])]
-        if "." in ref and ref.split(".", 1)[0] in graph.models
-    }
-    candidate_models.update(
-        model_name
-        for raw in expression_refs
-        for model_name, _field_name in ref_pattern.findall(raw)
-        if model_name in graph.models
-    )
-    if not candidate_models and len(graph.models) == 1:
+    from sqlglot import exp, parse_one
+    from sqlglot.errors import SqlglotError
+
+    from sqlctx.core.parameter import ParameterSet
+    from sqlctx.core.template import is_sql_template
+    from sqlctx.sql.fragment import replace_outside_sql_protected
+
+    param_set = ParameterSet(graph.parameters, parameters, dialect=dialect) if graph.parameters else None
+
+    def parse_expression(raw: str, *, is_order: bool) -> exp.Expression:
+        text = raw
+        if param_set is not None and is_sql_template(text):
+            try:
+                text = param_set.interpolate(text)
+            except Exception as exc:
+                raise SecurityError(f"Could not interpolate expression for visibility enforcement: {raw!r}") from exc
+        # Support internal {model}.field predicates safely during AST parse.
+        has_model_placeholder = "{model}" in text
+        if has_model_placeholder:
+            text = replace_outside_sql_protected(text, "{model}", "__sqlctx_model_placeholder")
+        wrapper = f"SELECT 1 ORDER BY {text}" if is_order else f"SELECT 1 WHERE {text}"
+        try:
+            statement = parse_one(wrapper, read=dialect)
+        except SqlglotError as exc:
+            raise SecurityError(f"Could not parse expression for visibility enforcement: {raw!r}") from exc
+        if not isinstance(statement, exp.Select):
+            raise SecurityError(f"Invalid expression for visibility enforcement: {raw!r}")
+        clause = statement.args.get("order" if is_order else "where")
+        if clause is None:
+            raise SecurityError(f"Invalid expression for visibility enforcement: {raw!r}")
+        return clause
+
+    parsed_items: list[tuple[exp.Expression, bool]] = []
+    for raw in filters or []:
+        parsed_items.append((parse_expression(raw, is_order=False), False))
+    for raw in order_by or []:
+        parsed_items.append((parse_expression(raw, is_order=True), True))
+
+    for clause, _is_order in parsed_items:
+        for column in clause.find_all(exp.Column):
+            if column.table and column.table != "__sqlctx_model_placeholder":
+                add_candidate_model(column.table)
+
+    if not candidate_models:
         candidate_models.update(graph.models)
 
-    for raw in expression_refs:
-        for model_name, field_name in ref_pattern.findall(raw):
-            check_field_visibility(model_name, field_name)
+    def local_subquery_tables(column: exp.Column, wrapper_select: exp.Select | None) -> set[str]:
+        select = column.find_ancestor(exp.Select)
+        if select is None or select is wrapper_select:
+            return set()
+        tables: set[str] = set()
+        for table in select.find_all(exp.Table):
+            if table.find_ancestor(exp.Select) is select:
+                if table.name:
+                    tables.add(table.name.lower())
+                if table.alias:
+                    tables.add(table.alias.lower())
+        return tables
 
-        try:
-            parsed = parse_one(raw)
-        except Exception:
-            continue
-        for column in parsed.find_all(exp.Column):
+    for clause, is_order in parsed_items:
+        wrapper_select = clause.parent if isinstance(clause.parent, exp.Select) else None
+        for column in clause.find_all(exp.Column):
             field_name = column.name
-            model_names = [column.table] if column.table in graph.models else candidate_models
-            for model_name in model_names:
-                check_field_visibility(model_name, field_name)
+            if not field_name:
+                continue
+            table_name = column.table
+            if table_name == "__sqlctx_model_placeholder":
+                table_name = ""
+            if table_name:
+                resolved = resolve_model(table_name, allow_physical_table=True)
+                if resolved is not None:
+                    check_field_visibility(resolved[0], field_name, require_declared=True)
+                    continue
+                local_tables = local_subquery_tables(column, wrapper_select)
+                if table_name.lower() in local_tables:
+                    continue
+                raise SecurityError(f"Field '{table_name}.{field_name}' is not public (unknown model)")
+
+            # Unqualified column reference: fail closed if any candidate model
+            # marks it non-public, or if no candidate model / public graph metric
+            # declares it at all.
+            local_tables = local_subquery_tables(column, wrapper_select)
+            if local_tables and not any(t in model_lookup or t in table_lookup for t in local_tables):
+                continue
+
+            gm_entry = graph_metric_lookup.get(field_name.lower())
+            if gm_entry is not None:
+                gm_name, gm = gm_entry
+                if not getattr(gm, "public", True):
+                    raise SecurityError(f"Field '{gm_name}' is not public")
+
+            # Always check non-public fields across candidate models first so a
+            # private model dimension cannot hide behind a public graph metric.
+            for model_name in sorted(candidate_models):
+                check_field_visibility(model_name, field_name, require_declared=False)
+
+            if gm_entry is not None:
+                continue
+            if is_order and (field_name.lower() in selected_order_aliases or field_name.lower() in table_calc_names):
+                continue
+            if any(is_declared_public_on_model(model_name, field_name) for model_name in candidate_models):
+                continue
+            raise SecurityError(f"Field '{field_name}' is not public (undeclared)")
 
 
 def _sql_literal(value, dialect: str | None = None) -> str:
     """Convert a value produced by a ``{{ }}`` output to a safe SQL literal string.
 
-    Strings are single-quoted with embedded quotes doubled; bools become TRUE/FALSE;
-    ints/floats render bare; None becomes NULL. Unsupported types raise so a caller
-    cannot smuggle an object whose ``repr``/``str`` is attacker-controlled SQL.
+    Strings are quoted with dialect-safe escaping; bools become TRUE/FALSE;
+    finite ints/floats render bare; None becomes NULL. Unsupported types and
+    non-finite floats raise so a caller cannot smuggle attacker-controlled SQL.
     """
     from jinja2 import Undefined
 
@@ -168,47 +429,43 @@ def _sql_literal(value, dialect: str | None = None) -> str:
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise TypeError(f"non-finite numeric value for a row filter: {value!r}")
         return str(value)
     if value is None:
         return "NULL"
     if isinstance(value, str):
-        if dialect is not None:
-            from sqlglot import exp
+        from sqlctx.core.template import _format_sql_string_literal
 
-            return exp.Literal.string(value).sql(dialect=dialect)
-        return "'" + value.replace("'", "''") + "'"
+        return _format_sql_string_literal(value, dialect=dialect)
     raise TypeError(f"unsupported user-attribute type for a row filter: {type(value).__name__}")
 
 
 @cache
 def policy_environments():
     """Initialize the Python policy renderers once, independently of the native engine."""
-    from jinja2 import Environment, StrictUndefined
+    from jinja2 import StrictUndefined
+
+    from sqlctx.core.template import _SafeTemplateEnvironment
 
     # Missing attributes must raise, never render an empty predicate. Quote
     # only row-filter outputs so access gates and conditionals see raw values.
-    access = Environment(autoescape=False, undefined=StrictUndefined)
-    row_filter = Environment(autoescape=False, undefined=StrictUndefined, finalize=_sql_literal)
+    access = _SafeTemplateEnvironment(autoescape=False, undefined=StrictUndefined)
+    access.globals.clear()
+    row_filter = _SafeTemplateEnvironment(autoescape=False, undefined=StrictUndefined, finalize=_sql_literal)
+    row_filter.globals.clear()
     return access, row_filter
-
-
-# Matches a single- or double-quote pair immediately hugging a ``{{ ... }}`` placeholder,
-# e.g. ``'{{ user.region }}'``. Such author quotes are stripped before rendering because the
-# value already renders as a complete, correctly-quoted SQL literal; leaving the author quotes
-# would double-quote strings (``''US''``) and, for the unquoted form, is what allowed injection.
-_HUGGING_QUOTES = re.compile(r"(['\"])\s*(\{\{.*?\}\})\s*\1")
 
 
 def render_row_filter(filter_template: str, user_attributes: dict, *, dialect: str | None = None) -> str:
     """Render a row-filter template against user attributes as a safe SQL fragment.
 
-    The only namespace exposed is ``user``. Every ``{{ user.x }}`` renders as a
-    complete, type-correct SQL literal (strings always single-quoted and escaped),
-    so an attribute value can never break out of its predicate -- this holds for
-    BOTH the quoted (``col = '{{ user.x }}'``) and unquoted (``col = {{ user.x }}``)
-    template forms; author quotes hugging a placeholder are stripped first.
-    Rendering uses ``StrictUndefined`` so a filter referencing an attribute the
-    caller did not supply raises rather than silently rendering an unscoped predicate.
+    The only namespace exposed is ``user`` (wrapped in a key-only namespace proxy
+    so mapping methods such as ``items``/``get`` cannot shadow missing keys).
+    Every ``{{ ... }}`` output is captured as an opaque marker and substituted
+    after SQL tokenization so embedded placeholders (``LIKE '{{ user.prefix }}%'``),
+    multiline placeholders, and dialect-specific escape characters can never
+    break out of their SQL quoting context.
 
     Args:
         filter_template: SQL filter template, e.g. ``"tenant_id = {{ user.tenant_id }}"``.
@@ -220,22 +477,51 @@ def render_row_filter(filter_template: str, user_attributes: dict, *, dialect: s
 
     Raises:
         SecurityError: If the template references an undefined ``user`` attribute,
-            is otherwise malformed, or an attribute has an unsupported type.
+            violates sandbox rules, has invalid SQL quoting, or an attribute has
+            an unsupported type.
     """
-    from jinja2 import TemplateError, UndefinedError
+    from jinja2 import StrictUndefined, TemplateError, UndefinedError, nodes
+    from jinja2.visitor import NodeTransformer
+    from sqlglot import Dialect
+    from sqlglot.errors import TokenError
+    from sqlglot.tokens import TokenType
 
     # Imported lazily to avoid a circular import (semantic_layer imports this module).
     from sqlctx.core.semantic_layer import SecurityError
+    from sqlctx.core.template import (
+        _BACKSLASH_ESCAPE_DIALECTS,
+        _format_sql_string_literal,
+        _SafeTemplateEnvironment,
+    )
+
+    marker_prefix = "sqlctx_policy_" + uuid.uuid4().hex + "_"
+    emit_filter = "_sqlctx_policy_emit_" + uuid.uuid4().hex
+    outputs: dict[str, Any] = {}
+
+    def capture(value):
+        # Validate eagerly (including StrictUndefined / non-finite / unsupported types).
+        _sql_literal(value, dialect=dialect)
+        marker = marker_prefix + str(len(outputs)) + "_end"
+        outputs[marker] = value
+        return marker
+
+    class FormatOutputs(NodeTransformer):
+        def visit_Output(self, node, *args, **kwargs):  # noqa: N802 - Jinja visitor API
+            node.nodes = [
+                child if isinstance(child, nodes.TemplateData) else nodes.Filter(child, emit_filter, [], [], None, None)
+                for child in node.nodes
+            ]
+            return node
+
+    env = _SafeTemplateEnvironment(autoescape=False, undefined=StrictUndefined)
+    env.globals.clear()
+    env.filters[emit_filter] = capture
+    user_proxy = _UserNamespace(user_attributes if user_attributes is not None else {})
 
     try:
-        normalized = _HUGGING_QUOTES.sub(r"\2", filter_template)
-        _, environment = policy_environments()
-        if dialect is not None:
-            environment = environment.overlay(finalize=lambda value: _sql_literal(value, dialect))
-        template = environment.from_string(normalized)
-        # Pass RAW attributes: the environment's finalize quotes each {{ }} output into a SQL
-        # literal, while {% if %}/comparisons see real values (so booleans and equality work).
-        return template.render(user=user_attributes if user_attributes is not None else {})
+        tree = FormatOutputs().visit(env.parse(filter_template))
+        template = env.template_class.from_code(env, env.compile(tree), env.globals, None)
+        rendered = template.render(user=user_proxy)
     except UndefinedError as exc:
         raise SecurityError(
             f"Row filter {filter_template!r} references an undefined user attribute: {exc}. "
@@ -245,6 +531,43 @@ def render_row_filter(filter_template: str, user_attributes: dict, *, dialect: s
         raise SecurityError(f"Row filter {filter_template!r} has an unsupported attribute value: {exc}") from exc
     except TemplateError as exc:
         raise SecurityError(f"Row filter {filter_template!r} failed to render: {exc}") from exc
+
+    if not outputs:
+        return rendered
+
+    try:
+        tokens = Dialect.get_or_raise(dialect).tokenize(rendered)
+    except TokenError as exc:
+        raise SecurityError(f"Row filter {filter_template!r} has invalid SQL quoting") from exc
+
+    dialect_name = (dialect or "").lower()
+    replacements: dict[tuple[int, int], str] = {}
+    literal_values: dict[tuple[int, int], str] = {}
+    for marker, value in outputs.items():
+        start = rendered.find(marker)
+        token = next((tok for tok in tokens if tok.start <= start <= tok.end), None)
+        if token is None or marker not in token.text:
+            raise SecurityError(f"Row filter {filter_template!r} output requires a SQL value context")
+        if token.token_type in {TokenType.STRING, TokenType.BYTE_STRING}:
+            prefix = rendered[token.start : start]
+            if token.token_type == TokenType.BYTE_STRING or dialect_name in _BACKSLASH_ESCAPE_DIALECTS:
+                if (len(prefix) - len(prefix.rstrip("\\"))) % 2:
+                    raise SecurityError(
+                        f"Row filter {filter_template!r} output cannot follow an unpaired SQL escape character"
+                    )
+            text_value = value if isinstance(value, str) else _sql_literal(value, dialect=dialect)
+            key = (token.start, token.end + 1)
+            literal_values[key] = literal_values.get(key, token.text).replace(marker, text_value)
+        elif token.token_type == TokenType.VAR and token.text == marker:
+            replacements[(token.start, token.end + 1)] = _sql_literal(value, dialect=dialect)
+        else:
+            raise SecurityError(f"Row filter {filter_template!r} output requires a SQL value context")
+
+    for key, literal_text in literal_values.items():
+        replacements[key] = _format_sql_string_literal(literal_text, dialect=dialect)
+    for (start, end), replacement in sorted(replacements.items(), reverse=True):
+        rendered = rendered[:start] + replacement + rendered[end:]
+    return rendered
 
 
 def evaluate_access(access: str | bool, user_attributes: dict | None) -> bool:
@@ -267,7 +590,7 @@ def evaluate_access(access: str | bool, user_attributes: dict | None) -> bool:
     if isinstance(access, bool):
         return access
 
-    from jinja2 import TemplateError, UndefinedError
+    from jinja2 import TemplateError, Undefined, UndefinedError
 
     from sqlctx.core.semantic_layer import SecurityError
 
@@ -282,8 +605,13 @@ def evaluate_access(access: str | bool, user_attributes: dict | None) -> bool:
         # compile_expression evaluates a single Jinja expression and returns its
         # native Python value, so `user.role == 'admin'` yields a real bool.
         environment, _ = policy_environments()
-        expr = environment.compile_expression(expr_source)
-        return bool(expr(user=user_attributes if user_attributes is not None else {}))
+        expr = environment.compile_expression(expr_source, undefined_to_none=False)
+        user_proxy = _UserNamespace(user_attributes if user_attributes is not None else {})
+        result = expr(user=user_proxy)
+        if isinstance(result, Undefined):
+            # StrictUndefined.__bool__() returns False instead of raising; force UndefinedError.
+            str(result)
+        return bool(result)
     except UndefinedError as exc:
         raise SecurityError(
             f"Access expression {access!r} references an undefined user attribute: {exc}. "

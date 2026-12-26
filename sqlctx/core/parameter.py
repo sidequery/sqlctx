@@ -6,10 +6,28 @@ Use Jinja variables and filters for dynamic SQL generation instead.
 Parameters will be removed in a future version.
 """
 
+import math
+import re
+import uuid
 import warnings
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+_UNQUOTED_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_YESNO_TRUE = frozenset({"true", "1", "yes", "on", "y", "t"})
+_YESNO_FALSE = frozenset({"false", "0", "no", "off", "n", "f"})
+_SIMPLE_PARAM_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+def _in_allowed_values(value: Any, allowed_values: list[Any]) -> bool:
+    """Membership check that distinguishes bool from int/float."""
+    for allowed in allowed_values:
+        if isinstance(value, bool) != isinstance(allowed, bool):
+            continue
+        if value == allowed:
+            return True
+    return False
 
 
 class Parameter(BaseModel):
@@ -51,17 +69,32 @@ class Parameter(BaseModel):
 
         Args:
             value: Raw parameter value
+            dialect: Optional SQL dialect for string literal escaping
 
         Returns:
             Formatted value safe for SQL
 
         Raises:
-            ValueError: If value is invalid for parameter type
+            ValueError: If value is invalid for parameter type or outside allowed_values
         """
         if value is None:
-            value = self.default_value
+            if self.default_to_today and self.type == "date":
+                from datetime import date
+
+                value = date.today().isoformat()
+            else:
+                value = self.default_value
+
+        if value is None:
+            if self.allowed_values is not None and not _in_allowed_values(None, self.allowed_values):
+                raise ValueError(f"Parameter '{self.name}' value None is not in allowed_values")
+            if self.type == "unquoted":
+                raise ValueError(f"Unquoted parameter '{self.name}' cannot be None")
+            return "NULL"
 
         if self.type in {"string", "date"}:
+            if self.allowed_values is not None and not _in_allowed_values(value, self.allowed_values):
+                raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
             from sqlctx.runtime import native_authoring
 
             if native_authoring():
@@ -69,38 +102,69 @@ class Parameter(BaseModel):
 
                 return get_rust_module().catalog_literal(str(value), dialect or "duckdb")
 
-            from sqlglot import exp
+            from sqlctx.core.template import _format_sql_string_literal
 
             # Dialects differ on backslash escaping; let their literal generator
             # preserve the value. Date coercion remains the database's job.
-            return exp.Literal.string(str(value)).sql(dialect=dialect)
+            return _format_sql_string_literal(str(value), dialect=dialect)
         elif self.type == "number":
-            # Validate that value is actually numeric to prevent SQL injection
+            # Reject booleans (bool is a subclass of int in Python) and non-finite floats.
+            if isinstance(value, bool):
+                raise ValueError(f"Numeric parameter must not be bool, got {value!r}")
             if isinstance(value, (int, float)):
-                return str(value)
+                if not math.isfinite(value):
+                    raise ValueError(f"Invalid numeric value: {value}")
+                numeric_value: int | float = value
+                formatted = str(value)
             elif isinstance(value, str):
-                # Try to parse as float to ensure it's valid
                 try:
                     parsed = float(value)
-                    # Check for NaN and infinity
-                    if not (-float("inf") < parsed < float("inf")):
-                        raise ValueError(f"Invalid numeric value: {value}")
-                    return str(parsed)
                 except (ValueError, TypeError) as e:
                     raise ValueError(f"Invalid numeric parameter value: {value}") from e
+                if not math.isfinite(parsed):
+                    raise ValueError(f"Invalid numeric value: {value}")
+                numeric_value = parsed
+                formatted = str(parsed)
             else:
                 raise ValueError(f"Numeric parameter must be int, float, or numeric string, got {type(value).__name__}")
+            if self.allowed_values is not None and not (
+                _in_allowed_values(value, self.allowed_values) or _in_allowed_values(numeric_value, self.allowed_values)
+            ):
+                raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
+            return formatted
         elif self.type == "unquoted":
             # Unquoted (for table names, column names, etc.)
-            # This is inherently dangerous - validate it's a safe identifier
-            str_value = str(value)
-            if not str_value.replace("_", "").replace(".", "").isalnum():
-                raise ValueError(f"Unquoted parameter must be alphanumeric with underscores/dots only: {value}")
-            return str_value
+            # This is inherently dangerous - validate against strict identifier regex.
+            if not isinstance(value, str) or not _UNQUOTED_IDENTIFIER_RE.fullmatch(value):
+                raise ValueError(
+                    f"Unquoted parameter must be alphanumeric identifier with underscores/dots only: {value!r}"
+                )
+            if self.allowed_values is not None and not _in_allowed_values(value, self.allowed_values):
+                raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
+            return value
         elif self.type == "yesno":
-            # Boolean
-            return "TRUE" if value else "FALSE"
+            if isinstance(value, bool):
+                bool_value = value
+            elif isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in _YESNO_TRUE:
+                    bool_value = True
+                elif lowered in _YESNO_FALSE:
+                    bool_value = False
+                else:
+                    raise ValueError(f"Invalid yesno parameter value: {value!r}")
+            elif isinstance(value, int) and value in (0, 1):
+                bool_value = bool(value)
+            else:
+                raise ValueError(f"Invalid yesno parameter value: {value!r}")
+            if self.allowed_values is not None and not (
+                _in_allowed_values(value, self.allowed_values) or _in_allowed_values(bool_value, self.allowed_values)
+            ):
+                raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
+            return "TRUE" if bool_value else "FALSE"
         else:
+            if self.allowed_values is not None and not _in_allowed_values(value, self.allowed_values):
+                raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
             return str(value)
 
 
@@ -162,40 +226,45 @@ class ParameterSet:
         value = self.get(name)
         return param.format_value(value, dialect=self.dialect)
 
-    def interpolate(self, sql: str) -> str:
+    def interpolate(self, sql: str, *, allow_templates: bool = True) -> str:
         """Interpolate parameters into SQL string.
 
         Supports both simple {{ parameter_name }} and full Jinja templates.
+        All template interpolation is routed through SQL-tokenizer-aware
+        rendering so placeholders inside SQL string literals cannot invert
+        quotes. When ``self.parameters`` is empty, returns ``sql`` untouched
+        without invoking Jinja.
 
         Args:
             sql: SQL with parameter placeholders or templates
+            allow_templates: When False, never invoke Jinja control/expression
+                evaluation; only substitute declared ``{{ param_name }}``
+                placeholders via SQL-tokenizer-aware marker replacement.
 
         Returns:
             SQL with parameters interpolated
         """
-        import re
+        from sqlctx.core.template import _substitute_markers_in_sql, is_sql_template, render_parameter_template
 
-        from sqlctx.core.template import is_sql_template, render_parameter_template
+        if not self.parameters or not is_sql_template(sql):
+            return sql
 
-        # Check if this is a full Jinja template (has conditionals, loops, etc.)
-        if is_sql_template(sql) and any(marker in sql for marker in ["{%", "{#"]):
-            # Use full template rendering
-            # Build context with raw parameter values
-            context = {}
-            for name in self.parameters:
-                context[name] = self.get(name)
-            return render_parameter_template(sql, context, self.parameters, dialect=self.dialect)
+        if not allow_templates:
+            marker_prefix = "sqlctx_value_" + uuid.uuid4().hex + "_"
+            outputs: dict[str, tuple[Any, Parameter | None, str | None]] = {}
 
-        # Otherwise use simple parameter substitution with SQL formatting
-        # Find all {{ parameter_name }} patterns
-        pattern = r"\{\{\s*(\w+)\s*\}\}"
+            def replace_known(match: re.Match[str]) -> str:
+                param_name = match.group(1)
+                if param_name not in self.parameters:
+                    return match.group(0)
+                marker = marker_prefix + str(len(outputs)) + "_end"
+                outputs[marker] = (self.get(param_name), self.parameters[param_name], None)
+                return marker
 
-        def replace(match):
-            param_name = match.group(1)
-            if param_name in self.parameters:
-                return self.format(param_name)
-            else:
-                # Leave unchanged if not a parameter
-                return match.group(0)
+            rendered = _SIMPLE_PARAM_RE.sub(replace_known, sql)
+            if not outputs:
+                return sql
+            return _substitute_markers_in_sql(rendered, outputs, dialect=self.dialect)
 
-        return re.sub(pattern, replace, sql)
+        context = {name: self.get(name) for name in self.parameters}
+        return render_parameter_template(sql, context, self.parameters, dialect=self.dialect)
