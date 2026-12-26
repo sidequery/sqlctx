@@ -5,90 +5,110 @@
  * Renders metric cards with sparklines and dimension leaderboards.
  */
 
-import { tableFromIPC } from "apache-arrow";
+import { DataType, DateUnit, TimeUnit, tableFromIPC } from "apache-arrow";
 import {
   formatValue as formatUiValue,
   removeFilterValue,
   renderDimensionLeaderboardCards as mountDimensionLeaderboards,
   renderFilterPills as mountFilterPills,
   renderMetricSummaryCards as mountMetricCards,
+  renderSelectOptions,
   renderState as mountState,
   toggleFilterValue,
+  unmountContainer,
 } from "../plugins/sqlctx/skills/webapp-builder/assets/ui-dist/sqlctx-ui-static.js";
 
 // ============================================================================
 // Utility Functions
 // ============================================================================
 
-function formatNumber(value, format = "number") {
-  if (value == null) return "—";
-  if (typeof value === "bigint") {
-    return value.toLocaleString("en-US");
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (/^-?\d+$/.test(trimmed)) {
-      try {
-        return BigInt(trimmed).toLocaleString("en-US");
-      } catch {}
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+
+function formatDecimalValue(unscaledStr, scale) {
+  const negative = unscaledStr.startsWith("-");
+  const rawDigits = (negative ? unscaledStr.slice(1) : unscaledStr).replace(/^0+(?=\d)/, "") || "0";
+  if (rawDigits === "0") return 0;
+
+  try {
+    const unscaled = BigInt(unscaledStr);
+    if (unscaled >= MIN_SAFE_BIGINT && unscaled <= MAX_SAFE_BIGINT && Math.abs(scale) <= 20) {
+      const num = Number(`${unscaledStr}e${-scale}`);
+      if (Number.isFinite(num)) return num;
     }
-    const parsed = Number(trimmed);
-    if (!Number.isFinite(parsed)) return "—";
-    return formatUiValue(parsed, { format });
+  } catch {
+    // Fall through to exact decimal string representation.
   }
-  const numericValue = Number(value);
-  if (!Number.isFinite(numericValue)) return "—";
-  return formatUiValue(numericValue, { format });
+
+  const sign = negative ? "-" : "";
+  if (scale === 0) return `${sign}${rawDigits}`;
+  if (scale < 0) return `${sign}${rawDigits}${"0".repeat(-scale)}`;
+  if (rawDigits.length <= scale) {
+    return `${sign}0.${"0".repeat(scale - rawDigits.length)}${rawDigits}`;
+  }
+  const split = rawDigits.length - scale;
+  return `${sign}${rawDigits.slice(0, split)}.${rawDigits.slice(split)}`;
+}
+
+function epochToDate(value) {
+  if (typeof value === "bigint") {
+    const abs = value < 0n ? -value : value;
+    let msBig = value;
+    if (abs >= 100_000_000_000_000_000n) msBig = value / 1_000_000n; // nanoseconds
+    else if (abs >= 100_000_000_000_000n) msBig = value / 1_000n; // microseconds
+    const ms = Number(msBig);
+    return Number.isFinite(ms) ? new Date(ms) : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const abs = Math.abs(value);
+    let ms = value;
+    if (abs >= 1e17) ms = Math.trunc(value / 1e6); // nanoseconds
+    else if (abs >= 1e14) ms = Math.trunc(value / 1e3); // microseconds
+    return new Date(ms);
+  }
+  return null;
 }
 
 function formatDate(date) {
-  if (!date) return "";
-  if (typeof date === "string") return date.slice(0, 10);
-  // Handle Arrow date values (milliseconds since epoch or Date objects)
+  if (date === null || date === undefined || date === "") return "";
+  if (typeof date === "string") {
+    const tIndex = date.indexOf("T");
+    if (tIndex > 0) return date.slice(0, tIndex);
+    const spaceIndex = date.indexOf(" ");
+    if (spaceIndex > 0 && /^[+-]?\d{4,}-\d{2}-\d{2}/.test(date)) return date.slice(0, spaceIndex);
+    return date;
+  }
   if (date instanceof Date) {
-    return date.toISOString().slice(0, 10);
+    return Number.isFinite(date.getTime()) ? date.toISOString().split("T")[0] : "";
   }
-  // Arrow returns dates as numbers (days, seconds, or milliseconds)
   if (typeof date === "number" || typeof date === "bigint") {
-    const ms = typeof date === "bigint" ? Number(date) : date;
-    if (ms > 1e12) {
-      return new Date(ms).toISOString().slice(0, 10);
-    }
-    if (ms > 1e9) {
-      return new Date(ms * 1000).toISOString().slice(0, 10);
-    }
-    return new Date(ms * 86400000).toISOString().slice(0, 10);
+    const parsed = epochToDate(date);
+    return parsed && Number.isFinite(parsed.getTime()) ? parsed.toISOString().split("T")[0] : String(date);
   }
-  // Fallback: try to convert to string
-  return String(date).slice(0, 10);
+  return String(date);
 }
 
 function parseDateValue(value) {
-  if (!value) return null;
-  if (value instanceof Date) return value;
+  if (value === null || value === undefined || value === "") return null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
   if (typeof value === "number" || typeof value === "bigint") {
-    const ms = typeof value === "bigint" ? Number(value) : value;
-    if (ms > 1e12) return new Date(ms);
-    if (ms > 1e9) return new Date(ms * 1000);
-    return new Date(ms * 86400000);
+    const parsed = epochToDate(value);
+    return parsed && Number.isFinite(parsed.getTime()) ? parsed : null;
   }
   if (typeof value === "string") {
-    const match = value.match(/^\d{4}-\d{2}-\d{2}/);
-    if (match) return new Date(`${match[0]}T00:00:00Z`);
+    const match = value.match(/^([+-]?\d{4,}-\d{2}-\d{2})/);
+    if (match) {
+      const parsed = new Date(`${match[1]}T00:00:00Z`);
+      return Number.isFinite(parsed.getTime()) ? parsed : null;
+    }
     const parsed = new Date(value);
-    if (!Number.isNaN(parsed.getTime())) return parsed;
+    if (Number.isFinite(parsed.getTime())) return parsed;
   }
   return null;
 }
 
 function formatDateLabel(date, options) {
   return date.toLocaleDateString("en-US", { timeZone: "UTC", ...options });
-}
-
-function formatShortDate(dateValue) {
-  const date = parseDateValue(dateValue);
-  if (!date || Number.isNaN(date.getTime())) return formatDate(dateValue);
-  return formatDateLabel(date, { month: "short", day: "numeric" });
 }
 
 function formatRangeShort(start, end) {
@@ -101,7 +121,7 @@ function formatRangeShort(start, end) {
     if (startLabel && endLabel) return `${startLabel} – ${endLabel}`;
     return startLabel || endLabel;
   }
-  const sameYear = startDate.getFullYear() === endDate.getFullYear();
+  const sameYear = startDate.getUTCFullYear() === endDate.getUTCFullYear();
   const startLabel = formatDateLabel(startDate, {
     month: "short",
     day: "numeric",
@@ -113,28 +133,6 @@ function formatRangeShort(start, end) {
     year: "numeric",
   });
   return `${startLabel} – ${endLabel}`;
-}
-
-function formatComparison(value) {
-  if (!Number.isFinite(value)) {
-    return { text: "WoW —", className: "metric-delta" };
-  }
-  const sign = value > 0 ? "+" : "";
-  const className =
-    value > 0
-      ? "metric-delta positive"
-      : value < 0
-        ? "metric-delta negative"
-        : "metric-delta";
-  return { text: `WoW ${sign}${value.toFixed(1)}%`, className };
-}
-
-function daysBetween(start, end) {
-  const msPerDay = 24 * 60 * 60 * 1000;
-  const startDate = parseDateValue(start);
-  const endDate = parseDateValue(end);
-  if (!startDate || !endDate) return 1;
-  return Math.max(1, Math.round((endDate - startDate) / msPerDay) + 1);
 }
 
 // ============================================================================
@@ -150,6 +148,72 @@ function base64ToUint8(base64) {
   return bytes;
 }
 
+function unwrapArrowType(type) {
+  let current = type;
+  while (DataType.isDictionary(current)) {
+    current = current.valueType;
+  }
+  return current;
+}
+
+function arrowDateToMs(value, type) {
+  if (typeof value === "bigint") {
+    const msBig = type.unit === DateUnit.DAY ? value * 86_400_000n : value;
+    return Number(msBig);
+  }
+  return Number(value);
+}
+
+function arrowTimestampToMs(value, type) {
+  if (typeof value === "bigint") {
+    switch (type.unit) {
+      case TimeUnit.SECOND:
+        return Number(value * 1_000n);
+      case TimeUnit.MILLISECOND:
+        return Number(value);
+      case TimeUnit.MICROSECOND:
+        return Number(value / 1_000n);
+      case TimeUnit.NANOSECOND:
+        return Number(value / 1_000_000n);
+      default:
+        return Number(value);
+    }
+  }
+  return Number(value);
+}
+
+function decodeArrowValue(value, rawType) {
+  if (value === null || value === undefined) return null;
+  const type = unwrapArrowType(rawType);
+  if (DataType.isDate(type)) {
+    const ms = arrowDateToMs(value, type);
+    const date = new Date(ms);
+    if (!Number.isFinite(date.getTime())) return String(value);
+    return date.toISOString().split("T")[0];
+  }
+  if (DataType.isTimestamp(type)) {
+    const ms = arrowTimestampToMs(value, type);
+    const date = new Date(ms);
+    if (!Number.isFinite(date.getTime())) return String(value);
+    const iso = date.toISOString().replace(".000Z", "Z");
+    return type.timezone ? iso : iso.slice(0, -1);
+  }
+  if (DataType.isDecimal(type)) {
+    return formatDecimalValue(String(value), type.scale);
+  }
+  if (typeof value === "bigint") {
+    const asNumber = Number(value);
+    return Number.isSafeInteger(asNumber) ? asNumber : value.toString();
+  }
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) return String(value);
+    const iso = value.toISOString();
+    return iso.endsWith("T00:00:00.000Z") ? iso.split("T")[0] : iso;
+  }
+  if (typeof value === "object") return String(value);
+  return value;
+}
+
 function parseArrowIPC(dataRaw) {
   if (!dataRaw) return null;
   if (typeof dataRaw === "string" && dataRaw.length === 0) return null;
@@ -159,12 +223,7 @@ function parseArrowIPC(dataRaw) {
   if (typeof dataRaw === "string") {
     data = base64ToUint8(dataRaw);
   } else if (dataRaw instanceof DataView) {
-    data = new Uint8Array(
-      dataRaw.buffer.slice(
-        dataRaw.byteOffset,
-        dataRaw.byteOffset + dataRaw.byteLength
-      )
-    );
+    data = new Uint8Array(dataRaw.buffer, dataRaw.byteOffset, dataRaw.byteLength);
   } else if (dataRaw instanceof Uint8Array) {
     data = dataRaw;
   } else if (dataRaw instanceof ArrayBuffer) {
@@ -175,23 +234,25 @@ function parseArrowIPC(dataRaw) {
   }
 
   const table = tableFromIPC(data);
-  const rows = [];
+  const fields = table.schema.fields;
+  const vectors = fields.map((_, index) => table.getChildAt(index));
+  const rows = new Array(table.numRows);
   for (let i = 0; i < table.numRows; i++) {
-    const row = {};
-    for (const field of table.schema.fields) {
-      row[field.name] = table.getChild(field.name)?.get(i);
+    const row = Object.create(null);
+    for (let c = 0; c < fields.length; c++) {
+      row[fields[c].name] = decodeArrowValue(vectors[c]?.get(i) ?? null, fields[c].type);
     }
-    rows.push(row);
+    rows[i] = row;
   }
   return rows;
 }
 
 // ============================================================================
-// SVG Sparkline
+// Widget Render
 // ============================================================================
 
 function render({ model, el }) {
-  // Create widget structure
+  // Create static widget structure (no interpolated untrusted values)
   el.innerHTML = `
     <div class="sqlctx-widget">
       <div class="widget-header">
@@ -243,6 +304,7 @@ function render({ model, el }) {
       clearTimeout(activeDimTimeout);
     }
     activeDimTimeout = setTimeout(() => {
+      activeDimTimeout = null;
       model.set("active_dimension", "");
       model.save_changes();
     }, 400);
@@ -314,11 +376,11 @@ function render({ model, el }) {
     try {
       const rows = parseArrowIPC(metricSeriesDataRaw);
       if (!rows) {
-        metricsColEl.innerHTML = '<div class="error">Failed to parse data</div>';
+        mountState(metricsColEl, { kind: "error", message: "Failed to parse data" });
         return;
       }
 
-      // Extract dates from rows (assuming first column or __time column)
+      // Extract and format time values so sparkline labels/brushes receive formatted dates.
       const config = model.get("config") || {};
       const preferredTimeCol = config.time_series_column;
       const timeCol =
@@ -326,12 +388,14 @@ function render({ model, el }) {
         Object.keys(rows[0] || {}).find(
           (k) => k.includes("time") || k.includes("date") || k === "__time"
         );
-      const dates = timeCol ? rows.map((r) => formatDate(r[timeCol])) : [];
+      const formattedSeriesRows = timeCol
+        ? rows.map((row) => Object.assign(Object.create(null), row, { [timeCol]: formatDate(row[timeCol]) }))
+        : rows;
 
       mountMetricCards(metricsColEl, {
         metrics: metricsConfig,
         totals: { rows: [metricTotals] },
-        seriesRows: rows,
+        seriesRows: formattedSeriesRows,
         timeKey: timeCol,
         selectedMetric,
         rangeLabel: activeRange?.length === 2 ? formatRangeShort(activeRange[0], activeRange[1]) : "",
@@ -343,7 +407,8 @@ function render({ model, el }) {
         onBrush: setBrush,
       });
     } catch (e) {
-      metricsColEl.innerHTML = `<div class="error">Error: ${e.message}</div>`;
+      const message = e instanceof Error ? e.message : String(e);
+      mountState(metricsColEl, { kind: "error", message: `Error: ${message}` });
     }
   }
 
@@ -379,7 +444,7 @@ function render({ model, el }) {
           return;
         }
         results.set(dimConfig.key, rows);
-      } catch (e) {
+      } catch {
         results.set(dimConfig.key, []);
       }
     });
@@ -415,12 +480,10 @@ function render({ model, el }) {
     const metricsConfig = model.get("metrics_config") || [];
     const selectedMetric = model.get("selected_metric") || "";
 
-    metricSelectEl.innerHTML = metricsConfig
-      .map(
-        (m) =>
-          `<option value="${m.key}"${m.key === selectedMetric ? " selected" : ""}>${m.label}</option>`
-      )
-      .join("");
+    renderSelectOptions(metricSelectEl, metricsConfig, selectedMetric, {
+      value: (m) => m.key,
+      label: (m) => m.label ?? m.key,
+    });
   }
 
   function renderGrainSelect() {
@@ -428,18 +491,16 @@ function render({ model, el }) {
     const selectedGrain = model.get("time_grain") || "";
 
     if (!grainOptions.length) {
-      grainSelectEl.innerHTML = "";
+      grainSelectEl.replaceChildren();
       grainSelectEl.disabled = true;
       return;
     }
 
     grainSelectEl.disabled = false;
-    grainSelectEl.innerHTML = grainOptions
-      .map((grain) => {
-        const label = grain.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-        return `<option value="${grain}"${grain === selectedGrain ? " selected" : ""}>${label}</option>`;
-      })
-      .join("");
+    renderSelectOptions(grainSelectEl, grainOptions, selectedGrain, {
+      value: (grain) => grain,
+      label: (grain) => String(grain).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+    });
   }
 
   function renderStatus() {
@@ -468,38 +529,48 @@ function render({ model, el }) {
   }
 
   // -------------------------------------------------------------------------
-  // Event Handlers
+  // Named Event Handlers & Model Observers (safe across multi-view cleanup)
   // -------------------------------------------------------------------------
 
-  metricSelectEl.addEventListener("change", (e) => {
+  const onMetricSelectChange = (e) => {
     clearActiveDimension();
     model.set("selected_metric", e.target.value);
     model.save_changes();
-  });
-  grainSelectEl.addEventListener("change", (e) => {
+  };
+
+  const onGrainSelectChange = (e) => {
     model.set("time_grain", e.target.value);
     model.save_changes();
-  });
+  };
 
-  // -------------------------------------------------------------------------
-  // Model Change Observers
-  // -------------------------------------------------------------------------
+  const onFiltersChange = () => {
+    renderFilters();
+    renderDimensions(); // Update active states
+  };
+
+  const onBrushOrRangeChange = () => {
+    renderFilters();
+    renderMetrics();
+  };
+
+  const onSelectedMetricChange = () => {
+    renderMetricSelect();
+    renderMetrics();
+    renderDimensions();
+  };
+
+  metricSelectEl.addEventListener("change", onMetricSelectChange);
+  grainSelectEl.addEventListener("change", onGrainSelectChange);
 
   model.on("change:metric_series_data", renderMetrics);
   model.on("change:metric_series_data_binary", renderMetrics);
   model.on("change:metric_totals", renderMetrics);
   model.on("change:dimension_data", renderDimensions);
   model.on("change:dimension_data_binary", renderDimensions);
-  model.on("change:filters", () => {
-    renderFilters();
-    renderDimensions(); // Update active states
-  });
-  model.on("change:brush_selection", renderFilters);
-  model.on("change:selected_metric", () => {
-    renderMetricSelect();
-    renderMetrics();
-    renderDimensions();
-  });
+  model.on("change:filters", onFiltersChange);
+  model.on("change:brush_selection", onBrushOrRangeChange);
+  model.on("change:date_range", onBrushOrRangeChange);
+  model.on("change:selected_metric", onSelectedMetricChange);
   model.on("change:time_grain", renderGrainSelect);
   model.on("change:status", renderStatus);
   model.on("change:error", renderStatus);
@@ -512,20 +583,30 @@ function render({ model, el }) {
 
   // Cleanup
   return () => {
+    if (activeDimTimeout) {
+      clearTimeout(activeDimTimeout);
+      activeDimTimeout = null;
+    }
+    metricSelectEl.removeEventListener("change", onMetricSelectChange);
+    grainSelectEl.removeEventListener("change", onGrainSelectChange);
     model.off("change:metric_series_data", renderMetrics);
     model.off("change:metric_series_data_binary", renderMetrics);
     model.off("change:metric_totals", renderMetrics);
     model.off("change:dimension_data", renderDimensions);
     model.off("change:dimension_data_binary", renderDimensions);
-    model.off("change:filters");
-    model.off("change:brush_selection", renderFilters);
-    model.off("change:selected_metric");
+    model.off("change:filters", onFiltersChange);
+    model.off("change:brush_selection", onBrushOrRangeChange);
+    model.off("change:date_range", onBrushOrRangeChange);
+    model.off("change:selected_metric", onSelectedMetricChange);
     model.off("change:time_grain", renderGrainSelect);
     model.off("change:status", renderStatus);
     model.off("change:error", renderStatus);
     model.off("change:metrics_config", renderAll);
     model.off("change:dimensions_config", renderAll);
     model.off("change:time_grain_options", renderGrainSelect);
+    unmountContainer(filterPillsEl);
+    unmountContainer(metricsColEl);
+    unmountContainer(dimensionsGridEl);
   };
 }
 
