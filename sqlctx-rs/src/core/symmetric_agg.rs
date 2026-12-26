@@ -97,51 +97,60 @@ pub fn build_symmetric_aggregate_sql_with_key_expr(
     dialect: SqlDialect,
 ) -> String {
     let pk_col = primary_key_expr.to_string();
+    let is_simple_column = !measure_expr.is_empty()
+        && measure_expr != "*"
+        && measure_expr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
     let measure_col = match model_alias {
-        Some(alias) => format!("{alias}.{measure_expr}"),
-        None => measure_expr.to_string(),
+        Some(alias) if is_simple_column => format!("{alias}.{measure_expr}"),
+        _ => measure_expr.to_string(),
     };
 
-    // Dialect-specific hash function and multiplier
-    let (hash_expr, multiplier) = match dialect {
+    // Dialect-specific exact-precision base hash term and cast measure term.
+    // Casting the measure to an exact decimal type before adding to hash * multiplier
+    // prevents IEEE-754 float64 promotion from obliterating measure values to 0.0.
+    let (symmetric_base_expr, symmetric_measure_expr) = match dialect {
         SqlDialect::BigQuery => (
-            format!("CAST(FARM_FINGERPRINT(CAST({pk_col} AS STRING)) AS BIGNUMERIC)"),
-            "1000000000000".to_string(),
+            format!(
+                "(CAST(FARM_FINGERPRINT(CAST({pk_col} AS STRING)) AS BIGNUMERIC) * CAST(1000000000000 AS BIGNUMERIC))"
+            ),
+            format!("CAST(COALESCE({measure_col}, 0) AS BIGNUMERIC)"),
         ),
         SqlDialect::Postgres => (
-            format!("hashtext({pk_col}::text)::numeric"),
-            "1000000000000".to_string(),
+            format!("(hashtextextended({pk_col}::text, 0)::numeric * 1000000000000::numeric)"),
+            format!("CAST(COALESCE({measure_col}, 0) AS numeric)"),
         ),
         SqlDialect::Snowflake => (
-            format!("HASH({pk_col})::NUMBER(38, 0)"),
-            "1000000000000".to_string(),
+            format!("(HASH({pk_col})::NUMBER(38, 0) * 1000000000000::NUMBER(38, 0))"),
+            format!("CAST(COALESCE({measure_col}, 0) AS NUMBER(38, 4))"),
         ),
         SqlDialect::ClickHouse => (
-            format!("halfMD5(CAST({pk_col} AS String))"),
-            "1000000000000".to_string(),
+            format!(
+                "toDecimal128((toInt128(halfMD5(CAST({pk_col} AS String))) - toInt128(9223372036854775808)) * toInt128(1000000000000), 4)"
+            ),
+            format!("toDecimal128(COALESCE({measure_col}, 0), 4)"),
         ),
         SqlDialect::Databricks | SqlDialect::Spark => (
-            format!("xxhash64(CAST({pk_col} AS STRING))"),
-            "1000000000000".to_string(),
+            format!(
+                "(CAST(xxhash64(CAST({pk_col} AS STRING)) AS DECIMAL(38, 0)) * CAST(1000000000000 AS DECIMAL(38, 0)))"
+            ),
+            format!("CAST(COALESCE({measure_col}, 0) AS DECIMAL(38, 4))"),
         ),
         SqlDialect::DuckDB => (
-            format!("HASH({pk_col})::HUGEINT"),
-            "(1::HUGEINT << 40)".to_string(),
+            format!(
+                "(CASE WHEN {pk_col} IS NOT NULL THEN ((HASH({pk_col})::HUGEINT - (1::HUGEINT << 63)) * (1::HUGEINT << 40))::DECIMAL(38, 4) END)"
+            ),
+            format!("CAST(COALESCE({measure_col}, 0) AS DECIMAL(38, 4))"),
         ),
     };
-
-    let symmetric_base_expr = format!("({hash_expr} * {multiplier})");
-    // COALESCE the measure to 0 so a NULL value doesn't drop the row from the
-    // value-bearing SUM while its hash term survives in the subtractor SUM, which
-    // would break the cancellation and leave a huge HASH*multiplier in the result.
-    let symmetric_measure_expr = format!("COALESCE({measure_col}, 0)");
 
     match agg_type {
         SymmetricAggType::Sum => {
-            // SUM(DISTINCT HASH(pk) * multiplier + value) - SUM(DISTINCT HASH(pk) * multiplier)
+            // Return NULL (not 0) when all measure inputs are NULL, matching SQL SUM semantics.
             format!(
-                "(SUM(DISTINCT {symmetric_base_expr} + {symmetric_measure_expr}) - \
-                 SUM(DISTINCT {symmetric_base_expr}))"
+                "CASE WHEN COUNT({measure_col}) = 0 THEN NULL ELSE (SUM(DISTINCT {symmetric_base_expr} + {symmetric_measure_expr}) - \
+                 SUM(DISTINCT {symmetric_base_expr})) END"
             )
         }
         SymmetricAggType::Avg => {
@@ -201,8 +210,9 @@ mod tests {
         );
         assert!(sql.contains("SUM(DISTINCT"));
         assert!(sql.contains("HASH(order_id)::HUGEINT"));
-        assert!(sql.contains("+ COALESCE(amount, 0)"));
+        assert!(sql.contains("CAST(COALESCE(amount, 0) AS DECIMAL(38, 4))"));
         assert!(sql.contains("(1::HUGEINT << 40)"));
+        assert!(sql.contains("CASE WHEN COUNT(amount) = 0 THEN NULL"));
     }
 
     #[test]
@@ -304,6 +314,61 @@ mod tests {
             SqlDialect::DuckDB,
         );
         assert!(sql.contains("HASH(CONCAT("));
-        assert!(sql.contains("+ COALESCE(o.amount, 0)"));
+        assert!(sql.contains("CAST(COALESCE(o.amount, 0) AS DECIMAL(38, 4))"));
+    }
+
+    #[test]
+    fn test_symmetric_sum_uses_exact_decimals_and_null_semantics() {
+        let duck = build_symmetric_aggregate_sql(
+            "amount",
+            "order_id",
+            SymmetricAggType::Sum,
+            None,
+            SqlDialect::DuckDB,
+        );
+        assert!(duck.contains("CASE WHEN COUNT(amount) = 0 THEN NULL"), "{duck}");
+        assert!(duck.contains("order_id IS NOT NULL"), "{duck}");
+        assert!(!duck.contains("CAST(COALESCE(amount, 0) AS DOUBLE)"), "{duck}");
+
+        let pg = build_symmetric_aggregate_sql(
+            "amount",
+            "order_id",
+            SymmetricAggType::Sum,
+            None,
+            SqlDialect::Postgres,
+        );
+        assert!(pg.contains("hashtextextended"), "{pg}");
+        assert!(pg.contains("AS NUMERIC"), "{pg}");
+
+        let ch = build_symmetric_aggregate_sql(
+            "amount",
+            "order_id",
+            SymmetricAggType::Sum,
+            None,
+            SqlDialect::ClickHouse,
+        );
+        assert!(ch.contains("toDecimal128") || ch.contains("toInt128"), "{ch}");
+
+        let spark = build_symmetric_aggregate_sql(
+            "amount",
+            "order_id",
+            SymmetricAggType::Sum,
+            None,
+            SqlDialect::Spark,
+        );
+        assert!(spark.contains("DECIMAL(38, 0)"), "{spark}");
+    }
+
+    #[test]
+    fn test_symmetric_sum_expression_not_prefixed_with_alias() {
+        let sql = build_symmetric_aggregate_sql(
+            "price * quantity",
+            "order_id",
+            SymmetricAggType::Sum,
+            Some("o"),
+            SqlDialect::DuckDB,
+        );
+        assert!(!sql.contains("o.price * quantity"), "{sql}");
+        assert!(sql.contains("price * quantity"), "{sql}");
     }
 }

@@ -89,7 +89,8 @@ impl RelativeDate {
 
         if let Some(caps) = LAST_N_WEEKS.captures(expr) {
             let n: i32 = caps[1].parse().ok()?;
-            return Some(format!("CURRENT_DATE - {}", n * 7));
+            let days = n.checked_mul(7)?;
+            return Some(format!("CURRENT_DATE - {days}"));
         }
 
         if let Some(caps) = LAST_N_MONTHS.captures(expr) {
@@ -129,7 +130,29 @@ impl RelativeDate {
                 let sql = Self::parse(expr)?;
                 return Some(format!("{column} = {sql}"));
             }
+            "this week" | "last week" | "next week" => {
+                let start_sql = Self::parse(expr)?;
+                return Some(format!(
+                    "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '1 week'"
+                ));
+            }
             _ => {}
+        }
+
+        if let Some(caps) = LAST_N_MONTHS.captures(expr_lower) {
+            let n: i32 = caps[1].parse().ok()?;
+            let start_sql = Self::parse(expr)?;
+            return Some(format!(
+                "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '{n} months'"
+            ));
+        }
+
+        if let Some(caps) = LAST_N_YEARS.captures(expr_lower) {
+            let n: i32 = caps[1].parse().ok()?;
+            let start_sql = Self::parse(expr)?;
+            return Some(format!(
+                "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '{n} years'"
+            ));
         }
 
         // For "last N days/weeks" - use >= comparison
@@ -158,18 +181,6 @@ impl RelativeDate {
             };
             return Some(format!(
                 "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '{interval}'"
-            ));
-        }
-
-        // For "this/last/next week" - use range
-        if expr_lower.contains("week")
-            && (expr_lower.starts_with("this ")
-                || expr_lower.starts_with("last ")
-                || expr_lower.starts_with("next "))
-        {
-            let start_sql = Self::parse(expr)?;
-            return Some(format!(
-                "{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '1 week'"
             ));
         }
 
@@ -231,5 +242,17 @@ mod tests {
         assert!(RelativeDate::is_relative_date("today"));
         assert!(RelativeDate::is_relative_date("last 7 days"));
         assert!(!RelativeDate::is_relative_date("invalid"));
+    }
+
+    #[test]
+    fn test_overflow_and_bounded_ranges() {
+        assert_eq!(RelativeDate::parse("last 500000000 weeks"), None);
+        let last_week = RelativeDate::to_range("last week", "d").unwrap();
+        assert!(last_week.contains("INTERVAL '1 week'"), "{last_week}");
+        assert!(last_week.contains("d < "), "{last_week}");
+        let months = RelativeDate::to_range("last 3 months", "d").unwrap();
+        assert!(months.contains("INTERVAL '3 months'"), "{months}");
+        let years = RelativeDate::to_range("last 2 years", "d").unwrap();
+        assert!(years.contains("INTERVAL '2 years'"), "{years}");
     }
 }

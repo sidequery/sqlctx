@@ -143,7 +143,10 @@ impl TableCalculation {
                             self.name
                         )
                     })?;
-                Ok(format!("QUANTILE_CONT({field}, {percentile}) OVER ()"))
+                let partition = self.partition_clause();
+                Ok(format!(
+                    "QUANTILE_CONT({field}, {percentile}) OVER ({partition})"
+                ))
             }
             TableCalcType::Difference => self.difference_sql(),
             TableCalcType::Lead => self.lead_sql(),
@@ -206,6 +209,7 @@ impl TableCalculation {
         let order = self
             .order_by
             .as_ref()
+            .filter(|o| !o.is_empty())
             .map(|o| format!("ORDER BY {}", o.join(", ")));
         let over = match (partition.is_empty(), &order) {
             (true, None) => String::new(),
@@ -242,6 +246,12 @@ impl TableCalculation {
     fn lead_sql(&self) -> Result<String, String> {
         let field = self.require_field()?;
         let offset = self.offset.unwrap_or(1);
+        if offset < 0 {
+            return Err(format!(
+                "Lead calculation '{}' requires non-negative offset, got {offset}",
+                self.name
+            ));
+        }
         let order = self.order_clause()?;
         let partition = self.partition_clause();
         let over = self.combine_partition_order(&partition, &order);
@@ -251,6 +261,12 @@ impl TableCalculation {
     fn lag_sql(&self) -> Result<String, String> {
         let field = self.require_field()?;
         let offset = self.offset.unwrap_or(1);
+        if offset < 0 {
+            return Err(format!(
+                "Lag calculation '{}' requires non-negative offset, got {offset}",
+                self.name
+            ));
+        }
         let order = self.order_clause()?;
         let partition = self.partition_clause();
         let over = self.combine_partition_order(&partition, &order);
@@ -266,13 +282,14 @@ impl TableCalculation {
     fn partition_clause(&self) -> String {
         self.partition_by
             .as_ref()
+            .filter(|p| !p.is_empty())
             .map(|p| format!("PARTITION BY {}", p.join(", ")))
             .unwrap_or_default()
     }
 
     fn order_clause(&self) -> Result<String, String> {
-        // If order_by specified, use it; otherwise use field if available
-        if let Some(ref order) = self.order_by {
+        // If order_by specified and non-empty, use it; otherwise use field if available
+        if let Some(order) = self.order_by.as_ref().filter(|o| !o.is_empty()) {
             Ok(format!("ORDER BY {}", order.join(", ")))
         } else if let Some(ref field) = self.field {
             Ok(format!("ORDER BY {field}"))
@@ -343,5 +360,39 @@ mod tests {
         assert!(sql.contains("RANK() OVER"));
         assert!(sql.contains("PARTITION BY category"));
         assert!(sql.contains("ORDER BY revenue DESC"));
+    }
+
+    #[test]
+    fn test_percentile_includes_partition_by() {
+        let calc = TableCalculation::new("pct_in_cat", TableCalcType::Percentile)
+            .with_field("revenue")
+            .with_partition_by(vec!["category".into()])
+            .with_order_by(vec!["revenue".into()]);
+        let sql = calc.to_sql().unwrap();
+        assert!(sql.contains("PARTITION BY category"), "{sql}");
+        assert!(sql.contains("ORDER BY revenue"), "{sql}");
+    }
+
+    #[test]
+    fn test_empty_partition_and_order_vecs_omitted() {
+        let calc = TableCalculation::new("rn", TableCalcType::RowNumber)
+            .with_partition_by(vec![])
+            .with_order_by(vec![]);
+        let sql = calc.to_sql().unwrap();
+        assert!(!sql.contains("PARTITION BY"), "{sql}");
+        assert!(!sql.contains("ORDER BY"), "{sql}");
+    }
+
+    #[test]
+    fn test_negative_lead_lag_offset_rejected() {
+        let mut lead = TableCalculation::new("bad_lead", TableCalcType::Lead)
+            .with_field("revenue");
+        lead.offset = Some(-1);
+        assert!(lead.to_sql().is_err());
+
+        let mut lag = TableCalculation::new("bad_lag", TableCalcType::Lag)
+            .with_field("revenue");
+        lag.offset = Some(-2);
+        assert!(lag.to_sql().is_err());
     }
 }

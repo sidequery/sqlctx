@@ -381,11 +381,14 @@ pub fn extract_dependencies_with_context(
             // Simple aggregations don't have metric dependencies
         }
         MetricType::Cumulative => {
-            // Cumulative metrics depend on the base metric in sql field
-            if let Some(ref sql) = metric.sql {
-                deps.insert(sql.clone());
-            } else if let Some(ref base_metric) = metric.base_metric {
+            // Cumulative metrics depend on base_metric when set; only fall back
+            // to sql when agg is absent (so raw column SQL with agg is not treated as a metric ref).
+            if let Some(ref base_metric) = metric.base_metric {
                 deps.insert(base_metric.clone());
+            } else if metric.agg.is_none() {
+                if let Some(ref sql) = metric.sql {
+                    deps.insert(sql.clone());
+                }
             }
         }
         MetricType::TimeComparison => {
@@ -405,7 +408,10 @@ pub fn extract_dependencies_with_context(
 /// Check if SQL is a simple qualified reference (model.metric with no operators)
 fn is_simple_reference(sql: &str) -> bool {
     let trimmed = sql.trim();
-    trimmed.contains('.') && !trimmed.contains(' ') && !has_operators(trimmed)
+    trimmed.contains('.')
+        && !trimmed.contains(' ')
+        && !has_operators(trimmed)
+        && !is_number(trimmed)
 }
 
 /// Check if string contains SQL operators
@@ -415,8 +421,54 @@ fn has_operators(s: &str) -> bool {
         .any(|&op| s.contains(op))
 }
 
+fn strip_sql_literals_and_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            out.push(' ');
+            while let Some(c) = chars.next() {
+                if c == quote {
+                    if chars.peek() == Some(&quote) {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        if ch == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn has_inline_aggregation(sql: &str) -> bool {
-    let lower = sql.to_ascii_lowercase();
+    let stripped = strip_sql_literals_and_comments(sql);
+    let lower = stripped.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let aggregate_names = [
         "sum",
@@ -686,12 +738,35 @@ pub fn check_circular_dependencies(
 ) -> Result<(), String> {
     use std::collections::HashMap;
 
-    // Build adjacency list with owned strings
+    // Build adjacency list with owned strings, preserving model context and normalizing keys.
+    let known_keys: HashSet<String> = metrics.iter().map(|(name, _)| (*name).to_string()).collect();
     let mut adj: HashMap<String, HashSet<String>> = HashMap::new();
 
     for (name, metric) in metrics {
-        let deps = extract_dependencies(metric, Some(graph));
-        adj.insert(name.to_string(), deps);
+        let model_context = name.split_once('.').map(|(model, _)| model);
+        let raw_deps = extract_dependencies_with_context(metric, Some(graph), model_context);
+        let mut normalized_deps = HashSet::new();
+        for dep in raw_deps {
+            if known_keys.contains(&dep) {
+                normalized_deps.insert(dep);
+            } else if let Some(ctx) = model_context {
+                let qualified = format!("{ctx}.{dep}");
+                if known_keys.contains(&qualified) {
+                    normalized_deps.insert(qualified);
+                } else {
+                    normalized_deps.insert(dep);
+                }
+            } else if let Some((_, bare)) = dep.split_once('.') {
+                if known_keys.contains(bare) {
+                    normalized_deps.insert(bare.to_string());
+                } else {
+                    normalized_deps.insert(dep);
+                }
+            } else {
+                normalized_deps.insert(dep);
+            }
+        }
+        adj.insert((*name).to_string(), normalized_deps);
     }
 
     // DFS to detect cycles
@@ -913,6 +988,50 @@ mod tests {
         assert!(refs.contains("status"));
         assert!(!refs.contains("CUBE"));
         assert!(!refs.contains("float"));
+    }
+
+    #[test]
+    fn inline_aggregation_ignores_string_literals_and_comments() {
+        assert!(!has_inline_aggregation("revenue + 'sum(x)'"));
+        assert!(!has_inline_aggregation("revenue -- sum(x)"));
+        assert!(!has_inline_aggregation("revenue /* count(*) */ + cost"));
+        assert!(has_inline_aggregation("SUM(amount) + 1"));
+    }
+
+    #[test]
+    fn numeric_literal_is_not_simple_reference() {
+        assert!(!is_simple_reference("0.5"));
+        assert!(!is_simple_reference("123.45"));
+        assert!(is_simple_reference("orders.revenue"));
+    }
+
+    #[test]
+    fn cumulative_with_agg_skips_raw_column_sql() {
+        let mut metric = Metric::sum("running_rev", "amount");
+        metric.r#type = MetricType::Cumulative;
+        let deps = extract_dependencies(&metric, None);
+        assert!(deps.is_empty(), "{deps:?}");
+
+        metric.base_metric = Some("orders.revenue".into());
+        let deps = extract_dependencies(&metric, None);
+        assert_eq!(deps, HashSet::from(["orders.revenue".to_string()]));
+    }
+
+    #[test]
+    fn check_circular_dependencies_detects_model_qualified_cycle() {
+        let mut graph = SemanticGraph::new();
+        let a = Metric::derived("a", "b + 1");
+        let b = Metric::derived("b", "a + 1");
+        graph
+            .add_model(
+                Model::new("orders", "id")
+                    .with_table("orders")
+                    .with_metric(a.clone())
+                    .with_metric(b.clone()),
+            )
+            .unwrap();
+        let res = check_circular_dependencies(&[("orders.a", &a), ("orders.b", &b)], &graph);
+        assert!(res.is_err());
     }
 }
 

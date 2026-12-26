@@ -779,11 +779,14 @@ impl SemanticGraph {
             .iter()
             .map(|name| (name.clone(), name.clone()))
             .collect();
-        let mut pending: VecDeque<(String, String, usize)> = names
+        let mut pending: VecDeque<(String, String, usize, HashSet<String>)> = names
             .into_iter()
-            .map(|name| (name.clone(), name, 0))
+            .map(|name| {
+                let path = HashSet::from([name.clone()]);
+                (name.clone(), name, 0, path)
+            })
             .collect();
-        while let Some((instance, canonical, depth)) = pending.pop_front() {
+        while let Some((instance, canonical, depth, path_models)) = pending.pop_front() {
             if depth >= self.models.len() {
                 continue;
             }
@@ -793,6 +796,9 @@ impl SemanticGraph {
                     continue;
                 }
                 let is_role = depth > 0 || rel.target_model.is_some();
+                if is_role && depth > 0 && path_models.contains(rel.related_model()) {
+                    continue;
+                }
                 let target = if depth > 0 || (rel.target_model.is_some() && counts[&rel.name] > 1) {
                     format!("{instance}${}", rel.name)
                 } else if rel.target_model.is_some() {
@@ -831,7 +837,14 @@ impl SemanticGraph {
                         }
                     }
                     instances.push((target.clone(), rel.related_model().to_string()));
-                    pending.push_back((target.clone(), rel.related_model().to_string(), depth + 1));
+                    let mut next_path = path_models.clone();
+                    next_path.insert(rel.related_model().to_string());
+                    pending.push_back((
+                        target.clone(),
+                        rel.related_model().to_string(),
+                        depth + 1,
+                        next_path,
+                    ));
                 }
                 relationships.insert((instance.clone(), rel.name.clone()), target);
             }
@@ -1028,22 +1041,6 @@ impl SemanticGraph {
                     continue;
                 }
 
-                // If the target model already declares an explicit reverse relationship,
-                // don't synthesize another reverse edge. This avoids conflicting
-                // FK/PK directions when both sides are configured.
-                if instance == canonical
-                    && rel.target_model.is_none()
-                    && self.models.get(rel.related_model()).is_some_and(|target| {
-                        target.relationships.iter().any(|reverse| {
-                            reverse.active
-                                && reverse.target_model.is_none()
-                                && reverse.related_model() == canonical
-                        })
-                    })
-                {
-                    continue;
-                }
-
                 let reverse_type = match rel.r#type {
                     RelationshipType::ManyToOne => RelationshipType::OneToMany,
                     RelationshipType::OneToMany => RelationshipType::ManyToOne,
@@ -1090,6 +1087,65 @@ impl SemanticGraph {
                         (fk_keys.clone(), pk_keys.clone())
                     }
                 };
+
+                // Only suppress a synthesized reverse edge when the target model
+                // already declares an equivalent explicit reverse relationship on
+                // the same join keys/condition, so distinct reverse joins still
+                // surface AmbiguousJoinPathError.
+                if instance == canonical
+                    && rel.target_model.is_none()
+                    && self.models.get(rel.related_model()).is_some_and(|target| {
+                        target.relationships.iter().any(|reverse| {
+                            if !reverse.active
+                                || reverse.target_model.is_some()
+                                || reverse.related_model() != canonical
+                            {
+                                return false;
+                            }
+                            let rev_custom = reverse
+                                .sql
+                                .as_ref()
+                                .filter(|_| reverse.r#type != RelationshipType::Cross)
+                                .filter(|sql| sql.contains("{from}") || sql.contains("{to}"));
+                            if reverse_sql.is_some() || rev_custom.is_some() {
+                                return reverse_sql.as_deref().map(str::trim)
+                                    == rev_custom.map(|s| s.trim());
+                            }
+                            let rev_fk = reverse.foreign_key_columns();
+                            let rev_pk = if reverse.primary_key.is_some()
+                                || reverse.primary_key_columns.is_some()
+                            {
+                                reverse.primary_key_columns()
+                            } else if matches!(
+                                reverse.r#type,
+                                RelationshipType::OneToMany | RelationshipType::OneToOne
+                            ) {
+                                target.primary_keys()
+                            } else {
+                                model.primary_keys()
+                            };
+                            let (explicit_from, explicit_to) = match reverse.r#type {
+                                RelationshipType::Cross => (Vec::new(), Vec::new()),
+                                RelationshipType::ManyToMany => {
+                                    if reverse.primary_key.is_some()
+                                        || reverse.primary_key_columns.is_some()
+                                    {
+                                        (rev_fk, rev_pk)
+                                    } else {
+                                        (target.primary_keys(), rev_fk)
+                                    }
+                                }
+                                RelationshipType::ManyToOne => (rev_fk, rev_pk),
+                                RelationshipType::OneToMany | RelationshipType::OneToOne => {
+                                    (rev_pk, rev_fk)
+                                }
+                            };
+                            explicit_from == reverse_from_keys && explicit_to == reverse_to_keys
+                        })
+                    })
+                {
+                    continue;
+                }
 
                 self.adjacency
                     .entry(related_instance.clone())
@@ -1166,7 +1222,11 @@ impl SemanticGraph {
                 }
                 for &to in &names {
                     match self.find_join_path_with_context(from, to, Some(required)) {
-                        Err(SqlctxError::NoJoinPath { .. }) if from != root => continue,
+                        Err(SqlctxError::NoJoinPath { .. } | SqlctxError::AmbiguousJoinPath { .. })
+                            if from != root =>
+                        {
+                            continue
+                        }
                         path => paths.push(path?),
                     }
                 }
@@ -1207,16 +1267,31 @@ impl SemanticGraph {
             Vec::<JoinStep>::new(),
             HashSet::from([from.to_string()]),
         )]);
+        let mut best_dist: HashMap<String, usize> = HashMap::from([(from.to_string(), 0)]);
         let mut shortest = None;
         let mut candidates = Vec::<Vec<JoinStep>>::new();
         while let Some((current, path, visited)) = queue.pop_front() {
             if shortest.is_some_and(|length| path.len() >= length) {
                 continue;
             }
+            if best_dist
+                .get(&current)
+                .is_some_and(|&best| path.len() > best)
+            {
+                continue;
+            }
             for (target, from_keys, to_keys, rel_type, custom_sql, edge_id) in
                 self.adjacency.get(&current).into_iter().flatten()
             {
                 if visited.contains(target) {
+                    continue;
+                }
+                let next_len = path.len() + 1;
+                if target != to
+                    && best_dist
+                        .get(target)
+                        .is_some_and(|&best| next_len > best)
+                {
                     continue;
                 }
                 let mut next_path = path.clone();
@@ -1251,6 +1326,7 @@ impl SemanticGraph {
                         candidates.push(next_path);
                     }
                 } else {
+                    best_dist.entry(target.clone()).or_insert(next_len);
                     let mut next_visited = visited.clone();
                     next_visited.insert(target.clone());
                     queue.push_back((target.clone(), next_path, next_visited));
@@ -2371,5 +2447,101 @@ mod tests {
         graph.add_parameter(parameter.clone()).unwrap();
         let err = graph.add_parameter(parameter).unwrap_err();
         assert!(err.to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn bfs_best_dist_prunes_dense_unreachable_graph() {
+        let mut graph = SemanticGraph::new();
+        for i in 0..14 {
+            let mut model = Model::new(format!("n{i}"), "id").with_table(format!("n{i}"));
+            for j in (i + 1)..14 {
+                model = model.with_relationship(
+                    Relationship::many_to_one(format!("n{j}")).with_keys(format!("k{j}"), "id"),
+                );
+            }
+            graph.add_model(model).unwrap();
+        }
+        graph
+            .add_model(Model::new("isolated", "id").with_table("isolated"))
+            .unwrap();
+        assert!(matches!(
+            graph.find_join_path("n0", "isolated"),
+            Err(SqlctxError::NoJoinPath { .. })
+        ));
+    }
+
+    #[test]
+    fn cyclic_role_definitions_terminate_without_infinite_expansion() {
+        let mut graph = SemanticGraph::new();
+        graph
+            .add_model(
+                Model::new("a", "id")
+                    .with_table("a")
+                    .with_relationship(role("to_b", "b", "b_id")),
+            )
+            .unwrap();
+        graph
+            .add_model(
+                Model::new("b", "id")
+                    .with_table("b")
+                    .with_relationship(role("to_a", "a", "a_id")),
+            )
+            .unwrap();
+        assert!(graph.get_model("to_b").is_some());
+        assert!(graph.get_model("to_a").is_some());
+    }
+
+    #[test]
+    fn distinct_explicit_reverse_relationship_remains_ambiguous() {
+        let mut graph = SemanticGraph::new();
+        graph
+            .add_model(
+                Model::new("a", "id")
+                    .with_table("a")
+                    .with_relationship(Relationship::many_to_one("b").with_keys("b_id", "id")),
+            )
+            .unwrap();
+        graph
+            .add_model(
+                Model::new("b", "id")
+                    .with_table("b")
+                    .with_relationship(Relationship::many_to_one("a").with_keys("alt_a_id", "id")),
+            )
+            .unwrap();
+        assert!(matches!(
+            graph.find_join_path("b", "a"),
+            Err(SqlctxError::AmbiguousJoinPath { .. })
+        ));
+    }
+
+    #[test]
+    fn directed_population_paths_skips_leaf_to_leaf_ambiguity() {
+        let mut graph = SemanticGraph::new();
+        let mut r_left = Relationship::many_to_one("left").with_keys("left_id", "id");
+        r_left.metadata = Some(serde_json::json!({"reversible": false}));
+        let mut r_right = Relationship::many_to_one("right").with_keys("right_id", "id");
+        r_right.metadata = Some(serde_json::json!({"reversible": false}));
+        graph
+            .add_model(
+                Model::new("root", "id")
+                    .with_table("root")
+                    .with_relationship(r_left)
+                    .with_relationship(r_right),
+            )
+            .unwrap();
+        graph
+            .add_model(
+                Model::new("left", "id")
+                    .with_table("left")
+                    .with_relationship(Relationship::many_to_one("right").with_keys("k1", "id"))
+                    .with_relationship(Relationship::many_to_one("right").with_keys("k2", "id")),
+            )
+            .unwrap();
+        graph
+            .add_model(Model::new("right", "id").with_table("right"))
+            .unwrap();
+        let required = HashSet::from(["root".into(), "left".into(), "right".into()]);
+        let paths = graph.population_paths(&required, Some("root")).unwrap();
+        assert!(!paths.is_empty());
     }
 }
