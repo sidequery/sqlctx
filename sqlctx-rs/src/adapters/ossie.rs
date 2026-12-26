@@ -514,7 +514,7 @@ struct InspectedDocument {
 
 impl InspectedDocument {
     fn status(&self) -> OssieStatus {
-        let valid = self.diagnostics.is_empty();
+        let valid = self.diagnostics.iter().all(|d| d.severity != "error");
         OssieStatus {
             valid,
             executable: valid && self.kind == Some(DocumentKind::Logical),
@@ -606,7 +606,7 @@ impl OssieForwardAdapter {
     ) -> Result<OssieCatalog> {
         let mut inspected =
             self.inspect_document(content, serialization, consumer, schema_revision);
-        if !inspected.diagnostics.is_empty() {
+        if inspected.diagnostics.iter().any(|d| d.severity == "error") {
             return Err(status_error(&inspected.status()));
         }
         if inspected.kind != Some(DocumentKind::Logical) {
@@ -634,7 +634,7 @@ impl OssieForwardAdapter {
             })?;
 
         let profile = inspected.profile.clone().expect("valid logical profile");
-        let mut diagnostics = Vec::new();
+        let mut diagnostics = inspected.diagnostics;
         let mut scopes = Vec::new();
         for (index, value) in semantic_models.iter().enumerate() {
             let scope_id = inspected.scope_ids[index].clone();
@@ -656,7 +656,7 @@ impl OssieForwardAdapter {
             }
         }
         sort_diagnostics(&mut diagnostics);
-        if !diagnostics.is_empty() {
+        if diagnostics.iter().any(|d| d.severity == "error") {
             let status = OssieStatus {
                 valid: false,
                 executable: false,
@@ -889,6 +889,10 @@ impl OssieForwardAdapter {
                     profile.schema_revision = Some(revision.to_string());
                 }
             }
+            if let Some(revision) = profile.schema_revision.as_deref() {
+                profile.identifier =
+                    format!("{}:{}@{revision}", profile.consumer_profile, profile.schema_version);
+            }
         }
         if kind == Some(DocumentKind::Logical) {
             if let Some(profile) = &profile {
@@ -1061,10 +1065,14 @@ fn validate_latest_reserved_names(
 }
 
 fn agg_function(value: &Value) -> Option<&Value> {
+    let mut current = value;
+    while let Some(inner) = current.get("paren").and_then(|paren| paren.get("this")) {
+        current = inner;
+    }
     ["function", "aggregate_function"]
         .into_iter()
         .find_map(|kind| {
-            value.get(kind).filter(|function| {
+            current.get(kind).filter(|function| {
                 function["name"]
                     .as_str()
                     .is_some_and(|name| name.eq_ignore_ascii_case("AGG"))
@@ -1454,7 +1462,17 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
             if let Some(sql) = expression["sql"].as_str() {
                 variants.push(("OSSIE_SQL_2026", sql));
             }
-            for variant in expression["dialects"].as_array().into_iter().flatten() {
+            for variant in expression["dialects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(
+                    expression["nonportable_dialects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten(),
+                )
+            {
                 if let (Some(label), Some(sql)) =
                     (variant["dialect"].as_str(), variant["expression"].as_str())
                 {
@@ -2537,7 +2555,7 @@ fn validate_declared_keys(
         // A primary key may also be listed as a unique key. Duplicate unique
         // declarations compare column sets, independently of declaration order.
         if valid && path.starts_with("unique_keys/") && !seen_unique_keys.insert(seen_columns) {
-            diagnostics.push(diagnostic(
+            diagnostics.push(warning_diagnostic(
                 "ossie.semantic.dataset.key_duplicate",
                 "Declared unique key duplicates an earlier unique key.",
                 key_pointer,
@@ -2702,6 +2720,39 @@ fn validate_key_fields(
     valid
 }
 
+fn reject_unsupported_runtime_extensions(
+    object: &Map<String, Value>,
+    pointer: &str,
+    scope_id: &str,
+    diagnostics: &mut Vec<OssieDiagnostic>,
+) {
+    for key in ["custom_extensions", "nonportable_extensions"] {
+        let Some(entries) = object.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for (idx, entry) in entries.iter().enumerate() {
+            let Some(ext) = entry.as_object() else {
+                continue;
+            };
+            let vendor = ext
+                .get("vendor_name")
+                .or_else(|| ext.get("vendor"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if vendor.eq_ignore_ascii_case("SQLCTX") || vendor.eq_ignore_ascii_case("SIDEMANTIC") {
+                diagnostics.push(diagnostic(
+                    "ossie.lowering.unsupported_runtime_extension",
+                    format!(
+                        "Unsupported {vendor} runtime extension cannot be safely lowered without enforcing attached policies."
+                    ),
+                    format!("{pointer}/{key}/{idx}"),
+                    Some(scope_id),
+                ));
+            }
+        }
+    }
+}
+
 fn compile_scope(
     value: &Value,
     scope_index: usize,
@@ -2715,6 +2766,7 @@ fn compile_scope(
     let draft = is_draft(schema_revision);
     let converter = schema_revision == Some(CONVERTER_SCHEMA_REVISION);
     let scope = value.as_object()?;
+    reject_unsupported_runtime_extensions(scope, scope_pointer, scope_id, diagnostics);
     let datasets = scope.get("datasets")?.as_array()?;
     let dataset_names = runtime_names(
         &datasets
@@ -2725,9 +2777,16 @@ fn compile_scope(
     );
     let mut models = Vec::new();
     let mut model_index = HashMap::new();
+    let mut dataset_member_names: Vec<HashMap<String, String>> = Vec::new();
 
     for (dataset_index, dataset) in datasets.iter().enumerate() {
         let dataset = dataset.as_object()?;
+        reject_unsupported_runtime_extensions(
+            dataset,
+            &format!("{scope_pointer}/datasets/{dataset_index}"),
+            scope_id,
+            diagnostics,
+        );
         let name = dataset.get("name")?.as_str()?.to_string();
         let source = dataset.get("source")?.as_str()?.to_string();
         let runtime_name = dataset_names.get(&name)?.clone();
@@ -2752,13 +2811,25 @@ fn compile_scope(
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect::<Vec<_>>();
-        let field_runtime_names = runtime_names(&source_field_names);
+        let source_metric_names = dataset
+            .get("metrics")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .filter_map(|metric| metric.get("name"))
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut combined_member_names = source_field_names.clone();
+        combined_member_names.extend(source_metric_names);
+        let member_runtime_names = runtime_names(&combined_member_names);
         let field_names = source_field_names
             .iter()
             .map(|name| {
                 (
                     normalize_identifier(name),
-                    field_runtime_names[name].clone(),
+                    member_runtime_names[name].clone(),
                 )
             })
             .collect::<HashMap<_, _>>();
@@ -2795,6 +2866,12 @@ fn compile_scope(
             let Some(field) = field.as_object() else {
                 continue;
             };
+            reject_unsupported_runtime_extensions(
+                field,
+                &format!("{scope_pointer}/datasets/{dataset_index}/fields/{field_index}"),
+                scope_id,
+                diagnostics,
+            );
             let Some(field_name) = field.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -2868,7 +2945,7 @@ fn compile_scope(
                 metadata["ossie_measure_only"] = true.into();
             }
             dimensions.push(Dimension {
-                name: field_runtime_names[field_name].clone(),
+                name: member_runtime_names[field_name].clone(),
                 r#type: dimension_type,
                 logical_data_type,
                 declared_is_time,
@@ -2920,17 +2997,25 @@ fn compile_scope(
         };
         model_index.insert(normalize_identifier(&name), models.len());
         models.push(model);
+        dataset_member_names.push(member_runtime_names);
     }
 
-    for relationship in scope
+    for (rel_index, relationship) in scope
         .get("relationships")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .enumerate()
     {
         let Some(relationship) = relationship.as_object() else {
             continue;
         };
+        reject_unsupported_runtime_extensions(
+            relationship,
+            &format!("{scope_pointer}/relationships/{rel_index}"),
+            scope_id,
+            diagnostics,
+        );
         let Some(edge_id) = relationship.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -3032,16 +3117,17 @@ fn compile_scope(
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>();
-            let names = declarations
-                .iter()
-                .filter_map(|metric| metric.get("name").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let aliases = runtime_names(&names);
+            let aliases = &dataset_member_names[owner];
             for (metric_index, metric) in declarations.iter().enumerate() {
                 let Some(metric) = metric.as_object() else {
                     continue;
                 };
+                reject_unsupported_runtime_extensions(
+                    metric,
+                    &format!("{scope_pointer}/datasets/{dataset_index}/metrics/{metric_index}"),
+                    scope_id,
+                    diagnostics,
+                );
                 let Some(name) = metric.get("name").and_then(Value::as_str) else {
                     continue;
                 };
@@ -3124,6 +3210,12 @@ fn compile_scope(
         let Some(metric) = metric.as_object() else {
             continue;
         };
+        reject_unsupported_runtime_extensions(
+            metric,
+            &format!("{scope_pointer}/metrics/{metric_index}"),
+            scope_id,
+            diagnostics,
+        );
         let Some(name) = metric.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -3308,8 +3400,11 @@ fn classify_source(source: &str, target: OssieTarget) -> Option<(bool, Option<St
     }) {
         return None;
     }
-    let parsed =
-        polyglot_sql::parse(&format!("SELECT * FROM {source}"), target.parser_dialect()).ok()?;
+    let parsed = crate::semantic_input::dialects::parse_many(
+        &format!("SELECT * FROM {source}"),
+        target.parser_dialect(),
+    )
+    .ok()?;
     if parsed.len() != 1 {
         return None;
     }
@@ -3807,8 +3902,57 @@ fn bind_latest_metric_sql(
             }
             _ => {}
         }
-        if let Some(owner) = owner.filter(|_| draft && crate::core::is_aggregate_ast_node(value)) {
+        if let Some(owner) = owner.filter(|_| crate::core::is_aggregate_ast_node(value)) {
             anchor_constant(value, &mut models[owner])?;
+        }
+        Ok(())
+    }
+    fn check_single_dataset_filters(value: &Value) -> std::result::Result<(), String> {
+        fn collect_tables(node: &Value, names: &mut BTreeSet<String>) {
+            if let Some(table) = node
+                .get("column")
+                .and_then(|col| col.get("table"))
+                .and_then(|t| t.get("name"))
+                .and_then(Value::as_str)
+            {
+                names.insert(table.to_ascii_uppercase());
+            }
+            match node {
+                Value::Object(map) => {
+                    for child in map.values() {
+                        collect_tables(child, names);
+                    }
+                }
+                Value::Array(items) => {
+                    for child in items {
+                        collect_tables(child, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(filter) = value.get("filter").filter(|v| !v.is_null()) {
+            let mut names = BTreeSet::new();
+            collect_tables(value, &mut names);
+            collect_tables(filter, &mut names);
+            if names.len() > 1 {
+                return Err(
+                    "FILTER predicate and arguments must reference the same dataset.".into(),
+                );
+            }
+        }
+        match value {
+            Value::Object(map) => {
+                for child in map.values() {
+                    check_single_dataset_filters(child)?;
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    check_single_dataset_filters(child)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -3825,6 +3969,9 @@ fn bind_latest_metric_sql(
         draft,
         compositions,
     )?;
+    if owner.is_none() {
+        check_single_dataset_filters(&value)?;
+    }
     let expression = serde_json::from_value(value).map_err(|error| error.to_string())?;
     crate::semantic_input::dialects::emit(
         expression,
@@ -4031,6 +4178,70 @@ fn source_name<'a>(name: &'a str, metadata: &'a Option<Value>) -> &'a str {
         .unwrap_or(name)
 }
 
+fn is_reserved_sql_word(candidate: &str) -> bool {
+    matches!(
+        candidate.to_ascii_lowercase().as_str(),
+        "select"
+            | "from"
+            | "where"
+            | "true"
+            | "false"
+            | "null"
+            | "and"
+            | "or"
+            | "not"
+            | "case"
+            | "when"
+            | "then"
+            | "else"
+            | "end"
+            | "as"
+            | "order"
+            | "group"
+            | "by"
+            | "having"
+            | "limit"
+            | "offset"
+            | "join"
+            | "inner"
+            | "left"
+            | "right"
+            | "full"
+            | "outer"
+            | "cross"
+            | "on"
+            | "in"
+            | "is"
+            | "like"
+            | "ilike"
+            | "between"
+            | "exists"
+            | "source"
+            | "table"
+            | "values"
+            | "union"
+            | "intersect"
+            | "except"
+            | "distinct"
+            | "all"
+            | "with"
+            | "over"
+            | "partition"
+            | "asc"
+            | "desc"
+            | "cast"
+            | "create"
+            | "drop"
+            | "alter"
+            | "insert"
+            | "update"
+            | "delete"
+            | "set"
+            | "into"
+            | "using"
+    )
+}
+
 fn runtime_names(names: &[String]) -> HashMap<String, String> {
     let quoted = |name: &str| name.len() >= 2 && name.starts_with('"') && name.ends_with('"');
     let candidates = names
@@ -4065,7 +4276,8 @@ fn runtime_names(names: &[String]) -> HashMap<String, String> {
         let safe = characters
             .next()
             .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
-            && characters.all(|character| character.is_ascii_alphanumeric() || character == '_');
+            && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+            && !is_reserved_sql_word(candidate);
         if safe && (!quoted(&name) || counts[&candidate.to_ascii_lowercase()] == 1) {
             result.insert(name, candidate.clone());
             continue;
@@ -4394,6 +4606,21 @@ pub(super) fn diagnostic(
     OssieDiagnostic {
         code: code.into(),
         severity: "error",
+        message: message.into(),
+        instance_path: instance_path.into(),
+        scope: scope.map(str::to_string),
+    }
+}
+
+pub(super) fn warning_diagnostic(
+    code: impl Into<String>,
+    message: impl Into<String>,
+    instance_path: impl Into<String>,
+    scope: Option<&str>,
+) -> OssieDiagnostic {
+    OssieDiagnostic {
+        code: code.into(),
+        severity: "warning",
         message: message.into(),
         instance_path: instance_path.into(),
         scope: scope.map(str::to_string),
@@ -4984,5 +5211,144 @@ semantic_model:
         assert!(error
             .to_string()
             .contains("ossie.lowering.expression_unavailable"));
+    }
+
+    #[test]
+    fn nonportable_dialects_validated_for_ddl_unknown_refs_and_cross_dataset_filter() {
+        let doc = serde_json::json!({
+            "version": "0.3.0.dev0",
+            "name": "shop",
+            "datasets": [
+                {
+                    "name": "orders",
+                    "source": "orders",
+                    "fields": [{"name": "amount", "expression": {"sql": "amount"}}],
+                    "metrics": [{
+                        "name": "bad_ddl",
+                        "expression": {
+                            "nonportable_dialects": [
+                                {"dialect": "DUCKDB", "expression": "SUM(amount); DROP TABLE orders"}
+                            ]
+                        }
+                    }]
+                }
+            ]
+        });
+        let status = OssieForwardAdapter.inspect(
+            &doc.to_string(),
+            OssieSerialization::Json,
+            OssieConsumerProfile::OssieCore,
+        );
+        assert!(!status.valid, "{status:?}");
+
+        let cross_filter = serde_json::json!({
+            "version": "0.3.0.dev0",
+            "name": "shop",
+            "datasets": [
+                {
+                    "name": "orders",
+                    "source": "orders",
+                    "fields": [{"name": "amount", "expression": {"sql": "amount"}}]
+                },
+                {
+                    "name": "customers",
+                    "source": "customers",
+                    "fields": [{"name": "vip", "expression": {"sql": "vip"}}]
+                }
+            ],
+            "metrics": [{
+                "name": "cross_filtered",
+                "expression": {
+                    "nonportable_dialects": [
+                        {"dialect": "DUCKDB", "expression": "SUM(orders.amount) FILTER (WHERE customers.vip)"}
+                    ]
+                }
+            }]
+        });
+        let status = OssieForwardAdapter.inspect(
+            &cross_filter.to_string(),
+            OssieSerialization::Json,
+            OssieConsumerProfile::OssieCore,
+        );
+        assert!(!status.valid, "{status:?}");
+    }
+
+    #[test]
+    fn sqlctx_runtime_extension_fails_closed_during_lowering() {
+        let doc = r#"
+version: 0.2.0.dev0
+semantic_model:
+  - name: secured
+    custom_extensions:
+      - vendor_name: SQLCTX
+        data: '{"format":"sqlctx.runtime","version":1,"graph":{}}'
+    datasets:
+      - name: orders
+        source: analytics.orders
+        fields:
+          - name: id
+            expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+"#;
+        let err = OssieForwardAdapter
+            .parse_catalog(
+                doc,
+                OssieSerialization::Yaml,
+                OssieConsumerProfile::OssieCore,
+                OssieTarget::DuckDb,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ossie.lowering.unsupported_runtime_extension"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn runtime_names_mangles_sql_reserved_keywords_and_preserves_profile_revision() {
+        let names = runtime_names(&[
+            "\"select\"".into(),
+            "\"true\"".into(),
+            "\"source\"".into(),
+            "amount".into(),
+        ]);
+        assert!(names["\"select\""].starts_with("__ossie_"), "{names:?}");
+        assert!(names["\"true\""].starts_with("__ossie_"), "{names:?}");
+        assert!(names["\"source\""].starts_with("__ossie_"), "{names:?}");
+        assert_eq!(names["amount"], "amount");
+
+        let flat = serde_json::json!({
+            "version": "0.3.0.dev0",
+            "name": "shop",
+            "datasets": [{
+                "name": "orders",
+                "source": "orders",
+                "fields": [{"name": "id", "expression": {"sql": "id"}}]
+            }]
+        });
+        let status = OssieForwardAdapter.inspect(
+            &flat.to_string(),
+            OssieSerialization::Json,
+            OssieConsumerProfile::OssieCore,
+        );
+        assert!(status.valid, "{status:?}");
+        let profile = status.profile.unwrap();
+        assert!(
+            profile.identifier.contains('@'),
+            "expected @revision in profile.identifier, got {}",
+            profile.identifier
+        );
+    }
+
+    #[test]
+    fn agg_function_unwraps_parenthesized_agg_calls() {
+        let wrapped = serde_json::json!({
+            "paren": {
+                "this": {
+                    "function": {"name": "AGG", "args": [{"column": {"table": {"name": "orders"}, "name": {"name": "rev"}}}]}
+                }
+            }
+        });
+        assert!(agg_function(&wrapped).is_some());
     }
 }

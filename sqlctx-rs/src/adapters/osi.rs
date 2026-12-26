@@ -262,13 +262,67 @@ fn remember_semantic_model_metadata(
     }
 }
 
+fn check_unsupported_runtime_extensions(obj: &JsonMap<String, Json>) -> Result<()> {
+    for key in ["custom_extensions", "nonportable_extensions"] {
+        let Some(value) = obj.get(key) else {
+            continue;
+        };
+        let entries: Vec<&Json> = match value {
+            Json::Array(items) => items.iter().collect(),
+            Json::Object(_) => vec![value],
+            _ => continue,
+        };
+        for entry in entries {
+            let Some(ext) = entry.as_object() else {
+                continue;
+            };
+            let vendor = ext
+                .get("vendor_name")
+                .or_else(|| ext.get("vendor"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            if !vendor.eq_ignore_ascii_case("SQLCTX") && !vendor.eq_ignore_ascii_case("SIDEMANTIC")
+            {
+                continue;
+            }
+            let parsed_data = match ext.get("data") {
+                Some(Json::String(s)) => serde_json::from_str::<Json>(s).ok(),
+                Some(other) => Some(other.clone()),
+                None => None,
+            };
+            if let Some(Json::Object(payload)) = parsed_data {
+                let is_runtime_bundle = payload
+                    .get("format")
+                    .and_then(Json::as_str)
+                    .is_some_and(|fmt| {
+                        fmt.eq_ignore_ascii_case("sqlctx.runtime")
+                            || fmt.eq_ignore_ascii_case("sidemantic.runtime")
+                    });
+                let has_security = payload.contains_key("security")
+                    || payload.contains_key("required_filters")
+                    || payload.contains_key("invariant_filters");
+                if is_runtime_bundle || has_security {
+                    return Err(SqlctxError::Validation(format!(
+                        "Legacy OSI adapter cannot safely execute {vendor} runtime/security extensions"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_semantic_model(sm_def: &Json, doc: &mut ParsedDocument) -> Result<()> {
     let Some(sm) = sm_def.as_object() else {
         return Ok(());
     };
+    check_unsupported_runtime_extensions(sm)?;
 
     if let Some(Json::Array(datasets)) = sm.get("datasets") {
         for dataset_def in datasets {
+            if let Some(obj) = dataset_def.as_object() {
+                check_unsupported_runtime_extensions(obj)?;
+            }
             if let Some(model) = parse_dataset(dataset_def) {
                 doc.models.push(model);
             }
@@ -283,6 +337,9 @@ fn parse_semantic_model(sm_def: &Json, doc: &mut ParsedDocument) -> Result<()> {
 
     if let Some(Json::Array(metrics)) = sm.get("metrics") {
         for metric_def in metrics {
+            if let Some(obj) = metric_def.as_object() {
+                check_unsupported_runtime_extensions(obj)?;
+            }
             if let Some(metric) = parse_metric(metric_def) {
                 doc.graph_metrics.push(metric);
             }
@@ -304,9 +361,14 @@ fn parse_dataset(dataset_def: &Json) -> Option<Model> {
         .and_then(Json::as_str)
         .map(String::from);
 
+    let has_primary_key_field = dataset.get("primary_key").is_some_and(|v| !v.is_null());
     let primary_key_columns = string_list(dataset.get("primary_key"));
     let (primary_key, primary_key_columns) = if primary_key_columns.is_empty() {
-        ("id".to_string(), vec!["id".to_string()])
+        if has_primary_key_field {
+            (String::new(), Vec::new())
+        } else {
+            ("id".to_string(), vec!["id".to_string()])
+        }
     } else {
         (primary_key_columns[0].clone(), primary_key_columns)
     };
@@ -651,11 +713,13 @@ fn export_semantic_model(models: &[&Model], graph: &SemanticGraph, dialects: &[S
         .flat_map(|model| model.metrics.iter().map(|metric| metric.name.as_str()))
         .collect();
 
+    let mut exported_names: HashSet<String> = HashSet::new();
     let mut metrics = Vec::new();
     let mut graph_metrics: Vec<&Metric> = graph.metrics().collect();
     graph_metrics.sort_by(|a, b| a.name.cmp(&b.name));
     for metric in graph_metrics {
-        if model_owned.contains(metric.name.as_str()) {
+        if model_owned.contains(metric.name.as_str()) || !exported_names.insert(metric.name.clone())
+        {
             continue;
         }
         if let Some(metric_def) = export_metric(metric, None, dialects) {
@@ -664,6 +728,9 @@ fn export_semantic_model(models: &[&Model], graph: &SemanticGraph, dialects: &[S
     }
     for model in models {
         for metric in &model.metrics {
+            if !exported_names.insert(metric.name.clone()) {
+                continue;
+            }
             if let Some(metric_def) = export_metric(metric, Some(&model.name), dialects) {
                 metrics.push(metric_def);
             }
@@ -753,10 +820,11 @@ fn export_relationship(from_model: &str, rel: &Relationship, models: &[&Model]) 
         return None;
     }
 
+    let target_model = rel.related_model();
     let to_columns = if rel.primary_key.is_none() {
         models
             .iter()
-            .find(|m| m.name == rel.name)
+            .find(|m| m.name == target_model)
             .map(|m| m.primary_key_columns.clone())
             .unwrap_or_else(|| vec!["id".to_string()])
     } else {
@@ -774,7 +842,7 @@ fn export_relationship(from_model: &str, rel: &Relationship, models: &[&Model]) 
     let mut result = YamlMap::new();
     put(&mut result, "name", Yaml::String(name));
     put(&mut result, "from", Yaml::String(from_model.to_string()));
-    put(&mut result, "to", Yaml::String(rel.name.clone()));
+    put(&mut result, "to", Yaml::String(target_model.to_string()));
     put(
         &mut result,
         "from_columns",
@@ -1563,5 +1631,63 @@ metrics:
         assert!(names.contains(&"revenue"));
         assert!(names.contains(&"order_count"));
         assert!(names.contains(&"revenue_per_order"));
+    }
+
+    #[test]
+    fn test_explicit_empty_primary_key_not_replaced_with_id() {
+        let yaml = r#"
+semantic_model:
+  - name: m
+    datasets:
+      - name: events
+        source: public.events
+        primary_key: []
+        fields:
+          - name: event_type
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: event_type
+"#;
+        let graph = OsiAdapter::new().parse_str(yaml).unwrap();
+        let events = graph.get_model("events").unwrap();
+        assert!(events.primary_key.is_empty());
+        assert!(events.primary_key_columns.is_empty());
+    }
+
+    #[test]
+    fn test_export_role_playing_relationship_uses_target_model() {
+        let mut graph = SemanticGraph::new();
+        let mut rel = Relationship::many_to_one("origin_airport").with_keys("origin_id", "id");
+        rel.target_model = Some("airports".into());
+        graph
+            .add_model(
+                Model::new("flights", "id")
+                    .with_table("flights")
+                    .with_relationship(rel),
+            )
+            .unwrap();
+        graph
+            .add_model(Model::new("airports", "id").with_table("airports"))
+            .unwrap();
+        let data = export_to_json(&graph, vec!["ANSI_SQL".to_string()]);
+        let exported = &data["semantic_model"][0]["relationships"][0];
+        assert_eq!(exported["to"], "airports");
+    }
+
+    #[test]
+    fn test_sqlctx_runtime_extension_fails_closed() {
+        let yaml = r#"
+semantic_model:
+  - name: secured
+    custom_extensions:
+      - vendor_name: SQLCTX
+        data: '{"format":"sqlctx.runtime","version":1,"graph":{}}'
+    datasets:
+      - name: orders
+        source: orders
+"#;
+        let err = OsiAdapter::new().parse_str(yaml).unwrap_err();
+        assert!(err.to_string().contains("runtime/security"), "{err}");
     }
 }

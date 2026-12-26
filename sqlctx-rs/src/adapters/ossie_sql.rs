@@ -15,9 +15,12 @@ fn invalid(message: impl Into<String>) -> Error {
 pub fn parse_portable_expression(sql: &str) -> Result<Expression, String> {
     // Enter expression grammar before tokens such as TRUNCATE can be mistaken
     // for statement keywords. The wrapper also prevents trailing SQL clauses.
-    let prepared = prepare_source_literals(sql)?;
-    let mut expressions = polyglot_sql::parse(&format!("({prepared})"), DialectType::Snowflake)
-        .map_err(|error| error.to_string())?;
+    let prepared = ansi_value_frames(&prepare_source_literals(sql)?)?;
+    let mut expressions = crate::semantic_input::dialects::parse_many(
+        &format!("({prepared})"),
+        DialectType::Snowflake,
+    )
+    .map_err(|error| error.to_string())?;
     if expressions.len() != 1 {
         return Err("OSSIE_SQL_2026 requires exactly one expression".into());
     }
@@ -104,6 +107,102 @@ fn prepare_source_literals(sql: &str) -> Result<String, String> {
         }
     }
     Ok(prepared)
+}
+
+/// Spell out ANSI default frames for FIRST_VALUE / LAST_VALUE / NTH_VALUE
+/// before Snowflake's parser applies Snowflake's session defaults.
+fn ansi_value_frames(sql: &str) -> Result<String, String> {
+    let tokens = Dialect::get(DialectType::Snowflake)
+        .tokenize(sql)
+        .map_err(|error| error.to_string())?;
+    let offsets = sql
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain([sql.len()])
+        .collect::<Vec<_>>();
+    let mut additions: Vec<(usize, &'static str)> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let upper = token.text.to_ascii_uppercase();
+        if !matches!(upper.as_str(), "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE")
+            || matches!(
+                token.token_type,
+                TokenType::String | TokenType::QuotedIdentifier
+            )
+        {
+            continue;
+        }
+        let mut cursor = index + 1;
+        if cursor >= tokens.len() || tokens[cursor].token_type != TokenType::LParen {
+            continue;
+        }
+        let mut depth: i32 = 0;
+        while cursor < tokens.len() {
+            if tokens[cursor].token_type == TokenType::LParen {
+                depth += 1;
+            } else if tokens[cursor].token_type == TokenType::RParen {
+                depth -= 1;
+            }
+            cursor += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        // Skip optional IGNORE NULLS / RESPECT NULLS modifier before OVER (...)
+        if cursor + 1 < tokens.len()
+            && (tokens[cursor].text.eq_ignore_ascii_case("IGNORE")
+                || tokens[cursor].text.eq_ignore_ascii_case("RESPECT"))
+            && tokens[cursor + 1].text.eq_ignore_ascii_case("NULLS")
+        {
+            cursor += 2;
+        }
+        if cursor + 1 >= tokens.len()
+            || !tokens[cursor].text.eq_ignore_ascii_case("OVER")
+            || tokens[cursor + 1].token_type != TokenType::LParen
+        {
+            continue;
+        }
+        cursor += 2;
+        let mut depth: i32 = 1;
+        let mut has_frame = false;
+        let mut ordered = false;
+        while cursor < tokens.len() && depth > 0 {
+            let current = &tokens[cursor];
+            if current.token_type == TokenType::LParen {
+                depth += 1;
+            } else if current.token_type == TokenType::RParen {
+                depth -= 1;
+            }
+            if depth == 1 {
+                let text_upper = current.text.to_ascii_uppercase();
+                if matches!(text_upper.as_str(), "ROWS" | "RANGE" | "GROUPS") {
+                    has_frame = true;
+                }
+                if current.token_type == TokenType::OrderBy
+                    || text_upper == "ORDER"
+                {
+                    ordered = true;
+                }
+            }
+            if depth == 0 && !has_frame {
+                let frame = if ordered {
+                    " RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+                } else {
+                    " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+                };
+                additions.push((offsets[current.span.start], frame));
+            }
+            cursor += 1;
+        }
+    }
+    if additions.is_empty() {
+        return Ok(sql.to_owned());
+    }
+    additions.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = sql.to_owned();
+    for (position, frame) in additions {
+        out.insert_str(position, frame);
+    }
+    Ok(out)
 }
 
 fn validate_filter_populations(
@@ -296,7 +395,12 @@ fn truncate_sql(value: &str, decimals: &str) -> String {
     format!("CASE WHEN ABS(ROUND({value}, {decimals})) > ABS({value}) THEN ROUND({value}, {decimals}) - SIGN({value}) * {quantum} ELSE ROUND({value}, {decimals}) END")
 }
 
-fn duckdb_date_add(unit: &str, amount: &str, value: &str) -> polyglot_sql::Result<Expression> {
+fn duckdb_date_add_ast(
+    unit: &str,
+    amount: Expression,
+    value: Expression,
+) -> polyglot_sql::Result<Expression> {
+    use polyglot_sql::expressions::{BinaryOp, Paren};
     let unit = unit.trim_matches('\'').to_uppercase();
     if !matches!(
         unit.as_str(),
@@ -315,11 +419,20 @@ fn duckdb_date_add(unit: &str, amount: &str, value: &str) -> polyglot_sql::Resul
         )));
     }
     // INTERVAL -1 MONTH is invalid DuckDB syntax. Multiplication handles
-    // negative literals and arbitrary numeric expressions without ambiguity.
-    polyglot_sql::parse_one(
-        &format!("(({value}) + ({amount}) * INTERVAL '1 {unit}')"),
-        DialectType::DuckDB,
-    )
+    // negative literals and arbitrary numeric expressions without ambiguity,
+    // and direct AST construction avoids re-parsing child expressions.
+    let interval_unit =
+        polyglot_sql::parse_one(&format!("INTERVAL '1 {unit}'"), DialectType::DuckDB)?;
+    let paren = |this: Expression| {
+        Expression::Paren(Box::new(Paren {
+            this,
+            trailing_comments: vec![],
+        }))
+    };
+    Ok(paren(Expression::Add(Box::new(BinaryOp::new(
+        paren(value),
+        Expression::Mul(Box::new(BinaryOp::new(paren(amount), interval_unit))),
+    )))))
 }
 
 /// GoogleSQL has no aggregate FILTER clause. NULL-ignoring aggregates can
@@ -402,29 +515,52 @@ fn bigquery_filter(node: Expression) -> polyglot_sql::Result<Expression> {
                 .map_err(|error| invalid(error.to_string()))?,
         );
     }
-    let argument = if aggregate.contains_key("this") {
-        aggregate.get_mut("this")
-    } else {
-        aggregate
-            .get_mut("args")
-            .and_then(Value::as_array_mut)
-            .and_then(|args| args.first_mut())
-    }
-    .ok_or_else(|| invalid("Filtered aggregate has no value argument"))?;
     let condition: Expression =
         serde_json::from_value(predicate).map_err(|error| invalid(error.to_string()))?;
-    let input: Expression =
-        serde_json::from_value(argument.clone()).map_err(|error| invalid(error.to_string()))?;
-    *argument = serde_json::to_value(Expression::Case(Box::new(
-        polyglot_sql::expressions::Case {
-            operand: None,
-            whens: vec![(condition, input)],
-            else_: Some(Expression::null()),
-            comments: vec![],
-            inferred_type: None,
-        },
-    )))
-    .map_err(|error| invalid(error.to_string()))?;
+    let wrap_value = |slot: &mut Value| -> polyglot_sql::Result<()> {
+        let input: Expression =
+            serde_json::from_value(slot.clone()).map_err(|error| invalid(error.to_string()))?;
+        *slot = serde_json::to_value(Expression::Case(Box::new(
+            polyglot_sql::expressions::Case {
+                operand: None,
+                whens: vec![(condition.clone(), input)],
+                else_: Some(Expression::null()),
+                comments: vec![],
+                inferred_type: None,
+            },
+        )))
+        .map_err(|error| invalid(error.to_string()))?;
+        Ok(())
+    };
+    let mut wrapped_any = false;
+    if let Some(slot) = aggregate.get_mut("this").filter(|v| !v.is_null()) {
+        wrap_value(slot)?;
+        wrapped_any = true;
+    }
+    // Wrap secondary value input for binary statistical aggregates (CORR, COVAR_POP, COVAR_SAMP),
+    // while leaving STRING_AGG's delimiter/separator expression untouched.
+    if name != "string_agg" {
+        if let Some(slot) = aggregate.get_mut("expression").filter(|v| !v.is_null()) {
+            wrap_value(slot)?;
+            wrapped_any = true;
+        }
+    }
+    if let Some(args) = aggregate.get_mut("args").and_then(Value::as_array_mut) {
+        let limit = if name == "string_agg" {
+            args.len().min(1)
+        } else {
+            args.len()
+        };
+        for slot in args.iter_mut().take(limit) {
+            if !slot.is_null() {
+                wrap_value(slot)?;
+                wrapped_any = true;
+            }
+        }
+    }
+    if !wrapped_any {
+        return Err(invalid("Filtered aggregate has no value argument"));
+    }
     serde_json::from_value(value).map_err(|error| invalid(error.to_string()))
 }
 
@@ -642,11 +778,48 @@ fn week_input(expr: &Expression) -> Option<Expression> {
     }
 }
 
+fn week_trunc_ast(date: Expression, target: DialectType) -> Expression {
+    use polyglot_sql::expressions::{BinaryOp, DateTruncFunc, Var};
+    if target == DialectType::BigQuery {
+        Expression::Function(Box::new(Function::new(
+            "DATE_TRUNC",
+            vec![
+                date,
+                Expression::Var(Box::new(Var {
+                    this: "WEEK(MONDAY)".into(),
+                })),
+            ],
+        )))
+    } else {
+        // Snowflake: DATEADD(day, 1 - DAYOFWEEKISO(date), DATE_TRUNC('day', date))
+        Expression::Function(Box::new(Function::new(
+            "DATEADD",
+            vec![
+                Expression::Var(Box::new(Var {
+                    this: "day".into(),
+                })),
+                Expression::Sub(Box::new(BinaryOp::new(
+                    Expression::number(1),
+                    Expression::Function(Box::new(Function::new(
+                        "DAYOFWEEKISO",
+                        vec![date.clone()],
+                    ))),
+                ))),
+                Expression::DateTrunc(Box::new(DateTruncFunc {
+                    unit: DateTimeField::Day,
+                    this: date,
+                })),
+            ],
+        )))
+    }
+}
+
 fn normalize(
     node: Expression,
     target: DialectType,
     converter: bool,
 ) -> polyglot_sql::Result<Expression> {
+    use polyglot_sql::expressions::{BinaryOp, Cast, DataType, Paren};
     let node = if target == DialectType::BigQuery {
         bigquery_filter(node)?
     } else {
@@ -654,13 +827,7 @@ fn normalize(
     };
     if converter && matches!(target, DialectType::BigQuery | DialectType::Snowflake) {
         if let Some(date) = week_input(&node) {
-            let date = Dialect::get(target).generate(&date)?;
-            let sql = if target == DialectType::BigQuery {
-                format!("DATE_TRUNC({date}, WEEK(MONDAY))")
-            } else {
-                format!("DATEADD(day, 1 - DAYOFWEEKISO({date}), DATE_TRUNC('day', {date}))")
-            };
-            return polyglot_sql::parse_one(&sql, target);
+            return Ok(week_trunc_ast(date, target));
         }
     }
     match node {
@@ -732,10 +899,10 @@ fn normalize(
         Expression::CurrentTime(_) if target == DialectType::DuckDB => {
             polyglot_sql::parse_one("LOCALTIME", target)
         }
-        Expression::DateAdd(ref function) if target == DialectType::DuckDB => duckdb_date_add(
+        Expression::DateAdd(function) if target == DialectType::DuckDB => duckdb_date_add_ast(
             &format!("{:?}", function.unit),
-            &source_sql(&function.interval)?,
-            &source_sql(&function.this)?,
+            function.interval,
+            function.this,
         ),
         Expression::DateDiff(ref function) if target == DialectType::DuckDB => {
             // The canonical node stores (end, start), while Polyglot's generic
@@ -795,30 +962,54 @@ fn normalize(
             };
             polyglot_sql::parse_one(&sql, target)
         }
-        Expression::Log(ref function) if function.base.is_some() => {
-            let value = source_sql(&function.this)?;
-            let base = source_sql(function.base.as_ref().unwrap())?;
-            parse_source(&format!("(LN({value}) / LN({base}))"))
+        Expression::Log(function) if function.base.is_some() => {
+            let base = function.base.unwrap();
+            Ok(Expression::Paren(Box::new(Paren {
+                this: Expression::Div(Box::new(BinaryOp::new(
+                    Expression::Function(Box::new(Function::new("LN", vec![function.this]))),
+                    Expression::Function(Box::new(Function::new("LN", vec![base]))),
+                ))),
+                trailing_comments: vec![],
+            })))
         }
-        Expression::ToTimestamp(ref function) if function.format.is_none() => parse_source(
-            &format!("CAST({} AS TIMESTAMP_NTZ)", source_sql(&function.this)?),
-        ),
-        Expression::ToDate(ref function) if function.format.is_none() => {
-            parse_source(&format!("CAST({} AS DATE)", source_sql(&function.this)?))
+        Expression::ToTimestamp(function) if function.format.is_none() => {
+            Ok(Expression::Cast(Box::new(Cast {
+                this: function.this,
+                to: DataType::Custom {
+                    name: "TIMESTAMP_NTZ".into(),
+                },
+                trailing_comments: vec![],
+                double_colon_syntax: false,
+                format: None,
+                default: None,
+                inferred_type: None,
+            })))
         }
-        Expression::RegexpLike(ref function) => {
-            let value = source_sql(&function.this)?;
-            let pattern = source_sql(&function.pattern)?;
-            match target {
-                DialectType::DuckDB => {
-                    polyglot_sql::parse_one(&format!("REGEXP_MATCHES({value}, {pattern})"), target)
-                }
-                DialectType::Snowflake => {
-                    parse_source(&format!("REGEXP_INSTR({value}, {pattern}) > 0"))
-                }
-                _ => Ok(node),
-            }
+        Expression::ToDate(function) if function.format.is_none() => {
+            Ok(Expression::Cast(Box::new(Cast {
+                this: function.this,
+                to: DataType::Date,
+                trailing_comments: vec![],
+                double_colon_syntax: false,
+                format: None,
+                default: None,
+                inferred_type: None,
+            })))
         }
+        Expression::RegexpLike(function) => match target {
+            DialectType::DuckDB => Ok(Expression::Function(Box::new(Function::new(
+                "REGEXP_MATCHES",
+                vec![function.this, function.pattern],
+            )))),
+            DialectType::Snowflake => Ok(Expression::Gt(Box::new(BinaryOp::new(
+                Expression::Function(Box::new(Function::new(
+                    "REGEXP_INSTR",
+                    vec![function.this, function.pattern],
+                ))),
+                Expression::number(0),
+            )))),
+            _ => Ok(Expression::RegexpLike(function)),
+        },
         Expression::Extract(mut function) => {
             if target == DialectType::PostgreSQL {
                 function.field = match function.field {
@@ -829,16 +1020,28 @@ fn normalize(
             }
             Ok(Expression::Extract(function))
         }
-        Expression::DateTrunc(ref function) if function.unit == DateTimeField::Week => {
-            let value = source_sql(&function.this)?;
-            match target {
-                DialectType::BigQuery => {
-                    polyglot_sql::parse_one(&format!("DATE_TRUNC({value}, WEEK(MONDAY))"), target)
+        Expression::DateTrunc(function) => {
+            match &function.unit {
+                DateTimeField::Year
+                | DateTimeField::Quarter
+                | DateTimeField::Month
+                | DateTimeField::Week
+                | DateTimeField::Day
+                | DateTimeField::Hour
+                | DateTimeField::Minute
+                | DateTimeField::Second => {}
+                other => {
+                    return Err(invalid(format!(
+                        "Unsupported OSSIE_SQL_2026 truncation part {other:?}"
+                    )));
                 }
-                DialectType::Snowflake => parse_source(&format!(
-                    "DATEADD(day, 1 - DAYOFWEEKISO({value}), DATE_TRUNC('day', {value}))"
-                )),
-                _ => Ok(node),
+            }
+            if function.unit == DateTimeField::Week
+                && matches!(target, DialectType::BigQuery | DialectType::Snowflake)
+            {
+                Ok(week_trunc_ast(function.this, target))
+            } else {
+                Ok(Expression::DateTrunc(function))
             }
         }
         Expression::Median(_) if target == DialectType::BigQuery => Err(invalid(
@@ -868,8 +1071,8 @@ fn normalize(
                         return polyglot_sql::parse_one("CURRENT_TIMESTAMP", target)
                     }
                     ("CURRENT_DATE", []) => return polyglot_sql::parse_one("CURRENT_DATE", target),
-                    ("DATEADD", [unit, amount, value]) => {
-                        return duckdb_date_add(unit, amount, value)
+                    ("DATEADD", [unit, _, _]) => {
+                        return duckdb_date_add_ast(unit, args[1].clone(), args[2].clone())
                     }
                     _ => {}
                 }
@@ -1223,5 +1426,63 @@ mod tests {
         ] {
             assert!(parse_portable_expression(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn bigquery_week_trunc_preserves_quoted_column_as_identifier_not_string_literal() {
+        let lowered =
+            lower_ossie_sql("DATE_TRUNC('week', \"Order Date\")", DialectType::BigQuery).unwrap();
+        assert!(
+            lowered.contains("`Order Date`"),
+            "expected backtick-quoted identifier in BigQuery SQL, got: {lowered}"
+        );
+        assert!(
+            !lowered.contains("'Order Date'"),
+            "column identifier was corrupted into a string literal: {lowered}"
+        );
+    }
+
+    #[test]
+    fn regexp_like_preserves_backslashes_without_double_parse_corruption() {
+        let duck = lower_ossie_sql(r"REGEXP_LIKE(code, '^a\\d+$')", DialectType::DuckDB).unwrap();
+        assert!(duck.contains("REGEXP_MATCHES"), "{duck}");
+        assert!(duck.contains(r"\d"), "{duck}");
+
+        let snow =
+            lower_ossie_sql(r"REGEXP_LIKE(code, '^a\\d+$')", DialectType::Snowflake).unwrap();
+        assert!(snow.contains("REGEXP_INSTR"), "{snow}");
+        assert!(snow.contains(r"\d"), "{snow}");
+    }
+
+    #[test]
+    fn bigquery_filter_wraps_all_arguments_of_multi_arg_aggregates() {
+        let lowered = lower_ossie_sql(
+            "CORR(x, 1 / y) FILTER (WHERE y != 0)",
+            DialectType::BigQuery,
+        )
+        .unwrap();
+        assert!(!lowered.contains("FILTER"), "{lowered}");
+        assert!(
+            lowered.matches("CASE").count() >= 2 || lowered.matches("IF(").count() >= 2,
+            "expected both CORR arguments wrapped in conditional, got: {lowered}"
+        );
+    }
+
+    #[test]
+    fn ansi_value_frames_attached_to_ordered_last_value() {
+        let lowered = lower_ossie_sql(
+            "LAST_VALUE(amount) OVER (PARTITION BY region ORDER BY order_date)",
+            DialectType::Snowflake,
+        )
+        .unwrap();
+        assert!(
+            lowered.contains("RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+            "{lowered}"
+        );
+    }
+
+    #[test]
+    fn date_trunc_rejects_unsupported_truncation_units() {
+        assert!(lower_ossie_sql("DATE_TRUNC('millisecond', ts)", DialectType::DuckDB).is_err());
     }
 }

@@ -198,6 +198,34 @@ pub struct CubeDefinition {
     pub segments: Vec<CubeSegment>,
     #[serde(default)]
     pub joins: Vec<CubeJoin>,
+    #[serde(default, alias = "preAggregations")]
+    pub pre_aggregations: Vec<CubePreAggregation>,
+    #[serde(default)]
+    pub hierarchies: Vec<CubeHierarchy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CubePreAggregation {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub preagg_type: Option<String>,
+    #[serde(default)]
+    pub measures: Vec<String>,
+    #[serde(default)]
+    pub dimensions: Vec<String>,
+    #[serde(alias = "timeDimension")]
+    pub time_dimension: Option<String>,
+    pub granularity: Option<String>,
+    #[serde(alias = "refreshKey")]
+    pub refresh_key: Option<serde_yaml::Value>,
+    pub sql: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CubeHierarchy {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub levels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +250,45 @@ pub struct CubeDimension {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CubeCase {
+    #[serde(default)]
+    pub when: Vec<CubeCaseWhen>,
+    #[serde(rename = "else")]
+    pub else_branch: Option<CubeCaseElse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CubeCaseWhen {
+    pub sql: String,
+    pub label: CubeCaseLabel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CubeCaseElse {
+    pub label: CubeCaseLabel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CubeCaseLabel {
+    Sql { sql: String },
+    String(String),
+    Number(f64),
+    Bool(bool),
+}
+
+impl CubeCaseLabel {
+    fn to_sql(&self, cube_name: &str) -> String {
+        match self {
+            Self::Sql { sql } => rewrite_cube_qualifier(sql, cube_name, None),
+            Self::String(s) => format!("'{}'", s.replace('\'', "''")),
+            Self::Number(n) => n.to_string(),
+            Self::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CubeMeasure {
     pub name: String,
     #[serde(default = "default_public", alias = "shown")]
@@ -229,6 +296,7 @@ pub struct CubeMeasure {
     #[serde(rename = "type")]
     pub measure_type: Option<String>,
     pub sql: Option<String>,
+    pub case: Option<CubeCase>,
     pub description: Option<String>,
     pub title: Option<String>,
     #[serde(default)]
@@ -274,6 +342,89 @@ impl CubeConfig {
     }
 }
 
+/// Strip `${CUBE}.` / `{CUBE}.` / `CUBE.` / `{cube_name}.` / `cube_name.` prefixes from member names.
+fn strip_cube_member_prefix(raw: &str, cube_name: &str) -> String {
+    let trimmed = raw.trim();
+    let rewritten = rewrite_cube_qualifier(trimmed, cube_name, None);
+    let rewritten = rewritten.trim();
+    for prefix in [
+        format!("{cube_name}."),
+        "CUBE.".to_string(),
+        "cube.".to_string(),
+    ] {
+        if let Some(rest) = rewritten.strip_prefix(&prefix) {
+            return rest.to_string();
+        }
+    }
+    rewritten.to_string()
+}
+
+/// Rewrite unqualified `${member}` / `{member}` references outside string literals and comments
+/// using known local dimensions (binding their SQL) and local measures (emitting measure names).
+fn rewrite_cube_member_refs(
+    sql: &str,
+    cube_name: &str,
+    dim_sql: &std::collections::HashMap<String, String>,
+    measure_names: &std::collections::HashSet<String>,
+    segment_owner: Option<&str>,
+) -> String {
+    use polyglot_sql::{dialects::Dialect, DialectType, TokenType};
+    let rewritten = rewrite_cube_qualifier(sql, cube_name, segment_owner);
+    if !rewritten.contains('{') {
+        return rewritten;
+    }
+    let Ok(tokens) = Dialect::get(DialectType::DuckDB).tokenize(&rewritten) else {
+        return rewritten;
+    };
+    let mut chars: Vec<char> = rewritten.chars().collect();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < tokens.len() {
+        if tokens[i].token_type == TokenType::LBrace
+            && matches!(
+                tokens[i + 1].token_type,
+                TokenType::Var | TokenType::Identifier | TokenType::QuotedIdentifier
+            )
+            && tokens[i + 2].token_type == TokenType::RBrace
+        {
+            let member = tokens[i + 1].text.as_str();
+            let replacement = if measure_names.contains(member) {
+                Some(member.to_string())
+            } else if let Some(expr) = dim_sql.get(member) {
+                let expr = if let Some(owner) = segment_owner {
+                    if expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        format!("{owner}.{expr}")
+                    } else {
+                        format!("({expr})")
+                    }
+                } else if expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    expr.clone()
+                } else {
+                    format!("({expr})")
+                };
+                Some(expr)
+            } else {
+                None
+            };
+            if let Some(rep) = replacement {
+                let mut start = tokens[i].span.start;
+                if start > 0 && chars[start - 1] == '$' {
+                    start -= 1;
+                }
+                let end = tokens[i + 2].span.end;
+                replacements.push((start, end, rep));
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for (start, end, replacement) in replacements.into_iter().rev() {
+        chars.splice(start..end, replacement.chars());
+    }
+    chars.into_iter().collect()
+}
+
 impl CubeDefinition {
     fn into_model(self) -> Result<Model> {
         let primary_key_columns: Vec<_> = self
@@ -292,6 +443,80 @@ impl CubeDefinition {
             .map(|join| relationship_from_cube_join(&self_name, join))
             .collect::<Result<Vec<_>>>()?;
 
+        let measure_names: std::collections::HashSet<String> =
+            self.measures.iter().map(|m| m.name.clone()).collect();
+
+        // First pass: convert dimensions and build dimension SQL map for member binding.
+        let mut dimensions: Vec<Dimension> = self
+            .dimensions
+            .into_iter()
+            .map(|d| d.into_dimension(&self_name))
+            .collect();
+        let mut dim_sql_map: std::collections::HashMap<String, String> = dimensions
+            .iter()
+            .map(|d| (d.name.clone(), d.sql.clone().unwrap_or_else(|| d.name.clone())))
+            .collect();
+
+        // Resolve dimension-to-dimension `${dim}` references (bounded to avoid cycles).
+        for _ in 0..4 {
+            let mut changed = false;
+            for dim in &mut dimensions {
+                if let Some(sql) = &dim.sql {
+                    let next = rewrite_cube_member_refs(
+                        sql,
+                        &self_name,
+                        &dim_sql_map,
+                        &std::collections::HashSet::new(),
+                        None,
+                    );
+                    if next != *sql {
+                        dim.sql = Some(next.clone());
+                        dim_sql_map.insert(dim.name.clone(), next);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Apply hierarchies: levels [a, b, c] => b.parent = a, c.parent = b.
+        for hierarchy in &self.hierarchies {
+            let levels: Vec<String> = hierarchy
+                .levels
+                .iter()
+                .map(|lvl| strip_cube_member_prefix(lvl, &self_name))
+                .collect();
+            for pair in levels.windows(2) {
+                let parent_name = &pair[0];
+                let child_name = &pair[1];
+                if let Some(child) = dimensions.iter_mut().find(|d| d.name == *child_name) {
+                    if child.parent.is_none() {
+                        child.parent = Some(parent_name.clone());
+                    }
+                }
+            }
+        }
+
+        let metrics = self
+            .measures
+            .into_iter()
+            .map(|m| m.into_metric(&self_name, &dim_sql_map, &measure_names))
+            .collect::<Result<Vec<_>>>()?;
+
+        let segments = self
+            .segments
+            .into_iter()
+            .map(|s| s.into_segment(&self_name, &dim_sql_map))
+            .collect();
+
+        let pre_aggregations = self
+            .pre_aggregations
+            .into_iter()
+            .map(|p| p.into_pre_aggregation(&self_name))
+            .collect();
+
         Ok(Model {
             name: self.name,
             table: self.sql_table,
@@ -301,23 +526,11 @@ impl CubeDefinition {
             primary_key: primary_key_columns.first().cloned().unwrap_or_default(),
             primary_key_columns,
             unique_keys: None,
-            dimensions: self
-                .dimensions
-                .into_iter()
-                .map(|d| d.into_dimension(&self_name))
-                .collect(),
-            metrics: self
-                .measures
-                .into_iter()
-                .map(|m| m.into_metric(&self_name))
-                .collect::<Result<Vec<_>>>()?,
+            dimensions,
+            metrics,
             relationships,
-            segments: self
-                .segments
-                .into_iter()
-                .map(|s| s.into_segment(&self_name))
-                .collect(),
-            pre_aggregations: Vec::new(),
+            segments,
+            pre_aggregations,
             required_filters: Vec::new(),
             required_filters_or_groups: Vec::new(),
             visibility: None,
@@ -330,6 +543,73 @@ impl CubeDefinition {
             metadata,
             meta: None,
         })
+    }
+}
+
+impl CubePreAggregation {
+    fn into_pre_aggregation(self, cube_name: &str) -> crate::core::PreAggregation {
+        use crate::core::{PreAggregation, PreAggregationType, RefreshKey};
+        let preagg_type = match self.preagg_type.as_deref() {
+            Some("originalSql" | "original_sql") => PreAggregationType::OriginalSql,
+            Some("rollupLambda" | "rollup_lambda" | "lambda") => PreAggregationType::Lambda,
+            _ => PreAggregationType::Rollup,
+        };
+        let measures = (!self.measures.is_empty()).then(|| {
+            self.measures
+                .iter()
+                .map(|m| strip_cube_member_prefix(m, cube_name))
+                .collect()
+        });
+        let dimensions = (!self.dimensions.is_empty()).then(|| {
+            self.dimensions
+                .iter()
+                .map(|d| strip_cube_member_prefix(d, cube_name))
+                .collect()
+        });
+        let time_dimension = self
+            .time_dimension
+            .as_deref()
+            .map(|t| strip_cube_member_prefix(t, cube_name));
+        let refresh_key = self.refresh_key.as_ref().map(|val| RefreshKey {
+            every: val
+                .get("every")
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::to_string),
+            sql: val
+                .get("sql")
+                .and_then(serde_yaml::Value::as_str)
+                .map(|s| rewrite_cube_qualifier(s, cube_name, Some("{model}"))),
+            incremental: val
+                .get("incremental")
+                .and_then(serde_yaml::Value::as_bool)
+                .unwrap_or(false),
+            update_window: val
+                .get("updateWindow")
+                .or_else(|| val.get("update_window"))
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::to_string),
+        });
+        let sql = self
+            .sql
+            .map(|s| rewrite_cube_qualifier(&s, cube_name, Some("{model}")));
+        PreAggregation {
+            name: self.name,
+            preagg_type,
+            sql,
+            rollups: None,
+            union_with_source_data: false,
+            measures,
+            dimensions,
+            time_dimension,
+            granularity: self.granularity,
+            partition_granularity: None,
+            build_range_start: None,
+            build_range_end: None,
+            scheduled_refresh: true,
+            refresh_key,
+            indexes: None,
+            meta: None,
+        }
     }
 }
 
@@ -388,20 +668,49 @@ impl CubeMeasure {
         Some((MetricType::Simple, Some(agg)))
     }
 
-    fn into_metric(self, cube_name: &str) -> Result<Metric> {
+    fn into_metric(
+        self,
+        cube_name: &str,
+        dim_sql: &std::collections::HashMap<String, String>,
+        measure_names: &std::collections::HashSet<String>,
+    ) -> Result<Metric> {
         let kind = self.measure_type.as_deref().unwrap_or("count");
         let (metric_type, agg) = Self::aggregation(kind).ok_or_else(|| {
             SqlctxError::Validation(format!("Unsupported Cube measure type '{kind}'"))
         })?;
-        let sql = self
-            .sql
-            .map(|s| rewrite_cube_qualifier(&s, cube_name, None));
+        let raw_sql = match (self.sql, self.case) {
+            (Some(s), _) => Some(s),
+            (None, Some(case_def)) if !case_def.when.is_empty() => {
+                let mut parts = Vec::with_capacity(case_def.when.len() + 2);
+                parts.push("CASE".to_string());
+                for branch in &case_def.when {
+                    let cond = rewrite_cube_member_refs(
+                        &branch.sql,
+                        cube_name,
+                        dim_sql,
+                        measure_names,
+                        None,
+                    );
+                    let label = branch.label.to_sql(cube_name);
+                    parts.push(format!("WHEN {cond} THEN {label}"));
+                }
+                if let Some(else_branch) = &case_def.else_branch {
+                    parts.push(format!("ELSE {}", else_branch.label.to_sql(cube_name)));
+                }
+                parts.push("END".to_string());
+                Some(parts.join(" "))
+            }
+            (None, _) => None,
+        };
+        let sql = raw_sql.map(|s| {
+            rewrite_cube_member_refs(&s, cube_name, dim_sql, measure_names, None)
+        });
 
         // Convert filters
         let filters = self
             .filters
             .into_iter()
-            .map(|f| rewrite_cube_qualifier(&f.sql, cube_name, None))
+            .map(|f| rewrite_cube_member_refs(&f.sql, cube_name, dim_sql, measure_names, None))
             .collect();
 
         Ok(Metric {
@@ -455,8 +764,18 @@ impl CubeMeasure {
 }
 
 impl CubeSegment {
-    fn into_segment(self, cube_name: &str) -> Segment {
-        let sql = rewrite_cube_qualifier(&self.sql, cube_name, Some("{model}"));
+    fn into_segment(
+        self,
+        cube_name: &str,
+        dim_sql: &std::collections::HashMap<String, String>,
+    ) -> Segment {
+        let sql = rewrite_cube_member_refs(
+            &self.sql,
+            cube_name,
+            dim_sql,
+            &std::collections::HashSet::new(),
+            Some("{model}"),
+        );
 
         Segment {
             name: self.name,
@@ -1096,5 +1415,108 @@ cubes:
         assert!(config.into_models().is_empty());
         let err = CubeAdapter.parse_models(yaml).unwrap_err().to_string();
         assert!(err.contains("Unsupported Cube join"), "{err}");
+    }
+
+    #[test]
+    fn test_cube_pre_aggregations_hierarchies_case_and_member_binding() {
+        let yaml = r#"
+cubes:
+  - name: orders
+    sql_table: orders
+    dimensions:
+      - name: id
+        primary_key: true
+        sql: "${CUBE.order_id}"
+      - name: country
+        sql: country_code
+      - name: region
+        sql: region_name
+      - name: city
+        sql: city_name
+      - name: created_at
+        type: time
+        sql: created_at
+      - name: net_amount
+        type: number
+        sql: "${CUBE.gross_amount} - ${CUBE.discount}"
+      - name: taxed_amount
+        type: number
+        sql: "${net_amount} * 1.1"
+    hierarchies:
+      - name: geo
+        levels:
+          - CUBE.country
+          - orders.region
+          - city
+    measures:
+      - name: total_revenue
+        type: sum
+        sql: "${net_amount}"
+      - name: order_count
+        type: count
+      - name: avg_order_value
+        type: number
+        sql: "${total_revenue} / NULLIF(${order_count}, 0)"
+      - name: tier_score
+        type: sum
+        case:
+          when:
+            - sql: "${CUBE}.amount > 100"
+              label: 10
+          else:
+            label: 1
+    pre_aggregations:
+      - name: main_rollup
+        type: rollup
+        measures:
+          - CUBE.total_revenue
+        dimensions:
+          - orders.country
+        time_dimension: CUBE.created_at
+        granularity: day
+        refresh_key:
+          every: 1 hour
+"#;
+        let models = CubeAdapter.parse_models(yaml).unwrap();
+        let orders = &models[0];
+        assert_eq!(orders.get_dimension("id").unwrap().sql.as_deref(), Some("order_id"));
+        assert_eq!(
+            orders.get_dimension("taxed_amount").unwrap().sql.as_deref(),
+            Some("(gross_amount - discount) * 1.1")
+        );
+        assert_eq!(
+            orders.get_dimension("region").unwrap().parent.as_deref(),
+            Some("country")
+        );
+        assert_eq!(
+            orders.get_dimension("city").unwrap().parent.as_deref(),
+            Some("region")
+        );
+        assert_eq!(
+            orders.get_metric("total_revenue").unwrap().sql.as_deref(),
+            Some("(gross_amount - discount)")
+        );
+        assert_eq!(
+            orders.get_metric("avg_order_value").unwrap().sql.as_deref(),
+            Some("total_revenue / NULLIF(order_count, 0)")
+        );
+        assert_eq!(
+            orders.get_metric("tier_score").unwrap().sql.as_deref(),
+            Some("CASE WHEN amount > 100 THEN 10 ELSE 1 END")
+        );
+        assert_eq!(orders.pre_aggregations.len(), 1);
+        let preagg = &orders.pre_aggregations[0];
+        assert_eq!(preagg.name, "main_rollup");
+        assert_eq!(preagg.measures.as_deref(), Some(&["total_revenue".to_string()][..]));
+        assert_eq!(preagg.dimensions.as_deref(), Some(&["country".to_string()][..]));
+        assert_eq!(preagg.time_dimension.as_deref(), Some("created_at"));
+        assert_eq!(preagg.granularity.as_deref(), Some("day"));
+        assert_eq!(
+            preagg
+                .refresh_key
+                .as_ref()
+                .and_then(|rk| rk.every.as_deref()),
+            Some("1 hour")
+        );
     }
 }
