@@ -109,7 +109,7 @@ def extract_python_definitions(text: str) -> list[DefinitionInfo]:
     """Extract named sqlctx definitions from Python constructor calls."""
     try:
         tree = ast.parse(text)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return []
 
     definitions: list[DefinitionInfo] = []
@@ -247,8 +247,36 @@ def _extract_property_pairs(stmt: object) -> list[tuple[str, str]]:
     return properties
 
 
+def _has_sql_comments(text: str) -> bool:
+    """Return True if text contains SQL line or block comments outside string literals."""
+    in_quote: str | None = None
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if in_quote:
+            if ch == in_quote:
+                if in_quote == "'" and i + 1 < length and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "-" and i + 1 < length and text[i + 1] == "-":
+            return True
+        elif ch == "/" and i + 1 < length and text[i + 1] == "*":
+            return True
+        i += 1
+    return False
+
+
 def format_sqlctx_document(text: str) -> str | None:
-    """Format a sqlctx SQL document using parsed statements."""
+    """Format a sqlctx SQL document using parsed statements while preserving quotes and comments."""
+    if _has_sql_comments(text):
+        # Preserve comments verbatim rather than stripping them during re-emission.
+        return None
     try:
         statements = parse(text)
     except Exception:
@@ -288,7 +316,7 @@ def _full_document_range(text: str) -> lsp.Range:
 def _find_enclosing_definition_type(text: str, line: int) -> str | None:
     """Find definition type around a line by scanning nearby lines."""
     lines = text.split("\n")
-    if not lines:
+    if not lines or line < 0 or line >= len(lines):
         return None
 
     start_line = max(0, line - 20)
@@ -444,7 +472,7 @@ def build_python_property_completions(constructor_name: str) -> list[lsp.Complet
 
 
 def _find_definition_end_line(lines: list[str], start_line: int) -> int:
-    """Find end line of a definition block by matching parentheses."""
+    """Find end line of a definition block by matching parentheses in O(N) total time."""
     depth = 0
     opened = False
 
@@ -459,7 +487,7 @@ def _find_definition_end_line(lines: list[str], start_line: int) -> int:
         if opened and depth <= 0:
             return line_idx
 
-    return start_line
+    return len(lines) - 1 if opened else start_line
 
 
 def extract_definitions(text: str) -> list[DefinitionInfo]:
@@ -607,6 +635,8 @@ def build_rename_workspace_edit(uri: str, text: str, old_name: str, new_name: st
     """Build workspace edit for renaming all references to an identifier."""
     if not old_name or old_name.upper() in KEYWORDS:
         return None
+    if not isinstance(new_name, str) or not re.fullmatch(IDENTIFIER_PATTERN, new_name) or new_name.upper() in KEYWORDS:
+        return None
 
     ranges = find_word_ranges(text, old_name)
     if not ranges:
@@ -646,7 +676,7 @@ def create_server() -> LanguageServer:
 
         # Get current line up to cursor
         lines = text.split("\n")
-        if line >= len(lines):
+        if line < 0 or line >= len(lines):
             return lsp.CompletionList(is_incomplete=False, items=[])
 
         if is_python_doc:
@@ -876,16 +906,17 @@ def validate_document(server: LanguageServer, uri: str):
     if is_python_definition_document(uri):
         try:
             tree = ast.parse(text)
-        except SyntaxError as e:
-            line = max(0, (e.lineno or 1) - 1)
-            start_char = max(0, (e.offset or 1) - 1)
+        except (SyntaxError, ValueError, RecursionError) as e:
+            line = max(0, (getattr(e, "lineno", None) or 1) - 1)
+            start_char = max(0, (getattr(e, "offset", None) or 1) - 1)
+            msg = getattr(e, "msg", None) or str(e)
             diagnostics.append(
                 lsp.Diagnostic(
                     range=lsp.Range(
                         start=lsp.Position(line=line, character=start_char),
                         end=lsp.Position(line=line, character=start_char + 1),
                     ),
-                    message=f"Parse error: {e.msg}",
+                    message=f"Parse error: {msg}",
                     severity=lsp.DiagnosticSeverity.Error,
                     source="sqlctx",
                 )
@@ -993,13 +1024,16 @@ def validate_document(server: LanguageServer, uri: str):
 def get_completion_context(text: str, line: int, character: int) -> str:
     """Determine completion context based on cursor position."""
     lines = text.split("\n")
+    if not lines or line < 0 or line >= len(lines):
+        return "top_level"
 
+    safe_char = max(0, character)
     # Look backwards to find what block we're in
     paren_depth = 0
     current_def = None
 
     for i in range(line, -1, -1):
-        check_line = lines[i] if i < line else lines[i][:character]
+        check_line = lines[i] if i < line else lines[i][:safe_char]
 
         # Count parens (backwards)
         for char in reversed(check_line):
@@ -1024,7 +1058,7 @@ def get_completion_context(text: str, line: int, character: int) -> str:
 def get_word_at_position(text: str, line: int, character: int) -> str | None:
     """Get the word at the given position."""
     lines = text.split("\n")
-    if line >= len(lines):
+    if line < 0 or line >= len(lines):
         return None
 
     current_line = lines[line]

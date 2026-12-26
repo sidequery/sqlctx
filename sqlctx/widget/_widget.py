@@ -342,16 +342,15 @@ class MetricsExplorer(anywidget.AnyWidget):
         import duckdb
 
         from sqlctx.widget._auto_model import build_auto_model, compute_cardinality
-        from sqlctx.widget._data_registry import get_schema, register_data
+        from sqlctx.widget._data_registry import register_data, to_arrow_table
 
         # Create in-memory DuckDB connection
         self._conn = duckdb.connect(":memory:")
 
-        # Register data
-        register_data(data, self._conn, self._table_name)
-
-        # Get schema
-        schema = get_schema(data)
+        # Materialize Arrow table once so single-pass streams are never consumed twice
+        arrow_table = to_arrow_table(data)
+        register_data(arrow_table, self._conn, self._table_name)
+        schema = arrow_table.schema
 
         # Compute cardinality if threshold is set
         cardinality_map = None
@@ -485,10 +484,10 @@ class MetricsExplorer(anywidget.AnyWidget):
                             database=preagg_db,
                             schema=preagg_schema,
                         )
-                        time_col = f"{preagg.time_dimension}_{preagg.granularity}"
+                        escaped_time_col = f"{preagg.time_dimension}_{preagg.granularity}".replace('"', '""')
                         try:
                             result = self._execute(
-                                f'SELECT MIN("{time_col}") as min_date, MAX("{time_col}") as max_date FROM {table_name}'
+                                f'SELECT MIN("{escaped_time_col}") as min_date, MAX("{escaped_time_col}") as max_date FROM {table_name}'
                             ).fetchone()
                             if result and result[0] and result[1]:
                                 min_date = self._stringify_time_value(result[0])
@@ -535,8 +534,47 @@ class MetricsExplorer(anywidget.AnyWidget):
             self._last_active_dimension = change["old"]
             self._refresh_all()
 
+    def _allowed_dimension_keys(self) -> set[str]:
+        keys = {str(d["key"]) for d in (self.dimensions_config or []) if isinstance(d, dict) and "key" in d}
+        if self._graph is not None:
+            try:
+                model = self._graph.get_model(self._model_name)
+                if model and model.dimensions:
+                    keys.update(d.name for d in model.dimensions)
+            except KeyError:
+                pass
+        return keys
+
+    def _allowed_metric_keys(self) -> set[str]:
+        keys = {str(m["key"]) for m in (self.metrics_config or []) if isinstance(m, dict) and "key" in m}
+        if self._graph is not None:
+            try:
+                model = self._graph.get_model(self._model_name)
+                if model and model.metrics:
+                    keys.update(m.name for m in model.metrics)
+            except KeyError:
+                pass
+        return keys
+
+    def _validated_time_grain(self) -> str:
+        allowed = set(self.time_grain_options or ["second", "minute", "hour", "day", "week", "month", "quarter", "year"])
+        grain = self.time_grain or "day"
+        if grain not in allowed:
+            raise ValueError(f"Unsupported time grain: {grain!r}")
+        return grain
+
+    def _validated_selected_metric_ref(self) -> str:
+        allowed = self._allowed_metric_keys()
+        if not self.selected_metric or self.selected_metric not in allowed:
+            raise ValueError(f"Unknown metric: {self.selected_metric!r}")
+        return f"{self._model_name}.{self.selected_metric}"
+
     def _build_filters(self, exclude_dimension: str | None = None) -> list[str]:
-        """Build filter expressions for sqlctx query."""
+        """Build validated filter expressions for sqlctx query."""
+        from sqlctx.server.common import validate_filter_expression
+
+        dialect = self._layer.dialect if self._layer is not None else "duckdb"
+        allowed_dims = self._allowed_dimension_keys()
         filter_exprs = []
 
         # Date range filter
@@ -547,10 +585,12 @@ class MetricsExplorer(anywidget.AnyWidget):
             start, end = self.date_range
             filter_exprs.append(self._format_time_range_filter(start, end))
 
-        # Dimension filters
+        # Dimension filters (strictly allowlisted against model dimensions)
         for dim_key, values in self.filters.items():
             if exclude_dimension and dim_key == exclude_dimension:
                 continue
+            if dim_key not in allowed_dims:
+                raise ValueError(f"Unknown filter dimension: {dim_key!r}")
             if values:
                 if len(values) == 1:
                     if values[0] is None:
@@ -566,6 +606,9 @@ class MetricsExplorer(anywidget.AnyWidget):
                             clauses_list.append(f"{self._model_name}.{dim_key} = {self._format_sql_literal(v)}")
                     clauses = " OR ".join(clauses_list)
                     filter_exprs.append(f"({clauses})")
+
+        for expr in filter_exprs:
+            validate_filter_expression(expr, dialect=dialect)
 
         return filter_exprs
 
@@ -714,7 +757,9 @@ class MetricsExplorer(anywidget.AnyWidget):
 
             if preagg_schema:
                 try:
-                    self._execute(f"CREATE SCHEMA IF NOT EXISTS {preagg_schema}")
+                    dialect = self._layer.dialect if self._layer is not None else "duckdb"
+                    quoted_schema = _quote_qualified_name(preagg_schema, dialect=dialect)
+                    self._execute(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema}")
                 except Exception:
                     pass
 
@@ -759,6 +804,19 @@ class MetricsExplorer(anywidget.AnyWidget):
         )
 
     def _escape_sql_literal(self, value: str) -> str:
+        dialect = (self._layer.dialect if self._layer is not None else "duckdb") or "duckdb"
+        if dialect.lower() in {
+            "mysql",
+            "clickhouse",
+            "snowflake",
+            "bigquery",
+            "spark",
+            "databricks",
+            "hive",
+            "doris",
+            "starrocks",
+        }:
+            value = value.replace("\\", "\\\\")
         return value.replace("'", "''")
 
     def _find_count_metric_name(self, model, metric_names: list[str]) -> str | None:
@@ -785,7 +843,7 @@ class MetricsExplorer(anywidget.AnyWidget):
 
         columns: list[str] = []
         for filter_expr in filters:
-            matches = re.findall(r"(?:\\w+\\.)?(\\w+)\\s*[=<>!]", filter_expr)
+            matches = re.findall(r"(?:\w+\.)?(\w+)\s*[=<>!]", filter_expr)
             for col in matches:
                 if col not in columns:
                     columns.append(col)
@@ -851,14 +909,13 @@ class MetricsExplorer(anywidget.AnyWidget):
         self.metric_totals = {}
         self._metric_error = ""
 
-        filters = self._build_filters()
-
         # Query all metrics as time series
         metric_refs = [m["ref"] for m in self.metrics_config]
-        grain = self.time_grain or "day"
-        time_dim_ref = f"{self._model_name}.{self._time_dimension}__{grain}"
 
         try:
+            grain = self._validated_time_grain()
+            time_dim_ref = f"{self._model_name}.{self._time_dimension}__{grain}"
+            filters = self._build_filters()
             sql = self._generator.generate(
                 metrics=metric_refs,
                 dimensions=[time_dim_ref],
@@ -911,8 +968,16 @@ class MetricsExplorer(anywidget.AnyWidget):
             self._pending_refresh = "dimensions"
             self.status = "loading"
 
-        selected_metric_ref = f"{self._model_name}.{self.selected_metric}"
         self._dimension_error = ""
+        try:
+            selected_metric_ref = self._validated_selected_metric_ref()
+            grain = self._validated_time_grain()
+        except Exception as e:
+            self._dimension_error = f"Dimension query failed: {e}"
+            if sync_status:
+                self._pending_refresh = None
+                self._sync_status()
+            return
 
         # Preserve existing data so panels stay interactive while refreshing
         existing = self.dimension_data or {}
@@ -937,10 +1002,9 @@ class MetricsExplorer(anywidget.AnyWidget):
             dim_key = dim_config["key"]
             dim_ref = dim_config["ref"]
 
-            # Exclude this dimension from its own filters (crossfilter pattern)
-            filters = self._build_filters(exclude_dimension=dim_key)
-
             try:
+                # Exclude this dimension from its own filters (crossfilter pattern)
+                filters = self._build_filters(exclude_dimension=dim_key)
                 sql = self._generator.generate(
                     metrics=[selected_metric_ref],
                     dimensions=[dim_ref],
@@ -964,7 +1028,7 @@ class MetricsExplorer(anywidget.AnyWidget):
                 self._record_query_intent(
                     [selected_metric_ref],
                     [dim_ref],
-                    self.time_grain or "day",
+                    grain,
                     filters,
                 )
             except Exception as e:
@@ -989,10 +1053,9 @@ class MetricsExplorer(anywidget.AnyWidget):
             dim_key = dim_config["key"]
             dim_ref = dim_config["ref"]
 
-            # Exclude this dimension from its own filters (crossfilter pattern)
-            filters = self._build_filters(exclude_dimension=dim_key)
-
             try:
+                # Exclude this dimension from its own filters (crossfilter pattern)
+                filters = self._build_filters(exclude_dimension=dim_key)
                 sql = self._generator.generate(
                     metrics=[selected_metric_ref],
                     dimensions=[dim_ref],
@@ -1016,7 +1079,7 @@ class MetricsExplorer(anywidget.AnyWidget):
                 self._record_query_intent(
                     [selected_metric_ref],
                     [dim_ref],
-                    self.time_grain or "day",
+                    grain,
                     filters,
                 )
             except Exception as e:

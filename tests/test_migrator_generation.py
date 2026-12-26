@@ -726,10 +726,12 @@ def test_generate_models_with_derived_metrics():
     assert "sum_total_amount" in metrics
     assert "count" in metrics
 
-    # Derived metric
+    # Derived metric references base metrics rather than raw SQL aggregations
     assert "avg_order_value" in metrics
     assert metrics["avg_order_value"]["type"] == "derived"
-    assert "SUM(total_amount)" in metrics["avg_order_value"]["sql"]
+    assert "sum_total_amount" in metrics["avg_order_value"]["sql"]
+    assert "count" in metrics["avg_order_value"]["sql"]
+    assert "SUM(" not in metrics["avg_order_value"]["sql"]
 
 
 def test_extract_relationships_from_joins():

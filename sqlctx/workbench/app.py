@@ -267,58 +267,50 @@ class SidequeryWorkbench(App):
         try:
             # Setup database connection
             if self.demo_mode:
-                # Create in-memory demo database
-                try:
-                    # Try packaged import first
-                    from sqlctx.examples.multi_format_demo.demo_data import create_demo_database
-                except ModuleNotFoundError:
-                    # Fall back to dev environment import
-                    import sys
+                import tempfile
 
-                    demo_data_path = self.directory / "demo_data.py"
-                    if demo_data_path.exists():
-                        import importlib.util
+                import duckdb
 
-                        spec = importlib.util.spec_from_file_location("demo_data", demo_data_path)
-                        demo_data_module = importlib.util.module_from_spec(spec)
-                        sys.modules["demo_data"] = demo_data_module
-                        spec.loader.exec_module(demo_data_module)
-                        create_demo_database = demo_data_module.create_demo_database
-                    else:
-                        raise ImportError(f"Could not find demo_data.py at {demo_data_path}")
+                from sqlctx.quickstart import create_demo_database
 
-                # Create layer with in-memory DB
+                # Create layer with in-memory DB using bundled quickstart generator (no arbitrary demo_data.py exec)
                 self.layer = SemanticLayer(connection="duckdb:///:memory:")
-                # Populate with demo data
-                demo_conn = create_demo_database()
-                # Copy data from demo connection to layer's connection
-                for table in ["customers", "products", "orders"]:
-                    # Get table data as regular Python objects (no pandas)
-                    rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
-                    columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
-
-                    # Create table in target connection
-                    create_sql = demo_conn.execute(
-                        f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'"
-                    ).fetchone()[0]
-                    self.layer.adapter.execute(create_sql)
-
-                    # Insert data if there are rows
-                    if rows:
-                        placeholders = ", ".join(["?" for _ in columns])
-                        self.layer.adapter.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+                with tempfile.TemporaryDirectory(prefix="sqlctx-workbench-demo-") as tmpdir:
+                    demo_db_path = Path(tmpdir) / "demo.duckdb"
+                    create_demo_database(demo_db_path)
+                    demo_conn = duckdb.connect(str(demo_db_path), read_only=True)
+                    try:
+                        for table in ["customers", "products", "orders"]:
+                            rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
+                            columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
+                            create_sql = demo_conn.execute(
+                                f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'"
+                            ).fetchone()[0]
+                            self.layer.adapter.execute(create_sql)
+                            if rows:
+                                placeholders = ", ".join(["?" for _ in columns])
+                                self.layer.adapter.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+                    finally:
+                        demo_conn.close()
             else:
+                from sqlctx.paths import is_within
+
                 # Use explicit connection if provided, otherwise try to find database file
                 connection = None
                 if self.connection:
                     connection = self.connection
                 else:
-                    # Auto-discover DuckDB file in data/ directory
+                    # Auto-discover DuckDB file in data/ directory within project root
                     data_dir = self.directory / "data"
-                    if data_dir.exists():
-                        db_files = list(data_dir.glob("*.db"))
+                    if data_dir.is_dir() and is_within(data_dir, self.directory):
+                        db_files = sorted(
+                            path.resolve()
+                            for pattern in ("*.db", "*.duckdb")
+                            for path in data_dir.glob(pattern)
+                            if path.is_file() and is_within(path, self.directory)
+                        )
                         if db_files:
-                            connection = f"duckdb:///{db_files[0].absolute()}"
+                            connection = f"duckdb:///{db_files[0]}"
 
                 # Only pass connection if it's not None (to use default parameter)
                 if connection:
@@ -328,6 +320,8 @@ class SidequeryWorkbench(App):
 
             # Load semantic layer models
             load_from_directory(self.layer, str(self.directory))
+
+            from rich.markup import escape as markup_escape
 
             tree = self.query_one("#tree", TreeWidget)
             tree.show_root = True
@@ -341,25 +335,33 @@ class SidequeryWorkbench(App):
             tree.label = f"Models ({len(self.layer.graph.models)})"
 
             # Set root tooltip
-            root_tooltip = f"[bold]Sidequery Workbench[/bold]\n\nLoaded from: {self.directory}\n\nModels: {len(self.layer.graph.models)}\nDimensions: {total_dims}\nMetrics: {total_metrics}\nRelationships: {total_rels}"
+            root_tooltip = (
+                f"[bold]Sidequery Workbench[/bold]\n\n"
+                f"Loaded from: {markup_escape(str(self.directory))}\n\n"
+                f"Models: {len(self.layer.graph.models)}\n"
+                f"Dimensions: {total_dims}\n"
+                f"Metrics: {total_metrics}\n"
+                f"Relationships: {total_rels}"
+            )
             tree.root.data = {"type": "root", "tooltip": root_tooltip}
 
             # Add models
             for model_name, model in sorted(self.layer.graph.models.items()):
+                esc_model = markup_escape(str(model_name))
                 # Build detailed model tooltip
-                tooltip_parts = [f"[bold cyan]Model: {model_name}[/bold cyan]"]
+                tooltip_parts = [f"[bold cyan]Model: {esc_model}[/bold cyan]"]
 
                 # Show source format if available
                 if hasattr(model, "_source_format"):
-                    tooltip_parts.append(f"Format: {model._source_format}")
+                    tooltip_parts.append(f"Format: {markup_escape(str(model._source_format))}")
                 if hasattr(model, "_source_file"):
-                    tooltip_parts.append(f"File: {model._source_file}")
+                    tooltip_parts.append(f"File: {markup_escape(str(model._source_file))}")
 
                 if model.table:
-                    tooltip_parts.append(f"Table: {model.table}")
+                    tooltip_parts.append(f"Table: {markup_escape(str(model.table))}")
 
                 if model.primary_key:
-                    tooltip_parts.append(f"Primary Key: {model.primary_key}")
+                    tooltip_parts.append(f"Primary Key: {markup_escape(str(model.primary_key))}")
 
                 # Add counts
                 tooltip_parts.append(f"Dimensions: {len(model.dimensions)}")
@@ -367,126 +369,143 @@ class SidequeryWorkbench(App):
                 tooltip_parts.append(f"Relationships: {len(model.relationships)}")
 
                 if model.description:
-                    tooltip_parts.append(f"\n{model.description}")
+                    tooltip_parts.append(f"\n{markup_escape(str(model.description))}")
 
                 model_tooltip = "\n".join(tooltip_parts)
 
                 model_node = tree.root.add(
-                    f"[bold cyan]{model_name}[/bold cyan]",
+                    f"[bold cyan]{esc_model}[/bold cyan]",
                     data={"type": "model", "name": model_name, "tooltip": model_tooltip},
                     expand=True,
                 )
 
                 # Add dimensions
                 if model.dimensions:
-                    dims_tooltip = f"[bold]{model_name} Dimensions[/bold]\n{len(model.dimensions)} dimension(s) for grouping and filtering"
+                    dims_tooltip = (
+                        f"[bold]{esc_model} Dimensions[/bold]\n"
+                        f"{len(model.dimensions)} dimension(s) for grouping and filtering"
+                    )
                     dims_node = model_node.add(
                         f"[blue]Dimensions[/blue] ({len(model.dimensions)})",
                         data={"type": "dimensions", "model": model_name, "tooltip": dims_tooltip},
                         expand=True,
                     )
                     for dim in model.dimensions:
+                        esc_dim = markup_escape(str(dim.name))
                         # Build detailed dimension tooltip
-                        dim_tooltip_parts = [f"[bold]{model_name}.{dim.name}[/bold]"]
-                        dim_tooltip_parts.append(f"Type: {dim.type}")
+                        dim_tooltip_parts = [f"[bold]{esc_model}.{esc_dim}[/bold]"]
+                        dim_tooltip_parts.append(f"Type: {markup_escape(str(dim.type))}")
 
                         if dim.sql:
-                            dim_tooltip_parts.append(f"SQL: {dim.sql}")
+                            dim_tooltip_parts.append(f"SQL: {markup_escape(str(dim.sql))}")
 
                         if dim.type == "time" and dim.granularity:
-                            dim_tooltip_parts.append(f"Granularity: {dim.granularity}")
+                            dim_tooltip_parts.append(f"Granularity: {markup_escape(str(dim.granularity))}")
                             if dim.supported_granularities:
-                                dim_tooltip_parts.append(f"Supported: {', '.join(dim.supported_granularities)}")
+                                dim_tooltip_parts.append(
+                                    f"Supported: {markup_escape(', '.join(dim.supported_granularities))}"
+                                )
 
                         if dim.label:
-                            dim_tooltip_parts.append(f"Label: {dim.label}")
+                            dim_tooltip_parts.append(f"Label: {markup_escape(str(dim.label))}")
 
                         if dim.format or dim.value_format_name:
                             fmt = dim.value_format_name or dim.format
-                            dim_tooltip_parts.append(f"Format: {fmt}")
+                            dim_tooltip_parts.append(f"Format: {markup_escape(str(fmt))}")
 
                         if dim.parent:
-                            dim_tooltip_parts.append(f"Parent: {dim.parent}")
+                            dim_tooltip_parts.append(f"Parent: {markup_escape(str(dim.parent))}")
 
                         if dim.description:
-                            dim_tooltip_parts.append(f"\n{dim.description}")
+                            dim_tooltip_parts.append(f"\n{markup_escape(str(dim.description))}")
 
                         dims_node.add_leaf(
-                            dim.name, data={"type": "dimension", "tooltip": "\n".join(dim_tooltip_parts)}
+                            esc_dim, data={"type": "dimension", "tooltip": "\n".join(dim_tooltip_parts)}
                         )
 
                 # Add metrics
                 if model.metrics:
-                    metrics_tooltip = f"[bold]{model_name} Metrics[/bold]\n{len(model.metrics)} metric(s) for aggregations and calculations"
+                    metrics_tooltip = (
+                        f"[bold]{esc_model} Metrics[/bold]\n"
+                        f"{len(model.metrics)} metric(s) for aggregations and calculations"
+                    )
                     metrics_node = model_node.add(
                         f"[magenta]Metrics[/magenta] ({len(model.metrics)})",
                         data={"type": "metrics", "model": model_name, "tooltip": metrics_tooltip},
                         expand=True,
                     )
                     for metric in model.metrics:
+                        esc_metric = markup_escape(str(metric.name))
                         # Build detailed metric tooltip
-                        metric_tooltip_parts = [f"[bold]{model_name}.{metric.name}[/bold]"]
+                        metric_tooltip_parts = [f"[bold]{esc_model}.{esc_metric}[/bold]"]
 
                         if metric.type:
-                            metric_tooltip_parts.append(f"Metric Type: {metric.type}")
+                            metric_tooltip_parts.append(f"Metric Type: {markup_escape(str(metric.type))}")
 
                         if metric.agg:
-                            metric_tooltip_parts.append(f"Aggregation: {metric.agg.upper()}")
+                            metric_tooltip_parts.append(f"Aggregation: {markup_escape(str(metric.agg.upper()))}")
 
                         if metric.sql:
                             sql_preview = metric.sql if len(metric.sql) <= 60 else metric.sql[:57] + "..."
-                            metric_tooltip_parts.append(f"SQL: {sql_preview}")
+                            metric_tooltip_parts.append(f"SQL: {markup_escape(str(sql_preview))}")
 
                         if metric.numerator or metric.denominator:
-                            metric_tooltip_parts.append(f"Ratio: {metric.numerator} / {metric.denominator}")
+                            metric_tooltip_parts.append(
+                                f"Ratio: {markup_escape(str(metric.numerator))} / {markup_escape(str(metric.denominator))}"
+                            )
 
                         if metric.filters:
                             filters_str = ", ".join(metric.filters[:2])
                             if len(metric.filters) > 2:
                                 filters_str += f" +{len(metric.filters) - 2} more"
-                            metric_tooltip_parts.append(f"Filters: {filters_str}")
+                            metric_tooltip_parts.append(f"Filters: {markup_escape(filters_str)}")
 
                         if metric.label:
-                            metric_tooltip_parts.append(f"Label: {metric.label}")
+                            metric_tooltip_parts.append(f"Label: {markup_escape(str(metric.label))}")
 
                         if metric.format or metric.value_format_name:
                             fmt = metric.value_format_name or metric.format
-                            metric_tooltip_parts.append(f"Format: {fmt}")
+                            metric_tooltip_parts.append(f"Format: {markup_escape(str(fmt))}")
 
                         if metric.description:
                             desc_preview = (
                                 metric.description if len(metric.description) <= 80 else metric.description[:77] + "..."
                             )
-                            metric_tooltip_parts.append(f"\n{desc_preview}")
+                            metric_tooltip_parts.append(f"\n{markup_escape(str(desc_preview))}")
 
                         metrics_node.add_leaf(
-                            metric.name, data={"type": "metric", "tooltip": "\n".join(metric_tooltip_parts)}
+                            esc_metric, data={"type": "metric", "tooltip": "\n".join(metric_tooltip_parts)}
                         )
 
                 # Add relationships
                 if model.relationships:
-                    rels_tooltip = f"[bold]{model_name} Relationships[/bold]\n{len(model.relationships)} relationship(s) to other models"
+                    rels_tooltip = (
+                        f"[bold]{esc_model} Relationships[/bold]\n"
+                        f"{len(model.relationships)} relationship(s) to other models"
+                    )
                     rels_node = model_node.add(
                         f"[green]Relationships[/green] ({len(model.relationships)})",
                         data={"type": "relationships", "model": model_name, "tooltip": rels_tooltip},
                         expand=True,
                     )
                     for rel in model.relationships:
+                        esc_rel = markup_escape(str(rel.name))
                         # Build detailed relationship tooltip
-                        rel_tooltip_parts = [f"[bold]{model_name} → {rel.name}[/bold]"]
-                        rel_tooltip_parts.append(f"Type: {rel.type}")
+                        rel_tooltip_parts = [f"[bold]{esc_model} → {esc_rel}[/bold]"]
+                        rel_tooltip_parts.append(f"Type: {markup_escape(str(rel.type))}")
 
                         if rel.foreign_key and rel.primary_key:
                             rel_tooltip_parts.append(
-                                f"Join: {model_name}.{rel.foreign_key} = {rel.name}.{rel.primary_key}"
+                                f"Join: {esc_model}.{markup_escape(str(rel.foreign_key))} = "
+                                f"{esc_rel}.{markup_escape(str(rel.primary_key))}"
                             )
                         elif rel.foreign_key:
-                            rel_tooltip_parts.append(f"Foreign Key: {rel.foreign_key}")
+                            rel_tooltip_parts.append(f"Foreign Key: {markup_escape(str(rel.foreign_key))}")
                         elif rel.primary_key:
-                            rel_tooltip_parts.append(f"Primary Key: {rel.primary_key}")
+                            rel_tooltip_parts.append(f"Primary Key: {markup_escape(str(rel.primary_key))}")
 
                         rels_node.add_leaf(
-                            rel.name, data={"type": "relationship", "tooltip": "\n".join(rel_tooltip_parts)}
+                            esc_rel, data={"type": "relationship", "tooltip": "\n".join(rel_tooltip_parts)}
                         )
 
             # Expand root

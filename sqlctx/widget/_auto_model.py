@@ -43,88 +43,109 @@ def build_auto_model(
         Tuple of (SemanticGraph with auto-generated model, detected time dimension name or None)
     """
     from sqlctx import Dimension, Metric, Model
-    from sqlctx.core.registry import set_current_layer
+    from sqlctx.core.registry import get_current_layer, set_current_layer
     from sqlctx.core.semantic_graph import SemanticGraph
 
-    # Clear auto-registration context to prevent Model from registering with existing layer
+    previous_layer = get_current_layer()
+    # Temporarily clear auto-registration context to prevent Model from registering with existing layer
     set_current_layer(None)
+    try:
+        dimensions = []
+        metrics = [Metric(name="row_count", agg="count")]
+        time_dimension_name = None
 
-    dimensions = []
-    metrics = [Metric(name="row_count", agg="count")]
-    time_dimension_name = None
+        import re
 
-    for field in schema:
-        col_name = field.name
+        _SIMPLE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+        _RESERVED_WORDS = {
+            "all", "and", "as", "by", "case", "cast", "create", "default", "desc",
+            "distinct", "drop", "else", "end", "false", "from", "full", "group",
+            "having", "in", "inner", "insert", "into", "is", "join", "left", "like",
+            "limit", "not", "null", "offset", "on", "or", "order", "outer", "primary",
+            "right", "select", "table", "then", "true", "union", "update", "using",
+            "values", "when", "where", "window", "with",
+        }
 
-        # Determine dimension type first (must be: categorical, time, boolean, numeric)
-        if is_temporal(field.type):
-            dim_type = "time"
-            if time_dimension_name is None:
-                time_dimension_name = col_name
-        elif is_numeric(field.type):
-            dim_type = "numeric"
-        elif pa.types.is_boolean(field.type):
-            dim_type = "boolean"
-        else:
-            dim_type = "categorical"
+        def _quote_ident(name: str) -> str:
+            if _SIMPLE_IDENT.match(name) and name.lower() not in _RESERVED_WORDS:
+                return name
+            return '"' + name.replace('"', '""') + '"'
 
-        # Skip if cardinality threshold is set and exceeded (but never skip time dimensions)
-        if dim_type != "time" and max_dimension_cardinality is not None and cardinality_map:
-            cardinality = cardinality_map.get(col_name, 0)
-            if cardinality > max_dimension_cardinality:
-                continue
+        for field in schema:
+            col_name = field.name
+            col_sql = _quote_ident(col_name)
 
-        # Add dimension (time dimensions need granularity)
-        if dim_type == "time":
-            dimensions.append(
-                Dimension(
-                    name=col_name,
-                    sql=col_name,
-                    type=dim_type,
-                    granularity="day",
+            # Determine dimension type first (must be: categorical, time, boolean, numeric)
+            if is_temporal(field.type):
+                dim_type = "time"
+                if time_dimension_name is None:
+                    time_dimension_name = col_name
+            elif is_numeric(field.type):
+                dim_type = "numeric"
+            elif pa.types.is_boolean(field.type):
+                dim_type = "boolean"
+            else:
+                dim_type = "categorical"
+
+            # Skip if cardinality threshold is set and exceeded (but never skip time dimensions)
+            if dim_type != "time" and max_dimension_cardinality is not None and cardinality_map:
+                cardinality = cardinality_map.get(col_name, 0)
+                if cardinality > max_dimension_cardinality:
+                    continue
+
+            # Add dimension (time dimensions need granularity)
+            if dim_type == "time":
+                dimensions.append(
+                    Dimension(
+                        name=col_name,
+                        sql=col_sql,
+                        type=dim_type,
+                        granularity="day",
+                    )
                 )
-            )
-        else:
-            dimensions.append(
-                Dimension(
-                    name=col_name,
-                    sql=col_name,
-                    type=dim_type,
+            else:
+                dimensions.append(
+                    Dimension(
+                        name=col_name,
+                        sql=col_sql,
+                        type=dim_type,
+                    )
                 )
-            )
 
-        # Add implied metrics for numeric columns
-        if is_numeric(field.type):
-            metrics.append(
-                Metric(
-                    name=f"sum_{col_name}",
-                    agg="sum",
-                    sql=col_name,
+            # Add implied metrics for numeric columns
+            if is_numeric(field.type):
+                metrics.append(
+                    Metric(
+                        name=f"sum_{col_name}",
+                        agg="sum",
+                        sql=col_sql,
+                    )
                 )
-            )
-            metrics.append(
-                Metric(
-                    name=f"avg_{col_name}",
-                    agg="avg",
-                    sql=col_name,
+                metrics.append(
+                    Metric(
+                        name=f"avg_{col_name}",
+                        agg="avg",
+                        sql=col_sql,
+                    )
                 )
-            )
 
-    # Create model using rowid as synthetic primary key for DuckDB
-    # Don't set default_time_dimension - the widget handles time dims explicitly
-    model = Model(
-        name=table_name,
-        table=table_name,
-        primary_key="rowid",
-        dimensions=dimensions,
-        metrics=metrics,
-    )
+        # Create model using rowid as synthetic primary key for DuckDB
+        # Don't set default_time_dimension - the widget handles time dims explicitly
+        model = Model(
+            name=table_name,
+            table=_quote_ident(table_name),
+            primary_key="rowid",
+            dimensions=dimensions,
+            metrics=metrics,
+        )
 
-    # Build graph
-    graph = SemanticGraph()
-    graph.add_model(model)
+        # Build graph
+        graph = SemanticGraph()
+        graph.add_model(model)
 
-    return graph, time_dimension_name
+        return graph, time_dimension_name
+    finally:
+        set_current_layer(previous_layer)
 
 
 def compute_cardinality(conn, table_name: str, columns: list[str]) -> dict[str, int]:
@@ -139,8 +160,10 @@ def compute_cardinality(conn, table_name: str, columns: list[str]) -> dict[str, 
         Dict mapping column name to cardinality
     """
     result = {}
+    escaped_table = table_name.replace('"', '""')
     for col in columns:
-        query = f'SELECT COUNT(DISTINCT "{col}") as cnt FROM "{table_name}"'
+        escaped_col = col.replace('"', '""')
+        query = f'SELECT COUNT(DISTINCT "{escaped_col}") as cnt FROM "{escaped_table}"'
         try:
             row = conn.execute(query).fetchone()
             result[col] = row[0] if row else 0
