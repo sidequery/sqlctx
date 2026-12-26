@@ -46,37 +46,74 @@ public:
     MatcherResult MatchAtomic(MatchState &state) const override {
         auto token = state.token_iterator.Current();
         if (!token || !StringUtil::CIEquals(token->text, "CURRENT")) return MatcherResult::Failure();
+        auto expects_expression = [](const string &word) {
+            return word == "." || word == "," || word == "::" || word == ":" || word == "=" || word == "!=" ||
+                   word == "<>" || word == "<" || word == "<=" || word == ">" || word == ">=" || word == "+" ||
+                   word == "-" || word == "*" || word == "/" || word == "%" || word == "||" || word == "~" ||
+                   word == "&" || word == "|" || word == "^" || word == "<<" || word == ">>" || word == "AND" ||
+                   word == "OR" || word == "NOT" || word == "IS" || word == "IN" || word == "BETWEEN" ||
+                   word == "LIKE" || word == "ILIKE" || word == "SIMILAR" || word == "CASE" || word == "WHEN" ||
+                   word == "THEN" || word == "ELSE" || word == "SET" || word == "WHERE" || word == "AS" ||
+                   word == "BY" || word == "CAST" || word == "COLLATE";
+        };
+        auto continues_expression = [](const string &word) {
+            return word == "." || word == "(" || word == "[" || word == "::" || word == "=" || word == "!=" ||
+                   word == "<>" || word == "<" || word == "<=" || word == ">" || word == ">=" || word == "+" ||
+                   word == "-" || word == "*" || word == "/" || word == "%" || word == "||" || word == "~" ||
+                   word == "&" || word == "|" || word == "^" || word == "<<" || word == ">>" || word == "," ||
+                   word == "AND" || word == "OR" || word == "IS" || word == "IN" || word == "NOT" || word == "LIKE" ||
+                   word == "ILIKE" || word == "SIMILAR" || word == "BETWEEN" || word == "THEN" || word == "ELSE" ||
+                   word == "END" || word == "AS" || word == "COLLATE";
+        };
+        auto next_word = [&](idx_t index) -> string {
+            for (idx_t j = index + 1; j < state.token_iterator.Size(); ++j) {
+                auto &candidate = state.token_iterator.GetToken(j);
+                if (candidate.type == TokenType::COMMENT) continue;
+                return StringUtil::Upper(candidate.text);
+            }
+            return "";
+        };
         struct Scope { bool context = false; bool query = false; bool started = false; bool assignment = false; bool value = false; };
         vector<Scope> scopes(1);
         string previous;
+        bool previous_was_dot = false;
         for (idx_t i = 0; i < state.token_iterator.Size(); ++i) {
             auto &part = state.token_iterator.GetToken(i);
             if (part.offset >= token->offset) break;
             if (part.type == TokenType::COMMENT) continue;
-            auto word = StringUtil::Upper(part.text);
-            if (word == "(") {
+            bool quoted = !part.text.empty() &&
+                          (part.text.front() == '\'' || part.text.front() == '"' || part.text.front() == '$');
+            auto word = quoted ? part.text : StringUtil::Upper(part.text);
+            if (!quoted && (word == "(" || word == "[" || word == "{")) {
                 Scope scope;
-                scope.context = previous == "AT";
+                scope.context = word == "(" && previous == "AT" && !previous_was_dot;
                 scopes.back().started = true;
                 scopes.push_back(scope);
-            } else if (word == ")") {
+            } else if (!quoted && (word == ")" || word == "]" || word == "}")) {
                 if (scopes.size() > 1) scopes.pop_back();
-            } else if (word == "SELECT" ||
+            } else if (!quoted && (word == "SELECT" ||
                        (!scopes.back().started &&
                         (word == "VALUES" || word == "WITH" || word == "FROM" ||
-                         word == "TABLE" || word == "PIVOT" || word == "UNPIVOT"))) {
+                         word == "TABLE" || word == "PIVOT" || word == "UNPIVOT")))) {
                 scopes.back().query = true;
                 scopes.back().started = true;
-            } else if (scopes.back().context) {
+            } else if (!quoted && scopes.back().context) {
                 auto &scope = scopes.back();
-                if (word == "SET") { scope.assignment = true; scope.value = false; }
-                else if (word == "WHERE") { scope.assignment = false; scope.value = true; }
-                else if ((word == "=" || word == "IN") && scope.assignment) scope.value = true;
-                else if (word == "ALL" || word == "VISIBLE") { scope.assignment = false; scope.value = false; }
+                if ((word == "=" || word == "IN") && scope.assignment) {
+                    scope.value = true;
+                } else if (word == "SET" || word == "WHERE" || word == "ALL" || word == "VISIBLE") {
+                    bool in_expression = expects_expression(previous) || continues_expression(next_word(i));
+                    if (!in_expression) {
+                        if (word == "SET") { scope.assignment = true; scope.value = false; }
+                        else if (word == "WHERE") { scope.assignment = false; scope.value = true; }
+                        else { scope.assignment = false; scope.value = false; }
+                    }
+                }
                 scope.started = true;
             } else {
                 scopes.back().started = true;
             }
+            previous_was_dot = previous == ".";
             previous = word;
         }
         bool allowed = false;
@@ -250,11 +287,37 @@ static unique_ptr<SQLStatement> TransformPreparable(PEGTransformer &transformer,
     return transformer.Transform<unique_ptr<SQLStatement>>(choice.GetResult());
 }
 
+static unique_ptr<SQLStatement> TransformExplainBody(PEGTransformer &transformer, ParseResult &result) {
+    auto &choice = result.Cast<ListParseResult>().Child<ChoiceParseResult>(0);
+    auto &selected = choice.GetResult();
+    if (selected.type == ParseResultType::LIST && selected.Cast<ListParseResult>().GetChildren().size() == 3) {
+        return TransformPreparable(transformer, selected.Cast<ListParseResult>().GetChild(1));
+    }
+    return TransformPreparable(transformer, selected);
+}
+
 static auto TransformPrepare(PEGTransformer &transformer, ParseResult &result) {
     auto &list = result.Cast<ListParseResult>();
+    auto &types = list.Child<OptionalParseResult>(2);
+    if (types.HasResult()) {
+        auto location = types.GetResult().GetLocation();
+        string source(location.length, ' ');
+        for (idx_t i = 0; i < transformer.token_iterator.Size(); ++i) {
+            auto &token = transformer.token_iterator.GetToken(i);
+            if (token.offset < location.offset || token.offset >= location.End() || token.type == TokenType::COMMENT) {
+                continue;
+            }
+            if (token.offset - location.offset + token.length <= source.size()) {
+                source.replace(token.offset - location.offset, token.length, token.text);
+            }
+        }
+        // Validate parameter type list syntax using DuckDB's native parser.
+        Parser validator(SqlctxBuiltinParserOptions());
+        validator.ParseQuery("PREPARE __sqlctx_prepare_types " + source + " AS SELECT 1");
+    }
     auto statement = make_uniq<PrepareStatement>();
     statement->name = transformer.Transform<Identifier>(list.GetChild(1));
-    statement->statement = TransformPreparable(transformer, list.GetChild(3));
+    statement->statement = TransformPreparable(transformer, list.GetChild(list.GetChildren().size() - 1));
     statement->statement->named_param_map = transformer.named_parameter_map;
     statement->statement->has_anonymous_parameters = transformer.has_anonymous_parameters;
     transformer.ClearParameters();
@@ -276,7 +339,7 @@ static auto TransformExplain(PEGTransformer &transformer, ParseResult &result) {
     if (options_result.HasResult()) {
         options = transformer.Transform<vector<GenericCopyOption>>(options_result.GetResult());
     }
-    auto inner = TransformPreparable(transformer, list.GetChild(3));
+    auto inner = TransformExplainBody(transformer, list.GetChild(3));
     auto statement = PEGTransformerFactory::TransformExplainStatement(transformer, analyze, options, std::move(inner));
     return StatementResult(transformer, WrapSqlctxQuery(std::move(statement)));
 }
@@ -303,16 +366,16 @@ public:
             GrammarChange::AddRule("SqlctxModel <- 'MODEL' (SqlctxBlock / ColIdOrString ('FROM' (SqlctxSource / SqlctxBlock) SqlctxBlock / SqlctxBlock)?)"),
             GrammarChange::AddRule("SqlctxItem <- ('METRIC' / 'DIMENSION' / 'SEGMENT') (SqlctxBlock / SqlctxSource ('AS' Expression / SqlctxBlock))"),
             GrammarChange::AddRule("SqlctxDefinition <- 'SEMANTIC'? ('CREATE' ('OR' 'REPLACE')?)? (SqlctxModel / SqlctxItem)", StartDefinition),
-            GrammarChange::AddRule("SqlctxView <- 'CREATE' ('OR' 'REPLACE')? 'SEMANTIC' 'VIEW' ColIdOrString 'AS' SelectStatement", StartDefinition),
+            GrammarChange::AddRule("SqlctxView <- 'SEMANTIC'? 'CREATE' ('OR' 'REPLACE')? 'SEMANTIC' 'VIEW' ColIdOrString 'AS' SelectStatement", StartDefinition),
             GrammarChange::AddRule("SqlctxMeasuredField <- Expression 'AS' 'MEASURE' ColIdOrString"),
             GrammarChange::AddRule("SqlctxMeasureSelect <- WithClause? 'SELECT' (AliasedExpression ',')* SqlctxMeasuredField (',' (SqlctxMeasuredField / AliasedExpression))* ','? ('FROM' SqlctxBody+)?"),
             GrammarChange::AddRule("SqlctxMeasureView <- 'SEMANTIC'? 'CREATE' ('OR' 'REPLACE')? ('TEMPORARY' / 'TEMP')? 'VIEW' ('IF' 'NOT' 'EXISTS')? SqlctxSource ColumnAliases? 'AS' SqlctxMeasureSelect", StartDefinition),
-            GrammarChange::AddRule("SqlctxDropView <- 'DROP' 'SEMANTIC' 'VIEW' ('IF' 'EXISTS')? ColIdOrString", StartDefinition),
+            GrammarChange::AddRule("SqlctxDropView <- 'SEMANTIC'? 'DROP' 'SEMANTIC' 'VIEW' ('IF' 'EXISTS')? ColIdOrString", StartDefinition),
             GrammarChange::AddRule("SqlctxDrop <- 'SEMANTIC'? 'DROP' ('MODEL' / 'METRIC' / 'DIMENSION' / 'SEGMENT') ('IF' 'EXISTS')? SqlctxSource", StartDefinition),
-            GrammarChange::AddRule("SqlctxShow <- 'SHOW' (('SEMANTIC' 'VIEWS') / ('SEMANTIC'? ('MODELS' / 'METRICS' / 'DIMENSIONS' / 'SEGMENTS' / 'RELATIONSHIPS'))) (('FROM' SqlctxSource) / ('FOR' SqlctxSource))?", StartDefinition),
-            GrammarChange::AddRule("SqlctxDescribe <- ('DESCRIBE' / 'DESC') 'MODEL' SqlctxSource", StartDefinition),
-            GrammarChange::AddRule("SqlctxExport <- 'EXPORT' 'SEMANTIC' 'CATALOG'", StartDefinition),
-            GrammarChange::AddRule("SqlctxImport <- 'IMPORT' 'SEMANTIC' 'CATALOG' ColIdOrString", StartDefinition),
+            GrammarChange::AddRule("SqlctxShow <- 'SEMANTIC'? 'SHOW' (('SEMANTIC' 'VIEWS') / ('SEMANTIC'? ('MODELS' / 'METRICS' / 'DIMENSIONS' / 'SEGMENTS' / 'RELATIONSHIPS'))) (('FROM' SqlctxSource) / ('FOR' SqlctxSource))?", StartDefinition),
+            GrammarChange::AddRule("SqlctxDescribe <- 'SEMANTIC'? ('DESCRIBE' / 'DESC') 'MODEL' SqlctxSource", StartDefinition),
+            GrammarChange::AddRule("SqlctxExport <- 'SEMANTIC'? 'EXPORT' 'SEMANTIC' 'CATALOG'", StartDefinition),
+            GrammarChange::AddRule("SqlctxImport <- 'SEMANTIC'? 'IMPORT' 'SEMANTIC' 'CATALOG' ColIdOrString", StartDefinition),
             GrammarChange::AddRule("SqlctxQuery <- 'SEMANTIC' (SelectStatement / CreateStatement / InsertStatement / DropStatement)", StartSemanticQuery),
             GrammarChange::AddRule("SqlctxCurrentKeyword <- 'CURRENT'"),
             GrammarChange::AddTerminalRuleOverride("SqlctxCurrentKeyword", [](const PEGKeywordHelper &) {
@@ -329,8 +392,13 @@ public:
             GrammarChange::AddRule("SqlctxContextWhere <- 'WHERE' Expression"),
             GrammarChange::PrependChoice("Indirection", "SqlctxContext"),
             GrammarChange::AddRule("SqlctxPreparable <- SqlctxShow / SqlctxDescribe / SqlctxExport / SqlctxImport / SqlctxDropView / SqlctxDrop / SqlctxView / SqlctxMeasureView / SqlctxDefinition / SqlctxQuery"),
-            GrammarChange::AddRule("SqlctxPrepare <- 'PREPARE' ColIdOrString 'AS' SqlctxPreparable", StartPrepare),
-            GrammarChange::AddRule("SqlctxExplain <- 'EXPLAIN' AnalyzeKeyword? ExplainOptionList? SqlctxPreparable", StartExplain),
+            GrammarChange::AddRule("SqlctxPrepareTypes <- '(' SqlctxBody+ ')'"),
+            GrammarChange::AddRule("SqlctxPrepare <- 'PREPARE' ColIdOrString SqlctxPrepareTypes? 'AS' SqlctxPreparable", StartPrepare),
+            GrammarChange::AddRule("SqlctxExplainBody <- SqlctxPreparable / '(' SqlctxPreparable ')'"),
+            GrammarChange::AddRule("SqlctxExplain <- 'EXPLAIN' AnalyzeKeyword? ExplainOptionList? SqlctxExplainBody", StartExplain),
+            // Prepend SqlctxQuery first so specific SEMANTIC-prefixed definition
+            // and discovery rules (e.g. SEMANTIC SHOW MODELS) take precedence.
+            GrammarChange::PrependChoice("Statement", "SqlctxQuery"),
             GrammarChange::PrependChoice("Statement", "SqlctxDefinition"),
             GrammarChange::PrependChoice("Statement", "SqlctxView"),
             GrammarChange::PrependChoice("Statement", "SqlctxDropView"),
@@ -339,7 +407,6 @@ public:
             GrammarChange::PrependChoice("Statement", "SqlctxDescribe"),
             GrammarChange::PrependChoice("Statement", "SqlctxExport"),
             GrammarChange::PrependChoice("Statement", "SqlctxImport"),
-            GrammarChange::PrependChoice("Statement", "SqlctxQuery"),
             // Explicit grammar mode can disable the parser override entirely.
             GrammarChange::PrependChoice("Statement", "SqlctxMeasureView"),
             GrammarChange::PrependChoice("Statement", "SqlctxPrepare"),
