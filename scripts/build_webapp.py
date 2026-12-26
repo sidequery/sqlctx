@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not (WEBAPP / "node_modules").exists():
-        subprocess.run(["bun", "install"], cwd=WEBAPP, check=True)
+        subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=WEBAPP, check=True)
     subprocess.run(["bun", "run", "build"], cwd=WEBAPP, check=True)
     if not DIST.exists():
         print("build produced no dist/", file=sys.stderr)

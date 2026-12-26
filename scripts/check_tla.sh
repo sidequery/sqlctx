@@ -13,10 +13,26 @@ echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | 
 image=eclipse-temurin@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 cd "$formal"
 
+# Reject orphan .cfg files that have no matching .tla module.
+for cfg in *.cfg; do
+    [[ -f $cfg ]] || continue
+    owner=${cfg%%.*}
+    if [[ ! -f "$owner.tla" ]]; then
+        echo "Orphan config without matching module: $cfg" >&2
+        exit 1
+    fi
+done
+
 check() {
-    local config=$1 module=${1%%.*} expected status=0
-    expected=$(sed -n '1s/^\\\* EXPECT: //p' "$config")
-    if [[ $config == *.*.cfg && -z $expected || $config == "$module.cfg" && -n $expected ]]; then
+    local config=$1 module=${1%%.*} expected_inv expected_prop status=0 distinct
+    expected_inv=$(sed -n '1s/^\\\* EXPECT: //p' "$config")
+    expected_prop=$(sed -n '1s/^\\\* EXPECT_PROPERTY: //p' "$config")
+    if [[ -n $expected_inv && -n $expected_prop ]]; then
+        echo "Conflicting counterexample declarations in $config" >&2
+        return 1
+    fi
+    if [[ $config == *.*.cfg && -z $expected_inv && -z $expected_prop ]] || \
+       [[ $config == "$module.cfg" && ( -n $expected_inv || -n $expected_prop ) ]]; then
         echo "Invalid counterexample declaration in $config" >&2
         return 1
     fi
@@ -27,10 +43,19 @@ check() {
         sh -ec 'cp /formal/*.tla /formal/*.cfg .
                 exec java -XX:+UseParallelGC -Xmx768m -cp /tlc.jar tlc2.TLC -workers 1 -cleanup -config "$1" "$2"' \
         tlc "$config" "$module" >"$scratch/log" 2>&1 || status=$?
-    if [[ -n $expected && $status == 12 ]] && grep -Fq "Error: Invariant $expected is violated." "$scratch/log"; then
-        echo "Reproduced $expected violation"
+    if [[ -n $expected_inv && $status == 12 ]] && grep -Fq "Error: Invariant $expected_inv is violated." "$scratch/log"; then
+        echo "Reproduced $expected_inv violation"
         if [[ ${TLA_TRACE:-0} == 1 ]]; then cat "$scratch/log"; fi
-    elif [[ -z $expected && $status == 0 ]] && grep -Fq 'Model checking completed. No error has been found.' "$scratch/log"; then
+    elif [[ -n $expected_prop && $status == 13 ]] && grep -Fq "Temporal properties were violated." "$scratch/log"; then
+        echo "Reproduced temporal property $expected_prop violation"
+        if [[ ${TLA_TRACE:-0} == 1 ]]; then cat "$scratch/log"; fi
+    elif [[ -z $expected_inv && -z $expected_prop && $status == 0 ]] && grep -Fq 'Model checking completed. No error has been found.' "$scratch/log"; then
+        distinct=$(sed -nE 's/^[0-9,]+ states generated, ([0-9,]+) distinct states found.*/\1/p' "$scratch/log" | tail -n 1 | tr -d ',')
+        if [[ -z $distinct || $distinct -le 0 ]]; then
+            echo "Model checking explored zero distinct states for $config" >&2
+            cat "$scratch/log" >&2
+            return 1
+        fi
         grep -E '^[0-9,]+ states generated|^Finished in' "$scratch/log"
     else
         cat "$scratch/log" >&2
