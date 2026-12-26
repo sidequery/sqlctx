@@ -29,7 +29,7 @@ fn keyword_functions_parse_as_calls() {
 
         let expr = parse_expression(&format!("{kw}()"))
             .unwrap_or_else(|err| panic!("keyword call parse failed: {kw}()\n{err}"));
-        match expr {
+        match &expr {
             Expr::FunctionCall { name, args } => {
                 assert_eq!(name, kw);
                 assert!(args.is_empty());

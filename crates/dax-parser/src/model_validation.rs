@@ -70,12 +70,89 @@ fn row_table_argument(name: &str, argument: usize) -> Option<usize> {
     }
 }
 
-fn is_function_literal(category: Option<ArgumentCategory>, expr: &Expr) -> bool {
+fn is_dax_enum_keyword(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "ASC"
+            | "DESC"
+            | "SECOND"
+            | "MINUTE"
+            | "HOUR"
+            | "DAY"
+            | "WEEK"
+            | "MONTH"
+            | "QUARTER"
+            | "YEAR"
+            | "NONE"
+            | "ONEWAY"
+            | "ONEWAY_LEFTFILTERSRIGHT"
+            | "ONEWAY_RIGHTFILTERSLEFT"
+            | "BOTH"
+            | "SKIP"
+            | "DENSE"
+            | "ABS"
+            | "REL"
+            | "DEFAULT"
+            | "KEEP"
+            | "BLANKS"
+            | "FIRST"
+            | "LAST"
+            | "HIGHESTPARENT"
+            | "LOWESTPARENT"
+    )
+}
+
+fn is_function_literal(
+    func_name: &str,
+    arg_index: usize,
+    category: Option<ArgumentCategory>,
+    expr: &Expr,
+) -> bool {
     match category {
-        Some(ArgumentCategory::TypeName) => valid_type_name_shape(expr),
-        Some(ArgumentCategory::Enum) => matches!(unparenthesized(expr), Expr::Identifier(name)
-            if matches!(name.to_ascii_uppercase().as_str(),
-                "ASC" | "DESC" | "SECOND" | "MINUTE" | "HOUR" | "DAY" | "WEEK" | "MONTH" | "QUARTER" | "YEAR")),
+        Some(ArgumentCategory::TypeName) => return valid_type_name_shape(expr),
+        Some(ArgumentCategory::Enum) => {
+            if let Expr::Identifier(name) = unparenthesized(expr) {
+                if is_dax_enum_keyword(name) {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+    let Expr::Identifier(name) = unparenthesized(expr) else {
+        return false;
+    };
+    let upper_fn = func_name.to_ascii_uppercase();
+    let upper_arg = name.to_ascii_uppercase();
+    match (upper_fn.as_str(), arg_index) {
+        ("CROSSFILTER", 2) => matches!(
+            upper_arg.as_str(),
+            "NONE" | "ONEWAY" | "ONEWAY_LEFTFILTERSRIGHT" | "ONEWAY_RIGHTFILTERSLEFT" | "BOTH"
+        ),
+        ("RANKX", 3) | ("TOPN", _) | ("ORDERBY", _) => matches!(
+            upper_arg.as_str(),
+            "ASC" | "DESC" | "BLANKS" | "FIRST" | "LAST" | "DEFAULT"
+        ),
+        ("RANKX", 4) | ("RANK", 0) => matches!(upper_arg.as_str(), "SKIP" | "DENSE"),
+        ("WINDOW", 1 | 3) => matches!(upper_arg.as_str(), "ABS" | "REL"),
+        ("WINDOW", 6) | ("OFFSET", 3) | ("INDEX", 3) | ("RANK", 3) | ("ROWNUMBER", 2) => matches!(
+            upper_arg.as_str(),
+            "DEFAULT" | "KEEP" | "BLANKS" | "FIRST" | "LAST"
+        ),
+        ("WINDOW", 9)
+        | ("OFFSET", 6)
+        | ("INDEX", 6)
+        | ("RANK", 6)
+        | ("ROWNUMBER", 5)
+        | ("RUNNINGSUM", _)
+        | ("MOVINGAVERAGE", _) => matches!(
+            upper_arg.as_str(),
+            "NONE" | "HIGHESTPARENT" | "LOWESTPARENT" | "ABS" | "REL"
+        ),
+        ("DATESINPERIOD" | "DATEADD" | "PARALLELPERIOD" | "DATEDIFF", _) => matches!(
+            upper_arg.as_str(),
+            "SECOND" | "MINUTE" | "HOUR" | "DAY" | "WEEK" | "MONTH" | "QUARTER" | "YEAR"
+        ),
         _ => false,
     }
 }
@@ -264,7 +341,9 @@ impl ModelIndex {
                     .filter(|measure| measure.table_key.as_deref() == Some(table_key.as_str()))
                     .collect()
             });
-        if query_matches.is_empty() {
+        if !query_matches.is_empty() || self.query_tables.contains_key(&table_key) {
+            query_matches
+        } else {
             self.model_measures
                 .get(&name_key)
                 .map_or_else(Vec::new, |symbols| {
@@ -273,8 +352,6 @@ impl ModelIndex {
                         .filter(|measure| measure.table_key.as_deref() == Some(table_key.as_str()))
                         .collect()
                 })
-        } else {
-            query_matches
         }
     }
 
@@ -485,7 +562,30 @@ fn validate_expr(
     current_table: RowScope<'_>,
     issues: &mut Vec<ModelValidationIssue>,
 ) {
-    match expr {
+    let mut buf = path.to_string();
+    validate_expr_buf(expr, &mut buf, index, lexical_scope, current_table, issues);
+}
+
+fn validate_expr_buf(
+    expr: &Expr,
+    path: &mut String,
+    index: &ModelIndex,
+    lexical_scope: &HashSet<String>,
+    current_table: RowScope<'_>,
+    issues: &mut Vec<ModelValidationIssue>,
+) {
+    use std::fmt::Write;
+
+    let mut binary_chain: Vec<(&Expr, usize)> = Vec::new();
+    let mut current = expr;
+    while let Expr::Binary { left, right, .. } = current {
+        let saved_len = path.len();
+        path.push_str(".left");
+        binary_chain.push((right, saved_len));
+        current = left;
+    }
+
+    match current {
         Expr::Number(_)
         | Expr::String(_)
         | Expr::DateTime(_)
@@ -532,10 +632,11 @@ fn validate_expr(
         }
         Expr::FunctionCall { name, args } => {
             let signature = lookup(name);
+            let base_len = path.len();
             for (arg_index, arg) in args.iter().enumerate() {
                 let category = signature
                     .and_then(|signature| signature_argument(signature, arg_index, args.len()));
-                if is_function_literal(category, arg) {
+                if is_function_literal(name, arg_index, category, arg) {
                     continue;
                 }
                 let argument_scope = row_table_argument(name, arg_index)
@@ -546,98 +647,61 @@ fn validate_expr(
                         other => other,
                     })
                     .unwrap_or(current_table);
-                validate_expr(
-                    arg,
-                    &format!("{path}.args[{arg_index}]"),
-                    index,
-                    lexical_scope,
-                    argument_scope,
-                    issues,
-                );
+                let _ = write!(path, ".args[{arg_index}]");
+                validate_expr_buf(arg, path, index, lexical_scope, argument_scope, issues);
+                path.truncate(base_len);
             }
         }
         Expr::DataTable { rows, .. } | Expr::TableConstructor(rows) => {
+            let base_len = path.len();
             for (row_index, row) in rows.iter().enumerate() {
                 for (column_index, value) in row.iter().enumerate() {
-                    validate_expr(
-                        value,
-                        &format!("{path}.rows[{row_index}][{column_index}]"),
-                        index,
-                        lexical_scope,
-                        current_table,
-                        issues,
-                    );
+                    let _ = write!(path, ".rows[{row_index}][{column_index}]");
+                    validate_expr_buf(value, path, index, lexical_scope, current_table, issues);
+                    path.truncate(base_len);
                 }
             }
         }
-        Expr::Unary { expr, .. } | Expr::Paren(expr) => validate_expr(
-            expr,
-            &format!("{path}.expr"),
-            index,
-            lexical_scope,
-            current_table,
-            issues,
-        ),
-        Expr::Binary { left, right, .. } => {
-            validate_expr(
-                left,
-                &format!("{path}.left"),
-                index,
-                lexical_scope,
-                current_table,
-                issues,
-            );
-            validate_expr(
-                right,
-                &format!("{path}.right"),
-                index,
-                lexical_scope,
-                current_table,
-                issues,
-            );
+        Expr::Unary { expr, .. } | Expr::Paren(expr) => {
+            let base_len = path.len();
+            path.push_str(".expr");
+            validate_expr_buf(expr, path, index, lexical_scope, current_table, issues);
+            path.truncate(base_len);
         }
+        Expr::Binary { .. } => unreachable!(),
         Expr::VarBlock { decls, body } => {
+            let base_len = path.len();
             let mut scope = lexical_scope.clone();
             for (decl_index, decl) in decls.iter().enumerate() {
-                validate_variable_name(
-                    &decl.name,
-                    &format!("{path}.decls[{decl_index}].name"),
-                    index,
-                    issues,
-                );
+                let _ = write!(path, ".decls[{decl_index}].name");
+                validate_variable_name(&decl.name, path, index, issues);
+                path.truncate(base_len);
                 // A declaration is visible to subsequent declarations and the
                 // RETURN body, but not in its own initializer.
-                validate_expr(
-                    &decl.expr,
-                    &format!("{path}.decls[{decl_index}].expr"),
-                    index,
-                    &scope,
-                    current_table,
-                    issues,
-                );
+                let _ = write!(path, ".decls[{decl_index}].expr");
+                validate_expr_buf(&decl.expr, path, index, &scope, current_table, issues);
+                path.truncate(base_len);
                 scope.insert(key(&decl.name));
             }
-            validate_expr(
-                body,
-                &format!("{path}.body"),
-                index,
-                &scope,
-                current_table,
-                issues,
-            );
+            path.push_str(".body");
+            validate_expr_buf(body, path, index, &scope, current_table, issues);
+            path.truncate(base_len);
         }
         Expr::Tuple(elements) => {
+            let base_len = path.len();
             for (element_index, element) in elements.iter().enumerate() {
-                validate_expr(
-                    element,
-                    &format!("{path}.elements[{element_index}]"),
-                    index,
-                    lexical_scope,
-                    current_table,
-                    issues,
-                );
+                let _ = write!(path, ".elements[{element_index}]");
+                validate_expr_buf(element, path, index, lexical_scope, current_table, issues);
+                path.truncate(base_len);
             }
         }
+    }
+
+    while let Some((right, saved_len)) = binary_chain.pop() {
+        path.truncate(saved_len);
+        path.push_str(".right");
+        validate_expr_buf(right, path, index, lexical_scope, current_table, issues);
+        path.truncate(saved_len);
     }
 }
 
@@ -726,9 +790,13 @@ pub fn validate_query_against_model(
             match definition {
                 Definition::Measure { table, expr, .. }
                 | Definition::Column { table, expr, .. } => {
-                    let current_table = table
-                        .as_ref()
-                        .map_or(RowScope::None, |table| RowScope::Table(&table.name, None));
+                    let current_table = table.as_ref().map_or(RowScope::None, |table| {
+                        if index.table_schema_is_known(&table.name) {
+                            RowScope::Table(&table.name, None)
+                        } else {
+                            RowScope::Unknown
+                        }
+                    });
                     if let Some(table) = table {
                         resolve_table(table, &format!("{path}.table"), &index, &mut issues);
                     }

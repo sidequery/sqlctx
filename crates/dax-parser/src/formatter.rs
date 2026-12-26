@@ -94,17 +94,6 @@ impl DaxFormatter {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    fn number(&self, s: &str) -> String {
-        s.chars()
-            .map(|c| {
-                if c == '.' || c == ',' {
-                    self.options.decimal_separator
-                } else {
-                    c
-                }
-            })
-            .collect()
-    }
     fn join(&self, xs: &[Expr]) -> String {
         xs.iter()
             .map(|x| self.expr(x, 0))
@@ -112,130 +101,211 @@ impl DaxFormatter {
             .join(&self.sep())
     }
     fn expr(&self, e: &Expr, parent: u8) -> String {
-        let prec = expression_precedence(e);
-        let s = match e {
-            Expr::Number(x) => self.number(x),
-            Expr::String(x) => string(x),
-            Expr::DateTime(x) => format!("dt{}", string(x)),
-            Expr::Boolean(x) => match (*x, self.is_sqlbi()) {
-                (true, true) => "TRUE ()".into(),
-                (false, true) => "FALSE ()".into(),
-                (true, false) => "TRUE".into(),
-                (false, false) => "FALSE".into(),
-            },
-            Expr::Blank => if self.is_sqlbi() { "BLANK ()" } else { "BLANK" }.into(),
-            Expr::Omitted => String::new(),
-            Expr::Parameter(x) => format!("@{x}"),
-            Expr::Identifier(x) => x.clone(),
-            Expr::TableRef(t) => table(t),
-            Expr::BracketRef(x) => bracket(x),
-            Expr::TableColumnRef { table: t, column } => format!("{}{}", table(t), bracket(column)),
-            Expr::HierarchyRef {
-                table: t,
-                column,
-                levels,
-            } => {
-                let mut x = format!("{}{}", table(t), bracket(column));
-                for l in levels {
-                    x.push('.');
-                    x.push_str(&bracket(l));
-                }
-                x
-            }
-            Expr::FunctionCall { name, args } => {
-                if self.is_sqlbi() {
-                    let name = lookup(name).map_or(name.as_str(), |function| function.name);
-                    if args.is_empty() {
-                        format!("{name} ()")
-                    } else {
-                        format!("{name} ( {} )", self.join(args))
+        let mut out = String::new();
+        self.fmt_expr(e, parent, &mut out);
+        out
+    }
+    fn fmt_expr(&self, root: &Expr, root_parent: u8, out: &mut String) {
+        enum Task<'a> {
+            Expr(&'a Expr, u8),
+            Str(&'static str),
+            Owned(String),
+        }
+
+        let mut stack: Vec<Task<'_>> = vec![Task::Expr(root, root_parent)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Str(s) => out.push_str(s),
+                Task::Owned(s) => out.push_str(&s),
+                Task::Expr(e, parent) => {
+                    let prec = expression_precedence(e);
+                    let wrap = prec < parent && !matches!(e, Expr::Paren(_));
+                    if wrap {
+                        out.push('(');
+                        stack.push(Task::Str(")"));
                     }
-                } else {
-                    format!("{name}({})", self.join(args))
-                }
-            }
-            Expr::DataTable { columns, rows } => self.datatable(columns, rows),
-            Expr::Unary { op, expr } => {
-                let x = self.expr(expr, unary_precedence(op));
-                match op {
-                    UnaryOp::Plus => format!("+{x}"),
-                    // Adjacent minus tokens form a DAX line comment.
-                    UnaryOp::Minus if x.starts_with('-') => format!("- {x}"),
-                    UnaryOp::Minus => format!("-{x}"),
-                    UnaryOp::Not => format!("NOT {x}"),
-                }
-            }
-            Expr::Binary { op, left, right } => {
-                let p = binary_precedence(op);
-                let (lp, rp) = if matches!(op, BinaryOp::Pow) {
-                    (p + 1, p)
-                } else {
-                    (p, p + 1)
-                };
-                format!(
-                    "{} {} {}",
-                    self.expr(left, lp),
-                    binary_text(op),
-                    self.expr(right, rp)
-                )
-            }
-            Expr::VarBlock { decls, body } => {
-                if self.is_sqlbi() {
-                    let mut parts = decls
-                        .iter()
-                        .map(|d| format!("VAR {} = {}", d.name, self.expr(&d.expr, 0)))
-                        .collect::<Vec<_>>();
-                    parts.push(format!("RETURN {}", self.expr(body, 0)));
-                    parts.join(" ")
-                } else {
-                    let mut lines = decls
-                        .iter()
-                        .map(|d| format!("VAR {} = {}", d.name, self.expr(&d.expr, 0)))
-                        .collect::<Vec<_>>();
-                    lines.push("RETURN".into());
-                    lines.push(self.indent(&self.expr(body, 0), 1));
-                    lines.join("\n")
-                }
-            }
-            Expr::TableConstructor(rows) => {
-                let rows = rows
-                    .iter()
-                    .map(|r| {
-                        if r.len() == 1 {
-                            self.expr(&r[0], 0)
-                        } else if self.is_sqlbi() {
-                            format!("( {} )", self.join(r))
-                        } else {
-                            format!("({})", self.join(r))
+                    match e {
+                        Expr::Number(x) => {
+                            for c in x.chars() {
+                                if c == '.' || c == ',' {
+                                    out.push(self.options.decimal_separator);
+                                } else {
+                                    out.push(c);
+                                }
+                            }
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&self.sep());
-                if self.is_sqlbi() {
-                    format!("{{ {rows} }}")
-                } else {
-                    format!("{{{rows}}}")
+                        Expr::String(x) => out.push_str(&string(x)),
+                        Expr::DateTime(x) => {
+                            out.push_str("dt");
+                            out.push_str(&string(x));
+                        }
+                        Expr::Boolean(x) => out.push_str(match (*x, self.is_sqlbi()) {
+                            (true, true) => "TRUE ()",
+                            (false, true) => "FALSE ()",
+                            (true, false) => "TRUE",
+                            (false, false) => "FALSE",
+                        }),
+                        Expr::Blank => {
+                            out.push_str(if self.is_sqlbi() { "BLANK ()" } else { "BLANK" })
+                        }
+                        Expr::Omitted => {}
+                        Expr::Parameter(x) => {
+                            out.push('@');
+                            out.push_str(x);
+                        }
+                        Expr::Identifier(x) => out.push_str(x),
+                        Expr::TableRef(t) => out.push_str(&table(t)),
+                        Expr::BracketRef(x) => out.push_str(&bracket(x)),
+                        Expr::TableColumnRef { table: t, column } => {
+                            out.push_str(&table(t));
+                            out.push_str(&bracket(column));
+                        }
+                        Expr::HierarchyRef {
+                            table: t,
+                            column,
+                            levels,
+                        } => {
+                            out.push_str(&table(t));
+                            out.push_str(&bracket(column));
+                            for l in levels {
+                                out.push('.');
+                                out.push_str(&bracket(l));
+                            }
+                        }
+                        Expr::FunctionCall { name, args } => {
+                            if self.is_sqlbi() {
+                                let name =
+                                    lookup(name).map_or(name.as_str(), |function| function.name);
+                                out.push_str(name);
+                                if args.is_empty() {
+                                    out.push_str(" ()");
+                                } else {
+                                    out.push_str(" ( ");
+                                    stack.push(Task::Str(" )"));
+                                    let sep = self.sep();
+                                    for (idx, arg) in args.iter().enumerate().rev() {
+                                        stack.push(Task::Expr(arg, 0));
+                                        if idx > 0 {
+                                            stack.push(Task::Owned(sep.clone()));
+                                        }
+                                    }
+                                }
+                            } else {
+                                out.push_str(name);
+                                out.push('(');
+                                stack.push(Task::Str(")"));
+                                let sep = self.sep();
+                                for (idx, arg) in args.iter().enumerate().rev() {
+                                    stack.push(Task::Expr(arg, 0));
+                                    if idx > 0 {
+                                        stack.push(Task::Owned(sep.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        Expr::DataTable { columns, rows } => {
+                            out.push_str(&self.datatable(columns, rows));
+                        }
+                        Expr::Unary { op, expr } => {
+                            let child_prec = unary_precedence(op);
+                            match op {
+                                UnaryOp::Plus => out.push('+'),
+                                // Adjacent minus tokens form a DAX line comment.
+                                UnaryOp::Minus if expr_starts_with_minus(expr, child_prec) => {
+                                    out.push_str("- ");
+                                }
+                                UnaryOp::Minus => out.push('-'),
+                                UnaryOp::Not => out.push_str("NOT "),
+                            }
+                            stack.push(Task::Expr(expr, child_prec));
+                        }
+                        Expr::Binary { op, left, right } => {
+                            let p = binary_precedence(op);
+                            let (lp, rp) = if matches!(op, BinaryOp::Pow) {
+                                (p + 1, p)
+                            } else {
+                                (p, p + 1)
+                            };
+                            stack.push(Task::Expr(right, rp));
+                            stack.push(Task::Str(" "));
+                            stack.push(Task::Str(binary_text(op)));
+                            stack.push(Task::Str(" "));
+                            stack.push(Task::Expr(left, lp));
+                        }
+                        Expr::VarBlock { decls, body } => {
+                            if self.is_sqlbi() {
+                                let mut parts = decls
+                                    .iter()
+                                    .map(|d| format!("VAR {} = {}", d.name, self.expr(&d.expr, 0)))
+                                    .collect::<Vec<_>>();
+                                parts.push(format!("RETURN {}", self.expr(body, 0)));
+                                out.push_str(&parts.join(" "));
+                            } else {
+                                let mut lines = decls
+                                    .iter()
+                                    .map(|d| format!("VAR {} = {}", d.name, self.expr(&d.expr, 0)))
+                                    .collect::<Vec<_>>();
+                                lines.push("RETURN".into());
+                                lines.push(self.indent(&self.expr(body, 0), 1));
+                                out.push_str(&lines.join("\n"));
+                            }
+                        }
+                        Expr::TableConstructor(rows) => {
+                            let sep = self.sep();
+                            if self.is_sqlbi() {
+                                out.push_str("{ ");
+                                stack.push(Task::Str(" }"));
+                            } else {
+                                out.push('{');
+                                stack.push(Task::Str("}"));
+                            }
+                            for (row_idx, r) in rows.iter().enumerate().rev() {
+                                if r.len() == 1 {
+                                    stack.push(Task::Expr(&r[0], 0));
+                                } else {
+                                    stack.push(Task::Str(if self.is_sqlbi() { " )" } else { ")" }));
+                                    for (col_idx, cell) in r.iter().enumerate().rev() {
+                                        stack.push(Task::Expr(cell, 0));
+                                        if col_idx > 0 {
+                                            stack.push(Task::Owned(sep.clone()));
+                                        }
+                                    }
+                                    stack.push(Task::Str(if self.is_sqlbi() { "( " } else { "(" }));
+                                }
+                                if row_idx > 0 {
+                                    stack.push(Task::Owned(sep.clone()));
+                                }
+                            }
+                        }
+                        Expr::Paren(x) => {
+                            if self.is_sqlbi() {
+                                out.push_str("( ");
+                                stack.push(Task::Str(" )"));
+                            } else {
+                                out.push('(');
+                                stack.push(Task::Str(")"));
+                            }
+                            stack.push(Task::Expr(x, 0));
+                        }
+                        Expr::Tuple(xs) => {
+                            let sep = self.sep();
+                            if self.is_sqlbi() {
+                                out.push_str("( ");
+                                stack.push(Task::Str(" )"));
+                            } else {
+                                out.push('(');
+                                stack.push(Task::Str(")"));
+                            }
+                            for (idx, elem) in xs.iter().enumerate().rev() {
+                                stack.push(Task::Expr(elem, 0));
+                                if idx > 0 {
+                                    stack.push(Task::Owned(sep.clone()));
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            Expr::Paren(x) => {
-                if self.is_sqlbi() {
-                    format!("( {} )", self.expr(x, 0))
-                } else {
-                    format!("({})", self.expr(x, 0))
-                }
-            }
-            Expr::Tuple(xs) => {
-                if self.is_sqlbi() {
-                    format!("( {} )", self.join(xs))
-                } else {
-                    format!("({})", self.join(xs))
-                }
-            }
-        };
-        if prec < parent && !matches!(e, Expr::Paren(_)) {
-            format!("({s})")
-        } else {
-            s
         }
     }
     fn datatable(&self, cols: &[DataTableColumn], rows: &[Vec<Expr>]) -> String {
@@ -639,6 +709,25 @@ fn expression_precedence(x: &Expr) -> u8 {
         Expr::Unary { op, .. } => unary_precedence(op),
         Expr::VarBlock { .. } => 0,
         _ => 10,
+    }
+}
+
+fn expr_starts_with_minus(mut expr: &Expr, mut parent: u8) -> bool {
+    loop {
+        if expression_precedence(expr) < parent && !matches!(expr, Expr::Paren(_)) {
+            return false;
+        }
+        match expr {
+            Expr::Unary {
+                op: UnaryOp::Minus, ..
+            } => return true,
+            Expr::Binary { op, left, .. } => {
+                let p = binary_precedence(op);
+                parent = if matches!(op, BinaryOp::Pow) { p + 1 } else { p };
+                expr = left;
+            }
+            _ => return false,
+        }
     }
 }
 

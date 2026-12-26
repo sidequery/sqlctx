@@ -4,13 +4,13 @@ use dax_parser::{
     parse_expression_with_dialect, parse_query_lossless_with_dialect, parse_query_with_dialect,
     recover_expression_with_dialect, recover_query_with_dialect, validate_expression,
     validate_expression_against_model, validate_query, validate_query_against_model, Dialect,
-    FormatOptions, FormatStyle, ModelMetadata, ModelTable, TokenKind, ValidationOptions,
+    FormatOptions, FormatStyle, ModelMetadata, ModelTable, Parser, TokenKind, ValidationOptions,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-fn to_json(value: impl serde::Serialize) -> PyResult<String> {
-    serde_json::to_string(&value).map_err(|err| PyValueError::new_err(err.to_string()))
+fn to_json(value: impl serde::Serialize) -> Result<String, String> {
+    serde_json::to_string(&value).map_err(|err| err.to_string())
 }
 
 fn dialect(
@@ -37,34 +37,30 @@ fn format_options(localized: bool) -> FormatOptions {
     }
 }
 
-fn model_metadata(input: &str) -> PyResult<ModelMetadata> {
-    let raw: serde_json::Value =
-        serde_json::from_str(input).map_err(|err| PyValueError::new_err(err.to_string()))?;
+fn model_metadata(input: &str) -> Result<ModelMetadata, String> {
+    let raw: serde_json::Value = serde_json::from_str(input).map_err(|err| err.to_string())?;
     let tables = raw
         .get("tables")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| PyValueError::new_err("model metadata must contain a tables array"))?;
+        .ok_or_else(|| "model metadata must contain a tables array".to_string())?;
     let tables = tables
         .iter()
         .map(|table| {
             let name = table
                 .get("name")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| PyValueError::new_err("model table name must be a string"))?;
-            let string_list = |field: &str| -> PyResult<Vec<String>> {
+                .ok_or_else(|| "model table name must be a string".to_string())?;
+            let string_list = |field: &str| -> Result<Vec<String>, String> {
                 table
                     .get(field)
                     .and_then(serde_json::Value::as_array)
-                    .ok_or_else(|| {
-                        PyValueError::new_err(format!("model table {field} must be an array"))
-                    })?
+                    .ok_or_else(|| format!("model table {field} must be an array"))?
                     .iter()
                     .map(|value| {
-                        value.as_str().map(str::to_owned).ok_or_else(|| {
-                            PyValueError::new_err(format!(
-                                "model table {field} values must be strings"
-                            ))
-                        })
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| format!("model table {field} values must be strings"))
                     })
                     .collect()
             };
@@ -74,7 +70,7 @@ fn model_metadata(input: &str) -> PyResult<ModelMetadata> {
                 measures: string_list("measures")?,
             })
         })
-        .collect::<PyResult<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(ModelMetadata { tables })
 }
 
@@ -90,6 +86,7 @@ fn model_metadata(input: &str) -> PyResult<ModelMetadata> {
     )
 )]
 fn parse_expression_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -97,18 +94,18 @@ fn parse_expression_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    let expr = parse_expression_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(expr)
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let expr = parse_expression_with_dialect(input, d).map_err(|err| err.to_string())?;
+        to_json(expr)
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -123,6 +120,7 @@ fn parse_expression_py(
     )
 )]
 fn parse_query_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -130,18 +128,18 @@ fn parse_query_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    let query = parse_query_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(query)
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let query = parse_query_with_dialect(input, d).map_err(|err| err.to_string())?;
+        to_json(query)
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -156,6 +154,7 @@ fn parse_query_py(
     )
 )]
 fn lex_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -163,18 +162,18 @@ fn lex_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    let tokens = lex_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(tokens)
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let tokens = lex_with_dialect(input, d).map_err(|err| err.to_string())?;
+        to_json(tokens)
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -189,7 +188,9 @@ fn lex_py(
         report_unrecognized_functions=false
     )
 )]
+#[allow(clippy::too_many_arguments)]
 fn validate_expression_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -198,23 +199,23 @@ fn validate_expression_py(
     allow_block_comments: bool,
     report_unrecognized_functions: bool,
 ) -> PyResult<String> {
-    let expr = parse_expression_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(validate_expression(
-        &expr,
-        ValidationOptions {
-            report_unrecognized_functions,
-        },
-    ))
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let expr = parse_expression_with_dialect(input, d).map_err(|err| err.to_string())?;
+        to_json(validate_expression(
+            &expr,
+            ValidationOptions {
+                report_unrecognized_functions,
+            },
+        ))
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -229,7 +230,9 @@ fn validate_expression_py(
         report_unrecognized_functions=false
     )
 )]
+#[allow(clippy::too_many_arguments)]
 fn validate_query_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -238,23 +241,23 @@ fn validate_query_py(
     allow_block_comments: bool,
     report_unrecognized_functions: bool,
 ) -> PyResult<String> {
-    let query = parse_query_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(validate_query(
-        &query,
-        ValidationOptions {
-            report_unrecognized_functions,
-        },
-    ))
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let query = parse_query_with_dialect(input, d).map_err(|err| err.to_string())?;
+        to_json(validate_query(
+            &query,
+            ValidationOptions {
+                report_unrecognized_functions,
+            },
+        ))
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -272,6 +275,7 @@ fn validate_query_py(
 )]
 #[allow(clippy::too_many_arguments)]
 fn format_expression_py(
+    py: Python<'_>,
     input: &str,
     localized: bool,
     allow_semicolon_separators: bool,
@@ -281,32 +285,37 @@ fn format_expression_py(
     allow_block_comments: bool,
     sqlbi: bool,
 ) -> PyResult<String> {
-    let dialect = dialect(
+    let d = dialect(
         allow_semicolon_separators,
         allow_decimal_comma,
         allow_dash_dash_comments,
         allow_double_slash_comments,
         allow_block_comments,
     );
-    let has_formula_marker = sqlbi
-        && lex_with_dialect(input, dialect)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?
-            .iter()
-            .find(|token| !matches!(token.kind, TokenKind::DocComment(_)))
-            .is_some_and(|token| matches!(token.kind, TokenKind::Eq));
-    let expr = parse_expression_with_dialect(input, dialect)
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
     let options = format_options(localized);
-    let formatted = if sqlbi {
-        format_expression_with_style(&expr, options, FormatStyle::Sqlbi)
-    } else {
-        format_expression_with_options(&expr, options)
-    };
-    if has_formula_marker {
-        Ok(format!("=\n{formatted}"))
-    } else {
-        Ok(formatted)
-    }
+    py.detach(|| -> Result<String, String> {
+        let tokens = lex_with_dialect(input, d).map_err(|err| err.to_string())?;
+        let has_formula_marker = sqlbi
+            && tokens
+                .iter()
+                .find(|token| !matches!(token.kind, TokenKind::DocComment(_)))
+                .is_some_and(|token| matches!(token.kind, TokenKind::Eq));
+        let mut parser = Parser::new(tokens, d);
+        let expr = parser
+            .parse_formula_expression()
+            .map_err(|err| err.to_string())?;
+        let formatted = if sqlbi {
+            format_expression_with_style(&expr, options, FormatStyle::Sqlbi)
+        } else {
+            format_expression_with_options(&expr, options)
+        };
+        if has_formula_marker {
+            Ok(format!("=\n{formatted}"))
+        } else {
+            Ok(formatted)
+        }
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -324,6 +333,7 @@ fn format_expression_py(
 )]
 #[allow(clippy::too_many_arguments)]
 fn format_query_py(
+    py: Python<'_>,
     input: &str,
     localized: bool,
     allow_semicolon_separators: bool,
@@ -333,23 +343,23 @@ fn format_query_py(
     allow_block_comments: bool,
     sqlbi: bool,
 ) -> PyResult<String> {
-    let query = parse_query_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
     let options = format_options(localized);
-    Ok(if sqlbi {
-        format_query_with_style(&query, options, FormatStyle::Sqlbi)
-    } else {
-        format_query_with_options(&query, options)
+    py.detach(|| -> Result<String, String> {
+        let query = parse_query_with_dialect(input, d).map_err(|err| err.to_string())?;
+        Ok(if sqlbi {
+            format_query_with_style(&query, options, FormatStyle::Sqlbi)
+        } else {
+            format_query_with_options(&query, options)
+        })
     })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -364,6 +374,7 @@ fn format_query_py(
     )
 )]
 fn parse_expression_lossless_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -371,18 +382,19 @@ fn parse_expression_lossless_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    let result = parse_expression_lossless_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(result)
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let result =
+            parse_expression_lossless_with_dialect(input, d).map_err(|err| err.to_string())?;
+        to_json(result)
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -397,6 +409,7 @@ fn parse_expression_lossless_py(
     )
 )]
 fn parse_query_lossless_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -404,18 +417,18 @@ fn parse_query_lossless_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    let result = parse_query_lossless_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(result)
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let result = parse_query_lossless_with_dialect(input, d).map_err(|err| err.to_string())?;
+        to_json(result)
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -430,6 +443,7 @@ fn parse_query_lossless_py(
     )
 )]
 fn recover_expression_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -437,16 +451,14 @@ fn recover_expression_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    to_json(recover_expression_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    ))
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| to_json(recover_expression_with_dialect(input, d))).map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -461,6 +473,7 @@ fn recover_expression_py(
     )
 )]
 fn recover_query_py(
+    py: Python<'_>,
     input: &str,
     allow_semicolon_separators: bool,
     allow_decimal_comma: bool,
@@ -468,16 +481,14 @@ fn recover_query_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    to_json(recover_query_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    ))
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| to_json(recover_query_with_dialect(input, d))).map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -492,7 +503,9 @@ fn recover_query_py(
         allow_block_comments=true
     )
 )]
+#[allow(clippy::too_many_arguments)]
 fn validate_expression_against_model_py(
+    py: Python<'_>,
     input: &str,
     model_json: &str,
     allow_semicolon_separators: bool,
@@ -501,21 +514,19 @@ fn validate_expression_against_model_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    let expr = parse_expression_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(validate_expression_against_model(
-        &expr,
-        &model_metadata(model_json)?,
-    ))
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let expr = parse_expression_with_dialect(input, d).map_err(|err| err.to_string())?;
+        let model = model_metadata(model_json)?;
+        to_json(validate_expression_against_model(&expr, &model))
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -530,7 +541,9 @@ fn validate_expression_against_model_py(
         allow_block_comments=true
     )
 )]
+#[allow(clippy::too_many_arguments)]
 fn validate_query_against_model_py(
+    py: Python<'_>,
     input: &str,
     model_json: &str,
     allow_semicolon_separators: bool,
@@ -539,21 +552,19 @@ fn validate_query_against_model_py(
     allow_double_slash_comments: bool,
     allow_block_comments: bool,
 ) -> PyResult<String> {
-    let query = parse_query_with_dialect(
-        input,
-        dialect(
-            allow_semicolon_separators,
-            allow_decimal_comma,
-            allow_dash_dash_comments,
-            allow_double_slash_comments,
-            allow_block_comments,
-        ),
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    to_json(validate_query_against_model(
-        &query,
-        &model_metadata(model_json)?,
-    ))
+    let d = dialect(
+        allow_semicolon_separators,
+        allow_decimal_comma,
+        allow_dash_dash_comments,
+        allow_double_slash_comments,
+        allow_block_comments,
+    );
+    py.detach(|| {
+        let query = parse_query_with_dialect(input, d).map_err(|err| err.to_string())?;
+        let model = model_metadata(model_json)?;
+        to_json(validate_query_against_model(&query, &model))
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[pymodule]
