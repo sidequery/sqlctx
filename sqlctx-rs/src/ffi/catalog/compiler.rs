@@ -85,9 +85,11 @@ pub extern "C" fn sqlctx_compiler_rewrite(
 
 #[no_mangle]
 pub extern "C" fn sqlctx_compiler_free(compiler: *mut SqlctxCompiler) {
-    if !compiler.is_null() {
-        drop(unsafe { Box::from_raw(compiler) });
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !compiler.is_null() {
+            drop(unsafe { Box::from_raw(compiler) });
+        }
+    }));
 }
 
 #[cfg(test)]

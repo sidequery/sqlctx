@@ -13,13 +13,18 @@ fn diagnostics_result(
     operation: impl FnOnce() -> CatalogResult<(String, Vec<String>)> + Send,
 ) -> SqlctxDiagnosticsResult {
     let result = guard(|| {
-        crate::semantic_input::with_semantic_stack(|| Ok(operation()))
-            .map_err(|error| error.to_string())?
+        let (sql, warnings) = crate::semantic_input::with_semantic_stack(|| Ok(operation()))
+            .map_err(|error| error.to_string())??;
+        let sql_c =
+            CString::new(sql).map_err(|_| "generated SQL contains a NUL byte".to_owned())?;
+        let warnings_c = CString::new(warnings.join("\n"))
+            .map_err(|_| "compiler warnings contain a NUL byte".to_owned())?;
+        Ok((sql_c, warnings_c))
     });
     match result {
         Ok((sql, warnings)) => SqlctxDiagnosticsResult {
-            sql: super::super::to_c_string(&sql),
-            warnings: super::super::to_c_string(&warnings.join("\n")),
+            sql: sql.into_raw(),
+            warnings: warnings.into_raw(),
             error: ptr::null_mut(),
         },
         Err(error) => SqlctxDiagnosticsResult {
@@ -51,13 +56,13 @@ fn snapshot_rewrite_with_warnings(
     sql: *const c_char,
     native_measure_helpers: bool,
 ) -> SqlctxDiagnosticsResult {
-    // Copy FFI inputs before entering the protected worker stack.
-    let snapshot = optional_arg(snapshot, "snapshot");
-    let sql = required_arg(sql, "sql");
+    // Copy FFI inputs inside catch_unwind before entering the protected worker stack.
+    let inputs = guard(|| Ok((optional_arg(snapshot, "snapshot")?, required_arg(sql, "sql")?)));
     diagnostics_result(|| {
-        let graph = Snapshot::parse(&snapshot?)?.into_graph()?;
+        let (snapshot, sql) = inputs?;
+        let graph = Snapshot::parse(&snapshot)?.into_graph()?;
         let views = views::PreparedViews::new(&graph)?;
-        rewrite_prepared_graph_diagnostics(&graph, &views, &sql?, native_measure_helpers)
+        rewrite_prepared_graph_diagnostics(&graph, &views, &sql, native_measure_helpers)
     })
 }
 
@@ -66,14 +71,17 @@ pub extern "C" fn sqlctx_compiler_rewrite_with_warnings(
     compiler: *const compiler::SqlctxCompiler,
     sql: *const c_char,
 ) -> SqlctxDiagnosticsResult {
-    let compiler = unsafe { compiler.as_ref() }.ok_or("null compiler pointer");
-    let sql = required_arg(sql, "sql");
+    let inputs = guard(|| {
+        let compiler = unsafe { compiler.as_ref() }.ok_or("null compiler pointer")?;
+        let sql = required_arg(sql, "sql")?;
+        Ok((compiler, sql))
+    });
     diagnostics_result(|| {
-        let compiler = compiler?;
+        let (compiler, sql) = inputs?;
         rewrite_prepared_graph_diagnostics(
             &compiler.graph,
             &compiler.views,
-            &sql?,
+            &sql,
             compiler.native_measure_helpers,
         )
     })
@@ -81,9 +89,11 @@ pub extern "C" fn sqlctx_compiler_rewrite_with_warnings(
 
 #[no_mangle]
 pub extern "C" fn sqlctx_free_diagnostics_result(result: SqlctxDiagnosticsResult) {
-    sqlctx_free(result.sql);
-    sqlctx_free(result.warnings);
-    sqlctx_free(result.error);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        sqlctx_free(result.sql);
+        sqlctx_free(result.warnings);
+        sqlctx_free(result.error);
+    }));
 }
 
 #[cfg(test)]

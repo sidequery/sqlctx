@@ -11,9 +11,11 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
@@ -30,6 +32,7 @@ mod catalog;
 
 const DEFAULT_CONTEXT_KEY: &str = "__sqlctx_default_context__";
 const DEFINITIONS_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Clone)]
 struct FfiState {
@@ -40,6 +43,33 @@ struct FfiState {
 /// Semantic graph state keyed by DuckDB database/session context.
 static FFI_STATES: Lazy<Mutex<HashMap<String, Arc<FfiState>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn lock_ffi_states() -> MutexGuard<'static, HashMap<String, Arc<FfiState>>> {
+    FFI_STATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn ffi_guard_error_ptr(operation: impl FnOnce() -> *mut c_char) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(operation))
+        .unwrap_or_else(|_| semantic_error("internal panic in sqlctx FFI"))
+}
+
+fn ffi_guard_rewrite(operation: impl FnOnce() -> SqlctxRewriteResult) -> SqlctxRewriteResult {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|_| SqlctxRewriteResult {
+        sql: ptr::null_mut(),
+        error: semantic_error("internal panic in sqlctx FFI"),
+        was_rewritten: false,
+    })
+}
+
+fn ffi_guard_bool(operation: impl FnOnce() -> bool) -> bool {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or(false)
+}
+
+fn ffi_guard_void(operation: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(operation));
+}
 
 /// Result from rewrite operation
 #[repr(C)]
@@ -52,20 +82,24 @@ pub struct SqlctxRewriteResult {
     pub was_rewritten: bool,
 }
 
-fn c_string_arg(ptr: *const c_char, name: &str) -> std::result::Result<String, *mut c_char> {
+fn c_string_arg_str(ptr: *const c_char, name: &str) -> Result<String, String> {
     if ptr.is_null() {
-        return Err(to_c_string(&format!("Error: null {name} pointer")));
+        return Err(format!("null {name} pointer"));
     }
 
     unsafe {
         CStr::from_ptr(ptr)
             .to_str()
             .map(str::to_string)
-            .map_err(|e| to_c_string(&format!("Error: invalid UTF-8: {e}")))
+            .map_err(|e| format!("invalid UTF-8: {e}"))
     }
 }
 
-fn context_key(context: *const c_char) -> std::result::Result<String, *mut c_char> {
+fn c_string_arg(ptr: *const c_char, name: &str) -> std::result::Result<String, *mut c_char> {
+    c_string_arg_str(ptr, name).map_err(semantic_error)
+}
+
+fn context_key_str(context: *const c_char) -> Result<String, String> {
     if context.is_null() {
         return Ok(DEFAULT_CONTEXT_KEY.to_string());
     }
@@ -73,7 +107,7 @@ fn context_key(context: *const c_char) -> std::result::Result<String, *mut c_cha
     let raw = unsafe {
         CStr::from_ptr(context)
             .to_str()
-            .map_err(|e| to_c_string(&format!("Error: invalid UTF-8: {e}")))?
+            .map_err(|e| format!("invalid UTF-8: {e}"))?
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -81,6 +115,10 @@ fn context_key(context: *const c_char) -> std::result::Result<String, *mut c_cha
     } else {
         Ok(trimmed.to_string())
     }
+}
+
+fn context_key(context: *const c_char) -> std::result::Result<String, *mut c_char> {
+    context_key_str(context).map_err(semantic_error)
 }
 
 fn active_model_for_loaded_models(model_order: &[String]) -> Option<String> {
@@ -92,14 +130,14 @@ fn active_model_for_loaded_models(model_order: &[String]) -> Option<String> {
 }
 
 fn merge_loaded_models(key: String, metadata: LoadedGraphMetadata) -> *mut c_char {
-    let mut states = FFI_STATES.lock().unwrap();
+    let mut states = lock_ffi_states();
     let state = states.entry(key).or_default();
     // A valid input graph can still conflict with existing relationship
     // roles. Publish only after the complete merge succeeds.
     let mut candidate = state.as_ref().clone();
     for model in metadata.graph.models() {
         if let Err(e) = candidate.graph.replace_model(model.clone()) {
-            return to_c_string(&format!("Error adding model: {e}"));
+            return semantic_error(format!("adding model: {e}"));
         }
     }
     candidate.active_model = active_model_for_loaded_models(&metadata.model_order);
@@ -123,19 +161,21 @@ pub extern "C" fn sqlctx_load_yaml_for_context(
     context: *const c_char,
     yaml: *const c_char,
 ) -> *mut c_char {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let yaml_str = match c_string_arg(yaml, "yaml") {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
+    ffi_guard_error_ptr(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
+        let yaml_str = match c_string_arg(yaml, "yaml") {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
 
-    match load_literal_yaml_with_metadata(&yaml_str) {
-        Ok(metadata) => merge_loaded_models(key, metadata),
-        Err(e) => to_c_string(&format!("Error: {e}")),
-    }
+        match load_literal_yaml_with_metadata(&yaml_str) {
+            Ok(metadata) => merge_loaded_models(key, metadata),
+            Err(e) => semantic_error(e),
+        }
+    })
 }
 
 /// Load semantic models from a file or directory path
@@ -153,32 +193,34 @@ pub extern "C" fn sqlctx_load_file_for_context(
     context: *const c_char,
     path: *const c_char,
 ) -> *mut c_char {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let path_str = match c_string_arg(path, "path") {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
+    ffi_guard_error_ptr(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
+        let path_str = match c_string_arg(path, "path") {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
 
-    let path = Path::new(&path_str);
+        let path = Path::new(&path_str);
 
-    // Check if path exists
-    if !path.exists() {
-        return to_c_string(&format!("Error: path does not exist: {path_str}"));
-    }
+        // Check if path exists
+        if !path.exists() {
+            return semantic_error(format!("path does not exist: {path_str}"));
+        }
 
-    let result = if path.is_dir() {
-        load_from_directory_with_metadata(path)
-    } else {
-        load_from_file_with_metadata(path)
-    };
+        let result = if path.is_dir() {
+            load_from_directory_with_metadata(path)
+        } else {
+            load_from_file_with_metadata(path)
+        };
 
-    match result {
-        Ok(metadata) => merge_loaded_models(key, metadata),
-        Err(e) => to_c_string(&format!("Error: {e}")),
-    }
+        match result {
+            Ok(metadata) => merge_loaded_models(key, metadata),
+            Err(e) => semantic_error(e),
+        }
+    })
 }
 
 /// Clear all loaded semantic models
@@ -190,11 +232,13 @@ pub extern "C" fn sqlctx_clear() {
 /// Clear all loaded semantic models for one context.
 #[no_mangle]
 pub extern "C" fn sqlctx_clear_for_context(context: *const c_char) {
-    let Ok(key) = context_key(context) else {
-        return;
-    };
-    let mut states = FFI_STATES.lock().unwrap();
-    states.insert(key, Arc::default());
+    ffi_guard_void(|| {
+        let Ok(key) = context_key_str(context) else {
+            return;
+        };
+        let mut states = lock_ffi_states();
+        states.insert(key, Arc::default());
+    });
 }
 
 /// Define a semantic model from SQL definition format
@@ -221,94 +265,102 @@ pub extern "C" fn sqlctx_define_for_context(
     db_path: *const c_char,
     replace: bool,
 ) -> *mut c_char {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let sql_str = match c_string_arg(definition_sql, "definition_sql") {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-
-    // Parse the definition to validate and get model name
-    let model = match parse_sql_model(&sql_str) {
-        Ok(m) => m,
-        Err(e) => return to_c_string(&format!("Error parsing definition: {e}")),
-    };
-
-    let model_name = model.name.clone();
-
-    let definitions_path = get_definitions_path(db_path);
-    // Never wait on a different process while holding the registry mutex.
-    let _lock = match definitions_path
-        .as_deref()
-        .map(lock_definitions_file)
-        .transpose()
-    {
-        Ok(lock) => lock,
-        Err(e) => return to_c_string(&format!("Error locking definitions file: {e}")),
-    };
-
-    // Stage all in-memory work before updating the sidecar.
-    let mut states = FFI_STATES.lock().unwrap();
-    let state = states.entry(key).or_default();
-    let mut candidate_state = state.as_ref().clone();
-    let result = if replace {
-        candidate_state.graph.replace_model(model)
-    } else {
-        candidate_state.graph.add_model(model)
-    };
-    if let Err(e) = result {
-        return to_c_string(&format!("Error adding model to session: {e}"));
-    }
-    candidate_state.active_model = Some(model_name.clone());
-
-    if let Some(definitions_path) = definitions_path.as_ref() {
-        let content = match read_definitions_file(definitions_path) {
-            Ok(content) => content,
-            Err(e) => return to_c_string(&format!("Error reading definitions file: {e}")),
+    ffi_guard_error_ptr(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => return error,
         };
-        let content = if replace {
-            remove_model_from_content(&content, &model_name)
+        let sql_str = match c_string_arg(definition_sql, "definition_sql") {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+
+        // Parse the definition to validate and get model name
+        let model = match parse_sql_model(&sql_str) {
+            Ok(m) => m,
+            Err(e) => return semantic_error(format!("parsing definition: {e}")),
+        };
+
+        let model_name = model.name.clone();
+
+        let definitions_path = match get_definitions_path(db_path) {
+            Ok(path) => path,
+            Err(e) => return semantic_error(e),
+        };
+        // Never wait on a different process while holding the registry mutex.
+        let _lock = match definitions_path
+            .as_deref()
+            .map(lock_definitions_file)
+            .transpose()
+        {
+            Ok(lock) => lock,
+            Err(e) => return semantic_error(format!("locking definitions file: {e}")),
+        };
+
+        // Stage all in-memory work before updating the sidecar.
+        let mut states = lock_ffi_states();
+        let state = states.entry(key).or_default();
+        let mut candidate_state = state.as_ref().clone();
+        let result = if replace {
+            candidate_state.graph.replace_model(model)
         } else {
-            content
+            candidate_state.graph.add_model(model)
         };
-        let candidate_content = append_definition_to_content(&content, &sql_str);
-        if let Err(e) = validate_definitions_content(&candidate_content) {
-            return to_c_string(&format!("Error validating definitions file: {e}"));
+        if let Err(e) = result {
+            return semantic_error(format!("adding model to session: {e}"));
         }
-        if let Err(e) = write_definitions_file_atomic(definitions_path, &candidate_content) {
-            return to_c_string(&format!("Error writing to definitions file: {e}"));
+        candidate_state.active_model = Some(model_name.clone());
+
+        if let Some(definitions_path) = definitions_path.as_ref() {
+            let content = match read_definitions_file(definitions_path) {
+                Ok(content) => content,
+                Err(e) => return semantic_error(format!("reading definitions file: {e}")),
+            };
+            let content = if replace {
+                remove_model_from_content(&content, &model_name)
+            } else {
+                content
+            };
+            let candidate_content = append_definition_to_content(&content, &sql_str);
+            if let Err(e) = validate_definitions_content(&candidate_content) {
+                return semantic_error(format!("validating definitions file: {e}"));
+            }
+            if let Err(e) = write_definitions_file_atomic(definitions_path, &candidate_content) {
+                return semantic_error(format!("writing to definitions file: {e}"));
+            }
         }
-    }
 
-    *state = Arc::new(candidate_state);
+        *state = Arc::new(candidate_state);
 
-    ptr::null_mut() // Success
+        ptr::null_mut() // Success
+    })
 }
 
-/// Get the definitions file path based on database path
-fn get_definitions_path(db_path: *const c_char) -> Option<PathBuf> {
+/// Get the definitions file path based on database path.
+/// Returns `Err` on invalid UTF-8 rather than silently treating the DB as `:memory:`.
+fn get_definitions_path(db_path: *const c_char) -> Result<Option<PathBuf>, String> {
     if db_path.is_null() {
-        return None;
+        return Ok(None);
     }
 
     let path_str = unsafe {
-        match CStr::from_ptr(db_path).to_str() {
-            Ok(s) => s.trim(),
-            Err(_) => return None,
-        }
+        CStr::from_ptr(db_path)
+            .to_str()
+            .map(str::trim)
+            .map_err(|e| format!("invalid UTF-8 in db_path: {e}"))?
     };
 
     if path_str.is_empty() || path_str == ":memory:" {
-        return None;
+        return Ok(None);
     }
 
     // Replace .duckdb extension with .sqlctx.sql
     let db_path = Path::new(path_str);
     let stem = db_path.file_stem().unwrap_or_default();
     let parent = db_path.parent().unwrap_or(Path::new("."));
-    Some(parent.join(format!("{}.sqlctx.sql", stem.to_string_lossy())))
+    Ok(Some(
+        parent.join(format!("{}.sqlctx.sql", stem.to_string_lossy())),
+    ))
 }
 
 /// Remove a model definition from the file by name
@@ -394,17 +446,35 @@ fn definition_kind(sql: &str) -> Option<DefinitionKind> {
     }
 }
 
+fn trim_leading_sql_trivia(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(pos) => sql = &rest[pos + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(pos) => sql = &rest[pos + 2..],
+                None => return "",
+            }
+        } else {
+            return sql;
+        }
+    }
+}
+
 fn starts_with_definition_keyword(sql: &str, keyword: &str) -> bool {
-    let trimmed = sql.trim_start();
-    if trimmed.len() < keyword.len() {
+    let trimmed = trim_leading_sql_trivia(sql);
+    let Some(prefix) = trimmed.as_bytes().get(..keyword.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(keyword.as_bytes()) {
         return false;
     }
 
-    let prefix = &trimmed[..keyword.len()];
-    if !prefix.eq_ignore_ascii_case(keyword) {
-        return false;
-    }
-
+    // Safe: `prefix` matched ASCII `keyword`, so `keyword.len()` is a UTF-8 boundary.
     trimmed[keyword.len()..]
         .chars()
         .next()
@@ -681,13 +751,15 @@ fn should_remove_item_statement(
     let (explicit_model, adjusted_statement) = extract_model_prefix(statement.trim());
     let belongs_to_target = explicit_model
         .as_deref()
-        .map(|model| model == target_model_name)
-        .unwrap_or(block_model_name == Some(target_model_name));
+        .map(|model| model.eq_ignore_ascii_case(target_model_name))
+        .unwrap_or_else(|| {
+            block_model_name.is_some_and(|block| block.eq_ignore_ascii_case(target_model_name))
+        });
     if !belongs_to_target {
         return false;
     }
 
-    let dummy_sql = format!("MODEL (name {target_model_name}, table dummy);\n{adjusted_statement}");
+    let dummy_sql = format!("MODEL (name __definition, table dummy);\n{adjusted_statement}");
     let Ok(parsed) = parse_sql_model(&dummy_sql) else {
         return false;
     };
@@ -696,15 +768,19 @@ fn should_remove_item_statement(
         DefinitionKind::Metric => parsed
             .metrics
             .iter()
-            .any(|metric| item_names.contains(metric.name.as_str())),
+            .any(|metric| item_names.iter().any(|n| n.eq_ignore_ascii_case(&metric.name))),
         DefinitionKind::Dimension => parsed
             .dimensions
             .iter()
-            .any(|dimension| item_names.contains(dimension.name.as_str())),
+            .any(|dimension| {
+                item_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&dimension.name))
+            }),
         DefinitionKind::Segment => parsed
             .segments
             .iter()
-            .any(|segment| item_names.contains(segment.name.as_str())),
+            .any(|segment| item_names.iter().any(|n| n.eq_ignore_ascii_case(&segment.name))),
     }
 }
 
@@ -747,13 +823,34 @@ fn terminate_definition(definition: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+fn is_windows_sharing_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn read_to_string_retry(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..20 {
+            match fs::read_to_string(path) {
+                Ok(content) => return Ok(content),
+                Err(error) if is_windows_sharing_error(&error) && attempt < 19 => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    fs::read_to_string(path)
+}
+
 fn read_definitions_file(path: &Path) -> io::Result<String> {
-    match fs::read_to_string(path) {
+    match read_to_string_retry(path) {
         Ok(content) => Ok(content),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // An existing sidecar can seed the new file on the next write.
             let legacy = path.with_extension("").with_extension("sidemantic.sql");
-            match fs::read_to_string(legacy) {
+            match read_to_string_retry(&legacy) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
                 result => result,
             }
@@ -793,6 +890,139 @@ impl Drop for DefinitionsFileLock {
     }
 }
 
+#[cfg(unix)]
+fn open_lock_file_nofollow(lock_path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    const O_NOFOLLOW: i32 = 0x10000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    const O_NOFOLLOW: i32 = 0x20000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    )))]
+    const O_NOFOLLOW: i32 = 0;
+
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x800;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    ))]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "ios"
+    )))]
+    const O_NONBLOCK: i32 = 0;
+
+    if let Ok(meta) = fs::symlink_metadata(lock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to open non-regular lock file {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(lock_path)?;
+
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to lock non-regular file {}",
+                lock_path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn verify_lock_file_inode(file: &fs::File, lock_path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let fd_meta = file.metadata()?;
+    let path_meta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(path_meta.file_type().is_file()
+        && fd_meta.dev() == path_meta.dev()
+        && fd_meta.ino() == path_meta.ino())
+}
+
+#[cfg(not(unix))]
+fn open_lock_file_nofollow(lock_path: &Path) -> io::Result<fs::File> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to open non-regular lock file {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+}
+
+#[cfg(not(unix))]
+fn verify_lock_file_inode(_file: &fs::File, lock_path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => Ok(meta.file_type().is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 // A paused writer still owns its handle, and a process exit releases it.
 // Never unlink the lock inode: an already-open waiter must contend with new
 // arrivals on the very same file, even across sidecar renames.
@@ -802,27 +1032,36 @@ fn lock_definitions_file(path: &Path) -> io::Result<DefinitionsFileLock> {
 
 fn lock_definitions_file_until(path: &Path, deadline: Instant) -> io::Result<DefinitionsFileLock> {
     let lock_path = definitions_lock_path(path);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    loop {
-        match file.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::Error(error)) => return Err(error),
-            Err(fs::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("timed out waiting for {}", lock_path.display()),
-                    ));
+    let file = loop {
+        let file = open_lock_file_nofollow(&lock_path)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+                Err(fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("timed out waiting for {}", lock_path.display()),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
         }
-    }
+        // Verify the locked file descriptor still matches the path's inode so
+        // an unlinked or replaced .lck file cannot break mutual exclusion.
+        if verify_lock_file_inode(&file, &lock_path)? {
+            break file;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out verifying lock inode for {}", lock_path.display()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
 
     // Older versions use create_new on .lock and can unlink files older
     // than five minutes. A directory occupies that name without being
@@ -834,6 +1073,12 @@ fn lock_definitions_file_until(path: &Path, deadline: Instant) -> io::Result<Def
             Ok(()) => break,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 match fs::symlink_metadata(&legacy_path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("refusing symlink at legacy lock {}", legacy_path.display()),
+                        ));
+                    }
                     Ok(metadata) if metadata.is_dir() => break,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
@@ -877,17 +1122,25 @@ fn replace_file_atomic(temp_path: &Path, path: &Path) -> io::Result<()> {
 
     let temp_wide = wide_path(temp_path);
     let path_wide = wide_path(path);
-    let result = unsafe {
-        MoveFileExW(
-            temp_wide.as_ptr(),
-            path_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        return Err(io::Error::last_os_error());
+    for attempt in 0..20 {
+        let result = unsafe {
+            MoveFileExW(
+                temp_wide.as_ptr(),
+                path_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if is_windows_sharing_error(&error) && attempt < 19 {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        return Err(error);
     }
-    Ok(())
+    Err(io::Error::last_os_error())
 }
 
 fn write_definitions_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
@@ -896,20 +1149,42 @@ fn write_definitions_file_atomic(path: &Path, content: &str) -> std::io::Result<
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("definitions.sql");
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let temp_path = parent.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        unique
-    ));
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)?;
+    let (temp_path, mut file) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(
+                ".{file_name}.{}.{}.{}.tmp",
+                std::process::id(),
+                unique,
+                seq
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        created.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary definitions file",
+            )
+        })?
+    };
+
     let written = file
         .write_all(content.as_bytes())
         .and_then(|_| file.sync_all());
@@ -937,13 +1212,19 @@ pub extern "C" fn sqlctx_autoload_for_context(
     context: *const c_char,
     db_path: *const c_char,
 ) -> *mut c_char {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    autoload_context(key, || match get_definitions_path(db_path) {
-        Some(path) => read_definitions_file(&path),
-        None => Ok(String::new()),
+    ffi_guard_error_ptr(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
+        let definitions_path = match get_definitions_path(db_path) {
+            Ok(path) => path,
+            Err(error) => return semantic_error(error),
+        };
+        autoload_context(key, || match definitions_path {
+            Some(path) => read_definitions_file(&path),
+            None => Ok(String::new()),
+        })
     })
 }
 
@@ -951,15 +1232,10 @@ fn autoload_context(key: String, read: impl FnOnce() -> io::Result<String>) -> *
     // Pin the old allocation across I/O. Writers use Arc::make_mut or replace
     // the Arc, including when clearing an already-empty graph. This avoids
     // holding the global mutex during parsing or comparing graph contents.
-    let observed = FFI_STATES
-        .lock()
-        .unwrap()
-        .entry(key.clone())
-        .or_default()
-        .clone();
+    let observed = lock_ffi_states().entry(key.clone()).or_default().clone();
     let content = match read() {
         Ok(content) => content,
-        Err(e) => return to_c_string(&format!("Error reading definitions file: {e}")),
+        Err(e) => return to_c_string_sanitized(&format!("Error reading definitions file: {e}")),
     };
     let loaded = if content.trim().is_empty() {
         Ok(FfiState::default())
@@ -970,9 +1246,12 @@ fn autoload_context(key: String, read: impl FnOnce() -> io::Result<String>) -> *
         })
     };
 
-    let mut states = FFI_STATES.lock().unwrap();
-    if !Arc::ptr_eq(&states[&key], &observed) {
-        return to_c_string("Error: context changed during autoload; retry with a fresh read");
+    let mut states = lock_ffi_states();
+    if !states
+        .get(&key)
+        .is_some_and(|current| Arc::ptr_eq(current, &observed))
+    {
+        return semantic_error("context changed during autoload; retry with a fresh read");
     }
     match loaded {
         Ok(state) => {
@@ -981,7 +1260,7 @@ fn autoload_context(key: String, read: impl FnOnce() -> io::Result<String>) -> *
         }
         Err(e) => {
             states.insert(key, Arc::default());
-            to_c_string(&format!("Error loading definitions file: {e}"))
+            to_c_string_sanitized(&format!("Error loading definitions file: {e}"))
         }
     }
 }
@@ -1025,67 +1304,72 @@ pub extern "C" fn sqlctx_add_definition_for_context(
     db_path: *const c_char,
     is_replace: bool,
 ) -> *mut c_char {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let sql_str = match c_string_arg(definition_sql, "definition_sql") {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-
-    let definitions_path = get_definitions_path(db_path);
-    let _lock = match definitions_path
-        .as_deref()
-        .map(lock_definitions_file)
-        .transpose()
-    {
-        Ok(lock) => lock,
-        Err(e) => return to_c_string(&format!("Error locking definitions file: {e}")),
-    };
-    let mut states = FFI_STATES.lock().unwrap();
-    let state = states.entry(key).or_default();
-    let mut candidate_state = state.as_ref().clone();
-    let change = match add_item_definition(&mut candidate_state, &sql_str, is_replace) {
-        Ok(change) => change,
-        Err(error) => return to_c_string(&format!("Error: {error}")),
-    };
-
-    // Persist the definition with the owning model so autoload sees the same graph.
-    if let Some(definitions_path) = definitions_path {
-        let content = match read_definitions_file(&definitions_path) {
-            Ok(content) => content,
-            Err(e) => return to_c_string(&format!("Error reading definitions file: {e}")),
+    ffi_guard_error_ptr(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => return error,
         };
-        if !content_has_model_block(&content, &change.model_name) {
-            return to_c_string(&format!(
-                "Error: model '{}' is not present in the persisted definitions file",
-                change.model_name
-            ));
-        }
-        let candidate_content = if let Some(kind) = change.kind {
-            persist_model_item_definition_to_content(
-                &content,
-                &change.model_name,
-                kind,
-                &change.item_names,
-                &sql_str,
-                is_replace,
-            )
-        } else {
-            append_definition_to_content(&content, &sql_str)
+        let sql_str = match c_string_arg(definition_sql, "definition_sql") {
+            Ok(value) => value,
+            Err(error) => return error,
         };
 
-        if let Err(e) = validate_definitions_content(&candidate_content) {
-            return to_c_string(&format!("Error validating definitions file: {e}"));
-        }
-        if let Err(e) = write_definitions_file_atomic(&definitions_path, &candidate_content) {
-            return to_c_string(&format!("Error writing to definitions file: {e}"));
-        }
-    }
+        let definitions_path = match get_definitions_path(db_path) {
+            Ok(path) => path,
+            Err(error) => return semantic_error(error),
+        };
+        let _lock = match definitions_path
+            .as_deref()
+            .map(lock_definitions_file)
+            .transpose()
+        {
+            Ok(lock) => lock,
+            Err(e) => return semantic_error(format!("locking definitions file: {e}")),
+        };
+        let mut states = lock_ffi_states();
+        let state = states.entry(key).or_default();
+        let mut candidate_state = state.as_ref().clone();
+        let change = match add_item_definition(&mut candidate_state, &sql_str, is_replace) {
+            Ok(change) => change,
+            Err(error) => return semantic_error(error),
+        };
 
-    *state = Arc::new(candidate_state);
-    ptr::null_mut()
+        // Persist the definition with the owning model so autoload sees the same graph.
+        if let Some(definitions_path) = definitions_path {
+            let content = match read_definitions_file(&definitions_path) {
+                Ok(content) => content,
+                Err(e) => return semantic_error(format!("reading definitions file: {e}")),
+            };
+            if !content_has_model_block(&content, &change.model_name) {
+                return semantic_error(format!(
+                    "model '{}' is not present in the persisted definitions file",
+                    change.model_name
+                ));
+            }
+            let candidate_content = if let Some(kind) = change.kind {
+                persist_model_item_definition_to_content(
+                    &content,
+                    &change.model_name,
+                    kind,
+                    &change.item_names,
+                    &sql_str,
+                    is_replace,
+                )
+            } else {
+                append_definition_to_content(&content, &sql_str)
+            };
+
+            if let Err(e) = validate_definitions_content(&candidate_content) {
+                return semantic_error(format!("validating definitions file: {e}"));
+            }
+            if let Err(e) = write_definitions_file_atomic(&definitions_path, &candidate_content) {
+                return semantic_error(format!("writing to definitions file: {e}"));
+            }
+        }
+
+        *state = Arc::new(candidate_state);
+        ptr::null_mut()
+    })
 }
 
 struct ItemDefinitionChange {
@@ -1101,8 +1385,7 @@ fn add_item_definition(
     sql: &str,
     is_replace: bool,
 ) -> Result<ItemDefinitionChange, String> {
-    let sql_trimmed = sql.trim();
-    let sql_upper = sql_trimmed.to_uppercase();
+    let sql_trimmed = trim_leading_sql_trivia(sql);
 
     // Check for model.name syntax: "METRIC model.name (...)" or "DIMENSION model.name (...)"
     // Extract model name if present, otherwise use ACTIVE_MODEL
@@ -1141,39 +1424,44 @@ fn add_item_definition(
     // Extract what was added and update the model
     let mut updated_model = model;
 
-    let mut persisted_kind = None;
+    let persisted_kind = definition_kind(sql_trimmed);
     let mut persisted_item_names = Vec::new();
 
-    if sql_upper.starts_with("METRIC") {
-        persisted_kind = Some(DefinitionKind::Metric);
-        for metric in parsed.metrics {
-            if is_replace {
-                // Remove existing metric with same name
-                updated_model.metrics.retain(|m| m.name != metric.name);
+    match persisted_kind {
+        Some(DefinitionKind::Metric) => {
+            for metric in parsed.metrics {
+                if is_replace {
+                    updated_model
+                        .metrics
+                        .retain(|m| !m.name.eq_ignore_ascii_case(&metric.name));
+                }
+                persisted_item_names.push(metric.name.clone());
+                updated_model.metrics.push(metric);
             }
-            persisted_item_names.push(metric.name.clone());
-            updated_model.metrics.push(metric);
         }
-    } else if sql_upper.starts_with("DIMENSION") {
-        persisted_kind = Some(DefinitionKind::Dimension);
-        for dim in parsed.dimensions {
-            if is_replace {
-                // Remove existing dimension with same name
-                updated_model.dimensions.retain(|d| d.name != dim.name);
+        Some(DefinitionKind::Dimension) => {
+            for dim in parsed.dimensions {
+                if is_replace {
+                    updated_model
+                        .dimensions
+                        .retain(|d| !d.name.eq_ignore_ascii_case(&dim.name));
+                }
+                persisted_item_names.push(dim.name.clone());
+                updated_model.dimensions.push(dim);
             }
-            persisted_item_names.push(dim.name.clone());
-            updated_model.dimensions.push(dim);
         }
-    } else if sql_upper.starts_with("SEGMENT") {
-        persisted_kind = Some(DefinitionKind::Segment);
-        for seg in parsed.segments {
-            if is_replace {
-                // Remove existing segment with same name
-                updated_model.segments.retain(|s| s.name != seg.name);
+        Some(DefinitionKind::Segment) => {
+            for seg in parsed.segments {
+                if is_replace {
+                    updated_model
+                        .segments
+                        .retain(|s| !s.name.eq_ignore_ascii_case(&seg.name));
+                }
+                persisted_item_names.push(seg.name.clone());
+                updated_model.segments.push(seg);
             }
-            persisted_item_names.push(seg.name.clone());
-            updated_model.segments.push(seg);
         }
+        None => {}
     }
 
     state
@@ -1190,21 +1478,22 @@ fn add_item_definition(
 /// Extract model prefix from "METRIC model.name (...)" or "METRIC model.name AS expr" syntax
 /// Returns (Some(model), adjusted_sql) if prefix found, (None, original_sql) otherwise
 fn extract_model_prefix(sql: &str) -> (Option<String>, String) {
-    let sql_upper = sql.to_uppercase();
+    let trimmed = trim_leading_sql_trivia(sql);
 
-    // Find the keyword (METRIC, DIMENSION, SEGMENT)
-    let keyword = if sql_upper.starts_with("METRIC") {
+    // Find the keyword (METRIC, DIMENSION, SEGMENT) using ASCII byte slices so
+    // non-ASCII characters whose uppercase changes UTF-8 byte length cannot panic.
+    let keyword = if starts_with_definition_keyword(trimmed, "METRIC") {
         "METRIC"
-    } else if sql_upper.starts_with("DIMENSION") {
+    } else if starts_with_definition_keyword(trimmed, "DIMENSION") {
         "DIMENSION"
-    } else if sql_upper.starts_with("SEGMENT") {
+    } else if starts_with_definition_keyword(trimmed, "SEGMENT") {
         "SEGMENT"
     } else {
         return (None, sql.to_string());
     };
 
-    // Get everything after the keyword
-    let rest = sql[keyword.len()..].trim_start();
+    // Safe: `keyword` is ASCII and matched the leading bytes of `trimmed`.
+    let rest = trimmed[keyword.len()..].trim_start();
 
     // Check for model.name pattern - could be followed by ( or AS
     // Look for a dot in the first identifier
@@ -1218,20 +1507,22 @@ fn extract_model_prefix(sql: &str) -> (Option<String>, String) {
         let field_name = first_token[dot_pos + 1..].trim();
         let after_token = rest[first_space_or_paren..].trim_start();
 
-        // Check what follows: ( for paren syntax, or AS for simple syntax
-        if after_token.starts_with('(') {
-            // Paren syntax: "model.name (props...)"
-            let paren_content = after_token;
-            let adjusted = if let Some(stripped) = paren_content.strip_prefix('(') {
-                let inner = stripped.trim_start();
-                format!("{keyword} (name {field_name}, {inner}")
-            } else {
-                format!("{keyword} {rest}")
-            };
+        // Check what follows: ( for paren syntax, or AS + whitespace for simple syntax
+        if let Some(stripped) = after_token.strip_prefix('(') {
+            let inner = stripped.trim_start();
+            let adjusted = format!("{keyword} (name {field_name}, {inner}");
             return (Some(model_name.to_string()), adjusted);
-        } else if after_token.to_uppercase().starts_with("AS ") {
-            // AS syntax: "model.name AS expr"
-            let after_as = &after_token[2..].trim_start();
+        } else if after_token
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"AS"))
+            && after_token[2..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            // Safe: first two bytes are ASCII "AS".
+            let after_as = after_token[2..].trim_start();
             let adjusted = format!("{keyword} {field_name} AS {after_as}");
             return (Some(model_name.to_string()), adjusted);
         }
@@ -1254,40 +1545,42 @@ pub extern "C" fn sqlctx_use_for_context(
     context: *const c_char,
     model_name: *const c_char,
 ) -> *mut c_char {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let name_str = match c_string_arg(model_name, "model_name") {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
+    ffi_guard_error_ptr(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
+        let name_str = match c_string_arg(model_name, "model_name") {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
 
-    let name = name_str.trim();
-    if name.is_empty() {
-        return to_c_string("Error: model name cannot be empty");
-    }
+        let name = name_str.trim();
+        if name.is_empty() {
+            return semantic_error("model name cannot be empty");
+        }
 
-    // Verify the model exists
-    let mut states = FFI_STATES.lock().unwrap();
-    let state = states.entry(key).or_default();
-    if state.graph.get_model(name).is_none() {
-        let available: Vec<&str> = state.graph.models().map(|m| m.name.as_str()).collect();
-        return to_c_string(&format!(
-            "Error: model '{}' not found. Available models: {}",
-            name,
-            if available.is_empty() {
-                "(none)".to_string()
-            } else {
-                available.join(", ")
-            }
-        ));
-    }
+        // Verify the model exists
+        let mut states = lock_ffi_states();
+        let state = states.entry(key).or_default();
+        if state.graph.get_model(name).is_none() {
+            let available: Vec<&str> = state.graph.models().map(|m| m.name.as_str()).collect();
+            return semantic_error(format!(
+                "model '{}' not found. Available models: {}",
+                name,
+                if available.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    available.join(", ")
+                }
+            ));
+        }
 
-    // Set active model
-    Arc::make_mut(state).active_model = Some(name.to_string());
+        // Set active model
+        Arc::make_mut(state).active_model = Some(name.to_string());
 
-    ptr::null_mut() // Success
+        ptr::null_mut() // Success
+    })
 }
 
 /// Check if a table name is a registered semantic model
@@ -1302,18 +1595,20 @@ pub extern "C" fn sqlctx_is_model_for_context(
     context: *const c_char,
     table_name: *const c_char,
 ) -> bool {
-    let Ok(key) = context_key(context) else {
-        return false;
-    };
-    let Ok(name) = c_string_arg(table_name, "table_name") else {
-        return false;
-    };
+    ffi_guard_bool(|| {
+        let Ok(key) = context_key_str(context) else {
+            return false;
+        };
+        let Ok(name) = c_string_arg_str(table_name, "table_name") else {
+            return false;
+        };
 
-    let states = FFI_STATES.lock().unwrap();
-    states
-        .get(&key)
-        .map(|state| state.graph.get_model(&name).is_some())
-        .unwrap_or(false)
+        let states = lock_ffi_states();
+        states
+            .get(&key)
+            .map(|state| state.graph.get_model(&name).is_some())
+            .unwrap_or(false)
+    })
 }
 
 /// Get list of registered model names (comma-separated)
@@ -1327,16 +1622,18 @@ pub extern "C" fn sqlctx_list_models() -> *mut c_char {
 /// Get list of registered model names for one context.
 #[no_mangle]
 pub extern "C" fn sqlctx_list_models_for_context(context: *const c_char) -> *mut c_char {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let states = FFI_STATES.lock().unwrap();
-    let names: Vec<&str> = states
-        .get(&key)
-        .map(|state| state.graph.models().map(|m| m.name.as_str()).collect())
-        .unwrap_or_default();
-    to_c_string(&names.join(","))
+    ffi_guard_error_ptr(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
+        let states = lock_ffi_states();
+        let names: Vec<&str> = states
+            .get(&key)
+            .map(|state| state.graph.models().map(|m| m.name.as_str()).collect())
+            .unwrap_or_default();
+        to_c_string_sanitized(&names.join(","))
+    })
 }
 
 /// Rewrite a SQL query using semantic definitions
@@ -1347,81 +1644,75 @@ pub extern "C" fn sqlctx_rewrite(sql: *const c_char) -> SqlctxRewriteResult {
     sqlctx_rewrite_for_context(ptr::null(), sql)
 }
 
+fn passthrough_result(sql: &str) -> SqlctxRewriteResult {
+    match CString::new(sql) {
+        Ok(cs) => SqlctxRewriteResult {
+            sql: cs.into_raw(),
+            error: ptr::null_mut(),
+            was_rewritten: false,
+        },
+        Err(_) => SqlctxRewriteResult {
+            sql: ptr::null_mut(),
+            error: semantic_error("SQL contains a NUL byte"),
+            was_rewritten: false,
+        },
+    }
+}
+
 /// Rewrite a SQL query using semantic definitions from one context.
 #[no_mangle]
 pub extern "C" fn sqlctx_rewrite_for_context(
     context: *const c_char,
     sql: *const c_char,
 ) -> SqlctxRewriteResult {
-    let key = match context_key(context) {
-        Ok(key) => key,
-        Err(error) => {
-            return SqlctxRewriteResult {
-                sql: ptr::null_mut(),
-                error,
-                was_rewritten: false,
+    ffi_guard_rewrite(|| {
+        let key = match context_key(context) {
+            Ok(key) => key,
+            Err(error) => {
+                return SqlctxRewriteResult {
+                    sql: ptr::null_mut(),
+                    error,
+                    was_rewritten: false,
+                }
             }
-        }
-    };
+        };
 
-    let sql_str = match c_string_arg(sql, "sql") {
-        Ok(value) => value,
-        Err(error) => {
-            return SqlctxRewriteResult {
-                sql: ptr::null_mut(),
-                error,
-                was_rewritten: false,
+        let sql_str = match c_string_arg(sql, "sql") {
+            Ok(value) => value,
+            Err(error) => {
+                return SqlctxRewriteResult {
+                    sql: ptr::null_mut(),
+                    error,
+                    was_rewritten: false,
+                }
             }
+        };
+
+        // A rewrite owns its graph snapshot: concurrent loads/clears cannot invalidate
+        // it, and parsing does not hold the process-wide context registry lock.
+        let Some(graph) = graph_snapshot(&key) else {
+            return passthrough_result(&sql_str);
+        };
+
+        // Check if query references any semantic models
+        if !query_references_models(&sql_str, &graph) {
+            // Passthrough - not a semantic query
+            return passthrough_result(&sql_str);
         }
-    };
 
-    // A rewrite owns its graph snapshot: concurrent loads/clears cannot invalidate
-    // it, and parsing does not hold the process-wide context registry lock.
-    let Some(graph) = graph_snapshot(&key) else {
-        return SqlctxRewriteResult {
-            sql: to_c_string(&sql_str),
-            error: ptr::null_mut(),
-            was_rewritten: false,
-        };
-    };
-
-    // Check if query references any semantic models
-    if !query_references_models(&sql_str, &graph) {
-        // Passthrough - not a semantic query
-        return SqlctxRewriteResult {
-            sql: to_c_string(&sql_str),
-            error: ptr::null_mut(),
-            was_rewritten: false,
-        };
-    }
-
-    // Rewrite the query
-    let rewriter = QueryRewriter::new(&graph);
-    match rewriter.rewrite(&sql_str) {
-        Ok(rewritten) => SqlctxRewriteResult {
-            sql: to_c_string(&rewritten),
-            error: ptr::null_mut(),
-            was_rewritten: true,
-        },
-        Err(e) => SqlctxRewriteResult {
-            sql: ptr::null_mut(),
-            error: to_c_string(&format!("Error: {e}")),
-            was_rewritten: false,
-        },
-    }
+        // Rewrite the query
+        let rewriter = QueryRewriter::new(&graph);
+        semantic_result(rewriter.rewrite(&sql_str).map_err(semantic_error))
+    })
 }
 
 fn graph_snapshot(key: &str) -> Option<SemanticGraph> {
-    FFI_STATES
-        .lock()
-        .unwrap()
-        .get(key)
-        .map(|state| state.graph.clone())
+    lock_ffi_states().get(key).map(|state| state.graph.clone())
 }
 
 fn semantic_result(result: std::result::Result<String, *mut c_char>) -> SqlctxRewriteResult {
     let result = result.and_then(|sql| {
-        CString::new(sql).map_err(|_| to_c_string("Error: generated SQL contains a NUL byte"))
+        CString::new(sql).map_err(|_| semantic_error("generated SQL contains a NUL byte"))
     });
     match result {
         Ok(sql) => SqlctxRewriteResult {
@@ -1439,7 +1730,7 @@ fn semantic_result(result: std::result::Result<String, *mut c_char>) -> SqlctxRe
 
 fn semantic_error(error: impl std::fmt::Display) -> *mut c_char {
     // Error text can include user input; retain an error even for embedded NULs.
-    to_c_string(&format!("Error: {error}").replace('\0', "\\0"))
+    to_c_string_sanitized(&format!("Error: {error}"))
 }
 
 /// Compile a versioned SemanticInput without changing the legacy session graph.
@@ -1449,12 +1740,14 @@ pub extern "C" fn sqlctx_compile_semantic_input(
     input_json: *const c_char,
     query_json: *const c_char,
 ) -> SqlctxRewriteResult {
-    semantic_result((|| {
-        let input = c_string_arg(input_json, "input_json")?;
-        let query = c_string_arg(query_json, "query_json")?;
-        crate::semantic_input::compile_with_default_dialect(&input, &query, Some("duckdb"))
-            .map_err(semantic_error)
-    })())
+    ffi_guard_rewrite(|| {
+        semantic_result((|| {
+            let input = c_string_arg(input_json, "input_json")?;
+            let query = c_string_arg(query_json, "query_json")?;
+            crate::semantic_input::compile_with_default_dialect(&input, &query, Some("duckdb"))
+                .map_err(semantic_error)
+        })())
+    })
 }
 
 /// Rewrite using a versioned SemanticInput and caller policy context.
@@ -1465,55 +1758,227 @@ pub extern "C" fn sqlctx_rewrite_semantic_input(
     sql: *const c_char,
     context_json: *const c_char,
 ) -> SqlctxRewriteResult {
-    semantic_result((|| {
-        let input = c_string_arg(input_json, "input_json")?;
-        let sql = c_string_arg(sql, "sql")?;
-        let context = c_string_arg(context_json, "context_json")?;
-        crate::semantic_input::rewrite_with_default_dialect(&input, &sql, &context, Some("duckdb"))
+    ffi_guard_rewrite(|| {
+        semantic_result((|| {
+            let input = c_string_arg(input_json, "input_json")?;
+            let sql = c_string_arg(sql, "sql")?;
+            let context = c_string_arg(context_json, "context_json")?;
+            crate::semantic_input::rewrite_with_default_dialect(
+                &input,
+                &sql,
+                &context,
+                Some("duckdb"),
+            )
             .map_err(semantic_error)
-    })())
+        })())
+    })
 }
 
 /// Free a string returned by sqlctx functions
 #[no_mangle]
 pub extern "C" fn sqlctx_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            drop(CString::from_raw(ptr));
+    ffi_guard_void(|| {
+        if !ptr.is_null() {
+            unsafe {
+                drop(CString::from_raw(ptr));
+            }
         }
-    }
+    });
 }
 
 /// Free a SqlctxRewriteResult
 #[no_mangle]
 pub extern "C" fn sqlctx_free_result(result: SqlctxRewriteResult) {
-    sqlctx_free(result.sql);
-    sqlctx_free(result.error);
+    ffi_guard_void(|| {
+        sqlctx_free(result.sql);
+        sqlctx_free(result.error);
+    });
 }
 
-// Helper: convert Rust string to C string
-fn to_c_string(s: &str) -> *mut c_char {
-    match CString::new(s) {
-        Ok(cs) => cs.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
+// Helper: convert Rust string to C string, replacing interior NULs so error/list
+// strings can never silently collapse to NULL.
+fn to_c_string_sanitized(s: &str) -> *mut c_char {
+    let sanitized = if s.contains('\0') {
+        s.replace('\0', "\\0")
+    } else {
+        s.to_owned()
+    };
+    CString::new(sanitized)
+        .unwrap_or_else(|_| CString::new("Error").expect("static string has no NUL"))
+        .into_raw()
 }
 
-// Helper: check if SQL references any registered models
+// Helper: check if SQL references any registered models using AST/lexer analysis
+// (ignores string literals and comments, handles arbitrary whitespace, quotes,
+// comma joins, `semantic.<model>`, and virtual `metrics` table).
 fn query_references_models(sql: &str, graph: &SemanticGraph) -> bool {
-    let sql_lower = sql.to_lowercase();
+    let model_names: HashSet<String> = graph
+        .models()
+        .map(|model| model.name.to_ascii_lowercase())
+        .collect();
+    let has_graph_metrics = graph.graph_metrics().next().is_some();
+    if model_names.is_empty() && !has_graph_metrics {
+        return false;
+    }
 
-    for model in graph.models() {
-        let model_lower = model.name.to_lowercase();
+    let matches_relation = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        model_names.contains(&lower) || lower == "metrics"
+    };
 
-        // Check for FROM model or JOIN model patterns
-        if sql_lower.contains(&format!("from {model_lower}"))
-            || sql_lower.contains(&format!("from {model_lower} "))
-            || sql_lower.contains(&format!("join {model_lower}"))
-            || sql_lower.contains(&format!("join {model_lower} "))
-            // Also check for model.column references
-            || sql_lower.contains(&format!("{model_lower}."))
+    if let Ok(ast) =
+        crate::semantic_input::dialects::parse(sql, polyglot_sql::DialectType::DuckDB)
+    {
+        if let Ok(value) = serde_json::to_value(&ast) {
+            fn visit_ast(
+                node: &serde_json::Value,
+                model_names: &HashSet<String>,
+                matches_relation: &impl Fn(&str) -> bool,
+            ) -> bool {
+                match node {
+                    serde_json::Value::Array(items) => items
+                        .iter()
+                        .any(|item| visit_ast(item, model_names, matches_relation)),
+                    serde_json::Value::Object(map) => {
+                        if let Some(table) = map.get("table").and_then(|v| v.as_object()) {
+                            let name = table
+                                .get("name")
+                                .and_then(|v| v.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let catalog_is_null = table
+                                .get("catalog")
+                                .is_none_or(|v| v.is_null());
+                            let schema_matches = match table.get("schema") {
+                                None | Some(serde_json::Value::Null) => true,
+                                Some(schema) => schema
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("semantic")),
+                            };
+                            if catalog_is_null && schema_matches && matches_relation(name) {
+                                return true;
+                            }
+                        }
+                        if let Some(column) = map.get("column").and_then(|v| v.as_object()) {
+                            if let Some(table_name) = column
+                                .get("table")
+                                .and_then(|v| v.get("name"))
+                                .and_then(|v| v.as_str())
+                            {
+                                if model_names.contains(&table_name.to_ascii_lowercase()) {
+                                    return true;
+                                }
+                            }
+                        }
+                        map.values()
+                            .any(|child| visit_ast(child, model_names, matches_relation))
+                    }
+                    _ => false,
+                }
+            }
+            return visit_ast(&value, &model_names, &matches_relation);
+        }
+    }
+
+    // Fallback for DuckDB/Yardstick/Ossie extensions that polyglot cannot parse:
+    // tokenize with DuckDB dialect so strings and comments are excluded.
+    use polyglot_sql::tokens::TokenType;
+    let Ok(tokens) = polyglot_sql::Dialect::get(polyglot_sql::DialectType::DuckDB).tokenize(sql)
+    else {
+        return false;
+    };
+    let is_name_token = |token_type: TokenType| {
+        !matches!(
+            token_type,
+            TokenType::String
+                | TokenType::Number
+                | TokenType::Dot
+                | TokenType::Comma
+                | TokenType::LParen
+                | TokenType::RParen
+                | TokenType::Semicolon
+                | TokenType::Star
+                | TokenType::Eq
+                | TokenType::Neq
+                | TokenType::Lt
+                | TokenType::Lte
+                | TokenType::Gt
+                | TokenType::Gte
+                | TokenType::Plus
+                | TokenType::Dash
+                | TokenType::Slash
+        )
+    };
+    let mut in_from_clause = false;
+    let mut paren_depth = 0usize;
+    let mut from_paren_depth = 0usize;
+    for (idx, token) in tokens.iter().enumerate() {
+        match token.token_type {
+            TokenType::LParen => {
+                paren_depth += 1;
+                continue;
+            }
+            TokenType::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if in_from_clause && paren_depth < from_paren_depth {
+                    in_from_clause = false;
+                }
+                continue;
+            }
+            TokenType::From => {
+                in_from_clause = true;
+                from_paren_depth = paren_depth;
+                continue;
+            }
+            TokenType::Where
+            | TokenType::GroupBy
+            | TokenType::Having
+            | TokenType::OrderBy
+            | TokenType::Limit
+            | TokenType::Offset
+            | TokenType::Qualify
+            | TokenType::Union
+            | TokenType::Intersect
+            | TokenType::Except
+            | TokenType::Semicolon => {
+                if paren_depth == from_paren_depth {
+                    in_from_clause = false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if idx == 0 && token.text.eq_ignore_ascii_case("semantic") {
+            return true;
+        }
+
+        if !is_name_token(token.token_type) {
+            continue;
+        }
+
+        let prev = idx.checked_sub(1).and_then(|i| tokens.get(i));
+        let next = tokens.get(idx + 1);
+
+        // `model.column` reference
+        if next.is_some_and(|t| t.token_type == TokenType::Dot)
+            && model_names.contains(&token.text.to_ascii_lowercase())
         {
+            return true;
+        }
+
+        // `FROM model`, `JOIN model`, `FROM a, model`, `FROM semantic.model`
+        let preceded_by_source_intro = prev.is_some_and(|p| {
+            matches!(p.token_type, TokenType::From | TokenType::Join)
+                || (p.token_type == TokenType::Comma
+                    && in_from_clause
+                    && paren_depth == from_paren_depth)
+                || (p.token_type == TokenType::Dot
+                    && idx >= 2
+                    && tokens[idx - 2].text.eq_ignore_ascii_case("semantic"))
+        });
+        if preceded_by_source_intro && matches_relation(&token.text) {
             return true;
         }
     }
@@ -1579,7 +2044,7 @@ mod tests {
     }
 
     fn test_lock() -> MutexGuard<'static, ()> {
-        TEST_MUTEX.lock().unwrap()
+        TEST_MUTEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn assert_success(result: *mut c_char) {
@@ -1622,7 +2087,7 @@ mod tests {
     }
 
     fn remove_definitions_file(db_path: &CString) {
-        if let Some(definitions_path) = get_definitions_path(db_path.as_ptr()) {
+        if let Ok(Some(definitions_path)) = get_definitions_path(db_path.as_ptr()) {
             let _ = fs::remove_file(definitions_lock_path(&definitions_path));
             let _ = fs::remove_file(definitions_path);
         }
@@ -1760,7 +2225,7 @@ models:
         let db_path = unique_db_path("define_duplicate_atomic");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let model =
             CString::new("MODEL (name orders, table orders, primary_key order_id);").unwrap();
@@ -1788,7 +2253,7 @@ models:
         let db_path = unique_db_path("define_replace_invalid_atomic");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let first = CString::new(
             "MODEL (name orders, table orders, primary_key order_id);\nMETRIC revenue AS SUM(amount);",
@@ -1862,7 +2327,7 @@ models:
         let db_path = unique_db_path("add_segment_simple");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let model =
             CString::new("MODEL (name orders, table orders, primary_key order_id);").unwrap();
@@ -1925,7 +2390,7 @@ models:
         let db_path = unique_db_path("replace_item_persistence");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let model =
             CString::new("MODEL (name orders, table orders, primary_key order_id);").unwrap();
@@ -2028,7 +2493,7 @@ models:
         let db_path = unique_db_path("compact_parenthesized_persistence");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let model = CString::new("MODEL(name orders, table orders, primary_key order_id)").unwrap();
         assert_success(sqlctx_define(model.as_ptr(), db_path.as_ptr(), false));
@@ -2078,7 +2543,7 @@ models:
         let db_path = unique_db_path("prefixed_item_persistence");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let orders =
             CString::new("MODEL (name orders, table orders, primary_key order_id);").unwrap();
@@ -2139,7 +2604,7 @@ models:
         let db_path = unique_db_path("semicolonless_model_blocks");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let orders =
             CString::new("MODEL (name orders, table orders, primary_key order_id)").unwrap();
@@ -2199,7 +2664,7 @@ models:
         let db_path = unique_db_path("semicolonless_simple_as_append");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
         remove_definitions_file(&db_path);
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         let orders =
             CString::new("MODEL (name orders, table orders, primary_key order_id)").unwrap();
@@ -2586,7 +3051,7 @@ models:
 
         let db_path = unique_db_path("autoload_active");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
         fs::write(
             &definitions_path,
             "MODEL (name orders, table orders, primary_key order_id);",
@@ -2624,7 +3089,7 @@ models:
 
         let db_path = unique_db_path("autoload_all_models");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
         fs::write(
             &definitions_path,
             "MODEL (name orders, table orders, primary_key order_id);\nMETRIC revenue AS SUM(amount);\n\nMODEL (name customers, table customers, primary_key customer_id);\nMETRIC customer_count AS COUNT(*);",
@@ -2663,7 +3128,7 @@ models:
 
         let db_path = unique_db_path("autoload_invalid_clears");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
 
         fs::write(
             &definitions_path,
@@ -2714,7 +3179,7 @@ models:
 
         let db_path = unique_db_path("autoload_missing_clears");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
         fs::write(
             &definitions_path,
             "MODEL (name orders, table orders, primary_key order_id);\nMETRIC order_count AS COUNT(*);",
@@ -2903,7 +3368,7 @@ models:
         let db = CString::new(unique_db_path("delayed_load").to_str().unwrap()).unwrap();
         let model = CString::new("MODEL (name orders, table orders, primary_key id);").unwrap();
         let name = CString::new("orders").unwrap();
-        let path = get_definitions_path(db.as_ptr()).unwrap();
+        let path = get_definitions_path(db.as_ptr()).unwrap().unwrap();
         let conflict = autoload_context(key.clone(), || {
             let stale = read_definitions_file(&path);
             assert_success(sqlctx_define_for_context(
@@ -2938,7 +3403,7 @@ models:
         let _guard = test_lock();
         let db_path = unique_db_path("remove_multiline");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
         let content = r#"
 MODEL (
   name orders,
@@ -2966,7 +3431,7 @@ MODEL (name customers, table customers, primary_key customer_id);
         let _guard = test_lock();
         let db_path = unique_db_path("remove_model_keyword_string");
         let db_path = CString::new(db_path.to_string_lossy().to_string()).unwrap();
-        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap();
+        let definitions_path = get_definitions_path(db_path.as_ptr()).unwrap().unwrap();
         let content = r#"
 -- MODEL (name ignored, table ignored);
 MODEL (name orders, table orders, primary_key order_id);
@@ -2993,5 +3458,55 @@ METRIC customer_count AS COUNT(*);
         assert_eq!(loaded.model_order, vec!["orders"]);
 
         remove_definitions_file(&db_path);
+    }
+
+    #[test]
+    fn test_multibyte_utf8_definitions_and_invalid_utf8_db_path_do_not_panic_or_wipe() {
+        let _guard = test_lock();
+        let context = CString::new("duckdb:utf8-safety").unwrap();
+        sqlctx_clear_for_context(context.as_ptr());
+
+        let model_def =
+            CString::new("MODEL (name orders, table raw_orders, primary_key order_id);").unwrap();
+        assert_success(sqlctx_define_for_context(
+            context.as_ptr(),
+            model_def.as_ptr(),
+            ptr::null(),
+            false,
+        ));
+
+        // Multibyte UTF-8 and Latin small letter long s ('ſ', uppercases 2B -> 1B) must return
+        // errors cleanly without panicking across FFI or poisoning FFI_STATES.
+        let bad_model = CString::new("\u{00e9}\u{00e9}\u{00e9};").unwrap();
+        let err = take_error(sqlctx_define_for_context(
+            context.as_ptr(),
+            bad_model.as_ptr(),
+            ptr::null(),
+            false,
+        ));
+        assert!(!err.is_empty());
+
+        let long_s_metric = CString::new("METRIC orders.x a\u{017f} 1").unwrap();
+        let err = take_error(sqlctx_add_definition_for_context(
+            context.as_ptr(),
+            long_s_metric.as_ptr(),
+            ptr::null(),
+            false,
+        ));
+        assert!(!err.is_empty());
+
+        // Invalid UTF-8 db_path must return an error without wiping existing in-memory models.
+        let invalid_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let err = take_error(sqlctx_autoload_for_context(
+            context.as_ptr(),
+            invalid_utf8.as_ptr().cast::<c_char>(),
+        ));
+        assert!(!err.is_empty());
+        assert!(sqlctx_is_model_for_context(
+            context.as_ptr(),
+            CString::new("orders").unwrap().as_ptr()
+        ));
+
+        sqlctx_clear_for_context(context.as_ptr());
     }
 }

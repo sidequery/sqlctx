@@ -127,7 +127,9 @@ typedef struct {
     char *error;
 } SqlctxModelList;
 
-/* Model names and semantic fields, sorted and owned by the returned result. */
+/* Model names and semantic fields, sorted and owned by the returned result.
+ * When count == 0, models is NULL; when field_count == 0, fields is NULL.
+ * Always release with sqlctx_free_model_list(). */
 SqlctxModelList sqlctx_snapshot_list_models(const char *snapshot);
 void sqlctx_free_model_list(SqlctxModelList result);
 
@@ -162,7 +164,8 @@ typedef struct {
 } SqlctxCatalogEntries;
 
 /* Empty kind/model selects all. Non-NULL metric is a JSON array of model and
- * metric identifiers and selects compatible dimensions. Results own all memory.
+ * metric identifiers and selects compatible dimensions. When count == 0,
+ * entries is NULL. Results own all memory; free with sqlctx_free_catalog_entries().
  */
 SqlctxCatalogEntries sqlctx_snapshot_catalog(const char *snapshot, const char *kind,
                                                      const char *model, const char *metric);
@@ -177,7 +180,7 @@ SqlctxRewriteResult sqlctx_snapshot_export(const char *snapshot);
 /*
  * Load semantic models from YAML string.
  *
- * Returns NULL on success, error message on failure.
+ * Returns NULL on success, non-NULL error message on failure.
  * Caller must free the returned string with sqlctx_free().
  */
 char *sqlctx_load_yaml(const char *yaml);
@@ -187,7 +190,7 @@ char *sqlctx_load_yaml_for_context(const char *context, const char *yaml);
  * Load semantic models from a file or directory path.
  *
  * If path is a directory, loads all .yaml/.yml files in it.
- * Returns NULL on success, error message on failure.
+ * Returns NULL on success, non-NULL error message on failure.
  * Caller must free the returned string with sqlctx_free().
  */
 char *sqlctx_load_file(const char *path);
@@ -206,14 +209,16 @@ void sqlctx_clear_for_context(const char *context);
  * If `replace` is true, removes any existing model with the same name from the file.
  *
  * db_path: Path to the database file (NULL for in-memory/session-local).
+ *   - Must be valid UTF-8 if non-NULL; invalid UTF-8 returns an error.
  *   - If db_path is "foo.duckdb", definitions are saved to "foo.sqlctx.sql"
  *   - If db_path is NULL or ":memory:", definitions are not persisted
- *   - Leave the hidden .lck file in place between writes. During upgrades
+ *   - Leave the hidden .lck file in place between writes. Symlinks and
+ *     non-regular files at .lck/.lock are rejected. During upgrades
  *     a temporary .lock directory excludes a legacy writer. Two legacy
  *     writers can still race each other. After a crash, retry with a new
  *     writer. Remove a legacy lock file only after excluding all writers.
  *
- * Returns NULL on success, error message on failure.
+ * Returns NULL on success, non-NULL error message on failure.
  * Caller must free the returned string with sqlctx_free().
  */
 char *sqlctx_define(const char *definition_sql, const char *db_path, bool replace);
@@ -223,12 +228,13 @@ char *sqlctx_define_for_context(const char *context, const char *definition_sql,
  * Auto-load definitions from file if it exists.
  *
  * Called on extension load to restore previously saved definitions.
- * Looks for the definitions file based on db_path (same logic as sqlctx_define).
+ * Looks for the definitions file based on db_path (same logic as sqlctx_define;
+ * invalid UTF-8 db_path returns an error without clearing the context).
  * If the context changes while reading, the newer state is preserved and
  * the caller can retry from a fresh snapshot.
  *
- * Returns NULL on success (including when file doesn't exist), error message on failure.
- * Caller must free the returned string with sqlctx_free().
+ * Returns NULL on success (including when file doesn't exist), non-NULL error
+ * message on failure. Caller must free the returned string with sqlctx_free().
  */
 char *sqlctx_autoload(const char *db_path);
 char *sqlctx_autoload_for_context(const char *context, const char *db_path);
