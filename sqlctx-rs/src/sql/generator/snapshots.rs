@@ -36,8 +36,7 @@ fn output_expression(
             .sql
             .clone()
             .ok_or_else(|| unsupported("wrapper_expression"))?,
-        MetricType::Ratio => format!(
-            "({}) / NULLIF(({}), 0)",
+        MetricType::Ratio => generator.safe_divide_canonical_sql(
             metric
                 .numerator
                 .as_deref()
@@ -45,7 +44,7 @@ fn output_expression(
             metric
                 .denominator
                 .as_deref()
-                .ok_or_else(|| unsupported("wrapper_expression"))?
+                .ok_or_else(|| unsupported("wrapper_expression"))?,
         ),
         _ => return Err(unsupported("wrapper_shape")),
     };
@@ -174,6 +173,7 @@ pub(super) fn try_generate(
     };
     let output_dimensions = generator.parse_dimension_refs(&dimensions)?;
     let mut raw_dimensions = dimensions.clone();
+    let mut existing_raw = output_dimensions.clone();
     for reference in &leaf_refs {
         let metric = generator.metric_for_ref(reference)?;
         if let Some(dimension) = &metric.non_additive_dimension {
@@ -198,9 +198,19 @@ pub(super) fn try_generate(
                         "Unknown snapshot dimension '{owner}.{field}'"
                     )));
                 }
-                let qualified = format!("{owner}.{field}");
-                if !raw_dimensions.contains(&qualified) {
+                if !existing_raw.iter().any(|existing| {
+                    existing.model == *owner
+                        && existing.name == *field
+                        && existing.granularity.is_none()
+                }) {
+                    let qualified = format!("{owner}.{field}");
                     raw_dimensions.push(qualified);
+                    existing_raw.push(DimensionRef {
+                        model: owner.to_owned(),
+                        name: field.clone(),
+                        granularity: None,
+                        alias: field.clone(),
+                    });
                 }
             }
         }
@@ -314,82 +324,93 @@ pub(super) fn try_generate(
         .with_timezone(generator.timezone.clone())
         .generate_prechecked(&child)?;
     let quote = |name: &str| generator.quote_identifier(name);
-    let mut marked: Vec<String> = output_dimensions
-        .iter()
-        .map(|dimension| quote(&dimension.alias))
-        .collect();
-    for reference in &leaf_refs {
-        let metric = generator.metric_for_ref(reference)?;
-        let mut value = quote(&reference.alias);
-        if let Some(dimension) = &metric.non_additive_dimension {
-            let qualified = format!("{owner}.{dimension}");
-            if !dimensions.contains(&qualified) {
-                let time = &raw_refs[raw_dimensions
-                    .iter()
-                    .position(|field| field == &qualified)
-                    .unwrap()]
-                .alias;
-                let mut partitions = Vec::new();
-                if let Some(groupings) = metric
-                    .non_additive_window_groupings
-                    .as_ref()
-                    .filter(|fields| !fields.is_empty())
-                {
-                    for grouping in groupings {
-                        let field = format!("{owner}.{grouping}");
-                        let alias = &raw_refs[raw_dimensions
-                            .iter()
-                            .position(|candidate| candidate == &field)
-                            .unwrap()]
-                        .alias;
-                        if !partitions.contains(alias) {
-                            partitions.push(alias.clone());
+    let find_raw_alias = |field: &str| -> Result<&str> {
+        raw_refs
+            .iter()
+            .find(|dim| dim.model == *owner && dim.name == field && dim.granularity.is_none())
+            .map(|dim| dim.alias.as_str())
+            .ok_or_else(|| {
+                SqlctxError::Validation(format!("Unknown snapshot dimension '{owner}.{field}'"))
+            })
+    };
+    let build_marked = |for_grand_total: bool| -> Result<Vec<String>> {
+        let mut marked: Vec<String> = if for_grand_total {
+            Vec::new()
+        } else {
+            output_dimensions
+                .iter()
+                .map(|dimension| quote(&dimension.alias))
+                .collect()
+        };
+        for reference in &leaf_refs {
+            let metric = generator.metric_for_ref(reference)?;
+            let mut value = quote(&reference.alias);
+            if let Some(dimension) = &metric.non_additive_dimension {
+                let grouped_by_snapshot = !for_grand_total
+                    && output_dimensions.iter().any(|dim| {
+                        dim.model == *owner && dim.name == *dimension && dim.granularity.is_none()
+                    });
+                if !grouped_by_snapshot {
+                    let time = find_raw_alias(dimension)?;
+                    let mut partitions = Vec::new();
+                    if let Some(groupings) = metric
+                        .non_additive_window_groupings
+                        .as_ref()
+                        .filter(|fields| !fields.is_empty())
+                    {
+                        for grouping in groupings {
+                            let alias = find_raw_alias(grouping)?;
+                            if !partitions.iter().any(|existing| existing == alias) {
+                                partitions.push(alias.to_owned());
+                            }
                         }
-                    }
-                    for (field, parsed) in dimensions.iter().zip(&output_dimensions) {
-                        if field.starts_with(&format!("{qualified}__"))
-                            && !partitions.contains(&parsed.alias)
-                        {
-                            partitions.push(parsed.alias.clone());
+                        if !for_grand_total {
+                            for parsed in &output_dimensions {
+                                if parsed.model == *owner
+                                    && parsed.name == *dimension
+                                    && parsed.granularity.is_some()
+                                    && !partitions.contains(&parsed.alias)
+                                {
+                                    partitions.push(parsed.alias.clone());
+                                }
+                            }
                         }
+                    } else if !for_grand_total {
+                        partitions.extend(
+                            output_dimensions
+                                .iter()
+                                .map(|dimension| dimension.alias.clone()),
+                        );
                     }
-                } else {
-                    partitions.extend(
-                        output_dimensions
-                            .iter()
-                            .map(|dimension| dimension.alias.clone()),
+                    let partition = if partitions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "PARTITION BY {}",
+                            partitions
+                                .iter()
+                                .map(|field| quote(field))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    let window = metric
+                        .non_additive_window
+                        .as_deref()
+                        .unwrap_or("max")
+                        .to_uppercase();
+                    value = format!(
+                        "CASE WHEN {} = {window}({}) OVER ({partition}) THEN {value} END",
+                        quote(time),
+                        quote(time)
                     );
                 }
-                let partition = if partitions.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "PARTITION BY {}",
-                        partitions
-                            .iter()
-                            .map(|field| quote(field))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                let window = metric
-                    .non_additive_window
-                    .as_deref()
-                    .unwrap_or("max")
-                    .to_uppercase();
-                value = format!(
-                    "CASE WHEN {} = {window}({}) OVER ({partition}) THEN {value} END",
-                    quote(time),
-                    quote(time)
-                );
             }
+            marked.push(format!("{value} AS {}", quote(&reference.alias)));
         }
-        marked.push(format!("{value} AS {}", quote(&reference.alias)));
-    }
-    let mut selections: Vec<String> = output_dimensions
-        .iter()
-        .map(|dimension| quote(&dimension.alias))
-        .collect();
+        Ok(marked)
+    };
+    let marked = build_marked(false)?;
     let mut leaf_expressions = HashMap::new();
     for reference in &leaf_refs {
         let metric = generator.metric_for_ref(reference)?;
@@ -415,46 +436,14 @@ pub(super) fn try_generate(
         .iter()
         .map(|dimension| dimension.alias.clone())
         .collect();
+    let mut metric_selections = Vec::new();
     for reference in &metrics {
         if !public_aliases.insert(reference.alias.clone()) {
             return Err(unsupported("alias_collision"));
         }
         let expression =
             output_expression(generator, reference, &leaf_expressions, &mut HashSet::new())?;
-        selections.push(format!("{expression} AS {}", quote(&reference.alias)));
-    }
-    if query.with_totals && !output_dimensions.is_empty() {
-        selections.push(format!(
-            "GROUPING({}) AS _is_total",
-            quote(&output_dimensions[0].alias)
-        ));
-    }
-    let mut sql = format!(
-        "SELECT {}\nFROM (SELECT {}\nFROM ({raw}) AS __snapshot_rows) AS __snapshot_values",
-        selections.join(", "),
-        marked.join(", ")
-    );
-    if !output_dimensions.is_empty() {
-        let positions = output_dimensions
-            .iter()
-            .enumerate()
-            .map(|(index, dimension)| {
-                if generator.dialect == DialectType::TSQL {
-                    quote(&dimension.alias)
-                } else {
-                    (index + 1).to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        sql.push_str(&format!(
-            "\nGROUP BY {}",
-            if query.with_totals {
-                format!("GROUPING SETS (({positions}), ())")
-            } else {
-                positions
-            }
-        ));
+        metric_selections.push(format!("{expression} AS {}", quote(&reference.alias)));
     }
     let mut having = Vec::new();
     for (filter, bindings) in aggregate_filters {
@@ -472,9 +461,66 @@ pub(super) fn try_generate(
             replace_semantic_columns(parse_semantic_expression(&filter)?, &replacements)?;
         having.push(format!("({})", generator.emit_expression(&expression)?));
     }
-    if !having.is_empty() {
-        sql.push_str(&format!("\nHAVING {}", having.join(" AND ")));
-    }
+    let having_clause = if having.is_empty() {
+        String::new()
+    } else {
+        format!("\nHAVING {}", having.join(" AND "))
+    };
+    let positions = output_dimensions
+        .iter()
+        .enumerate()
+        .map(|(index, dimension)| {
+            if generator.dialect == DialectType::TSQL {
+                quote(&dimension.alias)
+            } else {
+                (index + 1).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut sql = if query.with_totals && !output_dimensions.is_empty() {
+        // Compute grand total via a separate unpartitioned snapshot window so
+        // semi-additive metrics pick the overall latest/earliest snapshot
+        // instead of summing across per-group snapshots.
+        let total_marked = build_marked(true)?;
+        let mut grouped_selects: Vec<String> = output_dimensions
+            .iter()
+            .map(|dimension| quote(&dimension.alias))
+            .collect();
+        grouped_selects.extend(metric_selections.iter().cloned());
+        grouped_selects.push("0 AS _is_total".to_string());
+
+        let mut total_selects: Vec<String> = output_dimensions
+            .iter()
+            .map(|dimension| format!("NULL AS {}", quote(&dimension.alias)))
+            .collect();
+        total_selects.extend(metric_selections);
+        total_selects.push("1 AS _is_total".to_string());
+
+        format!(
+            "WITH __snapshot_rows AS (\n{raw}\n)\nSELECT * FROM (\nSELECT {}\nFROM (SELECT {}\nFROM __snapshot_rows) AS __snapshot_values\nGROUP BY {positions}{having_clause}\nUNION ALL\nSELECT {}\nFROM (SELECT {}\nFROM __snapshot_rows) AS __snapshot_total\n) AS __snapshot_totals",
+            grouped_selects.join(", "),
+            marked.join(", "),
+            total_selects.join(", "),
+            total_marked.join(", ")
+        )
+    } else {
+        let mut selections: Vec<String> = output_dimensions
+            .iter()
+            .map(|dimension| quote(&dimension.alias))
+            .collect();
+        selections.extend(metric_selections);
+        let mut s = format!(
+            "SELECT {}\nFROM (SELECT {}\nFROM ({raw}) AS __snapshot_rows) AS __snapshot_values",
+            selections.join(", "),
+            marked.join(", ")
+        );
+        if !output_dimensions.is_empty() {
+            s.push_str(&format!("\nGROUP BY {positions}"));
+        }
+        s.push_str(&having_clause);
+        s
+    };
     let mut ordering = Vec::new();
     let names: Vec<_> = metrics
         .iter()
@@ -501,17 +547,12 @@ pub(super) fn try_generate(
                     .map(|(_, parsed)| &parsed.alias)
             })
             .ok_or_else(|| unsupported("order_by"))?;
-        ordering.push(format!("{} {direction}", quote(alias)));
+        ordering.push(format!("{} {direction}", quote(alias)).trim_end().to_owned());
     }
     if !ordering.is_empty() {
         sql.push_str(&format!("\nORDER BY {}", ordering.join(", ")));
     }
-    if let Some(limit) = query.limit {
-        sql.push_str(&format!("\nLIMIT {limit}"));
-    }
-    if let Some(offset) = query.offset {
-        sql.push_str(&format!("\nOFFSET {offset}"));
-    }
+    generator.append_limit_offset(&mut sql, query.limit, query.offset, !ordering.is_empty());
     Ok(Some(sql))
 }
 
@@ -677,6 +718,56 @@ mod tests {
             assert!(sql.contains("MAX(day) OVER () THEN balance END"), "{sql}");
             let (_, predicate) = sql.split_once("HAVING").expect("snapshot result filter");
             assert!(predicate.contains("SUM(balance)"), "{sql}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn snapshot_with_totals_uses_separate_unpartitioned_grand_total_branch() {
+        crate::semantic_input::with_semantic_stack(|| {
+            let mut balance = Metric::sum("balance", "amount");
+            balance.non_additive_dimension = Some("day".into());
+            let mut graph = SemanticGraph::new();
+            graph
+                .add_model(
+                    Model::new("snapshots", "id")
+                        .with_table("snapshots")
+                        .with_dimension(Dimension::time("day"))
+                        .with_metric(balance),
+                )
+                .unwrap();
+            let mut query = SemanticQuery::new()
+                .with_metrics(vec!["snapshots.balance".into()])
+                .with_dimensions(vec!["snapshots.day__month".into()]);
+            query.with_totals = true;
+            let sql = SqlGenerator::new(&graph).generate(&query)?;
+            assert!(
+                sql.contains("UNION ALL") && sql.contains("_is_total"),
+                "with_totals must compute grand total via separate UNION ALL branch: {sql}"
+            );
+            assert!(
+                !sql.contains("GROUPING SETS"),
+                "with_totals must not use GROUPING SETS over partitioned snapshots: {sql}"
+            );
+            polyglot_sql::parse_one(&sql, DialectType::DuckDB)
+                .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn snapshot_dimension_matching_avoids_duplicate_collision() {
+        crate::semantic_input::with_semantic_stack(|| {
+            let graph = graph();
+            let query = SemanticQuery::new()
+                .with_metrics(vec!["snapshots.balance".into()])
+                .with_dimensions(vec!["snapshots.day".into()]);
+            let sql = SqlGenerator::new(&graph).generate(&query)?;
+            assert!(sql.contains("balance"), "{sql}");
+            polyglot_sql::parse_one(&sql, DialectType::DuckDB)
+                .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
             Ok(())
         })
         .unwrap();

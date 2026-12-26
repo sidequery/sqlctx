@@ -174,14 +174,18 @@ impl SqlGenerator<'_> {
         let mut renamed = false;
         // Output names may contain literal ASC/DESC suffixes.
         let quote = |name: &str| {
-            let dialect = polyglot_sql::Dialect::get(self.dialect);
-            let style = &dialect.generator_config().identifier_quote_style;
-            format!(
-                "{}{}{}",
-                style.start,
-                name.replace(style.end, &format!("{}{}", style.end, style.end)),
-                style.end
-            )
+            if self.dialect == DialectType::BigQuery {
+                format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))
+            } else {
+                let dialect = polyglot_sql::Dialect::get(self.dialect);
+                let style = &dialect.generator_config().identifier_quote_style;
+                format!(
+                    "{}{}{}",
+                    style.start,
+                    name.replace(style.end, &format!("{}{}", style.end, style.end)),
+                    style.end
+                )
+            }
         };
         for expression in &select.expressions {
             let name = match expression {

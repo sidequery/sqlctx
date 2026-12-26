@@ -214,7 +214,8 @@ impl<'a, 'g> Plan<'a, 'g> {
             if aggregate || kind == Some("column") {
                 let expression: Expression = serde_json::from_value(node.clone())
                     .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                let sql = self.generator.emit_expression(&expression)?;
+                let sql = polyglot_sql::generate(&expression, SOURCE_DIALECT)
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
                 let replacement = if aggregate {
                     self.inline_aggregates = true;
                     let columns = semantic_column_references(&sql)?;
@@ -289,9 +290,8 @@ impl<'a, 'g> Plan<'a, 'g> {
                     });
                     let output = format!(
                         "{}.{}",
-                        self.generator
-                            .quote_identifier(&format!("{population}_preagg")),
-                        self.generator.quote_identifier(&alias),
+                        SqlGenerator::quote_canonical_identifier(&format!("{population}_preagg")),
+                        SqlGenerator::quote_canonical_identifier(&alias),
                     );
                     if count_aggregate(&expression) {
                         format!("COALESCE({output}, 0)")
@@ -546,9 +546,8 @@ impl<'a, 'g> Plan<'a, 'g> {
                 });
                 let output = format!(
                     "{}.{}",
-                    self.generator
-                        .quote_identifier(&format!("{population}_preagg")),
-                    self.generator.quote_identifier(&alias)
+                    SqlGenerator::quote_canonical_identifier(&format!("{population}_preagg")),
+                    SqlGenerator::quote_canonical_identifier(&alias)
                 );
                 // A restored outer-join group has no source rows: COUNT is
                 // zero there, before metric defaults or downstream arithmetic.
@@ -575,7 +574,8 @@ impl<'a, 'g> Plan<'a, 'g> {
                 })?;
                 let numerator = self.expand(numerator, resolved.context.as_deref())?;
                 let denominator = self.expand(denominator, resolved.context.as_deref())?;
-                format!("({numerator}) / NULLIF(({denominator}), 0)")
+                self.generator
+                    .safe_divide_canonical_sql(&numerator, &denominator)
             }
             MetricType::Derived => {
                 let sql = metric.sql.as_deref().ok_or_else(|| {
@@ -631,7 +631,8 @@ impl<'a, 'g> Plan<'a, 'g> {
                 )?;
                 let expression = serde_json::from_value(ast)
                     .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-                self.generator.emit_expression(&expression)?
+                polyglot_sql::generate(&expression, SOURCE_DIALECT)
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?
             }
             _ => return Err(unsupported("calculation_shape")),
         };
@@ -640,7 +641,8 @@ impl<'a, 'g> Plan<'a, 'g> {
         let expression = if metric.sql_is_complete && !self.fill_complete_inputs {
             expression
         } else {
-            self.generator.fill_metric_expression(metric, expression)?
+            self.generator
+                .fill_metric_canonical_expression(metric, expression)?
         };
         self.active.remove(&resolved.reference);
         if metric.r#type != MetricType::Simple
@@ -1033,6 +1035,9 @@ fn generate_populations(
     if ordinary_inline && fanout_models.is_empty() && !hidden_filter_metric {
         return Ok(None);
     }
+    if plan.populations.is_empty() {
+        return Ok(None);
+    }
     if plan.models.len() < 2
         && !hidden_filter_metric
         && !plan.cross_source_calculation
@@ -1050,9 +1055,15 @@ fn generate_populations(
                 for (from, to) in [(source, target), (target, source)] {
                     if independent_source_path(generator.graph, from, to, &dimensions)?.is_some_and(
                         |path| {
-                            path.steps
-                                .iter()
-                                .any(|step| step.relationship_type == RelationshipType::ManyToOne)
+                            path.steps.iter().any(|step| {
+                                matches!(
+                                    step.relationship_type,
+                                    RelationshipType::ManyToOne
+                                        | RelationshipType::OneToMany
+                                        | RelationshipType::ManyToMany
+                                        | RelationshipType::Cross
+                                )
+                            })
                         },
                     ) {
                         generator.reject_totals_route(query, "preaggregation")?;
@@ -1107,11 +1118,40 @@ fn generate_populations(
             (reference.clone(), expression)
         })
         .collect();
+    let canonical_dimension_expressions: HashMap<_, _> = query
+        .dimensions
+        .iter()
+        .zip(&dimensions)
+        .enumerate()
+        .map(|(index, (reference, _))| {
+            let columns = plan
+                .populations
+                .iter()
+                .map(|population| {
+                    format!(
+                        "{}.{}",
+                        SqlGenerator::quote_canonical_identifier(&format!(
+                            "{}_preagg",
+                            population.name
+                        )),
+                        dimension_alias(index)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let expression = if columns.len() == 1 {
+                columns[0].clone()
+            } else {
+                format!("COALESCE({})", columns.join(", "))
+            };
+            (reference.clone(), expression)
+        })
+        .collect();
     let mut row_filters = Vec::new();
     let mut window_filters: HashMap<String, Vec<String>> = HashMap::new();
     let mut aggregate_filters = Vec::new();
     for filter in filters {
-        let sql = generator.emit_expression(&filter)?;
+        let sql = polyglot_sql::generate(&filter, SOURCE_DIALECT)
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
         let columns = crate::core::outer_semantic_column_references(&sql)?;
         let window_owners: HashSet<_> = columns
             .iter()
@@ -1153,7 +1193,7 @@ fn generate_populations(
                         )?;
                         raw = format!("CASE WHEN {predicate} THEN {raw} END");
                     }
-                    raw = raw.replace("{model}", owner);
+                    raw = crate::core::replace_model_placeholder(&raw, Some(owner))?;
                     let mut inputs = HashMap::new();
                     for input in semantic_column_references(&raw)? {
                         if input.model.as_deref().is_some_and(|qualifier| {
@@ -1163,29 +1203,31 @@ fn generate_populations(
                         }) {
                             return Err(unsupported("mixed_row_aggregate_filter"));
                         }
-                        // Bind physical inputs directly to the CTE. Going back
-                        // through semantic names could expand a same-named
-                        // computed dimension instead of the metric's row input.
+                        // Bind physical inputs directly to the CTE in canonical
+                        // DuckDB syntax before final emission.
                         let qualified = format!(
                             "{}.{}",
-                            generator.model_alias(owner),
-                            generator.quote_identifier(&input.field)
+                            SqlGenerator::quote_canonical_identifier(&generator.model_alias(owner)),
+                            SqlGenerator::quote_canonical_identifier(&input.field)
                         );
                         inputs.insert((input.model, input.field), qualified);
                     }
-                    let raw = generator.emit_expression(&replace_semantic_columns(
-                        parse_semantic_expression(&raw)?,
-                        &inputs,
-                    )?)?;
+                    let raw = polyglot_sql::generate(
+                        &replace_semantic_columns(parse_semantic_expression(&raw)?, &inputs)?,
+                        SOURCE_DIALECT,
+                    )
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
                     replacements.insert(
                         (column.model.clone(), column.field.clone()),
                         format!("({raw})"),
                     );
                 }
             }
-            let predicate = generator.emit_expression(
+            let predicate = polyglot_sql::generate(
                 &crate::core::replace_outer_semantic_columns(filter, &replacements)?,
-            )?;
+                SOURCE_DIALECT,
+            )
+            .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
             for owner in window_owners {
                 window_filters
                     .entry(owner)
@@ -1205,9 +1247,10 @@ fn generate_populations(
                     .iter()
                     .find(|(_, output, _)| output.reference == metric.reference)
                     .map(|(_, _, expression)| expression)
-                    .unwrap_or_else(|| plan.expressions.get(&metric.reference).unwrap());
+                    .or_else(|| plan.expressions.get(&metric.reference))
+                    .ok_or_else(|| unsupported("missing_filter_metric"))?;
                 replacements.insert((column.model, column.field), format!("({expression})"));
-            } else if let Some(expression) = dimension_expressions.get(&reference) {
+            } else if let Some(expression) = canonical_dimension_expressions.get(&reference) {
                 replacements.insert((column.model, column.field), format!("({expression})"));
             } else {
                 has_raw = true;
@@ -1365,8 +1408,9 @@ fn generate_populations(
         order_names.insert(reference, alias.clone());
         order_names.insert(name.clone(), alias.clone());
         order_names.insert(alias.clone(), alias.clone());
+        let emitted = generator.emit_expression(&parse_semantic_expression(&expression)?)?;
         selections.push(format!(
-            "{expression} AS {}",
+            "{emitted} AS {}",
             generator.quote_identifier(&alias)
         ));
         output_aliases.push(alias);
@@ -1514,12 +1558,7 @@ fn generate_populations(
         }));
         sql.push_str(&format!("\n{}", generator.emit_expression(&clause)?));
     }
-    if let Some(limit) = query.limit {
-        sql.push_str(&format!("\nLIMIT {limit}"));
-    }
-    if let Some(offset) = query.offset {
-        sql.push_str(&format!("\nOFFSET {offset}"));
-    }
+    generator.append_limit_offset(&mut sql, query.limit, query.offset, !query.order_by.is_empty());
     if used_rollup {
         sql.push_str(ROLLUP_MARKER);
     }
@@ -2252,5 +2291,21 @@ mod tests {
             assert_eq!(sql.contains("signed_up_at__week"), expected_week, "{sql}");
             assert_valid_sql(&sql);
         }
+    }
+
+    #[test]
+    fn constant_derived_metric_with_constant_filter_does_not_panic() {
+        let mut graph = graph();
+        graph
+            .add_metric_unvalidated(Metric::derived("const_two", "1 + 1"))
+            .unwrap();
+        graph
+            .add_metric_unvalidated(Metric::derived("const_one", "2 - 1"))
+            .unwrap();
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["const_two".into()])
+            .with_filters(vec!["const_one > 0".into()]);
+        // Must not panic with populations[0] OOB when plan.populations is empty.
+        let _ = SqlGenerator::new(&graph).generate(&query);
     }
 }

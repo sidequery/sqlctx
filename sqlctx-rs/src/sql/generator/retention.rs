@@ -62,14 +62,14 @@ impl SqlGenerator<'_> {
         Ok(())
     }
 
-    /// Resolve scalar source fields without editing SQL literals or reinterpreting
-    /// already-expanded physical policy columns as semantic dimensions.
-    fn retention_source_expression(
+    /// Resolve scalar source fields in canonical DuckDB AST without editing
+    /// SQL literals or reinterpreting physical policy columns as dimensions.
+    fn retention_source_ast(
         &self,
         model: &Model,
         sql: &str,
         dimensions: bool,
-    ) -> Result<String> {
+    ) -> Result<Expression> {
         let sql = bind_population_owner(sql, model)?;
         let expression = parse_semantic_expression(&sql)?;
         validate_row_expression(&expression, "metric.retention_non_row_expression")?;
@@ -90,20 +90,32 @@ impl SqlGenerator<'_> {
                     if dimension.window.is_some() {
                         return Err(unsupported("window_dimension"));
                     }
-                    self.retention_source_expression(model, dimension.sql_expr(), false)?
+                    let expanded = self.retention_source_ast(model, dimension.sql_expr(), false)?;
+                    polyglot_sql::generate(&expanded, SOURCE_DIALECT)
+                        .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?
                 } else if model.get_metric(&column.field).is_some()
                     || self.graph.get_metric(&column.field).is_some()
                 {
                     return Err(unsupported("aggregate_filter"));
                 } else {
-                    self.quote_identifier(&column.field)
+                    Self::quote_canonical_identifier(&column.field)
                 }
             } else {
-                self.quote_identifier(&column.field)
+                Self::quote_canonical_identifier(&column.field)
             };
             replacements.insert((column.model, column.field), format!("({value})"));
         }
-        self.emit_expression(&replace_semantic_columns(expression, &replacements)?)
+        replace_semantic_columns(expression, &replacements)
+    }
+
+    fn retention_source_expression(
+        &self,
+        model: &Model,
+        sql: &str,
+        dimensions: bool,
+    ) -> Result<String> {
+        let ast = self.retention_source_ast(model, sql, dimensions)?;
+        self.emit_expression(&ast)
     }
 
     pub(super) fn generate_retention_query(
@@ -153,6 +165,10 @@ impl SqlGenerator<'_> {
         let day_difference = match self.dialect {
             DialectType::BigQuery => "DATE_DIFF(a.active_date, c.cohort_date, DAY)",
             DialectType::Snowflake => "DATEDIFF('day', c.cohort_date, a.active_date)",
+            DialectType::TSQL => "DATEDIFF(day, c.cohort_date, a.active_date)",
+            DialectType::Spark | DialectType::Databricks | DialectType::MySQL => {
+                "DATEDIFF(a.active_date, c.cohort_date)"
+            }
             _ => "(a.active_date - c.cohort_date)",
         };
         let (date_sql, difference, label) = match granularity {
@@ -204,10 +220,10 @@ impl SqlGenerator<'_> {
         for filter in self.resolve_segments(&query.segments, query.parameter_values.as_ref())? {
             predicates.push(self.retention_source_expression(model, &filter, true)?);
         }
-        // Prepared policies are physical predicates. Expanding them as semantic
-        // fields again can change their meaning when names collide.
+        // Prepared policies are already emitted in the target dialect as physical
+        // predicates. Keep them directly without reparsing target syntax in DuckDB.
         for predicate in query.prepared_policies.filters_for_model(&reference.model) {
-            predicates.push(self.retention_source_expression(model, predicate, false)?);
+            predicates.push(predicate.to_owned());
         }
         let source_filter = if predicates.is_empty() {
             String::new()
@@ -222,6 +238,21 @@ impl SqlGenerator<'_> {
             )
         };
         let source = self.model_from_clause(model, Some("t"));
+        let retention_group = if self.dialect == DialectType::TSQL {
+            format!("c.cohort_date, CAST({difference} AS INTEGER)")
+        } else {
+            "1, 2".to_string()
+        };
+        let cohort_group = if self.dialect == DialectType::TSQL {
+            "cohort_date"
+        } else {
+            "1"
+        };
+        let cohort_join = if self.dialect == DialectType::TSQL {
+            "ON r.cohort_date = c.cohort_date"
+        } else {
+            "USING (cohort_date)"
+        };
         let mut sql = format!(
             r#"WITH retention_source AS (
   SELECT {entity_sql} AS __entity, {date_sql} AS __date,
@@ -245,17 +276,17 @@ retention AS (
   FROM cohorts c
   JOIN activity a ON c.__entity = a.__entity AND a.active_date >= c.cohort_date
   WHERE CAST({difference} AS INTEGER) <= {periods}
-  GROUP BY 1, 2
+  GROUP BY {retention_group}
 ),
 cohort_sizes AS (
   SELECT cohort_date, COUNT(DISTINCT __entity) AS cohort_size
   FROM cohorts
-  GROUP BY 1
+  GROUP BY {cohort_group}
 )
 SELECT r.cohort_date, r.periods_since AS {label}, r.active_users, c.cohort_size,
-  ROUND(r.active_users * 100.0 / c.cohort_size, 1) AS retention_pct
+  ROUND(r.active_users * 100.0 / NULLIF(c.cohort_size, 0), 1) AS retention_pct
 FROM retention r
-JOIN cohort_sizes c USING (cohort_date)"#
+JOIN cohort_sizes c {cohort_join}"#
         );
         let outputs = [
             "cohort_date",
@@ -270,12 +301,7 @@ JOIN cohort_sizes c USING (cohort_date)"#
         } else {
             sql.push_str(&format!("\nORDER BY {ordering}"));
         }
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(&mut sql, query.limit, query.offset, true);
         Ok(sql)
     }
 }

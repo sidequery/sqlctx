@@ -121,8 +121,7 @@ pub(super) fn window_output_references(expression: &str) -> Result<Vec<String>> 
 
 fn parse_output_frame(frame: &str) -> Result<polyglot_sql::expressions::WindowFrame> {
     let sql = format!("SELECT SUM(x) OVER (ORDER BY y {frame})");
-    let statements = polyglot_sql::parse(&sql, DialectType::DuckDB)
-        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+    let statements = crate::semantic_input::dialects::parse_many(&sql, DialectType::DuckDB)?;
     if statements.len() != 1 {
         return Err(unsupported("window_frame"));
     }
@@ -141,8 +140,10 @@ fn parse_output_frame(frame: &str) -> Result<polyglot_sql::expressions::WindowFr
         .frame
         .take()
         .ok_or_else(|| unsupported("window_frame"))?;
-    let baseline = polyglot_sql::parse_one("SELECT SUM(x) OVER (ORDER BY y)", DialectType::DuckDB)
-        .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+    let baseline = crate::semantic_input::dialects::parse(
+        "SELECT SUM(x) OVER (ORDER BY y)",
+        DialectType::DuckDB,
+    )?;
     if statement != baseline {
         return Err(unsupported("window_frame"));
     }
@@ -193,14 +194,11 @@ impl PeriodFormula<'_> {
                 })?;
                 Ok(format!("period_data.{}", generator.quote_identifier(alias)))
             }
-            Self::Ratio(metric, numerator, denominator) => generator.fill_metric_expression(
-                metric,
-                format!(
-                    "({}) / NULLIF(({}), 0)",
-                    numerator.render(generator, outputs)?,
-                    denominator.render(generator, outputs)?
-                ),
-            ),
+            Self::Ratio(metric, numerator, denominator) => {
+                let num = numerator.render(generator, outputs)?;
+                let den = denominator.render(generator, outputs)?;
+                generator.fill_metric_expression(metric, generator.safe_divide_sql(&num, &den))
+            }
             Self::Derived(metric, sql, inputs) => {
                 let mut replacements = HashMap::new();
                 for (column, input) in inputs {

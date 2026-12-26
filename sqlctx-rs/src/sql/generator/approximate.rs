@@ -288,7 +288,10 @@ impl SqlGenerator<'_> {
                 .chain(metric.filters.iter().map(String::as_str))
             {
                 validate_row_expression(
-                    &parse_semantic_expression(&expression.replace("{model}", &owner))?,
+                    &parse_semantic_expression(&crate::core::replace_model_placeholder(
+                        expression,
+                        Some(&owner),
+                    )?)?,
                     "metric.approx_count_distinct_non_row_expression",
                 )?;
             }

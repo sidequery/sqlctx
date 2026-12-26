@@ -224,6 +224,20 @@ struct Edge {
 // Wide-table paths only step toward a declared one side (section 4).
 // Do not use graph shortest paths: two distinct paths must remain ambiguous.
 fn wide_edges(graph: &SemanticGraph) -> HashMap<String, Vec<Edge>> {
+    let resolved_pk = |rel: &crate::core::Relationship, pk_model: Option<&Model>| -> Vec<String> {
+        if rel
+            .primary_key_columns
+            .as_ref()
+            .is_some_and(|cols| !cols.is_empty())
+            || rel.primary_key.is_some()
+        {
+            rel.primary_key_columns()
+        } else if let Some(pks) = pk_model.map(Model::primary_keys).filter(|pks| !pks.is_empty()) {
+            pks
+        } else {
+            rel.primary_key_columns()
+        }
+    };
     let mut edges = HashMap::<String, Vec<Edge>>::new();
     for model in graph.models() {
         for rel in model.relationships.iter().filter(|rel| rel.active) {
@@ -234,9 +248,9 @@ fn wide_edges(graph: &SemanticGraph) -> HashMap<String, Vec<Edge>> {
                 RelationshipType::ManyToOne | RelationshipType::OneToOne
             ) {
                 let (from_keys, to_keys) = if rel.r#type == RelationshipType::OneToOne {
-                    (rel.primary_key_columns(), rel.foreign_key_columns())
+                    (resolved_pk(rel, Some(model)), rel.foreign_key_columns())
                 } else {
-                    (rel.foreign_key_columns(), rel.primary_key_columns())
+                    (rel.foreign_key_columns(), resolved_pk(rel, graph.get_model(to)))
                 };
                 edges.entry(from.clone()).or_default().push(Edge {
                     from: from.clone(),
@@ -247,15 +261,17 @@ fn wide_edges(graph: &SemanticGraph) -> HashMap<String, Vec<Edge>> {
                     reversed: false,
                 });
             }
-            if matches!(
-                rel.r#type,
-                RelationshipType::OneToMany | RelationshipType::OneToOne
-            ) {
+            if rel.reversible()
+                && matches!(
+                    rel.r#type,
+                    RelationshipType::OneToMany | RelationshipType::OneToOne
+                )
+            {
                 edges.entry(to.to_owned()).or_default().push(Edge {
                     from: to.to_owned(),
                     to: from.clone(),
                     from_keys: rel.foreign_key_columns(),
-                    to_keys: rel.primary_key_columns(),
+                    to_keys: resolved_pk(rel, Some(model)),
                     condition: rel.sql.clone(),
                     reversed: true,
                 });
@@ -1025,8 +1041,33 @@ impl<'a, 'g> Planner<'a, 'g> {
         if let Some(paths) = self.paths.get(&key) {
             return paths.clone();
         }
+        // Precompute reverse reachability from `to` in O(V + E) so DFS never
+        // explores exponential dead-end subgraphs that cannot reach `to`.
+        let mut reverse_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (src, list) in &self.edges {
+            for edge in list {
+                reverse_adj
+                    .entry(edge.to.as_str())
+                    .or_default()
+                    .push(src.as_str());
+            }
+        }
+        let mut reachable = HashSet::from([to]);
+        let mut queue = std::collections::VecDeque::from([to]);
+        while let Some(node) = queue.pop_front() {
+            for &prev in reverse_adj.get(node).into_iter().flatten() {
+                if reachable.insert(prev) {
+                    queue.push_back(prev);
+                }
+            }
+        }
+        if !reachable.contains(from) {
+            self.paths.insert(key, Vec::new());
+            return Vec::new();
+        }
         fn visit(
             edges: &HashMap<String, Vec<Edge>>,
+            reachable: &HashSet<&str>,
             current: &str,
             target: &str,
             seen: &mut HashSet<String>,
@@ -1042,9 +1083,9 @@ impl<'a, 'g> Planner<'a, 'g> {
             }
             seen.insert(current.to_owned());
             for edge in edges.get(current).into_iter().flatten() {
-                if !seen.contains(&edge.to) {
+                if reachable.contains(edge.to.as_str()) && !seen.contains(&edge.to) {
                     path.push(edge.clone());
-                    visit(edges, &edge.to, target, seen, path, paths);
+                    visit(edges, reachable, &edge.to, target, seen, path, paths);
                     path.pop();
                 }
             }
@@ -1053,6 +1094,7 @@ impl<'a, 'g> Planner<'a, 'g> {
         let mut paths = vec![];
         visit(
             &self.edges,
+            &reachable,
             from,
             to,
             &mut HashSet::new(),
@@ -1077,8 +1119,10 @@ impl<'a, 'g> Planner<'a, 'g> {
                 (c.model, c.field.clone()),
                 format!(
                     "{}.{}",
-                    self.q(alias),
-                    self.q(fields.get(&c.field).unwrap_or(&c.field))
+                    SqlGenerator::quote_canonical_identifier(alias),
+                    SqlGenerator::quote_canonical_identifier(
+                        fields.get(&c.field).unwrap_or(&c.field)
+                    )
                 ),
             );
         }
@@ -1199,9 +1243,13 @@ impl<'a, 'g> Planner<'a, 'g> {
                 let Expression::Select(mut select) =
                     dialects::parse(&format!("SELECT * FROM {canonical}"), DialectType::DuckDB)?
                 else {
-                    unreachable!()
+                    return Err(fail("E_INVALID_QUERY", "model table could not be parsed"));
                 };
-                let table = select.from.take().unwrap().expressions.remove(0);
+                let table = select
+                    .from
+                    .take()
+                    .and_then(|from| from.expressions.into_iter().next())
+                    .ok_or_else(|| fail("E_INVALID_QUERY", "model table could not be parsed"))?;
                 self.emit_final(table)?
             };
             let mut row_id = "__ossie_row_id".to_owned();
@@ -1212,7 +1260,12 @@ impl<'a, 'g> Planner<'a, 'g> {
             {
                 row_id.push('_');
             }
-            let mut fields = vec![format!("ROW_NUMBER() OVER () AS {row_id}")];
+            let row_number_expr = match self.generator.dialect {
+                DialectType::TSQL => format!("ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS {row_id}"),
+                DialectType::Snowflake => format!("ROW_NUMBER() OVER (ORDER BY NULL) AS {row_id}"),
+                _ => format!("ROW_NUMBER() OVER () AS {row_id}"),
+            };
+            let mut fields = vec![row_number_expr];
             row_ids.insert(name.clone(), row_id);
             for dim in model.dimensions.iter().filter(|d| {
                 inputs
@@ -1273,8 +1326,7 @@ impl<'a, 'g> Planner<'a, 'g> {
                     } else {
                         (&edge.from, &edge.to)
                     };
-                    sql.replace("{from}", &self.q(from))
-                        .replace("{to}", &self.q(to))
+                    crate::core::JoinStep::bind_aliases(sql, &self.q(from), &self.q(to))?
                 } else {
                     edge.from_keys
                         .iter()
@@ -1396,13 +1448,18 @@ impl<'a, 'g> Planner<'a, 'g> {
         if keys.is_empty() {
             ctes.push("__ossie_keys AS (SELECT 1 AS __ossie_singleton)".into());
         } else {
+            let union_op = if self.generator.dialect == DialectType::BigQuery {
+                " UNION DISTINCT "
+            } else {
+                " UNION "
+            };
             ctes.push(format!(
                 "__ossie_keys AS ({})",
                 branches
                     .iter()
                     .map(|b| format!("SELECT {} FROM {b}", keys.join(", ")))
                     .collect::<Vec<_>>()
-                    .join(" UNION DISTINCT ")
+                    .join(union_op)
             ));
         }
         let mut combined = keys
@@ -1415,7 +1472,10 @@ impl<'a, 'g> Planner<'a, 'g> {
                 "TRUE".into()
             } else {
                 keys.iter()
-                    .map(|k| format!("k.{k} IS NOT DISTINCT FROM b{branch}.{k}"))
+                    .map(|k| {
+                        self.generator
+                            .null_safe_equality(&format!("k.{k}"), &format!("b{branch}.{k}"))
+                    })
                     .collect::<Vec<_>>()
                     .join(" AND ")
             };
@@ -1460,5 +1520,54 @@ impl<'a, 'g> Planner<'a, 'g> {
             ctes.join(", "),
             output.join(", ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Dimension, Metric, Model, Relationship, SemanticGraph};
+
+    #[test]
+    fn wide_edges_respect_forward_only_relationships() {
+        let mut graph = SemanticGraph::new();
+        let mut rel = Relationship::many_to_one("customers").with_keys("customer_id", "id");
+        rel.metadata = Some(serde_json::json!({ "reversible": false }));
+        graph
+            .add_model(
+                Model::new("orders", "id")
+                    .with_table("orders")
+                    .with_dimension(Dimension::categorical("customer_id"))
+                    .with_metric(Metric::sum("rev", "amount"))
+                    .with_relationship(rel),
+            )
+            .unwrap();
+        graph
+            .add_model(
+                Model::new("customers", "id")
+                    .with_table("customers")
+                    .with_dimension(Dimension::categorical("tier")),
+            )
+            .unwrap();
+
+        let edges = wide_edges(&graph);
+        assert!(edges
+            .get("orders")
+            .is_some_and(|list| list.iter().any(|e| e.to == "customers")));
+        assert!(
+            !edges
+                .get("customers")
+                .is_some_and(|list| list.iter().any(|e| e.to == "orders")),
+            "forward_only relationship must not add reverse wide edge"
+        );
+    }
+
+    #[test]
+    fn clickhouse_null_safe_equality_avoids_is_not_distinct_from() {
+        let graph = SemanticGraph::new();
+        let ch = SqlGenerator::new(&graph).with_dialect(DialectType::ClickHouse);
+        let eq = ch.null_safe_equality("k.d0", "b0.d0");
+        assert!(!eq.contains("IS NOT DISTINCT FROM"), "{eq}");
+        assert!(eq.contains("IS NULL"), "{eq}");
     }
 }

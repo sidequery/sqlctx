@@ -259,6 +259,7 @@ impl<'a> SqlGenerator<'a> {
     /// Generate SQL from a semantic query
     pub fn generate(&self, query: &SemanticQuery) -> Result<String> {
         crate::semantic_input::with_semantic_stack(|| {
+            self.reject_internal_cte_filters(query)?;
             self.validate_required_filters(query)?;
             use crate::semantic_input::policies;
             if query.enforce_visibility || policies::active(self.graph) {
@@ -278,6 +279,30 @@ impl<'a> SqlGenerator<'a> {
             }
             self.generate_prechecked(query)
         })
+    }
+
+    fn reject_internal_cte_filters(&self, query: &SemanticQuery) -> Result<()> {
+        for filter in &query.filters {
+            if !filter.contains('.') {
+                continue;
+            }
+            for column in crate::core::outer_semantic_column_references(filter)? {
+                let Some(owner) = column.model.as_deref() else {
+                    continue;
+                };
+                if self.graph.get_model(owner).is_none()
+                    && owner
+                        .strip_suffix("_cte")
+                        .is_some_and(|name| self.graph.get_model(name).is_some())
+                {
+                    return Err(SqlctxError::Validation(format!(
+                        "Model '{owner}' not found (referenced in '{}')",
+                        column.name()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_required_filters(&self, query: &SemanticQuery) -> Result<()> {
@@ -354,15 +379,66 @@ impl<'a> SqlGenerator<'a> {
                 .iter()
                 .chain(&query.dimensions)
                 .chain(query.aliases.values())
+                .chain(query.table_calculations.iter().map(|calc| &calc.name))
                 .map(String::as_str)
                 .collect();
             for order in &query.order_by {
                 let (field, _) = crate::sql::split_order_field(order, &known);
+                if field.is_empty() {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY clause: '{order}'"
+                    )));
+                }
                 if known.contains(&field)
                     || (self.uses_latest_ossie()
                         && ossie_wide::selected_order_field(query, field).is_some())
                 {
                     continue;
+                }
+                if field.bytes().all(|b| b.is_ascii_digit()) {
+                    if field.parse::<usize>().is_ok_and(|pos| pos >= 1) {
+                        continue;
+                    }
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY position: '{order}'"
+                    )));
+                }
+                // Parse the full item as a single ORDER BY clause to reject
+                // injected statements, semicolons, comments, or arbitrary SQL.
+                let parsed = crate::semantic_input::dialects::parse_many(
+                    &format!("SELECT 1 ORDER BY {order}"),
+                    SOURCE_DIALECT,
+                )
+                .map_err(|_| {
+                    SqlctxError::Validation(format!("Invalid ORDER BY clause: '{order}'"))
+                })?;
+                let [Expression::Select(select)] = parsed.as_slice() else {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY clause: '{order}'"
+                    )));
+                };
+                let Some(order_clause) = &select.order_by else {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY clause: '{order}'"
+                    )));
+                };
+                if order_clause.expressions.len() != 1
+                    || select.limit.is_some()
+                    || select.offset.is_some()
+                    || select.where_clause.is_some()
+                    || select.having.is_some()
+                {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY clause: '{order}'"
+                    )));
+                }
+                if !matches!(
+                    &order_clause.expressions[0].this,
+                    Expression::Column(_) | Expression::Identifier(_)
+                ) {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY expression: '{order}'"
+                    )));
                 }
                 validate(field)?;
             }
@@ -638,9 +714,10 @@ impl<'a> SqlGenerator<'a> {
                 let Some(window_expr) = dimension.window.as_ref() else {
                     continue;
                 };
+                let window_alias = Self::window_dimension_alias(dimension);
                 if raw_model_aliases
                     .get(model_name)
-                    .is_some_and(|aliases| aliases.contains(&dimension.name))
+                    .is_some_and(|aliases| aliases.contains(&window_alias))
                 {
                     continue;
                 }
@@ -650,12 +727,12 @@ impl<'a> SqlGenerator<'a> {
                     .or_default()
                     .push(format!(
                         "{window_sql} AS {}",
-                        self.quote_identifier(&Self::window_dimension_alias(dimension))
+                        self.quote_identifier(&window_alias)
                     ));
                 raw_model_aliases
                     .entry(model_name.clone())
                     .or_default()
-                    .insert(Self::window_dimension_alias(dimension));
+                    .insert(window_alias);
             }
         }
         for (model_name, metric_name, graph_metric) in raw_metric_dependencies {
@@ -844,6 +921,7 @@ impl<'a> SqlGenerator<'a> {
         });
 
         // Add metrics to SELECT
+        let mut metric_having_exprs: HashMap<String, String> = HashMap::new();
         for metric_ref in &metric_refs {
             let model = self.graph.get_model(&metric_ref.model).ok_or_else(|| {
                 let available: Vec<&str> = self.graph.models().map(|m| m.name.as_str()).collect();
@@ -999,7 +1077,7 @@ impl<'a> SqlGenerator<'a> {
                     let denom = metric.denominator.as_deref().unwrap_or("1");
                     let num_sql = self.expand_derived_metric(num, &metric_ref.model)?;
                     let denom_sql = self.expand_derived_metric(denom, &metric_ref.model)?;
-                    format!("({num_sql}) / NULLIF({denom_sql}, 0)")
+                    self.safe_divide_sql(&num_sql, &denom_sql)
                 }
                 MetricType::Cumulative
                 | MetricType::TimeComparison
@@ -1011,9 +1089,11 @@ impl<'a> SqlGenerator<'a> {
                 MetricType::Conversion => metric.to_sql(Some(&alias)),
             };
 
+            let filled_expr = self.fill_metric_expression(metric, sql_expr)?;
+            metric_having_exprs.insert(output_alias.clone(), filled_expr.clone());
             select_parts.push(format!(
                 "  {} AS {}",
-                self.fill_metric_expression(metric, sql_expr)?,
+                filled_expr,
                 self.quote_identifier(&output_alias)
             ));
         }
@@ -1021,7 +1101,11 @@ impl<'a> SqlGenerator<'a> {
         // Add table calculations to SELECT
         for calc in &query.table_calculations {
             let calc_sql = calc.to_sql().map_err(SqlctxError::Validation)?;
-            select_parts.push(format!("  {} AS {}", calc_sql, calc.name));
+            select_parts.push(format!(
+                "  {} AS {}",
+                calc_sql,
+                self.quote_identifier(&calc.name)
+            ));
         }
 
         if query.with_totals && !dimension_refs.is_empty() {
@@ -1166,7 +1250,15 @@ impl<'a> SqlGenerator<'a> {
         }
 
         if !having_filters.is_empty() {
-            sql.push_str(&format!("HAVING {}\n", having_filters.join(" AND ")));
+            let emitted_having = if self.dialect_allows_having_aliases() {
+                having_filters
+            } else {
+                having_filters
+                    .into_iter()
+                    .map(|filter| self.expand_having_aliases(&filter, &metric_having_exprs))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            sql.push_str(&format!("HAVING {}\n", emitted_having.join(" AND ")));
         }
 
         // ORDER BY clause
@@ -1176,16 +1268,21 @@ impl<'a> SqlGenerator<'a> {
                 &dimension_refs,
                 &metric_refs,
                 &alias_collisions,
-            );
+            )?;
             sql.push_str(&format!("ORDER BY {}\n", order_by.join(", ")));
         }
 
-        // LIMIT clause
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("LIMIT {limit}\n"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("OFFSET {offset}\n"));
+        // LIMIT / OFFSET clause
+        let mut pagination = String::new();
+        self.append_limit_offset(
+            &mut pagination,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
+        if !pagination.is_empty() {
+            sql.push_str(pagination.trim_start_matches('\n'));
+            sql.push('\n');
         }
 
         let source_columns = self.query_source_columns(&sql)?;
@@ -1379,12 +1476,16 @@ impl<'a> SqlGenerator<'a> {
     /// Derive the output columns (alias + Postgres data type) a structured query projects,
     /// matching `generate()`'s aliasing: bare leaf, or `{model}_{leaf}` on a leaf collision.
     pub fn result_schema(&self, query: &SemanticQuery) -> Result<Vec<(String, String)>> {
-        // A consumption anchor changes route eligibility as well as joinability.
+        // A consumption anchor, active policies, visibility, or required filters
+        // change route eligibility and access enforcement.
         if query.consumption_base_model.is_some()
             || !query.aliases.is_empty()
             || !query.table_calculations.is_empty()
             || query.with_totals
             || query.timezone.is_some()
+            || query.enforce_visibility
+            || crate::semantic_input::policies::active(self.graph)
+            || crate::semantic_input::required_filters::active(self.graph)
         {
             self.generate(query)?;
         }
@@ -2611,7 +2712,7 @@ impl<'a> SqlGenerator<'a> {
         dimension_refs: &[DimensionRef],
         metric_refs: &[MetricRef],
         alias_collisions: &HashMap<String, usize>,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         order_by
             .iter()
             .map(|item| {
@@ -2626,7 +2727,7 @@ impl<'a> SqlGenerator<'a> {
         dimension_refs: &[DimensionRef],
         metric_refs: &[MetricRef],
         alias_collisions: &HashMap<String, usize>,
-    ) -> String {
+    ) -> Result<String> {
         let mut known_fields = Vec::new();
         for metric in metric_refs {
             known_fields.extend([
@@ -2645,9 +2746,10 @@ impl<'a> SqlGenerator<'a> {
         let names: Vec<_> = known_fields.iter().map(String::as_str).collect();
         let (head, suffix) = crate::sql::split_order_field(item, &names);
         // Boundary dialect normalization preserves identifier quotes. Resolve
-        // the parsed column name, while retaining the original SQL if it is
-        // not a selected semantic field.
+        // the parsed column name, rejecting non-column SQL fragments.
         let normalized_head = if names.contains(&head) {
+            None
+        } else if head.bytes().all(|b| b.is_ascii_digit()) {
             None
         } else if let Ok(Expression::Column(column)) = parse_semantic_expression(head) {
             Some(match column.table {
@@ -2655,7 +2757,9 @@ impl<'a> SqlGenerator<'a> {
                 None => column.name.name,
             })
         } else {
-            None
+            return Err(SqlctxError::Validation(format!(
+                "Invalid ORDER BY clause: '{item}'"
+            )));
         };
         let reference = normalized_head.as_deref().unwrap_or(head);
         // Resolve the field and NULL placement from the same suffix. Python's
@@ -2674,34 +2778,64 @@ impl<'a> SqlGenerator<'a> {
             if metric_ref.name == reference || metric_ref.alias == reference {
                 let alias =
                     self.output_alias(&metric_ref.model, &metric_ref.alias, alias_collisions);
-                return format!("{}{}", self.quote_identifier(&alias), suffix);
+                return Ok(format!("{}{}", self.quote_identifier(&alias), suffix));
             }
         }
 
-        let Ok((model, field, granularity)) = self.graph.parse_reference(reference) else {
-            return format!("{head}{suffix}");
-        };
-
-        for dim_ref in dimension_refs {
-            if dim_ref.model == model
-                && dim_ref.name == field
-                && dim_ref.granularity.as_deref() == granularity.as_deref()
-            {
-                let alias = self.output_alias(&model, &dim_ref.alias, alias_collisions);
-                return format!("{}{}", self.quote_identifier(&alias), suffix);
+        if let Ok((model, field, granularity)) = self.graph.parse_reference(reference) {
+            for dim_ref in dimension_refs {
+                if dim_ref.model == model
+                    && dim_ref.name == field
+                    && dim_ref.granularity.as_deref() == granularity.as_deref()
+                {
+                    let alias = self.output_alias(&model, &dim_ref.alias, alias_collisions);
+                    return Ok(format!("{}{}", self.quote_identifier(&alias), suffix));
+                }
             }
-        }
 
-        if granularity.is_none() {
-            for metric_ref in metric_refs {
-                if metric_ref.model == model && metric_ref.name == field {
-                    let alias = self.output_alias(&model, &metric_ref.alias, alias_collisions);
-                    return format!("{}{}", self.quote_identifier(&alias), suffix);
+            if granularity.is_none() {
+                for metric_ref in metric_refs {
+                    if metric_ref.model == model && metric_ref.name == field {
+                        let alias = self.output_alias(&model, &metric_ref.alias, alias_collisions);
+                        return Ok(format!("{}{}", self.quote_identifier(&alias), suffix));
+                    }
                 }
             }
         }
 
-        format!("{head}{suffix}")
+        if reference.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(position) = reference.parse::<usize>() {
+                if position >= 1 {
+                    return Ok(format!("{position}{suffix}"));
+                }
+            }
+            return Err(SqlctxError::Validation(format!(
+                "Invalid ORDER BY position: '{item}'"
+            )));
+        }
+
+        if let Some((table, col)) = reference.split_once('.') {
+            if !col.contains('.')
+                && !table.is_empty()
+                && !col.is_empty()
+                && (self.graph.get_model(table).is_some()
+                    || table
+                        .strip_suffix("_cte")
+                        .is_some_and(|name| self.graph.get_model(name).is_some()))
+            {
+                return Ok(format!(
+                    "{}.{}{}",
+                    self.quote_identifier(table),
+                    self.quote_identifier(col),
+                    suffix
+                ));
+            }
+            return Err(SqlctxError::Validation(format!(
+                "Invalid ORDER BY reference: '{item}'"
+            )));
+        }
+
+        Ok(format!("{}{}", self.quote_identifier(reference), suffix))
     }
 
     fn key_sql(&self, model: &Model, key: &str, alias: Option<&str>) -> Result<String> {
@@ -2787,15 +2921,24 @@ impl<'a> SqlGenerator<'a> {
     }
 
     fn needs_preaggregation_for_fanout(&self, metric_refs: &[MetricRef]) -> Result<bool> {
-        if metric_refs.len() < 2 {
-            return Ok(false);
-        }
-
         let mut metric_models = Vec::new();
         let mut seen = HashSet::new();
         for metric_ref in metric_refs {
             if seen.insert(metric_ref.model.clone()) {
                 metric_models.push(metric_ref.model.clone());
+            }
+            let mut referenced = HashSet::new();
+            let _ = self.collect_metric_referenced_models(
+                metric_ref,
+                &mut referenced,
+                &mut HashSet::new(),
+            );
+            let mut sorted: Vec<_> = referenced.into_iter().collect();
+            sorted.sort();
+            for model in sorted {
+                if seen.insert(model.clone()) {
+                    metric_models.push(model);
+                }
             }
         }
         if metric_models.len() < 2 {
@@ -2807,11 +2950,15 @@ impl<'a> SqlGenerator<'a> {
                 let model_a = &metric_models[i];
                 for (from_model, to_model) in [(model_a, model_b), (model_b, model_a)] {
                     if let Ok(path) = self.graph.find_join_path(from_model, to_model) {
-                        if path
-                            .steps
-                            .iter()
-                            .any(|step| step.relationship_type == RelationshipType::ManyToOne)
-                        {
+                        if path.steps.iter().any(|step| {
+                            matches!(
+                                step.relationship_type,
+                                RelationshipType::ManyToOne
+                                    | RelationshipType::OneToMany
+                                    | RelationshipType::ManyToMany
+                                    | RelationshipType::Cross
+                            )
+                        }) {
                             return Ok(true);
                         }
                     }
@@ -2822,18 +2969,40 @@ impl<'a> SqlGenerator<'a> {
         Ok(false)
     }
 
-    /// NULL-safe equality that the target can plan as a FULL JOIN condition.
-    fn full_join_null_safe_equality(&self, left: &str, right: &str) -> String {
-        if self.emitted_dialect.unwrap_or(self.dialect) == DialectType::PostgreSQL {
-            // PostgreSQL only plans FULL JOIN on hash- or merge-joinable
-            // operators, which excludes IS NOT DISTINCT FROM. Array equality
-            // is both, keeps the column type's own comparison, and treats
-            // NULL elements as equal. Wrapping an array-valued key turns both
-            // NULL and the empty array into the empty array, so the keys must
-            // also agree on being NULL.
-            format!("ARRAY[{left}] = ARRAY[{right}] AND ({left} IS NULL) = ({right} IS NULL)")
+    /// NULL-safe equality for join keys across target dialects.
+    pub(super) fn null_safe_equality(&self, left: &str, right: &str) -> String {
+        if matches!(
+            self.emitted_dialect.unwrap_or(self.dialect),
+            DialectType::BigQuery
+                | DialectType::ClickHouse
+                | DialectType::MySQL
+                | DialectType::TSQL
+        ) {
+            format!("({left} = {right} OR ({left} IS NULL AND {right} IS NULL))")
         } else {
             format!("{left} IS NOT DISTINCT FROM {right}")
+        }
+    }
+
+    /// NULL-safe equality that the target can plan as a FULL JOIN condition.
+    fn full_join_null_safe_equality(&self, left: &str, right: &str) -> String {
+        match self.emitted_dialect.unwrap_or(self.dialect) {
+            DialectType::PostgreSQL => {
+                // PostgreSQL only plans FULL JOIN on hash- or merge-joinable
+                // operators, which excludes IS NOT DISTINCT FROM. Array equality
+                // is both, keeps the column type's own comparison, and treats
+                // NULL elements as equal. Wrapping an array-valued key turns both
+                // NULL and the empty array into the empty array, so the keys must
+                // also agree on being NULL.
+                format!("ARRAY[{left}] = ARRAY[{right}] AND ({left} IS NULL) = ({right} IS NULL)")
+            }
+            DialectType::BigQuery
+            | DialectType::ClickHouse
+            | DialectType::MySQL
+            | DialectType::TSQL => {
+                format!("({left} = {right} OR ({left} IS NULL AND {right} IS NULL))")
+            }
+            _ => format!("{left} IS NOT DISTINCT FROM {right}"),
         }
     }
 
@@ -2904,7 +3073,7 @@ impl<'a> SqlGenerator<'a> {
         let mut cte_defs = Vec::new();
         let mut cte_names = Vec::new();
         for model_name in &model_order {
-            let cte_name = format!("{model_name}_preagg");
+            let cte_name = self.quote_identifier(&format!("{model_name}_preagg"));
             cte_names.push(cte_name.clone());
             let mut subquery = SemanticQuery::new()
                 .with_metrics(
@@ -2933,45 +3102,51 @@ impl<'a> SqlGenerator<'a> {
             cte_defs.push(format!("{cte_name} AS (\n{subquery_sql}\n)"));
         }
 
-        let mut metric_name_counts: HashMap<String, usize> = HashMap::new();
+        let mut dim_collisions: HashMap<String, usize> = HashMap::new();
+        for dim_ref in dimension_refs {
+            *dim_collisions.entry(dim_ref.alias.clone()).or_insert(0) += 1;
+        }
+        let mut all_collisions = dim_collisions.clone();
         for metric_ref in metric_refs {
-            *metric_name_counts
-                .entry(metric_ref.name.clone())
-                .or_insert(0) += 1;
+            *all_collisions.entry(metric_ref.name.clone()).or_insert(0) += 1;
         }
 
         let mut select_parts = Vec::new();
         for dim_ref in dimension_refs {
-            let dim_alias = dim_ref.alias.clone();
+            let dim_alias = self.output_alias(&dim_ref.model, &dim_ref.alias, &dim_collisions);
+            let output_alias = self.output_alias(&dim_ref.model, &dim_ref.alias, &all_collisions);
+            let quoted_dim = self.quote_identifier(&dim_alias);
             let coalesce_parts = cte_names
                 .iter()
-                .map(|cte_name| format!("{cte_name}.{}", self.quote_identifier(&dim_alias)))
+                .map(|cte_name| format!("{cte_name}.{quoted_dim}"))
                 .collect::<Vec<_>>();
             select_parts.push(format!(
                 "  COALESCE({}) AS {}",
                 coalesce_parts.join(", "),
-                self.quote_identifier(&dim_alias)
+                self.quote_identifier(&output_alias)
             ));
         }
 
         for metric_ref in metric_refs {
-            let cte_name = format!("{}_preagg", metric_ref.model);
-            let output_alias = if metric_name_counts
-                .get(&metric_ref.name)
-                .copied()
-                .unwrap_or(0)
-                > 1
+            let cte_name = self.quote_identifier(&format!("{}_preagg", metric_ref.model));
+            let output_alias = self.output_alias(&metric_ref.model, &metric_ref.name, &all_collisions);
+            let metric = self.metric_for_ref(metric_ref)?;
+            let mut value_expr = format!("{cte_name}.{}", self.quote_identifier(&metric_ref.name));
+            if !dimension_refs.is_empty()
+                && matches!(
+                    metric.agg,
+                    Some(
+                        Aggregation::Count
+                            | Aggregation::CountDistinct
+                            | Aggregation::ApproxCountDistinct
+                    )
+                )
             {
-                format!("{}_{}", metric_ref.model, metric_ref.name)
-            } else {
-                metric_ref.name.clone()
-            };
+                value_expr = format!("COALESCE({value_expr}, 0)");
+            }
             select_parts.push(format!(
                 "  {} AS {}",
-                self.fill_metric_expression(
-                    self.metric_for_ref(metric_ref)?,
-                    format!("{cte_name}.{}", self.quote_identifier(&metric_ref.name)),
-                )?,
+                self.fill_metric_expression(metric, value_expr)?,
                 self.quote_identifier(&output_alias)
             ));
         }
@@ -2988,7 +3163,11 @@ impl<'a> SqlGenerator<'a> {
                 let join_conditions = dimension_refs
                     .iter()
                     .map(|dim_ref| {
-                        let dim_alias = self.quote_identifier(&dim_ref.alias);
+                        let dim_alias = self.quote_identifier(&self.output_alias(
+                            &dim_ref.model,
+                            &dim_ref.alias,
+                            &dim_collisions,
+                        ));
                         // A group can first appear in any preceding source.
                         let previous = cte_names[..index]
                             .iter()
@@ -3025,17 +3204,17 @@ impl<'a> SqlGenerator<'a> {
                 &query.order_by,
                 dimension_refs,
                 metric_refs,
-                &HashMap::new(),
-            );
+                &all_collisions,
+            )?;
             sql.push_str(&format!("\nORDER BY {}", order_by.join(", ")));
         }
 
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(
+            &mut sql,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
 
         Ok(sql)
     }
@@ -3285,7 +3464,10 @@ impl<'a> SqlGenerator<'a> {
                         .to_string(),
                 ));
             }
-            if self.graph.has_strict_metric_scope() {
+            if self.graph.has_strict_metric_scope()
+                || !query.segments.is_empty()
+                || query.prepared_policies.model_names().next().is_some()
+            {
                 return self.generate_scoped_conversion(
                     query,
                     conversion_metric_ref,
@@ -3319,7 +3501,10 @@ impl<'a> SqlGenerator<'a> {
                         .to_string(),
                 ));
             }
-            if self.graph.has_strict_metric_scope() {
+            if self.graph.has_strict_metric_scope()
+                || !query.segments.is_empty()
+                || query.prepared_policies.model_names().next().is_some()
+            {
                 return self.generate_scoped_cohort(query, cohort_metric_ref, dimension_refs);
             }
             return self.generate_cohort_query(
@@ -3476,8 +3661,15 @@ impl<'a> SqlGenerator<'a> {
 
             if let Some(window_expr) = metric.window_expression.as_ref() {
                 let mut replacements = HashMap::new();
-                for name in temporal::window_output_references(window_expr)? {
-                    let reference = self.metric_ref_for_inner_query(&name, &metric_ref.model);
+                for column in semantic_column_references(window_expr)? {
+                    if !column
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| model.eq_ignore_ascii_case("base"))
+                    {
+                        continue;
+                    }
+                    let reference = self.metric_ref_for_inner_query(&column.field, &metric_ref.model);
                     let reference = filtered_inputs
                         .get(&(
                             (
@@ -3490,7 +3682,7 @@ impl<'a> SqlGenerator<'a> {
                         .unwrap_or(&reference);
                     if let Some(alias) = grouped_outputs.get(reference) {
                         replacements.insert(
-                            (Some("base".to_string()), name),
+                            (column.model, column.field),
                             format!("base.\"{}\"", alias.replace('"', "\"\"")),
                         );
                     }
@@ -3548,6 +3740,14 @@ impl<'a> SqlGenerator<'a> {
                 .unwrap_or(&qualified);
             let base_alias = self.quote_identifier(&metric_output(base_ref, &metric_ref.model)?);
             let base_col = if metric.agg == Some(Aggregation::CountDistinct) {
+                if !matches!(
+                    self.dialect,
+                    DialectType::DuckDB | DialectType::Snowflake | DialectType::Generic
+                ) {
+                    return Err(SqlctxError::UnsupportedSemanticFeatures {
+                        capabilities: vec!["metric.cumulative_count_distinct".into()],
+                    });
+                }
                 format!("DISTINCT base.{base_alias}")
             } else {
                 format!("base.{base_alias}")
@@ -3611,12 +3811,13 @@ impl<'a> SqlGenerator<'a> {
                 lag_cte_columns.push(alias);
             }
 
-            // Keep private LAG columns distinct from user-visible outputs.
+            // Keep private LAG columns distinct from user-visible outputs and
+            // distinct across models that share a metric leaf name.
             let mut used_names: HashSet<_> = lag_cte_columns
                 .iter()
                 .map(|name| name.to_lowercase())
                 .collect();
-            let mut previous_columns = HashMap::new();
+            let mut previous_columns: HashMap<(&str, &str, bool), String> = HashMap::new();
             for (metrics, suffix) in [
                 (&time_comparison_metrics, "prev_value"),
                 (&offset_ratio_metrics, "prev_denom"),
@@ -3626,7 +3827,10 @@ impl<'a> SqlGenerator<'a> {
                     while !used_names.insert(name.to_lowercase()) {
                         name.push('_');
                     }
-                    previous_columns.insert(&metric.alias, self.quote_identifier(&name));
+                    previous_columns.insert(
+                        (metric.model.as_str(), metric.name.as_str(), metric.graph_metric),
+                        self.quote_identifier(&name),
+                    );
                 }
             }
 
@@ -3641,7 +3845,11 @@ impl<'a> SqlGenerator<'a> {
                 })?;
                 let base_alias =
                     self.quote_identifier(&metric_output(base_ref, &metric_ref.model)?);
-                let prev_alias = &previous_columns[&metric_ref.alias];
+                let prev_alias = &previous_columns[&(
+                    metric_ref.model.as_str(),
+                    metric_ref.name.as_str(),
+                    metric_ref.graph_metric,
+                )];
                 let window_clause = self.lag_window_clause(dimension_refs, &time_col);
                 let prior = match self.calendar_prior_value(
                     metric,
@@ -3677,7 +3885,11 @@ impl<'a> SqlGenerator<'a> {
                 })?;
                 let denom_alias =
                     self.quote_identifier(&metric_output(denominator, &metric_ref.model)?);
-                let prev_alias = &previous_columns[&metric_ref.alias];
+                let prev_alias = &previous_columns[&(
+                    metric_ref.model.as_str(),
+                    metric_ref.name.as_str(),
+                    metric_ref.graph_metric,
+                )];
                 let window_clause = self.lag_window_clause(dimension_refs, &time_col);
                 let prior = match self.calendar_prior_value(
                     metric,
@@ -3720,7 +3932,11 @@ impl<'a> SqlGenerator<'a> {
                 })?;
                 let base_alias =
                     self.quote_identifier(&metric_output(base_ref, &metric_ref.model)?);
-                let prev_value_col = &previous_columns[&metric_ref.alias];
+                let prev_value_col = &previous_columns[&(
+                    metric_ref.model.as_str(),
+                    metric_ref.name.as_str(),
+                    metric_ref.graph_metric,
+                )];
                 let calculation = metric
                     .calculation
                     .as_ref()
@@ -3730,10 +3946,14 @@ impl<'a> SqlGenerator<'a> {
                         format!("({base_alias} - {prev_value_col})")
                     }
                     crate::core::ComparisonCalculation::PercentChange => format!(
-                        "(({base_alias} - {prev_value_col}) / NULLIF({prev_value_col}, 0) * 100)"
+                        "({} * 100)",
+                        self.safe_divide_sql(
+                            &format!("{base_alias} - {prev_value_col}"),
+                            prev_value_col,
+                        )
                     ),
                     crate::core::ComparisonCalculation::Ratio => {
-                        format!("({base_alias} / NULLIF({prev_value_col}, 0))")
+                        format!("({})", self.safe_divide_sql(&base_alias, prev_value_col))
                     }
                 };
                 let value = self.fill_metric_expression(metric, expr)?;
@@ -3753,10 +3973,14 @@ impl<'a> SqlGenerator<'a> {
                 })?;
                 let numerator_alias =
                     self.quote_identifier(&metric_output(numerator, &metric_ref.model)?);
-                let prev_denom_col = &previous_columns[&metric_ref.alias];
+                let prev_denom_col = &previous_columns[&(
+                    metric_ref.model.as_str(),
+                    metric_ref.name.as_str(),
+                    metric_ref.graph_metric,
+                )];
                 let value = self.fill_metric_expression(
                     metric,
-                    format!("{numerator_alias} / NULLIF({prev_denom_col}, 0)"),
+                    self.safe_divide_sql(&numerator_alias, prev_denom_col),
                 )?;
                 final_selects.push(format!(
                     "{value} AS {}",
@@ -3830,12 +4054,12 @@ impl<'a> SqlGenerator<'a> {
             sql.push_str(&format!("\nORDER BY {}", order_parts.join(", ")));
         }
 
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(
+            &mut sql,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
 
         if used_rollup {
             sql.push_str(ROLLUP_MARKER);
@@ -4111,8 +4335,9 @@ impl<'a> SqlGenerator<'a> {
 
         let mut join_on_parts = vec!["base_events.entity = conversions.entity".to_string()];
         for (alias, _) in &dim_entries {
-            join_on_parts.push(format!(
-                "base_events.{alias} IS NOT DISTINCT FROM conversions.{alias}"
+            join_on_parts.push(self.null_safe_equality(
+                &format!("base_events.{}", self.quote_identifier(alias)),
+                &format!("conversions.{}", self.quote_identifier(alias)),
             ));
         }
         let join_condition = join_on_parts.join("\n  AND ");
@@ -4122,46 +4347,55 @@ impl<'a> SqlGenerator<'a> {
         if !dim_entries.is_empty() {
             let dim_select_list = dim_entries
                 .iter()
-                .map(|(alias, _)| format!("base_events.{alias} AS {alias}"))
+                .map(|(alias, _)| {
+                    format!(
+                        "base_events.{} AS {}",
+                        self.quote_identifier(alias),
+                        self.quote_identifier(alias)
+                    )
+                })
                 .collect::<Vec<String>>()
                 .join(",\n  ");
             dim_select = format!("  {dim_select_list},\n");
-            let group_positions: Vec<String> =
-                (1..=dim_entries.len()).map(|i| i.to_string()).collect();
+            let group_positions: Vec<String> = if self.dialect == DialectType::TSQL {
+                dim_entries
+                    .iter()
+                    .map(|(alias, _)| format!("base_events.{}", self.quote_identifier(alias)))
+                    .collect()
+            } else {
+                (1..=dim_entries.len()).map(|i| i.to_string()).collect()
+            };
             group_by = format!("\nGROUP BY\n  {}", group_positions.join(",\n  "));
         }
 
-        let mut order_clause = String::new();
-        if !order_by.is_empty() {
-            let mut order_fields = Vec::new();
-            for field in order_by {
-                let mut parts = field.split_whitespace();
-                let field_ref = parts.next().unwrap_or(field);
-                let suffix = parts.collect::<Vec<&str>>().join(" ");
-                let field_name = field_ref.split('.').next_back().unwrap_or(field_ref);
-                if suffix.is_empty() {
-                    order_fields.push(field_name.to_string());
-                } else {
-                    order_fields.push(format!("{field_name} {suffix}"));
-                }
-            }
-            order_clause = format!("\nORDER BY {}", order_fields.join(", "));
-        }
-
-        let limit_clause = limit
-            .map(|value| format!("\nLIMIT {value}"))
-            .unwrap_or_default();
-        let offset_clause = offset
-            .map(|value| format!("\nOFFSET {value}"))
-            .unwrap_or_default();
+        let order_clause = self.simple_order_clause(order_by)?;
         let base_event_lit = self.escape_sql_literal(base_event);
         let conversion_event_lit = self.escape_sql_literal(conversion_event);
-        let interval = self.interval_sql(window_num, window_unit);
+        let window_upper = if self.dialect == DialectType::TSQL {
+            format!(
+                "DATEADD({}, {window_num}, base.event_time)",
+                window_unit.trim_end_matches('s')
+            )
+        } else {
+            format!(
+                "base.event_time + {}",
+                self.interval_sql(window_num, window_unit)
+            )
+        };
+        let ratio_expr = self.fill_metric_expression(
+            metric,
+            self.safe_divide_sql(
+                "COUNT(DISTINCT conversions.entity)",
+                "COUNT(DISTINCT base_events.entity)",
+            ),
+        )?;
 
-        Ok(format!(
-            "WITH base_events AS (\n  SELECT\n    {entity} AS entity,\n    {timestamp_dim} AS event_time{extra_base_cols}\n  FROM {from_clause}\n  WHERE {event_type_dim} = '{base_event_lit}'{filter_clause}\n),\nconversion_events AS (\n  SELECT\n    {entity} AS entity,\n    {timestamp_dim} AS event_time{extra_conv_cols}\n  FROM {from_clause}\n  WHERE {event_type_dim} = '{conversion_event_lit}'{filter_clause}\n),\nconversions AS (\n  SELECT DISTINCT\n    base.entity{extra_conversions_cols}\n  FROM base_events base\n  JOIN conversion_events conv\n    ON base.entity = conv.entity\n    AND conv.event_time BETWEEN base.event_time AND base.event_time + {interval}\n)\nSELECT\n{dim_select}  COUNT(DISTINCT conversions.entity)::FLOAT / NULLIF(COUNT(DISTINCT base_events.entity), 0) AS {}\nFROM base_events\nLEFT JOIN conversions ON {join_condition}{group_by}{order_clause}{limit_clause}{offset_clause}",
-            metric.name
-        ))
+        let mut sql = format!(
+            "WITH base_events AS (\n  SELECT\n    {entity} AS entity,\n    {timestamp_dim} AS event_time{extra_base_cols}\n  FROM {from_clause}\n  WHERE {event_type_dim} = '{base_event_lit}'{filter_clause}\n),\nconversion_events AS (\n  SELECT\n    {entity} AS entity,\n    {timestamp_dim} AS event_time{extra_conv_cols}\n  FROM {from_clause}\n  WHERE {event_type_dim} = '{conversion_event_lit}'{filter_clause}\n),\nconversions AS (\n  SELECT DISTINCT\n    base.entity{extra_conversions_cols}\n  FROM base_events base\n  JOIN conversion_events conv\n    ON base.entity = conv.entity\n    AND conv.event_time BETWEEN base.event_time AND {window_upper}\n)\nSELECT\n{dim_select}  {ratio_expr} AS {}\nFROM base_events\nLEFT JOIN conversions ON {join_condition}{group_by}{order_clause}",
+            self.quote_identifier(&metric.name)
+        );
+        self.append_limit_offset(&mut sql, limit, offset, !order_clause.is_empty());
+        Ok(sql)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4285,9 +4519,13 @@ impl<'a> SqlGenerator<'a> {
                 "COUNT(DISTINCT step_{step}.entity) AS step_{step}_count"
             ));
         }
+        let final_step_expr = self.fill_metric_expression(
+            metric,
+            format!("COUNT(DISTINCT step_{step_count}.entity)"),
+        )?;
         select_parts.push(format!(
-            "COUNT(DISTINCT step_{step_count}.entity) AS {}",
-            metric.name
+            "{final_step_expr} AS {}",
+            self.quote_identifier(&metric.name)
         ));
 
         let mut joins = Vec::new();
@@ -4297,7 +4535,11 @@ impl<'a> SqlGenerator<'a> {
             let mut join_on = format!("{previous}.entity = {current}.entity");
             for alias in &dim_aliases {
                 join_on.push_str(&format!(
-                    "\n    AND {previous}.{alias} IS NOT DISTINCT FROM {current}.{alias}"
+                    "\n    AND {}",
+                    self.null_safe_equality(
+                        &format!("{previous}.{alias}"),
+                        &format!("{current}.{alias}"),
+                    )
                 ));
             }
             joins.push(format!("LEFT JOIN {current} ON {join_on}"));
@@ -4310,27 +4552,25 @@ impl<'a> SqlGenerator<'a> {
         let group_by = if dim_aliases.is_empty() {
             String::new()
         } else {
-            format!(
-                "\nGROUP BY\n  {}",
-                (1..=dim_aliases.len())
-                    .map(|idx| idx.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",\n  ")
-            )
+            let group_items: Vec<String> = if self.dialect == DialectType::TSQL {
+                dim_aliases
+                    .iter()
+                    .map(|alias| format!("step_1.{alias}"))
+                    .collect()
+            } else {
+                (1..=dim_aliases.len()).map(|idx| idx.to_string()).collect()
+            };
+            format!("\nGROUP BY\n  {}", group_items.join(",\n  "))
         };
-        let order_clause = self.simple_order_clause(order_by);
-        let limit_clause = limit
-            .map(|value| format!("\nLIMIT {value}"))
-            .unwrap_or_default();
-        let offset_clause = offset
-            .map(|value| format!("\nOFFSET {value}"))
-            .unwrap_or_default();
+        let order_clause = self.simple_order_clause(order_by)?;
 
-        Ok(format!(
-            "WITH {}\nSELECT\n  {}\nFROM step_1{join_section}{group_by}{order_clause}{limit_clause}{offset_clause}",
+        let mut sql = format!(
+            "WITH {}\nSELECT\n  {}\nFROM step_1{join_section}{group_by}{order_clause}",
             ctes.join(",\n"),
             select_parts.join(",\n  ")
-        ))
+        );
+        self.append_limit_offset(&mut sql, limit, offset, !order_clause.is_empty());
+        Ok(sql)
     }
 
     fn generate_cohort_query(
@@ -4414,6 +4654,9 @@ impl<'a> SqlGenerator<'a> {
             format!(
                 "\n  WHERE {}",
                 self.raw_filters_for_model(model, &all_filters)?
+                    .into_iter()
+                    .map(|filter| format!("({filter})"))
+                    .collect::<Vec<_>>()
                     .join(" AND ")
             )
         };
@@ -4422,37 +4665,36 @@ impl<'a> SqlGenerator<'a> {
         for (alias, _) in &dim_entries {
             final_selects.push(format!("cohort_sub.{alias}"));
         }
+        let outer_expr =
+            self.fill_metric_expression(metric, self.cohort_outer_metric_sql(metric)?)?;
         final_selects.push(format!(
-            "{} AS {}",
-            self.cohort_outer_metric_sql(metric)?,
-            metric.name
+            "{outer_expr} AS {}",
+            self.quote_identifier(&metric.name)
         ));
         let group_by = if dim_entries.is_empty() {
             String::new()
         } else {
-            format!(
-                "\nGROUP BY {}",
-                (1..=dim_entries.len())
-                    .map(|idx| idx.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let group_items: Vec<String> = if self.dialect == DialectType::TSQL {
+                dim_entries
+                    .iter()
+                    .map(|(alias, _)| format!("cohort_sub.{alias}"))
+                    .collect()
+            } else {
+                (1..=dim_entries.len()).map(|idx| idx.to_string()).collect()
+            };
+            format!("\nGROUP BY {}", group_items.join(", "))
         };
-        let order_clause = self.simple_order_clause(order_by);
-        let limit_clause = limit
-            .map(|value| format!("\nLIMIT {value}"))
-            .unwrap_or_default();
-        let offset_clause = offset
-            .map(|value| format!("\nOFFSET {value}"))
-            .unwrap_or_default();
+        let order_clause = self.simple_order_clause(order_by)?;
 
-        Ok(format!(
-            "WITH cohort_sub AS (\n  SELECT\n    {}\n  FROM {from_clause}{filter_clause}\n  GROUP BY\n    {}\n  HAVING {}\n)\nSELECT\n  {}\nFROM cohort_sub{group_by}{order_clause}{limit_clause}{offset_clause}",
+        let mut sql = format!(
+            "WITH cohort_sub AS (\n  SELECT\n    {}\n  FROM {from_clause}{filter_clause}\n  GROUP BY\n    {}\n  HAVING {}\n)\nSELECT\n  {}\nFROM cohort_sub{group_by}{order_clause}",
             select_parts.join(",\n    "),
             group_parts.join(",\n    "),
             self.raw_filter_for_model(model, having)?,
             final_selects.join(",\n  ")
-        ))
+        );
+        self.append_limit_offset(&mut sql, limit, offset, !order_clause.is_empty());
+        Ok(sql)
     }
 
     fn default_time_dimension<'b>(&self, model: &'b Model) -> Option<&'b crate::core::Dimension> {
@@ -4769,26 +5011,130 @@ impl<'a> SqlGenerator<'a> {
     }
 
     fn interval_sql(&self, num: &str, unit: &str) -> String {
-        format!("INTERVAL '{num} {unit}'")
+        match self.dialect {
+            DialectType::BigQuery
+            | DialectType::MySQL
+            | DialectType::ClickHouse
+            | DialectType::Spark
+            | DialectType::Databricks => {
+                let singular = unit.trim_end_matches(['s', 'S']).to_ascii_uppercase();
+                format!("INTERVAL {num} {singular}")
+            }
+            _ => format!("INTERVAL '{num} {unit}'"),
+        }
     }
 
-    fn simple_order_clause(&self, order_by: &[String]) -> String {
-        if order_by.is_empty() {
-            return String::new();
+    pub(super) fn safe_divide_sql(&self, numerator: &str, denominator: &str) -> String {
+        match self.dialect {
+            DialectType::PostgreSQL
+            | DialectType::Redshift
+            | DialectType::CockroachDB
+            | DialectType::Materialize
+            | DialectType::RisingWave => {
+                format!("CAST(({numerator}) AS DOUBLE PRECISION) / NULLIF(({denominator}), 0)")
+            }
+            DialectType::TSQL => {
+                format!("CAST(({numerator}) AS FLOAT) / NULLIF(({denominator}), 0)")
+            }
+            DialectType::SQLite => {
+                format!("CAST(({numerator}) AS REAL) / NULLIF(({denominator}), 0)")
+            }
+            DialectType::Trino | DialectType::Presto => {
+                format!("CAST(({numerator}) AS DOUBLE) / NULLIF(({denominator}), 0)")
+            }
+            _ => format!("({numerator}) / NULLIF(({denominator}), 0)"),
         }
-        let mut order_fields = Vec::new();
-        for field in order_by {
-            let mut parts = field.split_whitespace();
-            let field_ref = parts.next().unwrap_or(field);
-            let suffix = parts.collect::<Vec<&str>>().join(" ");
-            let field_name = field_ref.split('.').next_back().unwrap_or(field_ref);
-            if suffix.is_empty() {
-                order_fields.push(field_name.to_string());
-            } else {
-                order_fields.push(format!("{field_name} {suffix}"));
+    }
+
+    pub(super) fn safe_divide_canonical_sql(&self, numerator: &str, denominator: &str) -> String {
+        match self.dialect {
+            DialectType::PostgreSQL
+            | DialectType::Redshift
+            | DialectType::CockroachDB
+            | DialectType::Materialize
+            | DialectType::RisingWave
+            | DialectType::TSQL
+            | DialectType::SQLite
+            | DialectType::Trino
+            | DialectType::Presto => {
+                format!("CAST(({numerator}) AS DOUBLE) / NULLIF(({denominator}), 0)")
+            }
+            _ => format!("({numerator}) / NULLIF(({denominator}), 0)"),
+        }
+    }
+
+    pub(super) fn append_limit_offset(
+        &self,
+        sql: &mut String,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        has_order_by: bool,
+    ) {
+        if limit.is_none() && offset.is_none() {
+            return;
+        }
+        if self.dialect == DialectType::TSQL {
+            if !has_order_by {
+                sql.push_str("\nORDER BY (SELECT NULL)");
+            }
+            let skip = offset.unwrap_or(0);
+            sql.push_str(&format!("\nOFFSET {skip} ROWS"));
+            if let Some(limit) = limit {
+                sql.push_str(&format!("\nFETCH NEXT {limit} ROWS ONLY"));
+            }
+        } else {
+            if let Some(limit) = limit {
+                sql.push_str(&format!("\nLIMIT {limit}"));
+            } else if self.dialect == DialectType::MySQL && offset.is_some() {
+                sql.push_str("\nLIMIT 18446744073709551615");
+            }
+            if let Some(offset) = offset {
+                sql.push_str(&format!("\nOFFSET {offset}"));
             }
         }
-        format!("\nORDER BY {}", order_fields.join(", "))
+    }
+
+    fn simple_order_clause(&self, order_by: &[String]) -> Result<String> {
+        if order_by.is_empty() {
+            return Ok(String::new());
+        }
+        let mut order_fields = Vec::new();
+        for raw in order_by {
+            let (field_ref, suffix) = crate::sql::split_order_field(raw, &[]);
+            let field_ref = field_ref.trim();
+            if field_ref.is_empty() {
+                return Err(SqlctxError::Validation(format!(
+                    "Invalid ORDER BY clause: '{raw}'"
+                )));
+            }
+            let rendered = if field_ref.bytes().all(|b| b.is_ascii_digit()) {
+                let ordinal = field_ref.parse::<usize>().map_err(|_| {
+                    SqlctxError::Validation(format!("Invalid ORDER BY ordinal: '{raw}'"))
+                })?;
+                if ordinal == 0 {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY ordinal: '{raw}'"
+                    )));
+                }
+                ordinal.to_string()
+            } else {
+                let parsed = parse_semantic_expression(field_ref).map_err(|_| {
+                    SqlctxError::Validation(format!("Invalid ORDER BY clause: '{raw}'"))
+                })?;
+                let Expression::Column(col) = parsed else {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY clause: '{raw}'"
+                    )));
+                };
+                self.quote_identifier(&col.name.name)
+            };
+            if suffix.is_empty() {
+                order_fields.push(rendered);
+            } else {
+                order_fields.push(format!("{rendered} {suffix}"));
+            }
+        }
+        Ok(format!("\nORDER BY {}", order_fields.join(", ")))
     }
 
     fn validate_identifier(&self, value: &str, label: &str) -> Result<()> {
@@ -5043,6 +5389,7 @@ impl<'a> SqlGenerator<'a> {
         let rollup_alias = "sqlctx_join_rollup";
         let remote_alias = "sqlctx_join_dimension";
         let mut select_parts = Vec::new();
+        let mut group_by_exprs = Vec::new();
         // Remote keys and dimensions are computed inside the joined subquery.
         // Evaluated after the LEFT JOIN, an expression such as
         // COALESCE(name, 'unknown') would turn the NULL group of unmatched keys
@@ -5100,6 +5447,7 @@ impl<'a> SqlGenerator<'a> {
                 remote_projections.push(format!("{expression} AS {projected}"));
                 expression = format!("{remote_alias}.{projected}");
             }
+            group_by_exprs.push(expression.clone());
             select_parts.push(format!(
                 "{expression} AS {}",
                 self.quote_identifier(&dimension.alias)
@@ -5107,14 +5455,22 @@ impl<'a> SqlGenerator<'a> {
         }
         for metric in metric_refs {
             let expression = self
-                .preaggregation_metric_expression(model, preagg, &metric.name, &mut HashSet::new())
+                .preaggregation_metric_canonical_expression(
+                    model,
+                    preagg,
+                    &metric.name,
+                    &mut HashSet::new(),
+                )
                 .expect("matched aggregate state");
             let parsed = parse_semantic_expression(&expression)?;
             let mut replacements = HashMap::new();
             for reference in semantic_column_references(&expression)? {
                 replacements.insert(
                     (reference.model, reference.field.clone()),
-                    format!("{rollup_alias}.{}", self.quote_identifier(&reference.field)),
+                    format!(
+                        "{rollup_alias}.{}",
+                        Self::quote_canonical_identifier(&reference.field)
+                    ),
                 );
             }
             let expression = crate::core::replace_semantic_columns(parsed, &replacements)?;
@@ -5142,9 +5498,21 @@ impl<'a> SqlGenerator<'a> {
             query.preagg_database.as_deref(),
             query.preagg_schema.as_deref(),
         )?;
-        let mut sql = format!("SELECT\n  {}\nFROM {source} AS {rollup_alias}\nLEFT JOIN (\n  SELECT\n    {}\n  FROM {} AS {remote_alias}\n) AS {remote_alias}\n  ON {}\nGROUP BY {}",
-            select_parts.join(",\n  "), remote_projections.join(",\n    "), self.model_from_clause(remote, None), conditions.join(" AND "),
-            (1..=dimension_refs.len()).map(|index| index.to_string()).collect::<Vec<_>>().join(", "));
+        let group_by = if self.dialect == DialectType::TSQL {
+            group_by_exprs.join(", ")
+        } else {
+            (1..=dimension_refs.len())
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut sql = format!(
+            "SELECT\n  {}\nFROM {source} AS {rollup_alias}\nLEFT JOIN (\n  SELECT\n    {}\n  FROM {} AS {remote_alias}\n) AS {remote_alias}\n  ON {}\nGROUP BY {group_by}",
+            select_parts.join(",\n  "),
+            remote_projections.join(",\n    "),
+            self.model_from_clause(remote, None),
+            conditions.join(" AND ")
+        );
         if !query.order_by.is_empty() {
             let Some(order_parts) =
                 self.preaggregation_order(&query.order_by, dimension_refs, metric_refs)
@@ -5153,12 +5521,12 @@ impl<'a> SqlGenerator<'a> {
             };
             sql.push_str(&format!("\nORDER BY {}", order_parts.join(", ")));
         }
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(
+            &mut sql,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
         super::explain::record(|| {
             serde_json::json!({
                 "kind": "rollup_selected", "model": model_name, "name": preagg.name, "route": "join_key"
@@ -5243,16 +5611,20 @@ impl<'a> SqlGenerator<'a> {
         if ungrouped
             && metric_refs.iter().any(|reference| {
                 model.get_metric(&reference.name).is_none_or(|metric| {
-                    metric.r#type != MetricType::Simple
-                        || !matches!(
-                            metric.agg,
-                            Some(
-                                Aggregation::Sum
-                                    | Aggregation::Count
-                                    | Aggregation::Min
-                                    | Aggregation::Max
-                            )
-                        )
+                    if metric.r#type != MetricType::Simple {
+                        return true;
+                    }
+                    match metric.agg {
+                        Some(Aggregation::Sum | Aggregation::Min | Aggregation::Max) => false,
+                        Some(Aggregation::Count) => {
+                            !metric.filters.is_empty()
+                                || metric.sql.as_deref().is_some_and(|sql| {
+                                    let trimmed = sql.trim();
+                                    !trimmed.is_empty() && trimmed != "*"
+                                })
+                        }
+                        _ => true,
+                    }
                 })
             })
         {
@@ -5268,7 +5640,9 @@ impl<'a> SqlGenerator<'a> {
         let mut best_match: Option<(&crate::core::PreAggregation, i32, RollupFilters)> = None;
         for preagg in &model.pre_aggregations {
             // Predicate eligibility depends on the candidate's stored time grain.
-            let Some(filter_plan) = self.preaggregation_filters(model, preagg, filters)? else {
+            let Some(filter_plan) =
+                self.preaggregation_filters(model, preagg, filters, dimension_refs)?
+            else {
                 continue;
             };
             if ungrouped {
@@ -5476,7 +5850,7 @@ impl<'a> SqlGenerator<'a> {
             .is_ok()
     }
 
-    fn preaggregation_metric_expression(
+    fn preaggregation_metric_canonical_expression(
         &self,
         model: &Model,
         preagg: &crate::core::PreAggregation,
@@ -5509,7 +5883,7 @@ impl<'a> SqlGenerator<'a> {
                     if !preagg.measures.as_ref()?.contains(&name.to_owned()) {
                         return None;
                     }
-                    let column = self.quote_identifier(&format!("{name}_raw"));
+                    let column = Self::quote_canonical_identifier(&format!("{name}_raw"));
                     match metric.agg {
                         Some(Aggregation::Sum) => Some(format!("SUM({column})")),
                         Some(Aggregation::Count) => Some(format!("COALESCE(SUM({column}), 0)")),
@@ -5531,7 +5905,8 @@ impl<'a> SqlGenerator<'a> {
                         Some(Aggregation::Max) => Some(format!("MAX({column})")),
                         Some(Aggregation::Avg) => {
                             let count = self.preaggregation_average_count(model, preagg, metric)?;
-                            let denominator = self.quote_identifier(&format!("{}_raw", count.name));
+                            let denominator =
+                                Self::quote_canonical_identifier(&format!("{}_raw", count.name));
                             // Force non-integer division on PostgreSQL as on DuckDB.
                             Some(format!(
                                 "SUM({column}) * 1.0 / NULLIF(SUM({denominator}), 0)"
@@ -5550,9 +5925,10 @@ impl<'a> SqlGenerator<'a> {
                     };
                     let numerator = local(metric.numerator.as_deref()?)?;
                     let denominator = local(metric.denominator.as_deref()?)?;
-                    let numerator =
-                        self.preaggregation_metric_expression(model, preagg, &numerator, visiting)?;
-                    let denominator = self.preaggregation_metric_expression(
+                    let numerator = self.preaggregation_metric_canonical_expression(
+                        model, preagg, &numerator, visiting,
+                    )?;
+                    let denominator = self.preaggregation_metric_canonical_expression(
                         model,
                         preagg,
                         &denominator,
@@ -5582,7 +5958,7 @@ impl<'a> SqlGenerator<'a> {
                         {
                             return None;
                         }
-                        let value = self.preaggregation_metric_expression(
+                        let value = self.preaggregation_metric_canonical_expression(
                             model,
                             preagg,
                             &reference.field,
@@ -5593,13 +5969,32 @@ impl<'a> SqlGenerator<'a> {
                     }
                     let expression =
                         crate::core::replace_semantic_columns(expression, &replacements).ok()?;
-                    self.emit_expression(&expression).ok()
+                    crate::semantic_input::dialects::emit(
+                        expression,
+                        SOURCE_DIALECT,
+                        SOURCE_DIALECT,
+                    )
+                    .ok()
+                    .map(|s| s.trim_end().to_string())
                 }
                 _ => None,
             }
         })();
         visiting.remove(name);
         result
+    }
+
+    fn preaggregation_metric_expression(
+        &self,
+        model: &Model,
+        preagg: &crate::core::PreAggregation,
+        name: &str,
+        visiting: &mut HashSet<String>,
+    ) -> Option<String> {
+        let canonical =
+            self.preaggregation_metric_canonical_expression(model, preagg, name, visiting)?;
+        let parsed = parse_semantic_expression(&canonical).ok()?;
+        self.emit_expression(&parsed).ok()
     }
 
     fn preaggregation_average_count<'m>(
@@ -5626,7 +6021,12 @@ impl<'a> SqlGenerator<'a> {
             if count.r#type != MetricType::Simple
                 || count.agg != Some(Aggregation::Count)
                 || self
-                    .preaggregation_metric_expression(model, preagg, &name, &mut HashSet::new())
+                    .preaggregation_metric_canonical_expression(
+                        model,
+                        preagg,
+                        &name,
+                        &mut HashSet::new(),
+                    )
                     .is_none()
                 || average.filters.len() != count.filters.len()
             {
@@ -5717,15 +6117,20 @@ impl<'a> SqlGenerator<'a> {
         let mut replacements = HashMap::new();
         for reference in semantic_column_references(filter)? {
             let value = if model.get_metric(&reference.field).is_some() {
-                self.preaggregation_metric_expression(
+                self.preaggregation_metric_canonical_expression(
                     model,
                     preagg,
                     &reference.field,
                     &mut HashSet::new(),
                 )
-                .expect("matching checked filter measure")
+                .ok_or_else(|| {
+                    SqlctxError::SqlGeneration(format!(
+                        "Pre-aggregation missing filter measure '{}'",
+                        reference.field
+                    ))
+                })?
             } else {
-                self.quote_identifier(&reference.field)
+                Self::quote_canonical_identifier(&reference.field)
             };
             replacements.insert((reference.model, reference.field), format!("({value})"));
         }
@@ -5740,11 +6145,11 @@ impl<'a> SqlGenerator<'a> {
         database: Option<&str>,
         schema: Option<&str>,
     ) -> Result<String> {
-        let table = format!("{}_preagg_{}", model.name, preagg.name);
+        let raw_table = format!("{}_preagg_{}", model.name, preagg.name);
         let table = database
             .into_iter()
             .chain(schema)
-            .chain(Some(table.as_str()))
+            .chain(Some(raw_table.as_str()))
             .map(|part| self.quote_identifier(part))
             .collect::<Vec<_>>()
             .join(".");
@@ -5780,14 +6185,18 @@ impl<'a> SqlGenerator<'a> {
             &[],
             Some(&format!("COALESCE({raw_time} >= {boundary}, TRUE)")),
         )?;
+        let canonical_table = database
+            .into_iter()
+            .chain(schema)
+            .chain(Some(raw_table.as_str()))
+            .map(Self::quote_canonical_identifier)
+            .collect::<Vec<_>>()
+            .join(".");
         let source = format!(
-            "SELECT * FROM {table} WHERE {} < {boundary} UNION ALL {fresh}",
-            self.quote_identifier(&format!("{time_dimension}_{grain}"))
+            "SELECT * FROM {canonical_table} WHERE {} < {boundary} UNION ALL {fresh}",
+            Self::quote_canonical_identifier(&format!("{time_dimension}_{grain}"))
         );
-        #[cfg(target_arch = "wasm32")]
-        crate::wasm_sql_guard::check(&source, SOURCE_DIALECT)?;
-        let source = polyglot_sql::parse_one(&source, SOURCE_DIALECT)
-            .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
+        let source = crate::semantic_input::dialects::parse(&source, SOURCE_DIALECT)?;
         Ok(format!("({})", self.emit_expression(&source)?))
     }
 
@@ -5892,20 +6301,29 @@ impl<'a> SqlGenerator<'a> {
         model: &Model,
         preagg: &crate::core::PreAggregation,
         filters: &[String],
+        dimension_refs: &[DimensionRef],
     ) -> Result<Option<RollupFilters>> {
         let mut plan = RollupFilters::default();
         let bucket = preagg
             .time_dimension
             .as_deref()
             .zip(preagg.granularity.as_deref());
-        for filter in filters {
-            let Ok(expression) = parse_semantic_expression(filter) else {
+        let grouped_dimensions: HashSet<&str> = dimension_refs
+            .iter()
+            .filter(|dim| dim.model == model.name && dim.granularity.is_none())
+            .map(|dim| dim.name.as_str())
+            .collect();
+        for filter in filters
+            .iter()
+            .flat_map(|filter| self.split_conjunctive_filter(filter))
+        {
+            let Ok(expression) = parse_semantic_expression(&filter) else {
                 return Ok(None);
             };
             if !Self::rollup_predicate(&expression, bucket) {
                 return Ok(None);
             }
-            let Ok(references) = semantic_column_references(filter) else {
+            let Ok(references) = semantic_column_references(&filter) else {
                 return Ok(None);
             };
             let aggregate = references
@@ -5931,6 +6349,10 @@ impl<'a> SqlGenerator<'a> {
                 if dimension.window.is_some() {
                     return Ok(None);
                 }
+                if aggregate && !grouped_dimensions.contains(reference.field.as_str()) {
+                    // A mixed metric + ungrouped-dimension predicate cannot be pushed into HAVING.
+                    return Ok(None);
+                }
                 let column = if let Some((time, grain)) =
                     bucket.filter(|(time, _)| *time == reference.field)
                 {
@@ -5944,11 +6366,11 @@ impl<'a> SqlGenerator<'a> {
                 };
                 replacements.insert(
                     (reference.model, reference.field),
-                    self.quote_identifier(&column),
+                    Self::quote_canonical_identifier(&column),
                 );
             }
             if aggregate {
-                plan.aggregates.push(filter.clone());
+                plan.aggregates.push(filter);
             } else {
                 let expression = crate::core::replace_semantic_columns(expression, &replacements)?;
                 plan.rows
@@ -6043,6 +6465,7 @@ impl<'a> SqlGenerator<'a> {
         let preagg_table =
             self.preaggregation_source(model, preagg, preagg_database, preagg_schema)?;
         let mut select_parts = Vec::new();
+        let mut group_by_exprs = Vec::new();
         for dimension in dimension_refs {
             let definition = model
                 .get_dimension(&dimension.name)
@@ -6061,13 +6484,13 @@ impl<'a> SqlGenerator<'a> {
                     self.date_trunc_sql(grain, &self.quote_identifier(&dimension.name))?
                 } else {
                     let stored_grain = preagg.granularity.as_deref().expect("matched time grain");
-                    let column =
-                        self.quote_identifier(&format!("{}_{stored_grain}", dimension.name));
+                    let bucket_col_name = format!("{}_{stored_grain}", dimension.name);
                     if grain == stored_grain {
-                        self.grain_typed(grain, column)
+                        self.grain_typed(grain, self.quote_identifier(&bucket_col_name))
                     } else {
+                        let canonical_col = Self::quote_canonical_identifier(&bucket_col_name);
                         let truncated = self.emit_expression(&parse_semantic_expression(
-                            &format!("DATE_TRUNC('{grain}', {column})"),
+                            &format!("DATE_TRUNC('{grain}', {canonical_col})"),
                         )?)?;
                         self.grain_typed(grain, truncated)
                     }
@@ -6075,6 +6498,7 @@ impl<'a> SqlGenerator<'a> {
             } else {
                 self.quote_identifier(&dimension.name)
             };
+            group_by_exprs.push(column.clone());
             select_parts.push(format!(
                 "{column} AS {}",
                 self.quote_identifier(&dimension.alias)
@@ -6105,9 +6529,13 @@ impl<'a> SqlGenerator<'a> {
             sql.push_str(&format!("\nWHERE {}", filters.join(" AND ")));
         }
         if !ungrouped && !dimension_refs.is_empty() {
-            let group_by: Vec<_> = (1..=dimension_refs.len())
-                .map(|index| index.to_string())
-                .collect();
+            let group_by: Vec<String> = if self.dialect == DialectType::TSQL {
+                group_by_exprs
+            } else {
+                (1..=dimension_refs.len())
+                    .map(|index| index.to_string())
+                    .collect()
+            };
             sql.push_str(&format!("\nGROUP BY {}", group_by.join(", ")));
         }
         if !aggregate_filters.is_empty() {
@@ -6120,13 +6548,68 @@ impl<'a> SqlGenerator<'a> {
         if !order_by.is_empty() {
             sql.push_str(&format!("\nORDER BY {}", order_by.join(", ")));
         }
-        if let Some(limit) = limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(&mut sql, limit, offset, !order_by.is_empty());
         Ok(sql)
+    }
+
+    fn dialect_allows_having_aliases(&self) -> bool {
+        !matches!(
+            self.dialect,
+            DialectType::PostgreSQL
+                | DialectType::Redshift
+                | DialectType::CockroachDB
+                | DialectType::Materialize
+                | DialectType::RisingWave
+                | DialectType::TSQL
+                | DialectType::Snowflake
+                | DialectType::Trino
+                | DialectType::Presto
+        )
+    }
+
+    fn expand_having_aliases(
+        &self,
+        filter: &str,
+        metric_exprs: &HashMap<String, String>,
+    ) -> Result<String> {
+        let sql = format!("SELECT 1 HAVING {filter}");
+        let Ok(Expression::Select(select)) =
+            crate::semantic_input::dialects::parse(&sql, self.dialect)
+        else {
+            return Ok(filter.to_string());
+        };
+        let Some(having) = select.having else {
+            return Ok(filter.to_string());
+        };
+        let rewritten = polyglot_sql::transform_map(having.this, &|node| {
+            if let Expression::Column(col) = &node {
+                if col.table.is_none() {
+                    if let Some(expr_sql) = metric_exprs.get(&col.name.name) {
+                        return Ok(Expression::Raw(Raw {
+                            sql: format!("({expr_sql})"),
+                        }));
+                    }
+                    if let Ok(Some((model, name, _))) =
+                        self.exact_metric_reference(&col.name.name)
+                    {
+                        if let Ok(Some(expr_sql)) = self.metric_expression_for_reference(
+                            &name,
+                            &model,
+                            &mut HashSet::new(),
+                        ) {
+                            return Ok(Expression::Raw(Raw {
+                                sql: format!("({expr_sql})"),
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(node)
+        })
+        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
+        crate::semantic_input::dialects::emit(rewritten, self.dialect, self.dialect)
+            .map(|s| s.trim_end().to_string())
+            .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))
     }
 
     fn split_filters(
@@ -6157,7 +6640,9 @@ impl<'a> SqlGenerator<'a> {
                 if let Some((model, name, _)) = metric {
                     replacements.insert(
                         (column.model, column.field),
-                        self.quote_identifier(&self.output_alias(&model, &name, collisions)),
+                        Self::quote_canonical_identifier(
+                            &self.output_alias(&model, &name, collisions),
+                        ),
                     );
                 }
             }
@@ -6233,7 +6718,13 @@ impl<'a> SqlGenerator<'a> {
         parts
             .iter()
             .map(|part| {
-                let sql = self.emit_expression(part)?;
+                let sql = crate::semantic_input::dialects::emit(
+                    part.clone(),
+                    SOURCE_DIALECT,
+                    SOURCE_DIALECT,
+                )
+                .map(|s| s.trim_end().to_string())
+                .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
                 // The CTE and outer query each join their predicates with AND.
                 // An OR must remain one conjunct even after repeated splitting.
                 Ok(if matches!(part, Expression::Or(_)) {
@@ -6319,11 +6810,11 @@ impl<'a> SqlGenerator<'a> {
                 });
             }
             let alias = self.model_alias(owner);
-            let mut raw = self
-                .metric_raw_expression(metric, model)?
-                .replace("{model}", owner);
+            let raw_expr = self.metric_raw_expression(metric, model)?;
+            let mut raw = crate::core::replace_model_placeholder(&raw_expr, Some(owner))?;
             if !metric.filters.is_empty() {
-                let predicate = self.normalize_metric_filters(&metric.filters, owner, &alias)?;
+                let predicate =
+                    self.normalize_metric_filters_canonical(&metric.filters, owner, &alias)?;
                 raw = format!("CASE WHEN {predicate} THEN {raw} END");
             }
             let mut inputs = HashMap::new();
@@ -6339,15 +6830,18 @@ impl<'a> SqlGenerator<'a> {
                     (input.model, input.field.clone()),
                     format!(
                         "{}.{}",
-                        self.quote_identifier(&alias),
-                        self.quote_identifier(&input.field)
+                        Self::quote_canonical_identifier(&alias),
+                        Self::quote_canonical_identifier(&input.field)
                     ),
                 );
             }
-            let raw = self.emit_expression(&crate::core::replace_semantic_columns(
-                parse_semantic_expression(&raw)?,
-                &inputs,
-            )?)?;
+            let raw = crate::semantic_input::dialects::emit(
+                crate::core::replace_semantic_columns(parse_semantic_expression(&raw)?, &inputs)?,
+                SOURCE_DIALECT,
+                SOURCE_DIALECT,
+            )
+            .map(|s| s.trim_end().to_string())
+            .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
             replacements.insert((column.model, column.field), format!("({raw})"));
         }
         self.emit_expression(&crate::core::replace_outer_semantic_columns(
@@ -6403,6 +6897,7 @@ impl<'a> SqlGenerator<'a> {
 
         for filter in filters {
             let mut replacements = HashMap::new();
+            let mut target_raw_replacements: HashMap<String, String> = HashMap::new();
             for column in crate::core::outer_semantic_column_references(filter)? {
                 if column
                     .model
@@ -6417,7 +6912,7 @@ impl<'a> SqlGenerator<'a> {
                 // columns physical even when a semantic field shadows them.
                 // Ordinary model.field filters still expand the dimension.
                 if column.model.as_deref() == Some(&alias) && physical_segments(model) {
-                    let source = self.quote_identifier(&column.field);
+                    let source = Self::quote_canonical_identifier(&column.field);
                     replacements.insert((column.model, column.field), source);
                     continue;
                 }
@@ -6432,15 +6927,19 @@ impl<'a> SqlGenerator<'a> {
                         (field, Some(grain))
                     });
                 let mut source = if computed_keys.contains(field) {
-                    self.key_sql(model, field, None)?
+                    let key_expr =
+                        crate::core::key_expression(model, field, None, SOURCE_DIALECT)?;
+                    crate::semantic_input::dialects::emit(key_expr, SOURCE_DIALECT, SOURCE_DIALECT)
+                        .map(|s| s.trim_end().to_string())
+                        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?
                 } else if let Some(dimension) = model.get_dimension(field) {
-                    let source = dimension
-                        .sql
-                        .clone()
-                        .unwrap_or_else(|| self.quote_identifier(&dimension.name))
-                        .replace("{model}", model_name);
+                    let dim_raw = if let Some(sql) = dimension.sql.as_deref() {
+                        crate::core::replace_model_placeholder(sql, Some(model_name))?
+                    } else {
+                        Self::quote_canonical_identifier(&dimension.name)
+                    };
                     let mut inputs = HashMap::new();
-                    for input in semantic_column_references(&source)? {
+                    for input in semantic_column_references(&dim_raw)? {
                         if input
                             .model
                             .as_deref()
@@ -6452,45 +6951,86 @@ impl<'a> SqlGenerator<'a> {
                         }
                         inputs.insert(
                             (input.model, input.field.clone()),
-                            self.quote_identifier(&input.field),
+                            Self::quote_canonical_identifier(&input.field),
                         );
                     }
-                    self.emit_expression(&crate::core::replace_semantic_columns(
-                        parse_semantic_expression(&source)?,
+                    let rewritten = crate::core::replace_semantic_columns(
+                        parse_semantic_expression(&dim_raw)?,
                         &inputs,
-                    )?)?
+                    )?;
+                    crate::semantic_input::dialects::emit(
+                        rewritten,
+                        SOURCE_DIALECT,
+                        SOURCE_DIALECT,
+                    )
+                    .map(|s| s.trim_end().to_string())
+                    .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?
                 } else {
-                    self.quote_identifier(&column.field)
+                    Self::quote_canonical_identifier(&column.field)
                 };
                 if let Some(grain) = grain {
-                    source = self.date_trunc_sql(grain, &source)?;
+                    if self.timezone.as_deref().is_some_and(|tz| !tz.is_empty()) {
+                        let target_source =
+                            self.emit_expression(&parse_semantic_expression(&source)?)?;
+                        let target_trunc = self.date_trunc_sql(grain, &target_source)?;
+                        let placeholder = format!(
+                            "__sqlctx_cte_trunc_{}",
+                            target_raw_replacements.len()
+                        );
+                        target_raw_replacements.insert(placeholder.clone(), target_trunc);
+                        replacements.insert((column.model, column.field), placeholder);
+                        continue;
+                    } else {
+                        source = self.grain_typed(grain, format!("DATE_TRUNC('{grain}', {source})"));
+                    }
                 }
-                let replacement =
-                    match polyglot_sql::parse_one(&format!("SELECT {source}"), self.dialect) {
-                        Ok(Expression::Select(select))
-                            if matches!(select.expressions.as_slice(), [Expression::Column(_)]) =>
-                        {
-                            source
-                        }
-                        _ => format!("({source})"),
-                    };
+                let replacement = match crate::semantic_input::dialects::parse(
+                    &format!("SELECT {source}"),
+                    SOURCE_DIALECT,
+                ) {
+                    Ok(Expression::Select(select))
+                        if matches!(select.expressions.as_slice(), [Expression::Column(_)]) =>
+                    {
+                        source
+                    }
+                    _ => format!("({source})"),
+                };
                 replacements.insert((column.model, column.field), replacement);
             }
-            let filter_sql = self.emit_expression(&crate::core::replace_outer_semantic_columns(
+            let rewritten = crate::core::replace_outer_semantic_columns(
                 parse_semantic_expression(filter)?,
                 &replacements,
-            )?)?;
+            )?;
+            let rewritten = if target_raw_replacements.is_empty() {
+                rewritten
+            } else {
+                polyglot_sql::transform_map(rewritten, &|node| {
+                    if let Expression::Column(col) = &node {
+                        if col.table.is_none() {
+                            if let Some(raw_sql) = target_raw_replacements.get(&col.name.name) {
+                                return Ok(Expression::Raw(Raw {
+                                    sql: format!("({raw_sql})"),
+                                }));
+                            }
+                        }
+                    }
+                    Ok(node)
+                })
+                .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?
+            };
+            let filter_sql = self.emit_expression(&rewritten)?;
             expanded.push(self.expand_relative_dates(&filter_sql));
         }
 
         Ok(expanded)
     }
 
-    fn normalize_metric_filters(
+    fn normalize_metric_filters_impl(
         &self,
         filters: &[String],
         model_name: &str,
         alias: &str,
+        target_dialect: DialectType,
     ) -> Result<String> {
         // Strip only the local column qualifiers, preserving string literals.
         fn normalize_columns(value: &mut serde_json::Value, qualifiers: &[&str]) {
@@ -6520,8 +7060,9 @@ impl<'a> SqlGenerator<'a> {
             }
         }
         let mut rendered = Vec::with_capacity(filters.len());
+        let canonical_alias = Self::quote_canonical_identifier(alias);
         for filter in filters {
-            let filter = crate::core::replace_model_placeholder(filter, Some(alias))?;
+            let filter = crate::core::replace_model_placeholder(filter, Some(&canonical_alias))?;
             let expression = parse_semantic_expression(&filter)?;
             let mut value = serde_json::to_value(expression)
                 .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
@@ -6531,13 +7072,38 @@ impl<'a> SqlGenerator<'a> {
             );
             let expression: Expression = serde_json::from_value(value)
                 .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))?;
-            rendered.push(format!("({})", self.emit_expression(&expression)?));
+            let emitted = if target_dialect == SOURCE_DIALECT {
+                crate::semantic_input::dialects::emit(expression, SOURCE_DIALECT, SOURCE_DIALECT)
+                    .map(|s| s.trim_end().to_string())
+                    .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?
+            } else {
+                self.emit_expression(&expression)?
+            };
+            rendered.push(format!("({emitted})"));
         }
         Ok(rendered.join(" AND "))
     }
 
+    fn normalize_metric_filters(
+        &self,
+        filters: &[String],
+        model_name: &str,
+        alias: &str,
+    ) -> Result<String> {
+        self.normalize_metric_filters_impl(filters, model_name, alias, self.dialect)
+    }
+
+    fn normalize_metric_filters_canonical(
+        &self,
+        filters: &[String],
+        model_name: &str,
+        alias: &str,
+    ) -> Result<String> {
+        self.normalize_metric_filters_impl(filters, model_name, alias, SOURCE_DIALECT)
+    }
+
     fn normalize_cte_source_expression(&self, expr: &str, model: &Model) -> Result<String> {
-        let expr = expr.replace("{model}.", "").replace("{model}", "");
+        let expr = crate::core::replace_model_placeholder(expr, None)?;
         let mut replacements = HashMap::new();
         for column in semantic_column_references(&expr)? {
             if column.model.as_deref().is_some_and(|owner| {
@@ -6547,7 +7113,7 @@ impl<'a> SqlGenerator<'a> {
             }) {
                 replacements.insert(
                     (column.model, column.field.clone()),
-                    self.quote_identifier(&column.field),
+                    Self::quote_canonical_identifier(&column.field),
                 );
             }
         }
@@ -6555,10 +7121,6 @@ impl<'a> SqlGenerator<'a> {
             parse_semantic_expression(&expr)?,
             &replacements,
         )?)
-    }
-
-    fn normalize_select_expression(&self, expr: &str, alias: &str) -> String {
-        expr.replace("{model}", &self.quote_identifier(alias))
     }
 
     /// Keep a joined model's computed dimension NULL on rows its join did not match.
@@ -6626,6 +7188,52 @@ impl<'a> SqlGenerator<'a> {
         Ok(format!("CASE WHEN {matched} THEN {sql_expr} END"))
     }
 
+    fn dimension_canonical_expression(
+        &self,
+        dimension: &crate::core::Dimension,
+        alias: &str,
+    ) -> Result<Expression> {
+        if dimension.sql.is_none() {
+            return parse_semantic_expression(&format!(
+                "{}.{}",
+                Self::quote_canonical_identifier(alias),
+                Self::quote_canonical_identifier(&dimension.name)
+            ));
+        }
+        let canonical_alias = Self::quote_canonical_identifier(alias);
+        let expr = crate::core::replace_model_placeholder(
+            dimension.sql_expr(),
+            Some(&canonical_alias),
+        )
+        .unwrap_or_else(|_| dimension.sql_expr().replace("{model}", &canonical_alias));
+        let mut replacements = HashMap::new();
+        for column in semantic_column_references(&expr)? {
+            if column.model.is_none()
+                || column.model.as_deref() == alias.strip_suffix("_cte")
+                || column.model.as_deref().is_some_and(|owner| {
+                    self.graph
+                        .get_model(alias.strip_suffix("_cte").unwrap_or(alias))
+                        .is_some_and(|model| model.sql.is_none() && owner == model.table_name())
+                })
+            {
+                replacements.insert(
+                    (column.model, column.field.clone()),
+                    format!(
+                        "{}.{}",
+                        canonical_alias,
+                        Self::quote_canonical_identifier(&column.field)
+                    ),
+                );
+            }
+        }
+        let replaced =
+            crate::core::replace_semantic_columns(parse_semantic_expression(&expr)?, &replacements)?;
+        let canonical =
+            crate::semantic_input::dialects::emit(replaced, SOURCE_DIALECT, SOURCE_DIALECT)
+                .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
+        parse_semantic_expression(canonical.trim_end())
+    }
+
     fn dimension_select_expression(
         &self,
         dimension: &crate::core::Dimension,
@@ -6641,33 +7249,8 @@ impl<'a> SqlGenerator<'a> {
                 self.quote_identifier(&dimension.name)
             ));
         }
-        let expr = self.normalize_select_expression(dimension.sql_expr(), alias);
-        // Qualify the input columns, not the complete expression: prefixing
-        // CASE, arithmetic or a function call produces invalid SQL.
-        let mut replacements = HashMap::new();
-        for column in semantic_column_references(&expr)? {
-            if column.model.is_none()
-                || column.model.as_deref() == alias.strip_suffix("_cte")
-                || column.model.as_deref().is_some_and(|owner| {
-                    self.graph
-                        .get_model(alias.strip_suffix("_cte").unwrap_or(alias))
-                        .is_some_and(|model| model.sql.is_none() && owner == model.table_name())
-                })
-            {
-                replacements.insert(
-                    (column.model, column.field.clone()),
-                    format!(
-                        "{}.{}",
-                        self.quote_identifier(alias),
-                        self.quote_identifier(&column.field)
-                    ),
-                );
-            }
-        }
-        self.emit_expression(&crate::core::replace_semantic_columns(
-            parse_semantic_expression(&expr)?,
-            &replacements,
-        )?)
+        let expr = self.dimension_canonical_expression(dimension, alias)?;
+        self.emit_expression(&expr)
     }
 
     fn is_simple_identifier(identifier: &str) -> bool {
@@ -6676,6 +7259,19 @@ impl<'a> SqlGenerator<'a> {
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
             && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    pub(super) fn quote_canonical_identifier(identifier: &str) -> String {
+        let preserve_case = identifier
+            .chars()
+            .any(|character| character.is_ascii_uppercase());
+        if Self::is_simple_identifier(identifier) && !preserve_case {
+            crate::semantic_input::dialects::configured(SOURCE_DIALECT)
+                .generate(&Expression::Identifier(Identifier::new(identifier)))
+                .expect("identifier generation is infallible")
+        } else {
+            format!("\"{}\"", identifier.replace('"', "\"\""))
+        }
     }
 
     fn quote_identifier(&self, identifier: &str) -> String {
@@ -6692,6 +7288,11 @@ impl<'a> SqlGenerator<'a> {
             crate::semantic_input::dialects::configured(self.dialect)
                 .generate(&Expression::Identifier(Identifier::new(identifier)))
                 .expect("identifier generation is infallible")
+        } else if self.dialect == DialectType::BigQuery {
+            format!(
+                "`{}`",
+                identifier.replace('\\', "\\\\").replace('`', "\\`")
+            )
         } else {
             // Keep the name literal: the pinned generator otherwise splits
             // ASC/DESC and index-prefix suffixes even inside quoted identifiers.
@@ -6811,6 +7412,90 @@ impl<'a> SqlGenerator<'a> {
         })
     }
 
+    fn simple_metric_canonical_reference_sql(
+        &self,
+        metric: &crate::core::Metric,
+        metric_name: &str,
+        alias: &str,
+    ) -> Result<String> {
+        let model_name = alias.strip_suffix("_cte").unwrap_or(alias);
+        let model = self
+            .graph
+            .get_model(model_name)
+            .ok_or_else(|| SqlctxError::Validation(format!("Unknown model '{model_name}'")))?;
+        let raw_alias = self.metric_raw_alias(model, metric_name, metric);
+        let raw_col = format!(
+            "{}.{}",
+            Self::quote_canonical_identifier(alias),
+            Self::quote_canonical_identifier(&raw_alias)
+        );
+        Ok(match metric.agg.as_ref() {
+            Some(Aggregation::CountDistinct | Aggregation::Count) => {
+                self.count_sql(metric, &raw_col)
+            }
+            Some(agg) if agg != &Aggregation::Expression => self.aggregate_sql(agg, &raw_col)?,
+            _ => format!("SUM({raw_col})"),
+        })
+    }
+
+    fn metric_canonical_expression_for_reference(
+        &self,
+        reference: &str,
+        default_model: &str,
+        visited: &mut HashSet<(String, String, bool)>,
+    ) -> Result<Option<String>> {
+        let Some((model_name, metric_name, graph_metric)) =
+            self.resolve_metric_reference_location(reference, default_model)?
+        else {
+            return Ok(None);
+        };
+
+        let key = (model_name.clone(), metric_name.clone(), graph_metric);
+        if !visited.insert(key.clone()) {
+            return Ok(None);
+        }
+
+        let metric = self.metric_for_model_with_source(&model_name, &metric_name, graph_metric)?;
+
+        let alias = self.model_alias(&model_name);
+        let expanded = match metric.r#type {
+            MetricType::Conversion if self.graph.has_strict_metric_scope() => {
+                return Err(SqlctxError::UnsupportedSemanticFeatures {
+                    capabilities: vec!["metric.conversion_wrapper".into()],
+                });
+            }
+            MetricType::Retention => return Err(retention::unsupported("wrapped_metric")),
+            MetricType::Cohort if self.graph.has_strict_metric_scope() => {
+                return Err(SqlctxError::UnsupportedSemanticFeatures {
+                    capabilities: vec!["metric.cohort_wrapper".into()],
+                });
+            }
+            MetricType::Simple => {
+                self.simple_metric_canonical_reference_sql(metric, &metric_name, &alias)?
+            }
+            MetricType::Derived => self.expand_strict_derived_metric_canonical(
+                &self.imported_calculation_expression(metric, &model_name)?,
+                &model_name,
+                visited,
+            )?,
+            MetricType::Ratio => {
+                let num_ref = metric.numerator.as_deref().unwrap_or("1");
+                let den_ref = metric.denominator.as_deref().unwrap_or("1");
+                let num_sql = self
+                    .metric_canonical_expression_for_reference(num_ref, &model_name, visited)?
+                    .unwrap_or_else(|| num_ref.to_string());
+                let den_sql = self
+                    .metric_canonical_expression_for_reference(den_ref, &model_name, visited)?
+                    .unwrap_or_else(|| den_ref.to_string());
+                self.safe_divide_canonical_sql(&num_sql, &den_sql)
+            }
+            _ => metric.to_sql(Some(&Self::quote_canonical_identifier(&alias))),
+        };
+
+        visited.remove(&key);
+        Ok(Some(self.fill_metric_canonical_expression(metric, expanded)?))
+    }
+
     fn metric_expression_for_reference(
         &self,
         reference: &str,
@@ -6858,7 +7543,7 @@ impl<'a> SqlGenerator<'a> {
                 let den_sql = self
                     .metric_expression_for_reference(den_ref, &model_name, visited)?
                     .unwrap_or_else(|| den_ref.to_string());
-                format!("({num_sql}) / NULLIF({den_sql}, 0)")
+                self.safe_divide_sql(&num_sql, &den_sql)
             }
             _ => metric.to_sql(Some(&alias)),
         };
@@ -6895,6 +7580,29 @@ impl<'a> SqlGenerator<'a> {
             "COALESCE({sql}, {})",
             self.emit_expression(&Expression::Literal(Box::new(literal)))?
         ))
+    }
+
+    pub(super) fn fill_metric_canonical_expression(
+        &self,
+        metric: &Metric,
+        sql: String,
+    ) -> Result<String> {
+        Self::validate_metric_fill(metric)?;
+        let Some(value) = &metric.fill_nulls_with else {
+            return Ok(sql);
+        };
+        let literal = match value {
+            serde_json::Value::Number(value) => Literal::Number(value.to_string()),
+            serde_json::Value::String(value) => Literal::String(value.clone()),
+            _ => unreachable!("validated fill literal"),
+        };
+        let emitted = crate::semantic_input::dialects::emit(
+            Expression::Literal(Box::new(literal)),
+            SOURCE_DIALECT,
+            SOURCE_DIALECT,
+        )
+        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
+        Ok(format!("COALESCE({sql}, {})", emitted.trim_end()))
     }
 
     /// Expand a derived metric expression, replacing metric references with their SQL
@@ -6959,7 +7667,7 @@ impl<'a> SqlGenerator<'a> {
         Ok(result)
     }
 
-    fn expand_strict_derived_metric(
+    fn expand_strict_derived_metric_canonical(
         &self,
         expression: &str,
         default_model: &str,
@@ -6975,8 +7683,8 @@ impl<'a> SqlGenerator<'a> {
                 let model = column.model.as_deref().unwrap_or(default_model);
                 format!(
                     "{}.{}",
-                    self.quote_identifier(&self.model_alias(model)),
-                    self.quote_identifier(&column.field)
+                    Self::quote_canonical_identifier(&self.model_alias(model)),
+                    Self::quote_canonical_identifier(&column.field)
                 )
             } else {
                 if has_aggregate {
@@ -6985,7 +7693,7 @@ impl<'a> SqlGenerator<'a> {
                     });
                 }
                 let expanded = self
-                    .metric_expression_for_reference(&column.name(), default_model, visited)?
+                    .metric_canonical_expression_for_reference(&column.name(), default_model, visited)?
                     .ok_or_else(|| {
                         SqlctxError::Validation(format!("Metric not found: '{}'", column.name()))
                     })?;
@@ -6994,7 +7702,20 @@ impl<'a> SqlGenerator<'a> {
             replacements.insert((column.model, column.field), replacement);
         }
         let rewritten = crate::core::replace_semantic_columns(parsed, &replacements)?;
-        self.emit_expression(&rewritten)
+        crate::semantic_input::dialects::emit(rewritten, SOURCE_DIALECT, SOURCE_DIALECT)
+            .map(|s| s.trim_end().to_string())
+            .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))
+    }
+
+    fn expand_strict_derived_metric(
+        &self,
+        expression: &str,
+        default_model: &str,
+        visited: &mut HashSet<(String, String, bool)>,
+    ) -> Result<String> {
+        let canonical =
+            self.expand_strict_derived_metric_canonical(expression, default_model, visited)?;
+        self.emit_expression(&parse_semantic_expression(&canonical)?)
     }
 
     fn should_error_for_unresolved_derived_token(&self, token: &str) -> bool {
@@ -7035,8 +7756,8 @@ impl<'a> SqlGenerator<'a> {
                     (column.model.clone(), column.field.clone()),
                     format!(
                         "{}.{}",
-                        self.quote_identifier(&self.model_alias(owner)),
-                        self.quote_identifier(&column.field)
+                        Self::quote_canonical_identifier(&self.model_alias(owner)),
+                        Self::quote_canonical_identifier(&column.field)
                     ),
                 );
             }
@@ -7097,6 +7818,232 @@ impl<'a> SqlGenerator<'a> {
         }
     }
 
+    fn is_non_time_dimension_expr(&self, expr: &Expression) -> bool {
+        let Expression::Column(col) = expr else {
+            return false;
+        };
+        if let Some(table) = &col.table {
+            let model_name = table.name.strip_suffix("_cte").unwrap_or(&table.name);
+            if let Some(model) = self.graph.get_model(model_name) {
+                if let Some(dim) = model.get_dimension(&col.name.name) {
+                    return dim.r#type != crate::core::DimensionType::Time;
+                }
+            }
+            return false;
+        }
+        let mut saw_declared = false;
+        for model in self.graph.models() {
+            if let Some(dim) = model.get_dimension(&col.name.name) {
+                saw_declared = true;
+                if dim.r#type == crate::core::DimensionType::Time {
+                    return false;
+                }
+            }
+        }
+        saw_declared
+    }
+
+    fn is_non_time_dimension_ref(&self, column_ref: &str) -> bool {
+        let trimmed = column_ref.trim().trim_matches('"');
+        if let Some((owner, field)) = trimmed.split_once('.') {
+            let owner = owner.trim().trim_matches('"');
+            let owner = owner.strip_suffix("_cte").unwrap_or(owner);
+            let field = field.trim().trim_matches('"');
+            if let Some(model) = self.graph.get_model(owner) {
+                if let Some(dim) = model.get_dimension(field) {
+                    return dim.r#type != crate::core::DimensionType::Time;
+                }
+            }
+            return false;
+        }
+        let mut saw_declared = false;
+        for model in self.graph.models() {
+            if let Some(dim) = model.get_dimension(trimmed) {
+                saw_declared = true;
+                if dim.r#type == crate::core::DimensionType::Time {
+                    return false;
+                }
+            }
+        }
+        saw_declared
+    }
+
+    fn rewrite_relative_dates_ast(&self, expr: Expression) -> Result<Expression> {
+        let first_err: std::cell::RefCell<Option<SqlctxError>> = std::cell::RefCell::new(None);
+        let record_err = |err: SqlctxError| {
+            let mut slot = first_err.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(err);
+            }
+        };
+        let emit_canonical = |e: &Expression| -> Result<String> {
+            crate::semantic_input::dialects::emit(e.clone(), SOURCE_DIALECT, SOURCE_DIALECT)
+                .map(|s| s.trim_end().to_string())
+                .map_err(|err| SqlctxError::SqlGeneration(err.to_string()))
+        };
+        let rewritten = polyglot_sql::transform_map(expr, &|node| {
+            if first_err.borrow().is_some() {
+                return Ok(node);
+            }
+            match node {
+                Expression::Eq(mut binary) => {
+                    if !self.is_non_time_dimension_expr(&binary.left) {
+                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
+                            if RelativeDate::is_relative_date(value) {
+                                match emit_canonical(&binary.left) {
+                                    Ok(left_sql) => {
+                                        if let Some(range_sql) =
+                                            RelativeDate::to_range(value, &left_sql)
+                                        {
+                                            match self.parse_where_expr(&range_sql) {
+                                                Ok(parsed) => {
+                                                    return Ok(Expression::Paren(Box::new(
+                                                        polyglot_sql::expressions::Paren {
+                                                            this: parsed,
+                                                            trailing_comments: Vec::new(),
+                                                        },
+                                                    )));
+                                                }
+                                                Err(err) => {
+                                                    record_err(err);
+                                                    return Ok(Expression::Eq(binary));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        record_err(err);
+                                        return Ok(Expression::Eq(binary));
+                                    }
+                                }
+                                if let Some(sql_date) = RelativeDate::parse(value) {
+                                    match parse_semantic_expression(&sql_date) {
+                                        Ok(parsed) => binary.right = parsed,
+                                        Err(err) => record_err(err),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Expression::Eq(binary))
+                }
+                Expression::Neq(mut binary) => {
+                    if !self.is_non_time_dimension_expr(&binary.left) {
+                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
+                            if RelativeDate::is_relative_date(value) {
+                                match emit_canonical(&binary.left) {
+                                    Ok(left_sql) => {
+                                        if let Some(range_sql) =
+                                            RelativeDate::to_range(value, &left_sql)
+                                        {
+                                            match self.parse_where_expr(&format!("NOT ({range_sql})")) {
+                                                Ok(parsed) => return Ok(parsed),
+                                                Err(err) => {
+                                                    record_err(err);
+                                                    return Ok(Expression::Neq(binary));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        record_err(err);
+                                        return Ok(Expression::Neq(binary));
+                                    }
+                                }
+                                if let Some(sql_date) = RelativeDate::parse(value) {
+                                    match parse_semantic_expression(&sql_date) {
+                                        Ok(parsed) => binary.right = parsed,
+                                        Err(err) => record_err(err),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Expression::Neq(binary))
+                }
+                Expression::Gt(mut binary) => {
+                    if !self.is_non_time_dimension_expr(&binary.left) {
+                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
+                            if let Some(sql_date) = RelativeDate::parse(value) {
+                                match parse_semantic_expression(&sql_date) {
+                                    Ok(parsed) => binary.right = parsed,
+                                    Err(err) => record_err(err),
+                                }
+                            }
+                        }
+                    }
+                    Ok(Expression::Gt(binary))
+                }
+                Expression::Gte(mut binary) => {
+                    if !self.is_non_time_dimension_expr(&binary.left) {
+                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
+                            if let Some(sql_date) = RelativeDate::parse(value) {
+                                match parse_semantic_expression(&sql_date) {
+                                    Ok(parsed) => binary.right = parsed,
+                                    Err(err) => record_err(err),
+                                }
+                            }
+                        }
+                    }
+                    Ok(Expression::Gte(binary))
+                }
+                Expression::Lt(mut binary) => {
+                    if !self.is_non_time_dimension_expr(&binary.left) {
+                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
+                            if let Some(sql_date) = RelativeDate::parse(value) {
+                                match parse_semantic_expression(&sql_date) {
+                                    Ok(parsed) => binary.right = parsed,
+                                    Err(err) => record_err(err),
+                                }
+                            }
+                        }
+                    }
+                    Ok(Expression::Lt(binary))
+                }
+                Expression::Lte(mut binary) => {
+                    if !self.is_non_time_dimension_expr(&binary.left) {
+                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
+                            if let Some(sql_date) = RelativeDate::parse(value) {
+                                match parse_semantic_expression(&sql_date) {
+                                    Ok(parsed) => binary.right = parsed,
+                                    Err(err) => record_err(err),
+                                }
+                            }
+                        }
+                    }
+                    Ok(Expression::Lte(binary))
+                }
+                Expression::Between(mut between) => {
+                    if !self.is_non_time_dimension_expr(&between.this) {
+                        if let Some(Literal::String(value)) = crate::core::literal(&between.low) {
+                            if let Some(sql_date) = RelativeDate::parse(value) {
+                                match parse_semantic_expression(&sql_date) {
+                                    Ok(parsed) => between.low = parsed,
+                                    Err(err) => record_err(err),
+                                }
+                            }
+                        }
+                        if let Some(Literal::String(value)) = crate::core::literal(&between.high) {
+                            if let Some(sql_date) = RelativeDate::parse(value) {
+                                match parse_semantic_expression(&sql_date) {
+                                    Ok(parsed) => between.high = parsed,
+                                    Err(err) => record_err(err),
+                                }
+                            }
+                        }
+                    }
+                    Ok(Expression::Between(between))
+                }
+                other => Ok(other),
+            }
+        })
+        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
+        Ok(rewritten)
+    }
+
     fn expand_filter_with_polyglot(&self, filter: &str) -> Result<String> {
         let parsed = self.parse_where_expr(filter)?;
         let mut keys = HashMap::new();
@@ -7121,8 +8068,8 @@ impl<'a> SqlGenerator<'a> {
                     (column.model, column.field),
                     format!(
                         "{}.{}",
-                        self.quote_identifier(&self.model_alias(&model.name)),
-                        self.quote_identifier(&Self::window_dimension_alias(dimension))
+                        Self::quote_canonical_identifier(&self.model_alias(&model.name)),
+                        Self::quote_canonical_identifier(&Self::window_dimension_alias(dimension))
                     ),
                 );
             }
@@ -7139,38 +8086,60 @@ impl<'a> SqlGenerator<'a> {
                     {
                         let alias =
                             self.model_alias(column.model.as_deref().expect("qualified column"));
+                        let key_expr = crate::core::key_expression(
+                            model,
+                            &column.field,
+                            Some(&alias),
+                            SOURCE_DIALECT,
+                        )?;
+                        let canonical_key = crate::semantic_input::dialects::emit(
+                            key_expr,
+                            SOURCE_DIALECT,
+                            SOURCE_DIALECT,
+                        )
+                        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
                         keys.insert(
                             (column.model, column.field.clone()),
-                            format!("({})", self.key_sql(model, &column.field, Some(&alias))?),
+                            format!("({})", canonical_key.trim_end()),
                         );
                     }
                 }
             }
         }
         let parsed = crate::core::replace_semantic_columns(parsed, &keys)?;
+        let parsed = self.rewrite_relative_dates_ast(parsed)?;
         let graph = self.graph;
+        let first_err: std::cell::RefCell<Option<SqlctxError>> = std::cell::RefCell::new(None);
 
         let rewritten = polyglot_sql::transform_map(parsed, &|node| {
-            if let Some(Literal::String(value)) = crate::core::literal(&node) {
-                if let Some(sql_date) = RelativeDate::parse(value) {
-                    return Ok(Expression::Raw(Raw { sql: sql_date }));
-                }
+            if first_err.borrow().is_some() {
+                return Ok(node);
             }
-
             if let Expression::Column(col) = &node {
                 if let Some(table) = &col.table {
                     if let Some(model) = graph.get_model(&table.name) {
                         if let Some(dimension) = model.get_dimension(&col.name.name) {
-                            return Ok(Expression::Raw(Raw {
-                                sql: format!(
-                                    "{}.{}",
-                                    self.quote_identifier(&self.model_alias(&model.name)),
-                                    dimension
-                                        .sql
-                                        .clone()
-                                        .unwrap_or_else(|| self.quote_identifier(&dimension.name))
-                                ),
-                            }));
+                            let role_alias = self.model_alias(&table.name);
+                            match self.dimension_canonical_expression(dimension, &role_alias) {
+                                Ok(mut expanded_expr) => {
+                                    while let Expression::Paren(paren) = expanded_expr {
+                                        expanded_expr = paren.this;
+                                    }
+                                    if matches!(expanded_expr, Expression::Column(_)) {
+                                        return Ok(expanded_expr);
+                                    }
+                                    return Ok(Expression::Paren(Box::new(
+                                        polyglot_sql::expressions::Paren {
+                                            this: expanded_expr,
+                                            trailing_comments: Vec::new(),
+                                        },
+                                    )));
+                                }
+                                Err(err) => {
+                                    *first_err.borrow_mut() = Some(err);
+                                    return Ok(node);
+                                }
+                            }
                         }
                     }
                 }
@@ -7179,6 +8148,9 @@ impl<'a> SqlGenerator<'a> {
             Ok(node)
         })
         .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
 
         self.emit_expression(&rewritten)
     }
@@ -7200,17 +8172,23 @@ impl<'a> SqlGenerator<'a> {
                 continue;
             }
 
-            // Simple expansion: replace model.field with alias.field
+            // Simple fallback expansion: replace model.field with alias.field
             let mut expanded_filter = relative_expanded;
 
             for model in self.graph.models() {
                 let alias = self.model_alias(&model.name);
                 let cte_name = format!("{}_cte", model.name);
 
-                // Replace model references with aliases
                 for dim in &model.dimensions {
-                    let replacement =
-                        format!("{}.{}", self.quote_identifier(&alias), dim.sql_expr());
+                    let replacement = self
+                        .dimension_select_expression(dim, &alias)
+                        .unwrap_or_else(|_| {
+                            format!(
+                                "{}.{}",
+                                self.quote_identifier(&alias),
+                                self.quote_identifier(&dim.name)
+                            )
+                        });
                     let model_pattern = format!("{}.{}", model.name, dim.name);
                     let cte_pattern = format!("{}.{}", cte_name, dim.name);
                     expanded_filter = expanded_filter.replace(&model_pattern, &replacement);
@@ -7218,10 +8196,7 @@ impl<'a> SqlGenerator<'a> {
                 }
             }
 
-            // Expand relative date expressions in quoted strings
-            // e.g., "created_at >= 'last 7 days'" -> "created_at >= CURRENT_DATE - 7"
             expanded_filter = self.expand_relative_dates(&expanded_filter);
-
             expanded.push(expanded_filter);
         }
 
@@ -7230,8 +8205,20 @@ impl<'a> SqlGenerator<'a> {
 
     /// Expand relative date expressions in a filter string
     fn expand_relative_dates(&self, filter: &str) -> String {
+        if let Ok(parsed) = self.parse_where_expr(filter) {
+            if let Ok(rewritten) = self.rewrite_relative_dates_ast(parsed) {
+                if let Ok(emitted) = crate::semantic_input::dialects::emit(
+                    rewritten,
+                    SOURCE_DIALECT,
+                    SOURCE_DIALECT,
+                ) {
+                    return emitted.trim_end().to_string();
+                }
+            }
+        }
+
         static COMPARISON: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r#"^(.+?)\s*(>=|<=|<>|!=|>|<|=)\s*['"](.+?)['"]$"#)
+            regex::Regex::new(r"^(.+?)\s*(>=|<=|<>|!=|>|<|=)\s*'([^']+)'$")
                 .expect("valid relative date comparison regex")
         });
         if let Some(cap) = COMPARISON.captures(filter.trim()) {
@@ -7239,7 +8226,7 @@ impl<'a> SqlGenerator<'a> {
             let operator = cap.get(2).map(|m| m.as_str()).unwrap_or("");
             let value = cap.get(3).map(|m| m.as_str()).unwrap_or("");
 
-            if RelativeDate::is_relative_date(value) {
+            if !self.is_non_time_dimension_ref(column) && RelativeDate::is_relative_date(value) {
                 if operator == "=" {
                     if let Some(range_sql) = RelativeDate::to_range(value, column) {
                         return range_sql;
@@ -7259,21 +8246,7 @@ impl<'a> SqlGenerator<'a> {
             }
         }
 
-        let mut result = filter.to_string();
-
-        // Find quoted strings and try to parse as relative dates
-        static QUOTED: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"'([^']+)'").unwrap());
-        for cap in QUOTED.captures_iter(filter) {
-            let quoted = &cap[0];
-            let inner = &cap[1];
-
-            if let Some(sql_date) = RelativeDate::parse(inner) {
-                result = result.replace(quoted, &sql_date);
-            }
-        }
-
-        result
+        filter.to_string()
     }
 
     /// Check each source grain against the edges actually used by this query.
@@ -7350,28 +8323,38 @@ impl<'a> SqlGenerator<'a> {
 
             // Get SQL with model alias replaced
             let alias = self.model_alias(&model_name);
-            let mut filter_sql = segment.get_sql(&self.quote_identifier(&alias));
-            if physical_segments(model) {
+            let filter_sql = if physical_segments(model) {
+                let canonical_alias = Self::quote_canonical_identifier(&alias);
+                let raw_sql = crate::core::replace_model_placeholder(
+                    &segment.sql,
+                    Some(&canonical_alias),
+                )
+                .unwrap_or_else(|_| segment.get_sql(&canonical_alias));
                 // Bare Cube SQL columns also belong to the segment's source.
                 let mut replacements = HashMap::new();
-                for column in crate::core::outer_semantic_column_references(&filter_sql)? {
+                for column in crate::core::outer_semantic_column_references(&raw_sql)? {
                     if column.model.is_none() {
                         let qualified = format!(
                             "{}.{}",
-                            self.quote_identifier(&alias),
-                            self.quote_identifier(&column.field)
+                            canonical_alias,
+                            Self::quote_canonical_identifier(&column.field)
                         );
                         replacements.insert((None, column.field), qualified);
                     }
                 }
                 if !replacements.is_empty() {
-                    filter_sql =
-                        self.emit_expression(&crate::core::replace_outer_semantic_columns(
-                            parse_semantic_expression(&filter_sql)?,
-                            &replacements,
-                        )?)?;
+                    self.emit_expression(&crate::core::replace_outer_semantic_columns(
+                        parse_semantic_expression(&raw_sql)?,
+                        &replacements,
+                    )?)?
+                } else {
+                    self.emit_expression(&parse_semantic_expression(&raw_sql)?)?
                 }
-            }
+            } else {
+                let target_alias = self.quote_identifier(&alias);
+                crate::core::replace_model_placeholder(&segment.sql, Some(&target_alias))
+                    .unwrap_or_else(|_| segment.get_sql(&target_alias))
+            };
             filters.push(filter_sql);
         }
 
@@ -8432,7 +9415,7 @@ mod tests {
         ] {
             assert!(
                 generator
-                    .preaggregation_filters(&model, preagg, &[expression.into()])
+                    .preaggregation_filters(&model, preagg, &[expression.into()], &[])
                     .unwrap()
                     .is_none(),
                 "{expression}"
@@ -9735,6 +10718,331 @@ cubes:
         assert!(
             !sql.contains("'last 7 days'"),
             "Relative date should be expanded: {sql}"
+        );
+    }
+
+    #[test]
+    fn non_strict_conversion_and_cohort_apply_policies_and_segments() {
+        let mut graph = SemanticGraph::new();
+        let mut events = Model::new("events", "id")
+            .with_table("raw_events")
+            .with_dimension(Dimension::categorical("user_id"))
+            .with_dimension(Dimension::categorical("tenant_id"))
+            .with_dimension(Dimension::categorical("event_type"))
+            .with_dimension(Dimension::time("event_time"))
+            .with_segment(crate::core::Segment::new(
+                "active_only",
+                "{model}.tenant_id != 'blocked'",
+            ));
+        let mut conv = Metric::new("signup_to_buy");
+        conv.r#type = MetricType::Conversion;
+        conv.entity = Some("user_id".into());
+        conv.base_event = Some("event_type = 'signup'".into());
+        conv.conversion_event = Some("event_type = 'buy'".into());
+        conv.fill_nulls_with = Some(serde_json::json!(0));
+        events.metrics.push(conv);
+
+        let mut cohort = Metric::new("weekly_cohort");
+        cohort.r#type = MetricType::Cohort;
+        cohort.agg = Some(Aggregation::Count);
+        cohort.entity = Some("events.user_id".into());
+        cohort.filters = vec!["{model}.tenant_id = 'acme'".into()];
+        cohort.inner_metrics = Some(vec![CohortInnerMetric {
+            name: "purchases".into(),
+            agg: Some(Aggregation::Sum),
+            sql: Some("amount".into()),
+        }]);
+        cohort.having = Some("purchases > 0".into());
+        events.metrics.push(cohort);
+
+        events.security = Some(crate::core::SecurityPolicy {
+            access: crate::core::AccessRule::Bool(true),
+            row_filters: vec!["{model}.tenant_id = '{{ user.tenant }}'".into()],
+        });
+        graph.add_model(events).unwrap();
+
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("tenant".to_string(), serde_json::json!("acme"));
+
+        let mut conv_query = SemanticQuery::new()
+            .with_metrics(vec!["events.signup_to_buy".into()])
+            .with_segments(vec!["events.active_only".into()]);
+        conv_query.user_attributes = Some(attrs.clone());
+        let conv_sql = SqlGenerator::new(&graph).generate(&conv_query).unwrap();
+        assert!(conv_sql.contains("'acme'"), "RLS missing from conversion: {conv_sql}");
+        assert!(conv_sql.contains("'blocked'"), "segment missing from conversion: {conv_sql}");
+        assert!(conv_sql.contains("COALESCE("), "fill_nulls_with missing from conversion: {conv_sql}");
+
+        let mut cohort_query = SemanticQuery::new()
+            .with_metrics(vec!["events.weekly_cohort".into()])
+            .with_segments(vec!["events.active_only".into()]);
+        cohort_query.user_attributes = Some(attrs);
+        let cohort_sql = SqlGenerator::new(&graph).generate(&cohort_query).unwrap();
+        assert!(cohort_sql.contains("'acme'"), "RLS missing from cohort: {cohort_sql}");
+        assert!(cohort_sql.contains("'blocked'"), "segment missing from cohort: {cohort_sql}");
+    }
+
+    #[test]
+    fn order_by_rejects_sql_injection_payloads() {
+        let graph = create_test_graph();
+        let generator = SqlGenerator::new(&graph);
+        for malicious in [
+            "revenue ASC; DROP TABLE orders --",
+            "1; DROP TABLE orders --",
+            "revenue + (SELECT COUNT(*) FROM secret)",
+            "0 DESC",
+        ] {
+            let query = SemanticQuery::new()
+                .with_metrics(vec!["orders.revenue".into()])
+                .with_order_by(vec![malicious.into()]);
+            assert!(
+                generator.generate(&query).is_err(),
+                "expected ORDER BY injection rejection for: {malicious}"
+            );
+            assert!(
+                generator.simple_order_clause(&[malicious.into()]).is_err(),
+                "expected simple_order_clause injection rejection for: {malicious}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_caller_filters_reject_internal_cte_qualifiers() {
+        let graph = create_test_graph();
+        let generator = SqlGenerator::new(&graph);
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_filters(vec!["customers_cte.segment = 'vip'".into()]);
+        let err = generator.generate(&query).unwrap_err();
+        assert!(
+            err.to_string().contains("customers_cte"),
+            "expected _cte qualifier rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn bigquery_backtick_escaping_and_cross_dialect_intermediate_sql() {
+        let mut graph = SemanticGraph::new();
+        let orders = Model::new("orders", "id")
+            .with_table("orders")
+            .with_dimension(Dimension::categorical("status"))
+            .with_dimension(Dimension::categorical("Order Name").with_sql("order_name"))
+            .with_metric(Metric::sum("revenue", "amount"))
+            .with_metric(Metric::count("order_count"))
+            .with_metric(Metric::ratio("aov", "revenue", "order_count"));
+        graph.add_model(orders).unwrap();
+
+        let bq = SqlGenerator::new(&graph).with_dialect(DialectType::BigQuery);
+        assert_eq!(bq.quote_identifier(r"a`b\c"), r"`a\`b\\c`");
+        let mut bq_query = SemanticQuery::new()
+            .with_metrics(vec!["orders.aov".into()])
+            .with_dimensions(vec!["orders.Order Name".into()])
+            .with_filters(vec!["orders.status = 'paid'".into()])
+            .with_limit(10);
+        bq_query
+            .aliases
+            .insert("orders.aov".into(), r"x`y\z".into());
+        let bq_sql = bq.generate(&bq_query).unwrap();
+        assert!(bq_sql.contains("`Order Name`"), "{bq_sql}");
+        assert!(
+            bq_sql.contains(r"`x\`y\\z`"),
+            "BigQuery alias_result must escape backticks and backslashes: {bq_sql}"
+        );
+
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["orders.aov".into()])
+            .with_dimensions(vec!["orders.Order Name".into()])
+            .with_filters(vec!["orders.status = 'paid'".into()])
+            .with_limit(10);
+
+        let pg = SqlGenerator::new(&graph).with_dialect(DialectType::PostgreSQL);
+        let pg_sql = pg
+            .generate(
+                &SemanticQuery::new()
+                    .with_metrics(vec!["orders.aov".into()])
+                    .with_dimensions(vec!["orders.status".into()])
+                    .with_filters(vec!["orders.revenue > 10".into()]),
+            )
+            .unwrap();
+        assert!(
+            pg_sql.contains("DOUBLE PRECISION"),
+            "expected Postgres safe_divide cast: {pg_sql}"
+        );
+        assert!(
+            !pg_sql.contains("HAVING revenue > 10"),
+            "Postgres HAVING must expand metric alias: {pg_sql}"
+        );
+
+        let tsql = SqlGenerator::new(&graph).with_dialect(DialectType::TSQL);
+        let tsql_sql = tsql.generate(&query).unwrap();
+        assert!(tsql_sql.contains("CAST(") && tsql_sql.contains("AS FLOAT)"), "{tsql_sql}");
+        assert!(tsql_sql.contains("FETCH NEXT 10 ROWS ONLY"), "{tsql_sql}");
+        assert!(!tsql_sql.contains("\nLIMIT 10"), "{tsql_sql}");
+    }
+
+    #[test]
+    fn computed_dimension_and_role_alias_filters_expand_without_corruption() {
+        let mut graph = SemanticGraph::new();
+        let customers = Model::new("customers", "id")
+            .with_table("customers")
+            .with_dimension(Dimension::categorical("country"));
+        let mut buyer_rel = Relationship::many_to_one("customers").with_keys("buyer_id", "id");
+        buyer_rel.name = "buyer".into();
+        buyer_rel.target_model = Some("customers".into());
+        let mut seller_rel = Relationship::many_to_one("customers").with_keys("seller_id", "id");
+        seller_rel.name = "seller".into();
+        seller_rel.target_model = Some("customers".into());
+        let orders = Model::new("orders", "id")
+            .with_table("orders")
+            .with_dimension(
+                Dimension::categorical("tier")
+                    .with_sql("CASE WHEN amount > 100 THEN 'high' ELSE 'low' END"),
+            )
+            .with_dimension(Dimension::categorical("campaign_name"))
+            .with_dimension(Dimension::time("created_at"))
+            .with_metric(Metric::sum("revenue", "amount"))
+            .with_relationship(buyer_rel)
+            .with_relationship(seller_rel);
+        graph.add_model(customers).unwrap();
+        graph.add_model(orders).unwrap();
+
+        let generator = SqlGenerator::new(&graph);
+        let computed = generator
+            .expand_filter_with_polyglot("orders.tier = 'high'")
+            .unwrap();
+        assert!(
+            !computed.contains("orders_cte.CASE"),
+            "computed dim must not be prefixed directly: {computed}"
+        );
+        assert!(computed.contains("orders_cte.amount"), "{computed}");
+
+        let role_filter = generator
+            .expand_filter_with_polyglot("buyer.country = seller.country")
+            .unwrap();
+        assert!(
+            role_filter.contains("buyer_cte.country") && role_filter.contains("seller_cte.country"),
+            "role aliases must remain distinct: {role_filter}"
+        );
+
+        let cat_literal = generator
+            .expand_relative_dates("orders.campaign_name = 'this month'")
+            .to_string();
+        assert!(
+            cat_literal.contains("'this month'"),
+            "categorical literal must not be rewritten as relative date: {cat_literal}"
+        );
+
+        let quoted_ident = generator
+            .expand_relative_dates("orders.created_at = \"today\"")
+            .to_string();
+        assert!(
+            quoted_ident.contains("\"today\""),
+            "double-quoted identifier must not be rewritten as relative date: {quoted_ident}"
+        );
+    }
+
+    #[test]
+    fn preaggregation_routing_handles_ungrouped_count_mixed_having_and_tsql() {
+        let mut graph = SemanticGraph::new();
+        let mut filtered_count = Metric::count("paid_orders");
+        filtered_count.filters = vec!["status = 'paid'".into()];
+        let mut col_count = Metric::count("nonnull_amount");
+        col_count.sql = Some("amount".into());
+        let preagg = crate::core::PreAggregation {
+            name: "by_pk".into(),
+            preagg_type: crate::core::PreAggregationType::Rollup,
+            sql: None,
+            rollups: None,
+            union_with_source_data: false,
+            measures: Some(vec![
+                "revenue".into(),
+                "paid_orders".into(),
+                "nonnull_amount".into(),
+            ]),
+            dimensions: Some(vec!["id".into(), "status".into()]),
+            time_dimension: None,
+            granularity: None,
+            partition_granularity: None,
+            build_range_start: None,
+            build_range_end: None,
+            scheduled_refresh: true,
+            refresh_key: None,
+            indexes: None,
+            meta: None,
+        };
+        let mut orders = Model::new("orders", "id")
+            .with_table("orders")
+            .with_dimension(Dimension::categorical("id"))
+            .with_dimension(Dimension::categorical("status"))
+            .with_metric(Metric::sum("revenue", "amount"))
+            .with_metric(filtered_count)
+            .with_metric(col_count);
+        orders.pre_aggregations.push(preagg);
+        graph.add_model(orders).unwrap();
+
+        let generator = SqlGenerator::new(&graph);
+        for metric in ["orders.paid_orders", "orders.nonnull_amount"] {
+            let mut query = SemanticQuery::new()
+                .with_metrics(vec![metric.into()])
+                .with_dimensions(vec!["orders.id".into()]);
+            query.ungrouped = true;
+            query.use_preaggregations = true;
+            let sql = generator.generate(&query).unwrap();
+            assert!(
+                !sql.contains("used_preagg=true"),
+                "ungrouped filtered/non-* COUNT must not use rollup: {sql}"
+            );
+        }
+
+        // Mixed metric + ungrouped dimension OR filter cannot push into HAVING on rollup
+        let mut mixed = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_filters(vec!["orders.revenue > 10 OR orders.status = 'paid'".into()]);
+        mixed.use_preaggregations = true;
+        let mixed_sql = generator.generate(&mixed).unwrap();
+        assert!(
+            !mixed_sql.contains("used_preagg=true"),
+            "mixed metric + ungrouped dimension OR must not route to rollup HAVING: {mixed_sql}"
+        );
+
+        // T-SQL rollup uses full GROUP BY expressions and OFFSET/FETCH instead of GROUP BY 1 / LIMIT
+        let tsql = SqlGenerator::new(&graph).with_dialect(DialectType::TSQL);
+        let mut tsql_query = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_dimensions(vec!["orders.status".into()])
+            .with_limit(5);
+        tsql_query.use_preaggregations = true;
+        let tsql_sql = tsql.generate(&tsql_query).unwrap();
+        assert!(tsql_sql.contains("used_preagg=true"), "{tsql_sql}");
+        assert!(tsql_sql.contains("GROUP BY status"), "{tsql_sql}");
+        assert!(!tsql_sql.contains("GROUP BY 1"), "{tsql_sql}");
+        assert!(tsql_sql.contains("FETCH NEXT 5 ROWS ONLY"), "{tsql_sql}");
+    }
+
+    #[test]
+    fn forward_only_one_to_many_triggers_fanout_preaggregation() {
+        let mut graph = SemanticGraph::new();
+        let mut rel = Relationship::one_to_many("items").with_keys("id", "order_id");
+        rel.metadata = Some(serde_json::json!({ "reversible": false }));
+        let orders = Model::new("orders", "id")
+            .with_table("orders")
+            .with_dimension(Dimension::categorical("status"))
+            .with_metric(Metric::sum("order_total", "amount"))
+            .with_relationship(rel);
+        let items = Model::new("items", "id")
+            .with_table("items")
+            .with_metric(Metric::sum("item_qty", "qty"));
+        graph.add_model(orders).unwrap();
+        graph.add_model(items).unwrap();
+
+        let generator = SqlGenerator::new(&graph);
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["orders.order_total".into(), "items.item_qty".into()])
+            .with_dimensions(vec!["orders.status".into()]);
+        let sql = generator.generate(&query).unwrap();
+        assert!(
+            sql.contains("orders_preagg") || sql.contains("ROW_NUMBER()"),
+            "forward_only one_to_many must guard against fanout: {sql}"
         );
     }
 }
