@@ -24,10 +24,16 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/cte_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/pivotref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -68,12 +74,15 @@ optional_ptr<CatalogEntry> FindRelation(ClientContext &context, const string &ca
 }
 
 string ApplyMeasureDefinition(const string &snapshot, const string &content) {
-    auto result = sqlctx_snapshot_apply(snapshot.c_str(), "", "measure_view", content.c_str(), true);
-    string error = result.error ? result.error : "";
-    string updated = result.snapshot ? result.snapshot : "";
-    sqlctx_free_snapshot_result(result);
-    if (!error.empty()) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
-    return updated;
+    struct SnapshotOwner {
+        explicit SnapshotOwner(SqlctxSnapshotResult result) : result(result) {}
+        ~SnapshotOwner() { sqlctx_free_snapshot_result(result); }
+        SnapshotOwner(const SnapshotOwner &) = delete;
+        SnapshotOwner &operator=(const SnapshotOwner &) = delete;
+        SqlctxSnapshotResult result;
+    } owner(sqlctx_snapshot_apply(snapshot.c_str(), "", "measure_view", content.c_str(), true));
+    if (owner.result.error) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(owner.result.error));
+    return owner.result.snapshot ? string(owner.result.snapshot) : "";
 }
 
 unique_ptr<SelectStatement> NativeMeasureQuery(ClientContext &context, const SqlctxMeasureDefinition &definition,
@@ -101,15 +110,19 @@ unique_ptr<SelectStatement> NativeMeasureQuery(ClientContext &context, const Sql
             string projection = slot;
             if (virtual_measures.count(name)) {
                 auto sql = "SELECT " + QuotedName(key) + "." + QuotedName(name) + " FROM " + QuotedName(key);
-                auto result = compiler.Rewrite(sql);
-                string compiled = result.sql ? result.sql : "";
-                string error = result.error ? result.error : "";
-                sqlctx_free_result(result);
-                if (!error.empty()) throw BinderException("sqlctx: %s", SqlctxErrorText(error));
+                struct RewriteOwner {
+                    explicit RewriteOwner(SqlctxRewriteResult result) : result(result) {}
+                    ~RewriteOwner() { sqlctx_free_result(result); }
+                    RewriteOwner(const RewriteOwner &) = delete;
+                    RewriteOwner &operator=(const RewriteOwner &) = delete;
+                    SqlctxRewriteResult result;
+                } owner(compiler.Rewrite(sql));
+                if (owner.result.error) throw BinderException("sqlctx: %s", SqlctxErrorText(owner.result.error));
+                string compiled = owner.result.sql ? owner.result.sql : "";
                 auto message = "SQLCtx measure '" + name + "' requires LOAD sqlctx before querying this view";
                 // Bind the real metric expression to retain its type and source
                 // dependencies, but never evaluate it as a row-level value.
-                projection = "CASE WHEN true THEN error('" + StringUtil::Replace(message, "'", "''") +
+                projection = "CASE WHEN true THEN system.main.error('" + StringUtil::Replace(message, "'", "''") +
                              "') ELSE (" + compiled + ") END";
             }
             projections.push_back(projection + " AS " + QuotedName(name));
@@ -212,10 +225,16 @@ public:
         if (entries.empty()) return;
         if (context.transaction.HasActiveTransaction() &&
             ValidChecker::IsInvalidated(context.transaction.ActiveTransaction())) return;
+        // Claim pending entries before mutating catalogs so an exception cannot
+        // leave entries non-empty and brick every subsequent QueryBegin.
+        auto pending = std::move(entries);
+        entries.clear();
+        remaining_queries = 0;
+        deferred = false;
         bool own_transaction = !context.transaction.HasActiveTransaction();
         if (own_transaction) context.transaction.BeginTransaction();
         try {
-            for (auto i = entries.rbegin(); i != entries.rend(); ++i) {
+            for (auto i = pending.rbegin(); i != pending.rend(); ++i) {
                 auto current = FindRelation(context, i->catalog, i->schema, i->name);
                 // A failed batch may already have rolled back its creation.
                 if (!current || !SqlctxIsNativeMeasureView(*current) ||
@@ -239,8 +258,6 @@ public:
                 }
             }
             if (own_transaction) context.transaction.Commit();
-            entries.clear();
-            remaining_queries = 0;
         } catch (...) {
             if (own_transaction && context.transaction.HasActiveTransaction()) context.transaction.Rollback(nullptr);
             throw;
@@ -546,7 +563,7 @@ void RefreshSqlctxNativeMeasureView(ClientContext &context, const SqlctxMeasureT
         // binds it. Preserve the normal native-view metadata refresh, including
         // source type changes that only become visible when a view is bound.
         auto &view = entry->Cast<ViewCatalogEntry>();
-        auto projection = dynamic_cast<const MeasureCatalogProjection *>(view.query->node.get());
+        auto projection = dynamic_cast<MeasureCatalogProjection *>(view.query->node.get());
         if (projection) {
             // The guarded SELECT contains the actual aggregate expressions,
             // whose result types may have changed since the original bind.
@@ -554,6 +571,23 @@ void RefreshSqlctxNativeMeasureView(ClientContext &context, const SqlctxMeasureT
             auto &stored = info->Cast<CreateViewInfo>();
             stored.query->node = projection->guarded->Copy();
             Binder::CreateBinder(context)->BindCreateViewInfo(stored);
+            for (idx_t i = 0; i < projection->select_list.size() && i < stored.types.size(); ++i) {
+                auto &item = projection->select_list[i];
+                if (!item || item->GetExpressionClass() != ExpressionClass::CAST) continue;
+                auto alias = item->GetAlias();
+                auto &cast = item->Cast<CastExpression>();
+#if SQLCTX_NEW_EXPRESSION_API
+                auto inner = std::move(cast.ChildMutable());
+#else
+                auto inner = std::move(cast.child);
+#endif
+                if (stored.types[i].id() != LogicalTypeId::SQLNULL) {
+                    item = make_uniq<CastExpression>(stored.types[i], std::move(inner));
+                } else {
+                    item = std::move(inner);
+                }
+                item->SetAlias(std::move(alias));
+            }
             view.UpdateBinding(stored.types, stored.names);
         } else {
             view.BindView(context, BindViewAction::FORCE_REBIND);
@@ -602,10 +636,113 @@ void AppendSqlctxNativeMeasureViews(ClientContext &context, SqlctxCatalogSnapsho
     }
 }
 
-void RelocateSqlctxSources(QueryNode &query, const string &old_catalog, const string &new_catalog) {
-    if (old_catalog.empty() || StringUtil::CIEquals(old_catalog, new_catalog)) return;
-    std::function<void(ParsedExpression &)> expression;
-    expression = [&](ParsedExpression &value) {
+namespace {
+
+struct RelocateScope {
+    case_insensitive_set_t aliases;
+    // Lowercased "schema\0table" keys for unaliased BaseTableRefs whose catalog matched old_catalog.
+    case_insensitive_set_t relocated_tables;
+};
+
+string RelocateTableKey(const string &schema, const string &table) {
+    return schema + string(1, '\0') + table;
+}
+
+class SourceRelocator {
+public:
+    SourceRelocator(const string &old_catalog, const string &new_catalog)
+        : old_catalog(old_catalog), new_catalog(new_catalog) {}
+
+    void Query(QueryNode &node, const RelocateScope &outer) {
+        auto scope = outer;
+        for (auto &cte : node.cte_map.map) {
+#if SQLCTX_NEW_IDENTIFIER_API
+            Query(*cte.second->query_node, scope);
+#else
+            Query(*cte.second->query->node, scope);
+#endif
+        }
+        if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+            for (auto &child : node.Cast<SetOperationNode>().children) Query(*child, scope);
+        } else if (node.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+            auto &recursive = node.Cast<RecursiveCTENode>();
+            Query(*recursive.left, scope);
+            Query(*recursive.right, scope);
+        } else if (node.type == QueryNodeType::CTE_NODE) {
+            auto &cte = node.Cast<CTENode>();
+            Query(*cte.query, scope);
+            Query(*cte.child, scope);
+        } else if (node.type == QueryNodeType::SELECT_NODE) {
+            auto &select = node.Cast<SelectNode>();
+            if (select.from_table) Table(*select.from_table, scope);
+            for (auto &expr : select.select_list) if (expr) Expression(*expr, scope);
+            for (auto &expr : select.groups.group_expressions) if (expr) Expression(*expr, scope);
+            if (select.where_clause) Expression(*select.where_clause, scope);
+            if (select.having) Expression(*select.having, scope);
+            if (select.qualify) Expression(*select.qualify, scope);
+        }
+        ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, [&](unique_ptr<ParsedExpression> &expr) {
+            if (expr) Expression(*expr, scope);
+        });
+    }
+
+private:
+    const string &old_catalog;
+    const string &new_catalog;
+
+    void Table(TableRef &ref, RelocateScope &scope) {
+        if (ref.type == TableReferenceType::BASE_TABLE) {
+            auto &table = ref.Cast<BaseTableRef>();
+            string catalog, schema, name;
+#if SQLCTX_QUALIFIED_TABLE_API
+            auto &qualified = table.GetQualifiedName();
+            catalog = SqlctxName(qualified.Catalog());
+            schema = SqlctxName(qualified.Schema());
+            name = SqlctxName(qualified.Name());
+            bool matched = StringUtil::CIEquals(catalog, old_catalog);
+            if (matched) table.SetQualifiedName(Identifier(new_catalog), qualified.Schema(), qualified.Name());
+#else
+            catalog = table.catalog_name;
+            schema = table.schema_name;
+            name = table.table_name;
+            bool matched = StringUtil::CIEquals(catalog, old_catalog);
+            if (matched) table.catalog_name = new_catalog;
+#endif
+            auto alias = ref.alias.empty() ? name : SqlctxName(ref.alias);
+            if (!alias.empty()) scope.aliases.insert(alias);
+            if (matched && ref.alias.empty() && !schema.empty() && !name.empty()) {
+                scope.relocated_tables.insert(RelocateTableKey(schema, name));
+            }
+        } else if (ref.type == TableReferenceType::SUBQUERY) {
+            auto &sub = ref.Cast<SubqueryRef>();
+            if (sub.subquery && sub.subquery->node) Query(*sub.subquery->node, scope);
+            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
+        } else if (ref.type == TableReferenceType::JOIN) {
+            auto &join = ref.Cast<JoinRef>();
+            if (join.left) Table(*join.left, scope);
+            if (join.right) Table(*join.right, scope);
+            if (join.condition) Expression(*join.condition, scope);
+        } else if (ref.type == TableReferenceType::PIVOT) {
+            auto &pivot = ref.Cast<PivotRef>();
+            if (pivot.source) Table(*pivot.source, scope);
+            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
+            ParsedExpressionIterator::EnumerateTableRefChildren(ref, [&](unique_ptr<ParsedExpression> &expr) {
+                if (expr) Expression(*expr, scope);
+            });
+        } else if (ref.type == TableReferenceType::TABLE_FUNCTION) {
+            auto &fn = ref.Cast<TableFunctionRef>();
+            if (fn.subquery && fn.subquery->node) Query(*fn.subquery->node, scope);
+            if (fn.function) Expression(*fn.function, scope);
+            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
+        } else {
+            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
+            ParsedExpressionIterator::EnumerateTableRefChildren(ref, [&](unique_ptr<ParsedExpression> &expr) {
+                if (expr) Expression(*expr, scope);
+            });
+        }
+    }
+
+    void Expression(ParsedExpression &value, const RelocateScope &scope) {
         if (value.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &column = value.Cast<ColumnRefExpression>();
 #if SQLCTX_NEW_EXPRESSION_API
@@ -613,33 +750,34 @@ void RelocateSqlctxSources(QueryNode &query, const string &old_catalog, const st
 #else
             auto &parts = column.column_names;
 #endif
-            if (parts.size() >= 4 && StringUtil::CIEquals(SqlctxName(parts[0]), old_catalog)) {
+            // Only relocate catalog.schema.table.col... when parts[0] is not
+            // shadowed by a local relation alias and (parts[1], parts[2]) matches
+            // an unaliased table in scope whose catalog was relocated. This avoids
+            // corrupting 4+ part STRUCT paths (e.g. alias.a.b.c).
+            if (parts.size() >= 4 && StringUtil::CIEquals(SqlctxName(parts[0]), old_catalog) &&
+                !scope.aliases.count(old_catalog) &&
+                scope.relocated_tables.count(RelocateTableKey(SqlctxName(parts[1]), SqlctxName(parts[2])))) {
                 if (new_catalog.empty()) parts.erase(parts.begin());
                 else parts[0] = SqlctxIdentifier(new_catalog);
             }
         } else if (value.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 #if SQLCTX_NEW_EXPRESSION_API
-            RelocateSqlctxSources(*value.Cast<SubqueryExpression>().Subquery()->node, old_catalog, new_catalog);
+            auto &sub = value.Cast<SubqueryExpression>().SubqueryMutable();
 #else
-            RelocateSqlctxSources(*value.Cast<SubqueryExpression>().subquery->node, old_catalog, new_catalog);
+            auto &sub = value.Cast<SubqueryExpression>().subquery;
 #endif
+            if (sub && sub->node) Query(*sub->node, scope);
         }
-        ParsedExpressionIterator::EnumerateChildren(value, [&](ParsedExpression &child) { expression(child); });
-    };
-    ParsedExpressionIterator::EnumerateQueryNodeChildren(query,
-        [&](unique_ptr<ParsedExpression> &value) { expression(*value); },
-        [&](TableRef &ref) {
-            if (ref.type != TableReferenceType::BASE_TABLE) return;
-            auto &table = ref.Cast<BaseTableRef>();
-#if SQLCTX_QUALIFIED_TABLE_API
-            auto &name = table.GetQualifiedName();
-            if (StringUtil::CIEquals(SqlctxName(name.Catalog()), old_catalog)) {
-                table.SetQualifiedName(Identifier(new_catalog), name.Schema(), name.Name());
-            }
-#else
-            if (StringUtil::CIEquals(table.catalog_name, old_catalog)) table.catalog_name = new_catalog;
-#endif
-        });
+        ParsedExpressionIterator::EnumerateChildren(value, [&](ParsedExpression &child) { Expression(child, scope); });
+    }
+};
+
+} // namespace
+
+void RelocateSqlctxSources(QueryNode &query, const string &old_catalog, const string &new_catalog) {
+    if (old_catalog.empty() || StringUtil::CIEquals(old_catalog, new_catalog)) return;
+    RelocateScope root;
+    SourceRelocator(old_catalog, new_catalog).Query(query, root);
 }
 
 case_insensitive_map_t<string> SqlctxMeasureModelNames(ClientContext &context, const SqlctxCatalogSnapshot &snapshot) {
@@ -661,9 +799,17 @@ string ResolveSqlctxCatalogModel(ClientContext &context, const SqlctxCatalogSnap
     if (name.empty()) return name;
     Parser parser(SqlctxBuiltinParserOptions());
     parser.ParseQuery("SELECT * FROM " + name);
-    if (parser.statements.size() != 1) throw ParserException("Expected one semantic model name");
-    auto &select = parser.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>();
-    if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE) {
+    if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+        throw ParserException("Expected one semantic model name");
+    }
+    auto &select_stmt = parser.statements[0]->Cast<SelectStatement>();
+    if (!select_stmt.node || select_stmt.node->type != QueryNodeType::SELECT_NODE ||
+        !select_stmt.node->modifiers.empty() || !select_stmt.node->cte_map.map.empty()) {
+        throw ParserException("Expected a semantic model name");
+    }
+    auto &select = select_stmt.node->Cast<SelectNode>();
+    if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE ||
+        select.where_clause || select.having || select.qualify) {
         throw ParserException("Expected a semantic model name");
     }
     auto &table = select.from_table->Cast<BaseTableRef>();
@@ -731,17 +877,19 @@ ParserExtensionPlanResult PlanSqlctxMeasureView(ClientContext &context, const st
     // Keep ordinary MODEL definitions separate from native measure views.
     if (!target.temporary && StringUtil::CIEquals(target.schema, DEFAULT_SCHEMA)) {
         auto snapshot = ReadSqlctxCatalog(context, target.catalog);
-        auto models = sqlctx_snapshot_list_models(snapshot.payload.c_str());
-        string conflict;
-        for (idx_t i = 0; !models.error && i < models.count; ++i) {
-            if (StringUtil::CIEquals(models.models[i].name, target.name) && !models.models[i].is_measure_view) {
-                conflict = target.name;
+        struct ModelsOwner {
+            explicit ModelsOwner(SqlctxModelList models) : models(models) {}
+            ~ModelsOwner() { sqlctx_free_model_list(models); }
+            ModelsOwner(const ModelsOwner &) = delete;
+            ModelsOwner &operator=(const ModelsOwner &) = delete;
+            SqlctxModelList models;
+        } owner(sqlctx_snapshot_list_models(snapshot.payload.c_str()));
+        if (owner.models.error) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(owner.models.error));
+        for (idx_t i = 0; i < owner.models.count; ++i) {
+            if (StringUtil::CIEquals(owner.models.models[i].name, target.name) && !owner.models.models[i].is_measure_view) {
+                throw CatalogException("'%s' is not a SQLCtx measure view; cannot replace the model", target.name);
             }
         }
-        string error = models.error ? models.error : "";
-        sqlctx_free_model_list(models);
-        if (!error.empty()) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
-        if (!conflict.empty()) throw CatalogException("'%s' is not a SQLCtx measure view; cannot replace the model", conflict);
     }
     auto definition = LowerSqlctxMeasureView(context, sql, key);
     info->query = NativeMeasureQuery(context, definition, key);
