@@ -114,12 +114,32 @@ def _quoted_end(sql: str, start: int, closing: str) -> int:
     return len(sql)
 
 
-def protected_sql_spans(sql: str) -> Iterator[tuple[int, int, str]]:
+_BRACKET_IDENTIFIER_DIALECTS = frozenset({"tsql", "mssql", "sqlserver"})
+
+
+def _is_simple_bracket_identifier(sql: str, start: int, end: int) -> bool:
+    """Return whether ``sql[start:end]`` is a standalone single-word bracket identifier.
+
+    Rejects array literals (``[{model}.a, {model}.b]``), placeholders
+    (``[{model}]``), and array subscripts (``arr[idx]``, ``arr[0]``, ``f()[i]``).
+    """
+    if end <= start + 2 or sql[end - 1] != "]":
+        return False
+    # A preceding identifier character, closing paren, or closing bracket indicates
+    # an array subscript or ARRAY[...] literal rather than a T-SQL quoted identifier.
+    if start > 0 and (sql[start - 1].isalnum() or sql[start - 1] in "_)]"):
+        return False
+    inner = sql[start + 1 : end - 1]
+    return bool(inner) and (inner[0].isalpha() or inner[0] == "_") and all(c.isalnum() or c == "_" for c in inner)
+
+
+def protected_sql_spans(sql: str, *, dialect: str | None = None) -> Iterator[tuple[int, int, str]]:
     """Yield non-code SQL spans as ``(start, end, kind)`` triples.
 
     This lexical boundary deliberately recognizes only quoting/comment forms;
     semantic decisions remain SQLGlot's responsibility.
     """
+    dialect_name = (dialect or "").lower()
     i = 0
     while i < len(sql):
         if sql.startswith("--", i):
@@ -150,10 +170,17 @@ def protected_sql_spans(sql: str) -> Iterator[tuple[int, int, str]]:
             i = end
             continue
         if ch == "[":
-            end = _quoted_end(sql, i, "]")
-            yield i, end, "quoted_identifier"
-            i = end
-            continue
+            if dialect_name in _BRACKET_IDENTIFIER_DIALECTS:
+                end = _quoted_end(sql, i, "]")
+                yield i, end, "quoted_identifier"
+                i = end
+                continue
+            if dialect is None:
+                end = _quoted_end(sql, i, "]")
+                if _is_simple_bracket_identifier(sql, i, end):
+                    yield i, end, "quoted_identifier"
+                    i = end
+                    continue
         if ch == "$":
             if sql.startswith("${", i):
                 end = sql.find("}", i + 2)
@@ -180,7 +207,7 @@ def protected_sql_spans(sql: str) -> Iterator[tuple[int, int, str]]:
 
 
 def mask_sql_literals_comments_and_quoted_identifiers(
-    sql: str, *, kinds: set[str] | frozenset[str] | None = None
+    sql: str, *, kinds: set[str] | frozenset[str] | None = None, dialect: str | None = None
 ) -> str:
     """Mask non-code spans without changing source offsets.
 
@@ -189,7 +216,7 @@ def mask_sql_literals_comments_and_quoted_identifiers(
     while every executable token retains its original offset.
     """
     chars = list(sql)
-    for start, end, kind in protected_sql_spans(sql):
+    for start, end, kind in protected_sql_spans(sql, dialect=dialect):
         if kinds is not None and kind not in kinds:
             continue
         if kind == "comment":
@@ -210,7 +237,7 @@ def parse_sql_fragment(
     mask_kinds: set[str] | frozenset[str] | None = None,
 ) -> exp.Expression | None:
     source = (
-        mask_sql_literals_comments_and_quoted_identifiers(sql, kinds=mask_kinds)
+        mask_sql_literals_comments_and_quoted_identifiers(sql, kinds=mask_kinds, dialect=dialect)
         if mask_protected or mask_kinds is not None
         else sql
     )
@@ -295,11 +322,11 @@ def rewrite_sql_column_spans(
     return rewritten
 
 
-def replace_outside_sql_protected(sql: str, old: str, new: str) -> str:
+def replace_outside_sql_protected(sql: str, old: str, new: str, *, dialect: str | None = None) -> str:
     """Replace literal placeholder text only in executable SQL spans."""
     out: list[str] = []
     cursor = 0
-    for start, end, kind in protected_sql_spans(sql):
+    for start, end, kind in protected_sql_spans(sql, dialect=dialect):
         out.append(sql[cursor:start].replace(old, new))
         protected = sql[start:end]
         out.append(new if kind == "placeholder" and protected == old else protected)

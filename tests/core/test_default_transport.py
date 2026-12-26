@@ -74,11 +74,12 @@ def test_typed_fallback_preserves_controls_and_reason(monkeypatch, native_stub, 
         assert layer.last_engine_selection["engine"] == "python"
         assert str(error) in layer.last_engine_selection["reason"]
         layer.graph.models["orders"].security = SecurityPolicy(row_filters=["tenant = {{ user.tenant }}"])
-        assert layer.sql(QUERY, user_attributes={"tenant": 1}).fetchone() == (42,)
-        assert layer.sql(QUERY, user_attributes={"tenant": 2}).fetchone() == (7,)
-        assert layer.last_engine_selection["engine"] == "python"
-        assert str(error) in layer.last_engine_selection["reason"]
-        assert calls == [None, {"tenant": 1}, {"tenant": 2}]
+        # Under active security controls, Rust backend/capability errors must fail closed
+        # rather than silently falling back to Python.
+        with pytest.raises(type(error)):
+            layer.sql(QUERY, user_attributes={"tenant": 1})
+        assert calls == [None, {"tenant": 1}]
+        native_stub.statement = NativeTransportStub("raw_orders", "amount").statement
         with pytest.raises(SecurityError, match="non-semantic source"):
             layer.sql("select * from raw_orders")
 

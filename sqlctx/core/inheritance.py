@@ -1,32 +1,92 @@
 """Inheritance utilities for models and metrics."""
 
-from sqlctx.core.dimension import Dimension
+from contextlib import contextmanager
+
+from sqlctx.core.governance import GOVERNANCE_FIELDS
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
-from sqlctx.core.pre_aggregation import Index, PreAggregation, RefreshKey
+from sqlctx.core.registry import reset_current_layer, set_current_layer
 from sqlctx.core.relationship import Relationship
-from sqlctx.core.segment import Segment
+from sqlctx.core.security import SecurityPolicy
+
+_VISIBILITY_RANK = {"public": 0, "internal": 1, "private": 2}
+
+
+@contextmanager
+def _suppress_auto_registration():
+    """Prevent Model/Metric construction during inheritance merge from mutating the ambient layer."""
+    token = set_current_layer(None)
+    try:
+        yield
+    finally:
+        reset_current_layer(token)
+
+
+def _strip_jinja_braces(expression: str) -> str:
+    text = expression.strip()
+    if text.startswith("{{") and text.endswith("}}"):
+        return text[2:-2].strip()
+    return text
+
+
+def _merge_security(parent: SecurityPolicy | None, child: SecurityPolicy | None) -> SecurityPolicy | None:
+    """Combine parent and child security policies conjunctively without dropping either."""
+    if parent is None and child is None:
+        return None
+    if parent is None:
+        return child.model_copy(deep=True)
+    if child is None:
+        return parent.model_copy(deep=True)
+
+    if parent.access is False or child.access is False:
+        access: str | bool = False
+    elif parent.access is True:
+        access = child.access
+    elif child.access is True:
+        access = parent.access
+    else:
+        access = f"({_strip_jinja_braces(parent.access)}) and ({_strip_jinja_braces(child.access)})"
+
+    row_filters = list(dict.fromkeys([*parent.row_filters, *child.row_filters]))
+    return SecurityPolicy(access=access, row_filters=row_filters)
+
+
+def _merge_relationships(parent_rels: list[Relationship], child_rels: list[Relationship]) -> list[Relationship]:
+    """Merge relationships keyed by (name, edge_id) so distinct edges sharing a name survive."""
+    child_by_key: dict[tuple[str, str | None], list[Relationship]] = {}
+    for rel in child_rels:
+        child_by_key.setdefault((rel.name, rel.edge_id), []).append(rel.model_copy(deep=True))
+
+    merged: list[Relationship] = []
+    emitted: set[tuple[str, str | None]] = set()
+    for rel in parent_rels:
+        key = (rel.name, rel.edge_id)
+        if key in child_by_key:
+            if key not in emitted:
+                merged.extend(child_by_key[key])
+                emitted.add(key)
+        else:
+            merged.append(rel.model_copy(deep=True))
+
+    for key, rels in child_by_key.items():
+        if key not in emitted:
+            merged.extend(rels)
+    return merged
 
 
 def merge_model(child: Model, parent: Model) -> Model:
     """Merge child model with parent model using inheritance.
 
     Child model inherits all fields from parent, with child values taking precedence.
-
-    Args:
-        child: Child model with extends reference
-        parent: Parent model to inherit from
-
-    Returns:
-        New model with merged properties
-
-    Examples:
-        >>> parent = Model(name="base", table="base_table", dimensions=[...])
-        >>> child = Model(name="child", extends="base", dimensions=[...])
-        >>> merged = merge_model(child, parent)
+    Security policies, invariant filters, required filters, and stricter visibility
+    are combined conjunctively so inheritance can never weaken parent controls or
+    drop child security declarations.
     """
-    # Start with parent's data
-    merged_data = parent.model_dump(exclude={"name"})
+    # Start with parent's scalar/metadata data (collections & security are merged directly
+    # as Pydantic objects so exclude=True fields like edge_id/logical_data_type/declared_is_time
+    # are never stripped by model_dump).
+    collection_fields = {"dimensions", "metrics", "relationships", "segments", "pre_aggregations"}
+    merged_data = parent.model_dump(exclude={"name", "security", *collection_fields})
 
     # Override with child's explicitly set data (excluding extends).
     # Using include=model_fields_set instead of exclude_none so that
@@ -35,122 +95,125 @@ def merge_model(child: Model, parent: Model) -> Model:
     child_data = child.model_dump(include=child_fields, exclude_unset=True)
 
     # Invariant filters are refinements, not an overrideable named collection.
-    # A child may narrow its parent further, but cannot silently remove the
-    # parent's row scope.
+    # Read directly from attributes so in-place .append() mutations are preserved.
     merged_data["invariant_filters"] = [
-        *merged_data.get("invariant_filters", []),
-        *child_data.get("invariant_filters", []),
+        *parent.invariant_filters,
+        *child.invariant_filters,
     ]
     for policy in ("required_filters", "required_filters_or_groups"):
-        merged_data[policy] = list(dict.fromkeys([*merged_data.get(policy, []), *child_data.get(policy, [])]))
+        merged_data[policy] = list(dict.fromkeys([*getattr(parent, policy), *getattr(child, policy)]))
 
-    # Merge lists (dimensions, metrics, relationships, segments)
-    # Child's items are added to parent's items
-    for field in ["dimensions", "metrics", "relationships", "segments", "pre_aggregations"]:
-        parent_items = merged_data.get(field, [])
-        child_items = child_data.get(field, [])
-
-        # Combine, with child items overriding parent items with same name
-        parent_by_name = {item["name"]: item for item in parent_items}
-        child_by_name = {item["name"]: item for item in child_items}
-
-        # Merge
-        parent_by_name.update(child_by_name)
+    # Merge named collections as deep-copied Pydantic instances to retain exclude=True attrs.
+    for field in ("dimensions", "metrics", "segments", "pre_aggregations"):
+        parent_by_name = {item.name: item.model_copy(deep=True) for item in getattr(parent, field)}
+        for item in getattr(child, field):
+            parent_by_name[item.name] = item.model_copy(deep=True)
         merged_data[field] = list(parent_by_name.values())
 
-    # A child switching from a derived query to a physical table must not
-    # retain the parent's SQL, which takes precedence during generation.
-    sources = ("table", "sql", "source_uri")
+    merged_data["relationships"] = _merge_relationships(parent.relationships, child.relationships)
+
+    # Combine security conjunctively (never drop parent or child RLS/access).
+    merged_data["security"] = _merge_security(parent.security, child.security)
+
+    # A child switching from a derived query to a physical table (or DAX) must not
+    # retain the parent's conflicting source definition.
+    sources = ("table", "sql", "source_uri", "dax")
     if any(child_data.get(field) is not None for field in sources):
         for field in sources:
             merged_data.pop(field, None)
 
-    # Override scalar fields with child values
-    for field in [
+    # Override scalar, expression, and governance fields with child values.
+    scalar_fields = [
         *sources,
+        "expression_language",
         "description",
         "primary_key",
         "unique_keys",
         "default_time_dimension",
         "default_grain",
-        "freshness",
         "metadata",
         "auto_dimensions",
         "schema_exposure",
         "meta",
-    ]:
+        *(GOVERNANCE_FIELDS - {"visibility"}),
+    ]
+    for field in scalar_fields:
         if field in child_data:
             merged_data[field] = child_data[field]
+
+    # Visibility is monotonic: take the stricter of parent and child.
+    parent_vis = parent.visibility
+    child_vis = child.visibility if "visibility" in child_data else parent_vis
+    merged_data["visibility"] = (
+        child_vis if _VISIBILITY_RANK.get(child_vis, 0) >= _VISIBILITY_RANK.get(parent_vis, 0) else parent_vis
+    )
 
     # Keep child's name
     merged_data["name"] = child.name
 
-    # Reconstruct model objects from dicts
-    if merged_data.get("dimensions"):
-        merged_data["dimensions"] = [Dimension(**d) for d in merged_data["dimensions"]]
-    if merged_data.get("metrics"):
-        merged_data["metrics"] = [Metric(**m) for m in merged_data["metrics"]]
-    if merged_data.get("relationships"):
-        merged_data["relationships"] = [Relationship(**r) for r in merged_data["relationships"]]
-    if merged_data.get("segments"):
-        merged_data["segments"] = [Segment(**s) for s in merged_data["segments"]]
-    if merged_data.get("pre_aggregations"):
-        preaggs = []
-        for pa in merged_data["pre_aggregations"]:
-            if pa.get("refresh_key") and isinstance(pa["refresh_key"], dict):
-                pa["refresh_key"] = RefreshKey(**pa["refresh_key"])
-            if pa.get("indexes") and isinstance(pa["indexes"], list):
-                pa["indexes"] = [Index(**idx) if isinstance(idx, dict) else idx for idx in pa["indexes"]]
-            preaggs.append(PreAggregation(**pa))
-        merged_data["pre_aggregations"] = preaggs
-
-    return Model(**merged_data)
+    with _suppress_auto_registration():
+        return Model(**merged_data)
 
 
 def merge_metric(child: Metric, parent: Metric) -> Metric:
     """Merge child metric with parent metric using inheritance.
 
     Child metric inherits all fields from parent, with child values taking precedence.
-
-    Args:
-        child: Child metric with extends reference
-        parent: Parent metric to inherit from
-
-    Returns:
-        New metric with merged properties
-
-    Examples:
-        >>> parent = Metric(name="base_revenue", agg="sum", sql="amount")
-        >>> child = Metric(name="filtered_revenue", extends="base_revenue", filters=["status = 'completed'"])
-        >>> merged = merge_metric(child, parent)
     """
     # Start with parent's data
     merged_data = parent.model_dump(exclude={"name"})
 
+    # Preserve exclude=True logical_data_type from parent unless child overrides it.
+    if parent.logical_data_type is not None:
+        merged_data["logical_data_type"] = parent.logical_data_type
+
     # Override with child's explicitly set data (excluding extends).
     child_fields = child.model_fields_set - {"extends"}
     child_data = child.model_dump(include=child_fields, exclude_unset=True)
+    if "logical_data_type" in child_fields or child.logical_data_type is not None:
+        merged_data["logical_data_type"] = child.logical_data_type
 
-    # Handle list fields - merge arrays
+    # Handle list fields - append non-empty child lists, but allow explicit empty/None clears.
     for field in ["filters", "drill_fields"]:
         parent_items = merged_data.get(field) or []
-        child_items = child_data.get(field)
-
-        if child_items:
-            # Child can add to parent's list
-            merged_data[field] = parent_items + child_items
+        if field in child_data:
+            child_items = child_data[field]
+            if child_items is None:
+                merged_data[field] = None
+            elif len(child_items) == 0:
+                merged_data[field] = []
+            else:
+                merged_data[field] = parent_items + child_items
         else:
             merged_data[field] = parent_items if parent_items else None
+
+    # Clear inherited agg when child switches to a non-simple metric type without specifying agg.
+    if (
+        "type" in child_data
+        and child_data["type"] != parent.type
+        and child_data["type"] not in (None, "simple", "cumulative")
+        and "agg" not in child_data
+    ):
+        merged_data["agg"] = None
 
     # Override all other fields with child values
     for field, value in child_data.items():
         if field not in ["filters", "drill_fields", "extends", "name"]:
             merged_data[field] = value
 
+    # Keep public and visibility synchronized when child overrides one of them.
+    if "public" in child_data and "visibility" not in child_data:
+        if child_data["public"] is False:
+            merged_data["visibility"] = "private"
+    if "visibility" in child_data and "public" not in child_data:
+        if child_data["visibility"] in {"internal", "private"}:
+            merged_data["public"] = False
+
     # Keep child's name
     merged_data["name"] = child.name
 
-    return Metric(**merged_data)
+    with _suppress_auto_registration():
+        return Metric(**merged_data)
 
 
 def resolve_model_inheritance(models: dict[str, Model]) -> dict[str, Model]:
