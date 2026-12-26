@@ -22,12 +22,14 @@ constexpr auto METRIC_EXPLAIN = "sqlctx_metric_explain";
 struct MetricExplainState : ClientContextState {
     string body;
     string summary;
-    ProfilerPrintFormat format;
+    ProfilerPrintFormat format = ProfilerPrintFormat::Default();
+    bool preparing = false;
 
     void StatementEnd(ClientContext &) override {
         body.clear();
         summary.clear();
         format = ProfilerPrintFormat::Default();
+        preparing = false;
     }
 };
 
@@ -37,8 +39,8 @@ public:
         : original(std::move(original)), summary(std::move(summary)) {}
 
     void ToStreamInternal(RenderTree &root, BaseTreeRenderer &output) override {
-        original->ToStreamInternal(root, output);
-        output << summary;
+        if (original) original->ToStreamInternal(root, output);
+        if (!summary.empty()) output << summary;
     }
 
 private:
@@ -46,11 +48,19 @@ private:
     string summary;
 };
 
+#if SQLCTX_PRE_BIND
 void RememberExplainSource(PlannerExtensionInput &input, SQLStatement &statement) {
+    if (statement.type == StatementType::PREPARE_STATEMENT) {
+        auto state = input.context.registered_state->GetOrCreate<MetricExplainState>(METRIC_EXPLAIN);
+        state->preparing = true;
+        return;
+    }
     // A stored measure can arrive as an extension statement. Both routes
     // retain the original per-statement SQL, including PEG context modifiers.
     if (statement.type != StatementType::EXPLAIN_STATEMENT &&
         statement.type != StatementType::EXTENSION_STATEMENT) return;
+    auto existing = input.context.registered_state->Get<MetricExplainState>(METRIC_EXPLAIN);
+    if (existing && existing->preparing) return;
     auto body = SqlctxExplainBody(statement.query);
     if (body.empty()) return;
     if (statement.type == StatementType::EXTENSION_STATEMENT) {
@@ -59,15 +69,18 @@ void RememberExplainSource(PlannerExtensionInput &input, SQLStatement &statement
         // transaction-visible TEMP bindings on their normal execution path.
         Parser parser(SqlctxBuiltinParserOptions());
         parser.ParseQuery(statement.query.substr(0, statement.query.size() - body.size()) + " SELECT true");
-        auto &explain = parser.statements.at(0)->Cast<ExplainStatement>();
-        if (explain.explain_type == ExplainType::EXPLAIN_ANALYZE) {
-            QueryProfiler::Get(input.context).StartQuery(statement.query, true);
-            return;
+        if (parser.statements.size() == 1 && parser.statements[0]->type == StatementType::EXPLAIN_STATEMENT) {
+            auto &explain = parser.statements[0]->Cast<ExplainStatement>();
+            if (explain.explain_type == ExplainType::EXPLAIN_ANALYZE) {
+                QueryProfiler::Get(input.context).StartQuery(statement.query, true);
+                return;
+            }
         }
     }
     auto state = input.context.registered_state->GetOrCreate<MetricExplainState>(METRIC_EXPLAIN);
     state->body = std::move(body);
 }
+#endif
 
 void AnnotateMetricExplain(PlannerExtensionInput &input, BoundStatement &statement) {
     if (!statement.plan || statement.plan->type != LogicalOperatorType::LOGICAL_EXPLAIN) return;
@@ -76,7 +89,14 @@ void AnnotateMetricExplain(PlannerExtensionInput &input, BoundStatement &stateme
     const auto &format = explain.format.ToString();
     if (format != "default" && format != "text" && format != "shell_explain_printer" && format != "compact") return;
     auto state = input.context.registered_state->Get<MetricExplainState>(METRIC_EXPLAIN);
-    if (!state || state->body.empty()) return;
+    if (!state) return;
+    if (state->preparing) {
+        // Prepared EXPLAIN must rebind on EXECUTE so annotation state is fresh
+        // and explain.format is never frozen as METRIC_EXPLAIN across statements.
+        input.binder.GetStatementProperties().always_require_rebind = true;
+        return;
+    }
+    if (state->body.empty()) return;
     auto body = std::move(state->body);
     string summary;
     try {
@@ -104,11 +124,19 @@ void RegisterSqlctxMetricExplain(DBConfig &config) {
     renderer->create_renderer = [](ClientContext &context) -> unique_ptr<TreeRenderer> {
         auto state = context.registered_state->Get<MetricExplainState>(METRIC_EXPLAIN);
         if (!state) return TreeRenderer::CreateRenderer(context, ProfilerPrintFormat::Default());
-        return make_uniq<MetricExplainRenderer>(TreeRenderer::CreateRenderer(context, state->format), state->summary);
+        auto target_format = state->format;
+        if (target_format.ToString() == METRIC_EXPLAIN) {
+            target_format = ProfilerPrintFormat::Default();
+        }
+        auto base = TreeRenderer::CreateRenderer(context, target_format);
+        if (!base) return nullptr;
+        return make_uniq<MetricExplainRenderer>(std::move(base), state->summary);
     };
     ProfilerExtension::Register(config, METRIC_EXPLAIN, std::move(renderer));
     PlannerExtension planner;
+#if SQLCTX_PRE_BIND
     planner.pre_bind_function = RememberExplainSource;
+#endif
     planner.post_bind_function = AnnotateMetricExplain;
     PlannerExtension::Register(config, std::move(planner));
 }

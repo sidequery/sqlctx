@@ -47,7 +47,14 @@ string CatalogMetric(ClientContext &context, const SqlctxCatalogSnapshot &snapsh
     if (name.empty()) return name;
     Parser parser(SqlctxBuiltinParserOptions());
     parser.ParseQuery("SELECT " + name);
-    auto &fields = parser.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>().select_list;
+    if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+        throw ParserException("SHOW DIMENSIONS FOR expects model.metric");
+    }
+    auto &select_stmt = parser.statements[0]->Cast<SelectStatement>();
+    if (!select_stmt.node || select_stmt.node->type != QueryNodeType::SELECT_NODE) {
+        throw ParserException("SHOW DIMENSIONS FOR expects model.metric");
+    }
+    auto &fields = select_stmt.node->Cast<SelectNode>().select_list;
     if (fields.size() != 1 || fields[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
         throw ParserException("SHOW DIMENSIONS FOR expects model.metric");
     }
@@ -70,6 +77,9 @@ string CatalogMetric(ClientContext &context, const SqlctxCatalogSnapshot &snapsh
 static unique_ptr<FunctionData> CatalogBind(ClientContext &context, TableFunctionBindInput &input,
                                           vector<LogicalType> &types, vector<SqlctxIdentifier> &names) {
     if (input.binder) RegisterSqlctxCatalogRead(context, input.binder->GetStatementProperties());
+    if (input.inputs.size() < 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
+        throw InvalidInputException("sqlctx catalog arguments cannot be NULL");
+    }
     auto data = make_uniq<CatalogBindData>();
     data->kind = input.inputs[0].GetValue<string>();
     data->model = input.inputs[1].GetValue<string>();
@@ -102,25 +112,33 @@ static unique_ptr<GlobalTableFunctionState> CatalogInit(ClientContext &context, 
     auto snapshot = ReadSqlctxCatalog(context);
     auto state = make_uniq<CatalogState>();
     if (data.kind == "export") {
-        auto result = sqlctx_snapshot_export(snapshot.payload.c_str());
-        if (result.error) {
-            string error(result.error);
-            sqlctx_free_result(result);
-            throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
+        struct ExportResultOwner {
+            explicit ExportResultOwner(SqlctxRewriteResult result) : result(result) {}
+            ~ExportResultOwner() { sqlctx_free_result(result); }
+            ExportResultOwner(const ExportResultOwner &) = delete;
+            ExportResultOwner &operator=(const ExportResultOwner &) = delete;
+            SqlctxRewriteResult result;
+        } owner(sqlctx_snapshot_export(snapshot.payload.c_str()));
+        if (owner.result.error) {
+            throw InvalidInputException("sqlctx: %s", SqlctxErrorText(owner.result.error));
         }
-        string definition(result.sql);
-        sqlctx_free_result(result);
-        state->rows.push_back({Value(definition)});
+        if (!owner.result.sql) {
+            throw InternalException("sqlctx export returned no definition");
+        }
+        state->rows.push_back({Value(string(owner.result.sql))});
         return std::move(state);
     }
     auto model = ResolveSqlctxCatalogModel(context, snapshot, data.model);
     auto metric = CatalogMetric(context, snapshot, data.metric);
     auto public_names = SqlctxMeasureModelNames(context, snapshot);
     struct CatalogResult {
-        SqlctxCatalogEntries result;
+        explicit CatalogResult(SqlctxCatalogEntries result) : result(result) {}
         ~CatalogResult() { sqlctx_free_catalog_entries(result); }
-    } result {sqlctx_snapshot_catalog(snapshot.payload.c_str(), data.kind.c_str(), model.c_str(),
-                                          metric.empty() ? nullptr : metric.c_str())};
+        CatalogResult(const CatalogResult &) = delete;
+        CatalogResult &operator=(const CatalogResult &) = delete;
+        SqlctxCatalogEntries result;
+    } result(sqlctx_snapshot_catalog(snapshot.payload.c_str(), data.kind.c_str(), model.c_str(),
+                                     metric.empty() ? nullptr : metric.c_str()));
     if (result.result.error) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(result.result.error));
     unique_ptr<SqlctxCompilerOwner> compiler;
     for (idx_t i = 0; i < result.result.count; ++i) {
@@ -133,17 +151,18 @@ static unique_ptr<GlobalTableFunctionState> CatalogInit(ClientContext &context, 
         }
         // Bind against the live caller transaction on every execution, after
         // selecting the requested model/kind. Retain only the decoded graph.
-        string kind(entry.kind);
-        auto public_model = public_names.find(kind == "model" ? entry.name : entry.model_name ? entry.model_name : "");
+        string kind = entry.kind ? entry.kind : "";
+        string entry_name = entry.name ? entry.name : "";
+        auto public_model = public_names.find(kind == "model" ? entry_name : (entry.model_name ? entry.model_name : ""));
         if (public_model != public_names.end()) {
             row[1] = Value(public_model->second);
             if (kind == "model") row[2] = Value(public_model->second);
-            row[3] = Value(kind == "model" ? public_model->second : public_model->second + "." + entry.name);
+            row[3] = Value(kind == "model" ? public_model->second : public_model->second + "." + entry_name);
         }
-        if (!entry.data_type && entry.model_name && (kind == "dimension" || kind == "metric")) {
+        if (!entry.data_type && entry.model_name && !entry_name.empty() && (kind == "dimension" || kind == "metric")) {
             if (!compiler) compiler = make_uniq<SqlctxCompilerOwner>(snapshot.payload);
             try {
-                row[7] = Value(SqlctxFieldType(context, *compiler, entry.model_name, entry.name, snapshot.catalog).ToString());
+                row[7] = Value(SqlctxFieldType(context, *compiler, entry.model_name, entry_name, snapshot.catalog).ToString());
             } catch (const std::exception &exception) {
                 auto error = ErrorData(exception);
                 if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
@@ -151,7 +170,7 @@ static unique_ptr<GlobalTableFunctionState> CatalogInit(ClientContext &context, 
             }
         }
         row.push_back(Value::BOOLEAN(entry.is_public));
-        row.push_back(Value(entry.definition));
+        row.push_back(entry.definition ? Value(entry.definition) : Value(LogicalType::VARCHAR));
         if (data.kind == "metric") {
             // Use the catalog identity before display-name remapping. A
             // measure view and a MODEL can share the same public name.

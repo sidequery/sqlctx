@@ -25,18 +25,20 @@ static string SemanticInputArgument(const string &text) {
 }
 
 static string SemanticInputSQL(SqlctxRewriteResult compiled) {
-    if (compiled.error) {
-        string message(compiled.error);
-        sqlctx_free_result(compiled);
-        throw InvalidInputException("SemanticInput failed: %s", SqlctxErrorText(message));
+    struct RewriteOwner {
+        explicit RewriteOwner(SqlctxRewriteResult result) : result(result) {}
+        ~RewriteOwner() { sqlctx_free_result(result); }
+        RewriteOwner(const RewriteOwner &) = delete;
+        RewriteOwner &operator=(const RewriteOwner &) = delete;
+        SqlctxRewriteResult result;
+    } owner(compiled);
+    if (owner.result.error) {
+        throw InvalidInputException("SemanticInput failed: %s", SqlctxErrorText(owner.result.error));
     }
-    if (!compiled.sql) {
-        sqlctx_free_result(compiled);
+    if (!owner.result.sql) {
         throw InvalidInputException("SemanticInput returned no SQL");
     }
-    string sql(compiled.sql);
-    sqlctx_free_result(compiled);
-    return sql;
+    return string(owner.result.sql);
 }
 
 static void SqlctxCompileSemanticInputFunction(DataChunk &args, ExpressionState &, Vector &result) {
@@ -62,7 +64,7 @@ static void SqlctxRewriteSemanticInputFunction(DataChunk &args, ExpressionState 
 }
 
 static unique_ptr<TableRef> SqlctxQuerySemanticInputBindReplace(ClientContext &, TableFunctionBindInput &input) {
-    if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+    if (input.inputs.size() < 2 || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
         throw InvalidInputException("SemanticInput relation arguments cannot be NULL");
     }
     auto input_json = SemanticInputArgument(input.inputs[0].GetValue<string>());
@@ -79,7 +81,15 @@ static unique_ptr<TableRef> SqlctxQuerySemanticInputBindReplace(ClientContext &,
     arguments.push_back(make_uniq<ConstantExpression>(Value(sql)));
 #endif
     auto relation = make_uniq<TableFunctionRef>();
-    relation->function = make_uniq<FunctionExpression>(SqlctxIdentifier("query"), std::move(arguments));
+#if SQLCTX_NEW_IDENTIFIER_API
+    relation->function = make_uniq<FunctionExpression>(
+        QualifiedName(Identifier("system"), Identifier("main"), Identifier("query")), std::move(arguments));
+#else
+    auto fn = make_uniq<FunctionExpression>("query", std::move(arguments));
+    fn->catalog = SYSTEM_CATALOG;
+    fn->schema = DEFAULT_SCHEMA;
+    relation->function = std::move(fn);
+#endif
     return std::move(relation);
 }
 
