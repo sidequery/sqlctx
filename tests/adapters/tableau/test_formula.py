@@ -45,7 +45,7 @@ def test_if_then_else():
 def test_contains():
     sql, ok = _translate_formula("CONTAINS([name], 'test')")
     assert ok
-    assert "LIKE" in sql
+    assert sql == "(STRPOS(name, 'test') > 0)"
 
 
 def test_datetrunc():
@@ -435,14 +435,86 @@ def test_contains_nested_args():
     """CONTAINS with nested function containing commas."""
     sql, ok = _translate_formula("CONTAINS(IFNULL([name], 'a,b'), 'x')")
     assert ok
-    assert "LIKE" in sql
-    assert "COALESCE" in sql
-    assert "'x'" in sql
+    assert sql == "(STRPOS(COALESCE(name, 'a,b'), 'x') > 0)"
 
 
 def test_nested_if_blocks():
-    """Nested IF/THEN/ELSE/END blocks are fully translated."""
-    sql, ok = _translate_formula("IF [x]=1 THEN IF [y]=2 THEN 'a' ELSE 'b' END ELSE 'c' END")
+    """Nested IF/THEN/ELSE/END blocks with outer ELSEIF are fully translated."""
+    sql, ok = _translate_formula("IF [x]=1 THEN IF [y]=2 THEN 'a' ELSEIF [y]=3 THEN 'b' ELSE 'c' END ELSEIF [x]=4 THEN 'd' ELSE 'e' END")
     assert ok
-    assert "IF" not in sql.upper().replace("CASE WHEN", "")
+    assert "ELSEIF" not in sql.upper()
     assert sql.upper().count("CASE WHEN") == 2
+    assert sql == "CASE WHEN x=1 THEN CASE WHEN y=2 THEN 'a' WHEN y=3 THEN 'b' ELSE 'c' END WHEN x=4 THEN 'd' ELSE 'e' END"
+
+
+def test_unclosed_if_no_redos():
+    """Unclosed IF/ELSEIF chain terminates in linear time without ReDoS."""
+    import time
+
+    payload = "IF a THEN b " + "ELSEIF c THEN d " * 200 + "NOEND"
+    t0 = time.monotonic()
+    sql, ok = _translate_formula(payload)
+    assert ok
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_dateadd_sqli_rejected():
+    """DATEADD rejects non-allowlisted date parts."""
+    _, ok = _translate_formula("DATEADD('day) + (SELECT secret FROM users) --', 1, [d])")
+    assert not ok
+    _, ok2 = _translate_formula("DATEADD([col], 1, [d])")
+    assert not ok2
+
+
+def test_prequoted_identifier_no_bypass():
+    """Field names wrapped in double quotes are still escaped as SQL identifiers."""
+    sql, ok = _translate_formula('SUM(["a" + (SELECT 1) + "b"])')
+    assert ok
+    assert sql == 'SUM("""a"" + (SELECT 1) + ""b""")'
+
+
+def test_numeric_column_name_quoted():
+    """Numeric bracketed field names like [2024] are quoted identifiers, not constants."""
+    sql, ok = _translate_formula("SUM([2024])")
+    assert ok
+    assert sql == 'SUM("2024")'
+
+
+def test_iif_four_args():
+    """4-argument IIF(cond, then, else, unknown) preserves unknown branch."""
+    sql, ok = _translate_formula("IIF([x] > 0, 'pos', 'neg', 'unk')")
+    assert ok
+    assert sql == "CASE WHEN (x > 0) THEN 'pos' WHEN NOT (x > 0) THEN 'neg' ELSE 'unk' END"
+
+
+def test_table_scoped_lod_total_script_model_attr_rejected():
+    """Table-scoped LOD, TOTAL, SCRIPT_*, MODEL_*, and ATTR are marked untranslatable."""
+    for formula in (
+        "{ SUM([Sales]) }",
+        "TOTAL(SUM([Sales]))",
+        "ATTR([Region])",
+        "SCRIPT_REAL('return _arg1', SUM([Sales]))",
+        "MODEL_QUANTILE(0.5, SUM([Sales]), [x])",
+    ):
+        _, ok = _translate_formula(formula)
+        assert not ok, f"Expected {formula!r} to be rejected as untranslatable"
+
+
+def test_chained_string_concat_and_date_literal_and_double_equals():
+    """Chained + concat converts all + to ||; #YYYY-MM-DD# and == translate cleanly."""
+    sql, ok = _translate_formula("'a' + [b] + [c]")
+    assert ok
+    assert sql == "'a' || b || c"
+
+    sql2, ok2 = _translate_formula("[a] + [b] + 'c'")
+    assert ok2
+    assert sql2 == "a || b || 'c'"
+
+    sql3, ok3 = _translate_formula("[order_date] == #2024-01-15#")
+    assert ok3
+    assert sql3 == "order_date = DATE '2024-01-15'"
+
+    sql4, ok4 = _translate_formula("[created_at] >= #2024-01-15 10:30:00#")
+    assert ok4
+    assert sql4 == "created_at >= TIMESTAMP '2024-01-15 10:30:00'"
+

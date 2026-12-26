@@ -114,9 +114,9 @@ def test_dax_literals_never_bind_to_matching_physical_names(tmp_path, parser_mod
     ("values", "expected"),
     [
         ([1, 1, None], (2, 1)),
-        ([None, None], (1, 0)),
+        ([None, None], (1, None)),
         ([1, 1, 2], (2, 2)),
-        ([], (None, 0)),
+        ([], (None, None)),
     ],
 )
 def test_distinctcount_preserves_blank_and_empty_input(tmp_path, parser_mode, values, expected):

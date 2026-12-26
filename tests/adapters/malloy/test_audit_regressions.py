@@ -520,9 +520,8 @@ def test_unsupported_metric_not_exported_as_count():
             ],
         )
     )
-    text = _export_text(g)
-    assert "rt is count()" not in text
-    assert "c is count()" in text
+    with pytest.raises(ValueError, match="cumulative"):
+        _export_text(g)
 
 
 def test_multiline_description_collapsed_to_one_line():

@@ -1112,14 +1112,14 @@ def test_tmdl_import_valid_relationship_cardinalities_do_not_emit_skip_warnings(
         one_to_many = products_relationships["ProductsCustomersOneToMany"]
         assert one_to_many.type == "one_to_many"
         assert one_to_many.foreign_key == "ProductKey"
-        assert one_to_many.primary_key is None
+        assert one_to_many.primary_key == "ProductKey"
         assert getattr(one_to_many, "_tmdl_from_column") == "ProductKey"
         assert getattr(one_to_many, "_tmdl_to_column") == "ProductKey"
 
         one_to_one = sales_relationships["SalesCustomersOneToOne"]
         assert one_to_one.type == "one_to_one"
         assert one_to_one.foreign_key == "CustomerKey"
-        assert one_to_one.primary_key is None
+        assert one_to_one.primary_key == "CustomerKey"
         assert getattr(one_to_one, "_tmdl_from_column") == "CustomerKey"
         assert getattr(one_to_one, "_tmdl_to_column") == "CustomerKey"
 

@@ -9,8 +9,15 @@ from pathlib import Path
 
 from antlr4 import CommonTokenStream, InputStream, Token
 from antlr4.error.ErrorListener import ErrorListener
+from antlr4.Token import CommonToken
 
-from sqlctx.adapters.base import BaseAdapter, filtered_measure_sql, reject_unsupported_export
+from sqlctx.adapters.base import (
+    BaseAdapter,
+    filtered_measure_sql,
+    reject_unsupported_export,
+    safe_is_within,
+    security_export_problems,
+)
 from sqlctx.adapters.holistics_grammar import HolisticsLexer, HolisticsParser
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
@@ -19,7 +26,11 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_feature, record_export_note, record_import_note
 from sqlctx.paths import output_child
-from sqlctx.sql.fragment import protected_sql_spans, rewrite_sql_column_spans
+from sqlctx.sql.fragment import (
+    mask_sql_literals_comments_and_quoted_identifiers,
+    protected_sql_spans,
+    rewrite_sql_column_spans,
+)
 
 _AML_INTERPOLATION_RE = re.compile(r"\{\{\s*(.*?)\s*\}\}")
 _TAGGED_BLOCK_RE = re.compile(r"^@(?P<tag>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<body>.*?);;\s*$", re.DOTALL)
@@ -428,14 +439,17 @@ class HolisticsAdapter(BaseAdapter):
         reject_unsupported_export(
             "holistics",
             [
-                (
-                    "metric_filter",
-                    f"{model.name}.{metric.name}",
-                    f"Filter on '{model.name}.{metric.name}' cannot be folded into an AML measure definition",
-                )
-                for model in resolved_models.values()
-                for metric in model.metrics
-                if metric.filters and _measure_definition(metric, model.name) is None
+                *security_export_problems("holistics", resolved_models.values()),
+                *(
+                    (
+                        "metric_filter",
+                        f"{model.name}.{metric.name}",
+                        f"Filter on '{model.name}.{metric.name}' cannot be folded into an AML measure definition",
+                    )
+                    for model in resolved_models.values()
+                    for metric in model.metrics
+                    if metric.filters and _measure_definition(metric, model.name) is None
+                ),
             ],
         )
 
@@ -511,7 +525,7 @@ class HolisticsAdapter(BaseAdapter):
             lines.append("  type: 'query'" if model.sql else "  type: 'table'")
 
         if model.sql:
-            query = model.sql.strip()
+            query = _assert_safe_tagged_body(model.sql.strip(), model.name)
             lines.append("  query: @sql")
             lines.extend([f"    {line}" if line.strip() else "" for line in query.splitlines()])
             lines.append("  ;;")
@@ -624,6 +638,40 @@ def _parse_document(content: str, file_path: Path) -> list[AmlItem]:
     # separators between block properties. Normalize lexer tokens so comments,
     # string contents, tagged bodies and original error locations are untouched.
     token_stream.fill()
+    # HolisticsLexer defines `NUMBER: '-'? DIGIT+ ('.' DIGIT+)?`, which greedily
+    # absorbs `-` in binary subtraction like `10-5`. Split any leading `-` into
+    # a DASH token + positive NUMBER token so both unary `-5` and binary `10-5`
+    # parse through the grammar's unary/additive rules.
+    split_tokens = []
+    for token in token_stream.tokens:
+        if token.type == lexer.NUMBER and token.text and token.text.startswith("-"):
+            dash = CommonToken(
+                source=token.source,
+                type=lexer.DASH,
+                channel=token.channel,
+                start=token.start,
+                stop=token.start,
+            )
+            dash.text = "-"
+            dash.line = token.line
+            dash.column = token.column
+            num = CommonToken(
+                source=token.source,
+                type=lexer.NUMBER,
+                channel=token.channel,
+                start=token.start + 1,
+                stop=token.stop,
+            )
+            num.text = token.text[1:]
+            num.line = token.line
+            num.column = token.column + 1
+            split_tokens.append(dash)
+            split_tokens.append(num)
+        else:
+            split_tokens.append(token)
+    for idx, tok in enumerate(split_tokens):
+        tok.tokenIndex = idx
+    token_stream.tokens = split_tokens
     tokens = token_stream.tokens
     delimiters = []
     for index, token in enumerate(tokens):
@@ -654,7 +702,9 @@ def _parse_document(content: str, file_path: Path) -> list[AmlItem]:
 
 def _load_documents(source_path: Path) -> list[_AmlDocument]:
     if source_path.is_dir():
-        files = sorted(source_path.rglob("*.aml"))
+        files = sorted(
+            p for p in source_path.rglob("*.aml") if p.is_file() and not p.is_symlink() and safe_is_within(p, source_path)
+        )
         root = source_path
     else:
         files = [source_path]
@@ -1179,8 +1229,11 @@ def _parse_unary(ctx) -> AmlValue:
     if ctx.primary():
         return _parse_primary(ctx.primary())
     op_token = ctx.NOT() or ctx.DASH()
+    op = op_token.getText()
     operand = _parse_unary(ctx.unary())
-    return UnaryOp(op=op_token.getText(), operand=operand)
+    if op == "-" and isinstance(operand, (int, float)) and not isinstance(operand, bool):
+        return -operand
+    return UnaryOp(op=op, operand=operand)
 
 
 def _parse_primary(ctx) -> AmlValue:
@@ -1306,12 +1359,39 @@ def _parse_number(text: str) -> int | float:
     return int(text)
 
 
+_AML_ESCAPE_RE = re.compile(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|.)")
+_AML_SIMPLE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+    "0": "\0",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "`": "`",
+}
+
+
+def _unescape_aml_string(body: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        seq = match.group(1)
+        if seq in _AML_SIMPLE_ESCAPES:
+            return _AML_SIMPLE_ESCAPES[seq]
+        if seq[0] in ("x", "u", "U"):
+            return chr(int(seq[1:], 16))
+        return "\\" + seq
+
+    return _AML_ESCAPE_RE.sub(_replace, body)
+
+
 def _unquote(text: str) -> str:
     if len(text) < 2:
         return text
     if text[0] == text[-1] and text[0] in {"'", '"', "`"}:
-        body = text[1:-1]
-        return bytes(body, "utf-8").decode("unicode_escape")
+        return _unescape_aml_string(text[1:-1])
     return text
 
 
@@ -1424,7 +1504,17 @@ def _bind_model_fields(model: Model) -> None:
         original = _strip_aml_interpolations(body)
         bound = _strip_aml_interpolations(body, resolve)
         if original != bound:
-            field.sql = field.sql.replace(original, bound, 1)
+            if field.sql == original:
+                field.sql = bound
+            elif field.sql.endswith(f"({original})"):
+                field.sql = f"{field.sql[: -(len(original) + 2)]}({bound})"
+            else:
+                # Re-bind only the rightmost occurrence matching the full argument
+                # span instead of clobbering a leading substring inside a wrapper
+                # function name (e.g. `approx_count(a)` when `original == "a"`).
+                idx = field.sql.rfind(original)
+                if idx != -1:
+                    field.sql = f"{field.sql[:idx]}{bound}{field.sql[idx + len(original) :]}"
             native["state"] = _definition_state(field)
         if isinstance(field, Dimension):
             visiting.remove(field.name)
@@ -1794,7 +1884,7 @@ def _bind_aql_models(
 ) -> None:
     """Treat a module-qualified AML model as one SQL identifier, even if a root model shares its name."""
     native = _native(field)
-    if not field.sql or native.get("tag", "").lower() != "aql":
+    if native.get("tag", "").lower() != "aql":
         return
     context = _property_contexts_from_items(block.items).get("definition") or context
 
@@ -1809,6 +1899,49 @@ def _bind_aql_models(
             return None
         model = qualified if aml else f'"{qualified}"'
         return f"{model}.{column.this.sql()}"
+
+    if isinstance(field, Metric) and field.type == "ratio" and (field.numerator or field.denominator):
+        def _qualify_ratio_ref(ref: str | None) -> str | None:
+            if not ref or "." not in ref:
+                return ref
+            owner, leaf = ref.rsplit(".", 1)
+            qualified = _qualify_name(owner, context)
+            if qualified in models and "." in qualified:
+                return f"{qualified}.{leaf}"
+            return ref
+
+        new_num = _qualify_ratio_ref(field.numerator)
+        new_den = _qualify_ratio_ref(field.denominator)
+        if new_num != field.numerator or new_den != field.denominator:
+            field.numerator = new_num
+            field.denominator = new_den
+            native["state"] = _definition_state(field)
+            body = rewrite_sql_column_spans(native["body"], lambda col, text: qualify(col, text, aml=True))
+            if body is None:
+                raise ValueError(f"Cannot qualify Holistics AQL references in {field.name}")
+            native["body"] = body
+        return
+
+    if not field.sql:
+        return
+
+    # AQL table-level row counts (`orders | count()` or `count(orders)`) initially
+    # lower to `COUNT(orders)`. When the argument names a known model (not a
+    # column), rewrite it to `COUNT(*)`.
+    def _rewrite_table_count(sql_text: str) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            ref = match.group(1).strip()
+            qualified = _qualify_name(ref, context)
+            if ref in models or qualified in models:
+                return "COUNT(*)"
+            return match.group(0)
+
+        return re.sub(r"\bCOUNT\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)", _repl, sql_text, flags=re.IGNORECASE)
+
+    rewritten_count = _rewrite_table_count(field.sql)
+    if rewritten_count != field.sql:
+        field.sql = rewritten_count
+        native["state"] = _definition_state(field)
 
     sql = rewrite_sql_column_spans(field.sql, qualify)
     if sql and sql != field.sql:
@@ -2198,7 +2331,7 @@ def _extract_active_flag(args: list[AmlValue]) -> bool:
 
 def _relationship_from_expression(expr: AmlValue | None, context: _FileContext) -> _AmlRelationship | None:
     if isinstance(expr, BinaryOp):
-        if expr.op not in {">", "-"}:
+        if expr.op not in {">", "<", "-"}:
             return None
         left_ref = _value_as_reference(expr.left, context)
         right_ref = _value_as_reference(expr.right, context)
@@ -2208,7 +2341,12 @@ def _relationship_from_expression(expr: AmlValue | None, context: _FileContext) 
         right = right_ref.to_model_field()
         if not left or not right:
             return None
-        rel_type = "many_to_one" if expr.op == ">" else "one_to_one"
+        if expr.op == ">":
+            rel_type = "many_to_one"
+        elif expr.op == "<":
+            rel_type = "one_to_many"
+        else:
+            rel_type = "one_to_one"
         return _AmlRelationship(
             name=None,
             from_model=left[0],
@@ -2425,40 +2563,56 @@ def _split_aql_pipeline(expr: str) -> list[str]:
     depth = 0
     quote = None
     escape = False
+    i = 0
+    length = len(expr)
 
-    for ch in expr:
+    while i < length:
+        ch = expr[i]
         if escape:
             buf.append(ch)
             escape = False
+            i += 1
             continue
         if ch == "\\":
             buf.append(ch)
             escape = True
+            i += 1
             continue
         if quote:
             buf.append(ch)
             if ch == quote:
                 quote = None
+            i += 1
             continue
         if ch in {"'", '"', "`"}:
             quote = ch
             buf.append(ch)
+            i += 1
             continue
         if ch == "(":
             depth += 1
             buf.append(ch)
+            i += 1
             continue
         if ch == ")":
             depth = max(0, depth - 1)
             buf.append(ch)
+            i += 1
             continue
         if ch == "|" and depth == 0:
+            if i + 1 < length and expr[i + 1] == "|":
+                # SQL concatenation / logical OR '||' is NOT a pipeline separator.
+                buf.append("||")
+                i += 2
+                continue
             segment = "".join(buf).strip()
             if segment:
                 segments.append(segment)
             buf = []
+            i += 1
             continue
         buf.append(ch)
+        i += 1
 
     tail = "".join(buf).strip()
     if tail:
@@ -2562,10 +2716,48 @@ _AQL_AGG_SQL = {
 
 # Table-shaping functions require row/group scope that fragment translation
 # cannot represent. Reject them rather than dropping their conditions.
-_AQL_TABLE_FUNCS = {"filter", "group", "select", "where"}
+_AQL_TABLE_FUNCS = {"filter", "group", "select", "where", "unique", "top", "order", "extend", "merge", "union"}
 
-# Metric modifiers require grouping/period scope unavailable to this translator.
-_AQL_METRIC_MODIFIERS = {"of_all", "exclude", "keep_grains", "relative_period", "period_to_date", "running_total"}
+# Metric modifiers require grouping/period/window scope unavailable to this translator.
+_AQL_METRIC_MODIFIERS = {
+    "of_all",
+    "exclude",
+    "keep_grains",
+    "dimensionalize",
+    "with_relationships",
+    "relative_period",
+    "exact_period",
+    "previous",
+    "next",
+    "trailing",
+    "period_to_date",
+    "year_to_date",
+    "quarter_to_date",
+    "month_to_date",
+    "week_to_date",
+    "running_total",
+    "running_avg",
+    "running_min",
+    "running_max",
+    "running_count",
+    "percent_of_total",
+    "window_sum",
+    "window_avg",
+    "window_min",
+    "window_max",
+    "window_count",
+    "window_stdev",
+    "window_var",
+    "rank",
+    "dense_rank",
+    "row_number",
+    "ntile",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "lag",
+    "lead",
+}
 
 
 def _apply_aql_function(name: str, args: list[str], base: str | None) -> str:
@@ -2585,6 +2777,9 @@ def _apply_aql_function(name: str, args: list[str], base: str | None) -> str:
         # Two-arg aggregation form: sum(table, expr) aggregates expr over table.
         if base is None and len(cleaned_args) >= 2:
             return f"{sql_func}({cleaned_args[1]})"
+        # count_all() always counts rows regardless of base expression.
+        if normalized == "count_all" and base is not None and not cleaned_args:
+            return "COUNT(*)"
         return f"{sql_func}({target})"
     if normalized in {"count_distinct", "countdistinct"}:
         if base is None and len(cleaned_args) >= 2:
@@ -2734,10 +2929,19 @@ _AGGREGATE_FUNC_RE = re.compile(
 
 
 def _sql_is_aggregate(sql: str | None) -> bool:
-    """Return True if the SQL fragment contains a SQL aggregate function call."""
+    """Return True if the SQL fragment contains an executable SQL aggregate function call."""
     if not sql:
         return False
-    return bool(_AGGREGATE_FUNC_RE.search(sql))
+    return bool(_AGGREGATE_FUNC_RE.search(mask_sql_literals_comments_and_quoted_identifiers(sql)))
+
+
+def _assert_safe_tagged_body(body: str, location: str) -> str:
+    """Reject AML tagged block terminator ';;' inside exported @sql/@aql bodies."""
+    if ";;" in body:
+        detail = f"Holistics tagged block for '{location}' contains ';;', which terminates @sql/@aql blocks in AML"
+        record_export_feature("tagged_block_terminator", "unsupported", source="holistics", location=location, detail=detail)
+        raise ValueError(detail)
+    return body
 
 
 def _map_dimension_type(dim_type: str | None) -> tuple[str, str | None]:
@@ -2792,11 +2996,13 @@ def _export_dimension(dimension: Dimension, model: Model, *, dataset: bool) -> l
         lines.append(f"    format: '{_escape_single_quotes(dimension.format)}'")
 
     if _can_replay_definition(dimension, model):
-        lines.append(f"    definition: @{native['tag']} {native['body']};;")
+        body = _assert_safe_tagged_body(native["body"], f"{model.name}.{dimension.name}")
+        lines.append(f"    definition: @{native['tag']} {body};;")
     elif dataset and ("state" in native or dimension.sql):
         raise ValueError(f"Edited Holistics dataset dimension {dimension.name} requires an AQL definition")
     elif dimension.sql and dimension.sql != dimension.name:
-        lines.append(f"    definition: @sql {dimension.sql};;")
+        body = _assert_safe_tagged_body(dimension.sql, f"{model.name}.{dimension.name}")
+        lines.append(f"    definition: @sql {body};;")
 
     lines.append("  }")
     return lines
@@ -2835,7 +3041,8 @@ def _export_measure(metric: Metric, model: Model, *, dataset: bool) -> list[str]
     if _can_replay_definition(metric, model):
         if native.get("aggregation_type"):
             lines.append(f"    aggregation_type: '{_escape_single_quotes(native['aggregation_type'])}'")
-        lines.append(f"    definition: @{native['tag']} {native['body']};;")
+        body = _assert_safe_tagged_body(native["body"], f"{model.name}.{metric.name}")
+        lines.append(f"    definition: @{native['tag']} {body};;")
         lines.append("  }")
         return lines
     if dataset:
@@ -2861,7 +3068,8 @@ def _export_measure(metric: Metric, model: Model, *, dataset: bool) -> list[str]
         lines.append(f"    aggregation_type: '{aggregation_type}'")
 
     if definition:
-        lines.append(f"    definition: @sql {definition};;")
+        body = _assert_safe_tagged_body(definition, f"{model.name}.{metric.name}")
+        lines.append(f"    definition: @sql {body};;")
 
     lines.append("  }")
     return lines
@@ -2893,4 +3101,4 @@ def _map_agg_to_aml(agg: str) -> str:
 
 
 def _escape_single_quotes(value: str) -> str:
-    return value.replace("'", "\\'")
+    return value.replace("\\", "\\\\").replace("'", "\\'")

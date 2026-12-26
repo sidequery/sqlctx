@@ -249,7 +249,7 @@ def _filters(statement, stream: CommonTokenStream) -> tuple[list[str], list[Mall
             )
             continue
         try:
-            parse_one(text)
+            parsed = parse_one(text)
         except Exception:
             diagnostics.append(
                 MalloyQueryDiagnostic(
@@ -257,8 +257,38 @@ def _filters(statement, stream: CommonTokenStream) -> tuple[list[str], list[Mall
                     f"filter expression '{text}' is not accepted by the native SQL expression parser",
                 )
             )
-        else:
-            result.append(text)
+            continue
+
+        # Malloy uses `= null` / `!= null` for NULL checks; SQL `= NULL` is always UNKNOWN/FALSE.
+        rewrote_null = False
+        invalid_null_cmp = False
+
+        def _rewrite_null_cmp(node: exp.Expression) -> exp.Expression:
+            nonlocal rewrote_null, invalid_null_cmp
+            if isinstance(node, (exp.EQ, exp.NEQ)):
+                left, right = node.this, node.expression
+                if isinstance(left, exp.Null) or isinstance(right, exp.Null):
+                    other = right if isinstance(left, exp.Null) else left
+                    if isinstance(other, exp.Binary):
+                        other = exp.Paren(this=other)
+                    is_null = exp.Is(this=other, expression=exp.Null())
+                    rewrote_null = True
+                    return exp.Not(this=is_null) if isinstance(node, exp.NEQ) else is_null
+            elif isinstance(node, (exp.LT, exp.LTE, exp.GT, exp.GTE)):
+                if isinstance(node.this, exp.Null) or isinstance(node.expression, exp.Null):
+                    invalid_null_cmp = True
+            return node
+
+        transformed = parsed.transform(_rewrite_null_cmp)
+        if invalid_null_cmp:
+            diagnostics.append(
+                MalloyQueryDiagnostic(
+                    "malloy_query_filter_expression_unsupported",
+                    f"filter expression '{text}' uses unsupported ordering comparison with NULL",
+                )
+            )
+            continue
+        result.append(transformed.sql() if rewrote_null else text)
     return result, diagnostics
 
 

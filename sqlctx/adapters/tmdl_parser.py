@@ -462,9 +462,41 @@ def _is_object_declaration(content: str) -> bool:
     return True
 
 
+_TMDL_BARE_BOOLEAN_PROPERTIES = frozenset(
+    {
+        "excludefrommodelrefresh",
+        "includeinreportrefresh",
+        "isactive",
+        "isavailableinmdx",
+        "isdatatypeinferred",
+        "isdefault",
+        "isdefaultimage",
+        "isdefaultlabel",
+        "isdescending",
+        "isdirectqueryusageenabled",
+        "ishidden",
+        "ishiddenindataview",
+        "iskey",
+        "isnameinferred",
+        "isnullable",
+        "isprivate",
+        "isremoved",
+        "issimplemeasure",
+        "isunique",
+        "keepuniquerows",
+        "relyonreferentialintegrity",
+        "showasvariationsonly",
+        "suppressrefresh",
+    }
+)
+
+
 def _looks_like_block_trailing_property(content: str) -> bool:
     name, sep, _remainder = _split_property_line(content)
-    return sep == ":" and bool(name.strip())
+    stripped_name = name.strip()
+    if sep == ":" and bool(stripped_name):
+        return True
+    return sep is None and stripped_name.lower() in _TMDL_BARE_BOOLEAN_PROPERTIES
 
 
 def _parse_object_declaration(

@@ -5,7 +5,7 @@ import logging
 import re
 from pathlib import Path
 
-from sqlctx.adapters.base import BaseAdapter
+from sqlctx.adapters.base import BaseAdapter, reject_unsupported_export, safe_is_within, security_export_problems
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
@@ -22,6 +22,74 @@ from sqlctx.sql.lookml_expression import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _sub_lookml_refs(sql: str, pattern: re.Pattern, repl) -> str:
+    """Apply ``pattern.sub(repl, ...)`` only outside SQL literals, quoted identifiers, and comments."""
+    if not sql or "${" not in sql:
+        return sql
+    out: list[str] = []
+    seg_start = 0
+    i = 0
+    length = len(sql)
+    while i < length:
+        ch = sql[i]
+        if ch in ("'", '"', "`"):
+            if seg_start < i:
+                out.append(pattern.sub(repl, sql[seg_start:i]))
+            start = i
+            i += 1
+            while i < length:
+                if ch == "'" and sql[i] == "\\" and i + 1 < length:
+                    i += 2
+                    continue
+                if sql[i] == ch:
+                    if i + 1 < length and sql[i + 1] == ch:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(sql[start:i])
+            seg_start = i
+            continue
+        if sql.startswith("--", i):
+            if seg_start < i:
+                out.append(pattern.sub(repl, sql[seg_start:i]))
+            end = sql.find("\n", i + 2)
+            end = length if end < 0 else end + 1
+            out.append(sql[i:end])
+            i = end
+            seg_start = i
+            continue
+        if sql.startswith("/*", i):
+            if seg_start < i:
+                out.append(pattern.sub(repl, sql[seg_start:i]))
+            end = sql.find("*/", i + 2)
+            end = length if end < 0 else end + 2
+            out.append(sql[i:end])
+            i = end
+            seg_start = i
+            continue
+        if ch == "$" and not sql.startswith("${", i):
+            marker_end = sql.find("$", i + 1)
+            if marker_end >= 0:
+                marker = sql[i : marker_end + 1]
+                tag = marker[1:-1]
+                if not tag or ((tag[0].isalpha() or tag[0] == "_") and all(c.isalnum() or c == "_" for c in tag)):
+                    close = sql.find(marker, marker_end + 1)
+                    if close >= 0:
+                        if seg_start < i:
+                            out.append(pattern.sub(repl, sql[seg_start:i]))
+                        end = close + len(marker)
+                        out.append(sql[i:end])
+                        i = end
+                        seg_start = i
+                        continue
+        i += 1
+    if seg_start < length:
+        out.append(pattern.sub(repl, sql[seg_start:length]))
+    return "".join(out)
 
 
 def _import_lkml():
@@ -160,7 +228,9 @@ class LookMLAdapter(BaseAdapter):
         # depend on directory traversal. Sorting makes a project load deterministic.
         lkml_files = []
         if source_path.is_dir():
-            lkml_files = sorted(source_path.rglob("*.lkml"))
+            lkml_files = [
+                p for p in sorted(source_path.rglob("*.lkml")) if not p.is_symlink() and safe_is_within(p, source_path)
+            ]
         else:
             lkml_files = [source_path]
 
@@ -1020,17 +1090,12 @@ class LookMLAdapter(BaseAdapter):
 
     @staticmethod
     def _strip_self_view_qualifiers(view_def: dict, view_name: str) -> dict:
-        """Rewrite ``${view_name.field}`` -> ``${field}`` in this view's SQL.
-
-        In LookML a self-qualified reference (``${this_view.field}``) is identical
-        to the bare ``${field}``. Normalizing it here (in place) lets the
-        bare-reference resolver handle it instead of leaking the literal ``${...}``
-        into generated SQL (which the database rejects).
-        """
+        """Rewrite ``${view_name.field}`` -> ``${field}`` in this view's SQL without mutating ``view_def``."""
+        view_def = copy.deepcopy(view_def)
         pat = re.compile(r"\$\{" + re.escape(view_name) + r"\.([a-zA-Z_]\w*)\}")
 
         def fix(value):
-            return pat.sub(r"${\1}", value) if isinstance(value, str) else value
+            return _sub_lookml_refs(value, pat, r"${\1}") if isinstance(value, str) else value
 
         # `filters` are view-level segments; their `sql` can self-qualify a field the same way
         # (`sql: ${orders.status} = 'completed' ;;`) and must be normalized too, else the leaked
@@ -1110,7 +1175,7 @@ class LookMLAdapter(BaseAdapter):
                 # Unknown bare reference: leave as-is.
                 return match.group(0)
 
-            return self._REF_RE.sub(replace_ref, text)
+            return _sub_lookml_refs(text, self._REF_RE, replace_ref)
 
         return resolve(sql, frozenset())
 
@@ -1176,7 +1241,11 @@ class LookMLAdapter(BaseAdapter):
         out: set[Path] = set()
         for candidate in patterns:
             try:
-                out |= {p.resolve() for p in base.glob(candidate) if p.is_file()}
+                out |= {
+                    p.resolve()
+                    for p in base.glob(candidate)
+                    if p.is_file() and not p.is_symlink() and safe_is_within(p, root)
+                }
             except (OSError, ValueError):
                 continue
         return out
@@ -1496,7 +1565,7 @@ class LookMLAdapter(BaseAdapter):
         Returns ``None`` if ``s`` is not a numeric range.
         """
         s = s.strip()
-        num = r"(-?\d*\.?\d*|[+-]?inf)"
+        num = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)|[+-]?inf|)"
 
         def norm(b):
             b = (b or "").strip()
@@ -1908,6 +1977,8 @@ class LookMLAdapter(BaseAdapter):
         if "," in value:
             parts = [p.strip() for p in value.split(",") if p.strip() != ""]
 
+            _special_tokens = frozenset({"null", "empty", "yes", "no"})
+
             def is_plain(p: str) -> bool:
                 return (
                     not p.startswith("-")
@@ -1915,10 +1986,19 @@ class LookMLAdapter(BaseAdapter):
                     and not re.match(r"(?i)^not\s", p)
                     and "%" not in p
                     and "_" not in p
+                    and p.lower() not in _special_tokens
                 )
 
             def is_neg_plain(p: str) -> bool:
-                return p.startswith("-") and "%" not in p[1:] and "_" not in p[1:] and not re.match(r"^-(\d|\.)", p)
+                return (
+                    p.startswith("-")
+                    and len(p) > 1
+                    and "%" not in p[1:]
+                    and "_" not in p[1:]
+                    and not self._filter_is_number(p)
+                    and not re.match(r"^-(?:>=|<=|!=|<>|>|<)", p)
+                    and p[1:].lower() not in _special_tokens
+                )
 
             # A single leading "NOT" negates the whole list: "NOT 1, 2, 3" -> NOT IN (1, 2, 3).
             _flip = {">": "<=", ">=": "<", "<": ">=", "<=": ">", "!=": "=", "<>": "="}
@@ -2052,9 +2132,17 @@ class LookMLAdapter(BaseAdapter):
         derived_table = view_def.get("derived_table")
         if derived_table:
             sql = derived_table.get("sql")
-            # Handle native derived tables with explore_source
+            # Native derived tables with explore_source require Looker's explore compiler;
+            # leave sql=None so the view is marked unsupported_derived_table instead of
+            # fabricating a bogus `SELECT * FROM <explore>` query.
             if not sql and "explore_source" in derived_table:
-                sql = self._convert_explore_source_to_sql(derived_table)
+                record_import_note(
+                    "unsupported_derived_table",
+                    f"view '{name}' uses a native derived table (explore_source) without SQL",
+                    severity="unsupported",
+                    source="LookML",
+                    location=name,
+                )
 
         # First pass: build a lookup dict of dimension SQL expressions
         # This is used to resolve ${dimension_name} references
@@ -2525,7 +2613,17 @@ class LookMLAdapter(BaseAdapter):
         remaining dotted ``${...}`` would leak the literal into generated SQL (e.g.
         ``SELECT ${customers.name} ...``), a guaranteed syntax error.
         """
-        return bool(sql) and bool(cls._CROSS_VIEW_REF_RE.search(sql))
+        if not sql or "${" not in sql:
+            return False
+        found = False
+
+        def _mark(match: re.Match[str]) -> str:
+            nonlocal found
+            found = True
+            return match.group(0)
+
+        _sub_lookml_refs(sql, cls._CROSS_VIEW_REF_RE, _mark)
+        return found
 
     def _parse_dimension(self, dim_def: dict, dimension_sql_lookup: dict[str, str] | None = None) -> Dimension | None:
         """Parse LookML dimension.
@@ -2947,9 +3045,9 @@ class LookMLAdapter(BaseAdapter):
         except (TypeError, ValueError):
             offset = 0
         if timeframe == "fiscal_month_num":
-            return f"(((EXTRACT(MONTH FROM {expr}) - 1 - {offset}) % 12) + 1)", "numeric"
+            return f"(((((EXTRACT(MONTH FROM {expr}) - 1 - {offset}) % 12) + 12) % 12) + 1)", "numeric"
         if timeframe == "fiscal_quarter_of_year":
-            return f"(FLOOR(((EXTRACT(MONTH FROM {expr}) - 1 - {offset}) % 12) / 3) + 1)", "numeric"
+            return f"(FLOOR(((((EXTRACT(MONTH FROM {expr}) - 1 - {offset}) % 12) + 12) % 12) / 3) + 1)", "numeric"
 
         return None, "categorical"
 
@@ -3083,9 +3181,9 @@ class LookMLAdapter(BaseAdapter):
             # Note: The exact SQL depends on the database dialect
             dim_name = f"{group_name}_{interval}s" if interval != "second" else f"{group_name}_seconds"
 
-            # Generate appropriate SQL for duration calculation
-            # This uses a generic DATE_DIFF pattern that works in most SQL dialects
-            duration_sql = f"DATE_DIFF({sql_end}, {sql_start}, {interval.upper()})"
+            # Use canonical DuckDB DATE_DIFF('unit', start, end) so sqlglot transpiles
+            # cleanly to BigQuery, Snowflake, Postgres, T-SQL, etc.
+            duration_sql = f"DATE_DIFF('{interval.lower()}', {sql_start}, {sql_end})"
 
             dimensions.append(
                 Dimension(
@@ -3179,6 +3277,34 @@ class LookMLAdapter(BaseAdapter):
                 return None  # Skip placeholder percentile measures without SQL
             sql = replace_lookml_placeholders(sql, {"${TABLE}": "{model}"})
             sql = self._resolve_dimension_references(sql, dimension_sql_lookup or {}, dimension_names=dimension_names)
+            pct_filters, pct_cross_view = self._measure_filter_conds(measure_def, view_name)
+            if pct_cross_view:
+                logger.warning(
+                    "LookML measure %r has a filter referencing another view inline, which sqlctx "
+                    "cannot represent; dropping the measure instead of importing unqueryable SQL.",
+                    name,
+                )
+                return None
+            if pct_filters:
+                pct_filters = [
+                    re.sub(
+                        r"\{model\}\.(\w+)",
+                        lambda mm: f"({(dimension_sql_lookup or {})[mm.group(1)]})"
+                        if mm.group(1) in (dimension_sql_lookup or {})
+                        else mm.group(0),
+                        f,
+                    )
+                    for f in pct_filters
+                ]
+                if any(self._leaks_cross_view_ref(f) for f in pct_filters):
+                    logger.warning(
+                        "LookML measure %r has a filter that expands to a cross-view reference, which "
+                        "sqlctx cannot represent; dropping the measure instead of importing unqueryable SQL.",
+                        name,
+                    )
+                    return None
+                pred = pct_filters[0] if len(pct_filters) == 1 else " AND ".join(f"({f})" for f in pct_filters)
+                sql = f"CASE WHEN {pred} THEN {sql} END"
             percentile_value = measure_def.get("percentile", 50)
             fraction = float(percentile_value) / 100.0
             percentile_sql = f"PERCENTILE_CONT({fraction}) WITHIN GROUP (ORDER BY {sql})"
@@ -3204,6 +3330,34 @@ class LookMLAdapter(BaseAdapter):
                 sql = self._resolve_dimension_references(
                     sql, dimension_sql_lookup or {}, dimension_names=dimension_names
                 )
+                list_filters, list_cross_view = self._measure_filter_conds(measure_def, view_name)
+                if list_cross_view:
+                    logger.warning(
+                        "LookML measure %r has a filter referencing another view inline, which sqlctx "
+                        "cannot represent; dropping the measure instead of importing unqueryable SQL.",
+                        name,
+                    )
+                    return None
+                if list_filters:
+                    list_filters = [
+                        re.sub(
+                            r"\{model\}\.(\w+)",
+                            lambda mm: f"({(dimension_sql_lookup or {})[mm.group(1)]})"
+                            if mm.group(1) in (dimension_sql_lookup or {})
+                            else mm.group(0),
+                            f,
+                        )
+                        for f in list_filters
+                    ]
+                    if any(self._leaks_cross_view_ref(f) for f in list_filters):
+                        logger.warning(
+                            "LookML measure %r has a filter that expands to a cross-view reference, which "
+                            "sqlctx cannot represent; dropping the measure instead of importing unqueryable SQL.",
+                            name,
+                        )
+                        return None
+                    pred = list_filters[0] if len(list_filters) == 1 else " AND ".join(f"({f})" for f in list_filters)
+                    sql = f"CASE WHEN {pred} THEN {sql} END"
                 list_sql = f"STRING_AGG(DISTINCT {sql}, ', ')"
                 meta = {}
                 if measure_def.get("hidden") in ("yes", True):
@@ -3225,7 +3379,9 @@ class LookMLAdapter(BaseAdapter):
         # (e.g. caused by join fanout) using sql_distinct_key when present.
         # Looker: sum_distinct, average_distinct, median_distinct, percentile_distinct.
         if measure_type in ("sum_distinct", "average_distinct", "median_distinct", "percentile_distinct"):
-            return self._parse_distinct_measure(name, measure_type, measure_def, dimension_sql_lookup, dimension_names)
+            return self._parse_distinct_measure(
+                name, measure_type, measure_def, dimension_sql_lookup, dimension_names, view_name=view_name
+            )
 
         # Handle post-SQL / table-calculation measure types. These reference
         # another numeric measure and compute a column-wise calculation.
@@ -3421,7 +3577,7 @@ class LookMLAdapter(BaseAdapter):
                     # dependency analyzer will resolve this.
                     return ref_name
 
-                sql = self._REF_RE.sub(resolve_reference, sql)
+                sql = _sub_lookml_refs(sql, self._REF_RE, resolve_reference)
 
                 # Re-check the RESOLVED expression for a SUBQUERY: a dimension ref may have EXPANDED
                 # into one, and the pre-resolution guard above only saw the raw ${refs}. The
@@ -3574,6 +3730,7 @@ class LookMLAdapter(BaseAdapter):
         measure_def: dict,
         dimension_sql_lookup: dict[str, str],
         dimension_names: set[str] | None = None,
+        view_name: str | None = None,
     ) -> Metric | None:
         """Parse a distinct aggregate measure (sum/average/median/percentile_distinct).
 
@@ -3588,6 +3745,8 @@ class LookMLAdapter(BaseAdapter):
             measure_type: One of sum_distinct/average_distinct/median_distinct/percentile_distinct.
             measure_def: Raw measure definition.
             dimension_sql_lookup: Resolved dimension SQL for ${ref} resolution.
+            dimension_names: Declared dimension names in this view.
+            view_name: View name for measure filter scoping.
 
         Returns:
             A derived Metric, or None if required SQL is missing.
@@ -3598,6 +3757,35 @@ class LookMLAdapter(BaseAdapter):
             return None
         sql = replace_lookml_placeholders(sql, {"${TABLE}": "{model}"})
         sql = self._resolve_dimension_references(sql, dimension_sql_lookup, dimension_names=dimension_names)
+
+        filters, filters_cross_view = self._measure_filter_conds(measure_def, view_name)
+        if filters_cross_view:
+            logger.warning(
+                "LookML measure %r has a filter referencing another view inline, which sqlctx "
+                "cannot represent; dropping the measure instead of importing unqueryable SQL.",
+                name,
+            )
+            return None
+        if filters:
+            filters = [
+                re.sub(
+                    r"\{model\}\.(\w+)",
+                    lambda mm: f"({dimension_sql_lookup[mm.group(1)]})"
+                    if mm.group(1) in dimension_sql_lookup
+                    else mm.group(0),
+                    f,
+                )
+                for f in filters
+            ]
+            if any(self._leaks_cross_view_ref(f) for f in filters):
+                logger.warning(
+                    "LookML measure %r has a filter that expands to a cross-view reference, which "
+                    "sqlctx cannot represent; dropping the measure instead of importing unqueryable SQL.",
+                    name,
+                )
+                return None
+            pred = filters[0] if len(filters) == 1 else " AND ".join(f"({f})" for f in filters)
+            sql = f"CASE WHEN {pred} THEN {sql} END"
 
         sql_distinct_key = measure_def.get("sql_distinct_key")
         if sql_distinct_key:
@@ -3671,24 +3859,19 @@ class LookMLAdapter(BaseAdapter):
         bounded HASH(key) offset is cast to DECIMAL alongside the value so the
         per-key value stays exact, and the bound keeps the summed offsets within
         DECIMAL(38, 6) range so the aggregate does not overflow at realistic key
-        cardinalities. ``{model}`` placeholders are preserved for the SQL
-        generator.
+        cardinalities. Both the subtracted offset and the distinct-key count are
+        gated on ``value IS NOT NULL`` so NULL values (or filtered-out rows) do
+        not subtract a ~10^18 hash offset or inflate the average denominator.
         """
-        # Per-key offset, cast to DECIMAL so summing alongside the value stays
-        # exact; the offset cancels out in the subtraction, leaving the per-key
-        # value summed once. HASH is bounded by `% (1 << 61)` so each offset stays
-        # below ~2.3e18: summing many of them (thousands of distinct keys) stays
-        # well within DECIMAL(38, 6) headroom and never overflows, while the 2^61
-        # separation dwarfs realistic measure magnitudes so distinct keys do not
-        # collide. The unbounded `HASH * (1 << 40)` form overflowed once a query
-        # accumulated ~100 distinct keys.
         offset = f"(HASH({key_sql}) % (1::HUGEINT << 61))::DECIMAL(38, 6)"
         value = f"({value_sql})::DECIMAL(38, 6)"
-        keyed_sum = f"(SUM(DISTINCT {offset} + {value}) - SUM(DISTINCT {offset}))"
+        gated_offset = f"(CASE WHEN ({value_sql}) IS NOT NULL THEN {offset} END)"
+        keyed_sum = f"(SUM(DISTINCT {offset} + {value}) - SUM(DISTINCT {gated_offset}))"
         if measure_type == "sum_distinct":
             return keyed_sum
-        # average_distinct: keyed sum divided by the number of distinct keys.
-        return f"({keyed_sum} / NULLIF(COUNT(DISTINCT {key_sql}), 0))"
+        # average_distinct: keyed sum divided by distinct keys with non-NULL values.
+        gated_key = f"(CASE WHEN ({value_sql}) IS NOT NULL THEN {key_sql} END)"
+        return f"({keyed_sum} / NULLIF(COUNT(DISTINCT {gated_key}), 0))"
 
     @staticmethod
     def _keyed_distinct_quantile_sql(value_sql: str, key_sql: str, fraction: float) -> str:
@@ -3986,21 +4169,53 @@ class LookMLAdapter(BaseAdapter):
         # Convert sql_always_where to a segment (use explore name for uniqueness)
         from sqlctx.core.segment import Segment
 
+        base_aliases = {base_model_name, explore_name}
         sql_always_where = explore_def.get("sql_always_where")
         if sql_always_where:
-            # Translate LookML ${view.field} references to {model}.field
-            sql_always_where = re.sub(r"\$\{(\w+)\.(\w+)\}", r"{model}.\2", sql_always_where)
-            segment_name = f"_sql_always_where_{explore_name}"
-            # Skip if this exact segment already exists
-            existing_names = {s.name for s in base_model.segments}
-            if segment_name not in existing_names:
-                base_model.segments.append(
-                    Segment(
-                        name=segment_name,
-                        sql=sql_always_where,
-                        description=f"Explore filter: {explore_name}",
-                    )
+            # Expand ${TABLE} and only rebind base-model/explore-scoped ${view.field} references.
+            # Joined-view references cannot be rewritten onto {model} without corrupting the predicate.
+            translated_where = replace_lookml_placeholders(sql_always_where, {"${TABLE}": "{model}"})
+            cross_view_refs: list[str] = []
+
+            def _rewrite_where_ref(match: re.Match) -> str:
+                view, field_name = match.group(1), match.group(2)
+                if view is None and field_name == "TABLE":
+                    return "{model}"
+                if view is None:
+                    return f"{{model}}.{field_name}"
+                if view in base_aliases:
+                    return f"{{model}}.{field_name}"
+                cross_view_refs.append(match.group(0))
+                return match.group(0)
+
+            translated_where = _sub_lookml_refs(translated_where, self._REF_RE, _rewrite_where_ref)
+            if cross_view_refs:
+                logger.warning(
+                    "LookML explore %r sql_always_where references joined view(s) %s which cannot be "
+                    "scoped onto base model %r; skipping segment.",
+                    explore_name,
+                    ", ".join(cross_view_refs),
+                    base_model_name,
                 )
+                record_import_note(
+                    "lookml.sql_always_where",
+                    f"explore '{explore_name}' sql_always_where references joined view(s) {', '.join(cross_view_refs)}",
+                    severity="unsupported",
+                    source="LookML",
+                    location=explore_name,
+                )
+            else:
+                segment_name = f"_sql_always_where_{explore_name}"
+                # Skip if this exact segment already exists
+                existing_names = {s.name for s in base_model.segments}
+                if segment_name not in existing_names:
+                    base_model.segments.append(
+                        Segment(
+                            name=segment_name,
+                            sql=translated_where,
+                            description=f"Explore filter: {explore_name}",
+                        )
+                    )
 
         # Convert always_filter to segments
         always_filter = explore_def.get("always_filter")
@@ -4009,9 +4224,27 @@ class LookMLAdapter(BaseAdapter):
             filter_items = always_filter.get("filters") or always_filter.get("filters__all") or []
 
             def _add_always_filter_segment(field: str, value: str) -> None:
-                # Strip view qualifier (e.g. "fact_orders.created_date" -> "created_date")
-                # so _convert_lookml_filter_to_sql doesn't produce {model}.view.col
-                bare_field = field.rsplit(".", 1)[-1] if "." in field else field
+                if "." in field:
+                    qualifier, bare_field = field.rsplit(".", 1)
+                    if qualifier not in base_aliases:
+                        logger.warning(
+                            "LookML explore %r always_filter references joined view %r (%s), which cannot be "
+                            "scoped onto base model %r; skipping segment.",
+                            explore_name,
+                            qualifier,
+                            field,
+                            base_model_name,
+                        )
+                        record_import_note(
+                            "lookml.always_filter",
+                            f"explore '{explore_name}' always_filter references joined view '{qualifier}'",
+                            severity="unsupported",
+                            source="LookML",
+                            location=explore_name,
+                        )
+                        return
+                else:
+                    bare_field = field
                 filter_sql = self._convert_lookml_filter_to_sql(bare_field, str(value))
                 segment_name = f"_always_filter_{explore_name}_{field}"
                 if filter_sql and segment_name not in existing_names:
@@ -4202,6 +4435,7 @@ class LookMLAdapter(BaseAdapter):
         from sqlctx.core.inheritance import resolve_model_inheritance
 
         resolved_models = resolve_model_inheritance(graph.models)
+        reject_unsupported_export("LookML", security_export_problems("LookML", resolved_models.values()))
 
         # Convert models to views
         views = []
@@ -5568,16 +5802,28 @@ class LookMLAdapter(BaseAdapter):
                     )
                     if match:
                         field = match.group(1)
-                        value = match.group(2).strip()
-                        # Remove quotes from value
-                        if value.startswith("'") and value.endswith("'"):
-                            value = value[1:-1]
-                        # Convert boolean to yes/no
-                        if value.lower() == "true":
-                            value = "yes"
-                        elif value.lower() == "false":
-                            value = "no"
-                        filters_all.append([{field: value}])
+                        raw_token = match.group(2).strip()
+                        if raw_token.startswith("'") and raw_token.endswith("'"):
+                            unquoted = raw_token[1:-1].replace("''", "'")
+                            # Keep string literals with Looker filter syntax out of shorthand
+                            # filters: [...] so they fold into exact SQL CASE WHEN equality.
+                            if (
+                                unquoted
+                                and unquoted[0] not in "-><!=([^"
+                                and not any(ch in unquoted for ch in "%_,\"\n\r")
+                                and unquoted.lower() not in ("null", "empty", "yes", "no", "true", "false")
+                                and not re.match(r"(?i)^not\s", unquoted)
+                                and not self._filter_is_number(unquoted)
+                                and self._numeric_range_bounds(unquoted) is None
+                                and not self._DATE_FILTER_RE.search(unquoted)
+                            ):
+                                filters_all.append([{field: unquoted}])
+                        elif raw_token.lower() == "true":
+                            filters_all.append([{field: "yes"}])
+                        elif raw_token.lower() == "false":
+                            filters_all.append([{field: "no"}])
+                        else:
+                            filters_all.append([{field: raw_token}])
                     else:
                         # Fallback: keep as-is in case of complex filters
                         # Try to parse as "field: value" format (legacy)

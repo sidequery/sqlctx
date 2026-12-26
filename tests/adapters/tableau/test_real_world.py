@@ -235,12 +235,13 @@ def test_server_insights_content_calculated(adapter):
 
 
 def test_server_insights_content_relationships(adapter):
-    """server_insights_content.twb: multi-table joins produce relationships."""
+    """server_insights_content.twb: multi-table physical joins recorded in metadata without dangling relationships."""
     _skip_if_missing()
     graph = adapter.parse(REAL_WORLD / "server_insights_content.twb")
     model = next(iter(graph.models.values()))
 
-    assert len(model.relationships) >= 10
+    assert model.relationships == []
+    assert len((model.metadata or {}).get("tableau_physical_joins") or []) >= 10
 
 
 def test_server_insights_content_lod_preserved(adapter):
@@ -272,15 +273,16 @@ def test_data_connections_scale(adapter):
 
 
 def test_data_connections_relationships(adapter):
-    """server_insights_data_connections.twb: join relationships extracted."""
+    """server_insights_data_connections.twb: physical join metadata extracted without dangling relationships."""
     _skip_if_missing()
     graph = adapter.parse(REAL_WORLD / "server_insights_data_connections.twb")
     model = next(iter(graph.models.values()))
 
-    assert len(model.relationships) >= 10
-    # All relationships should have valid types
-    for rel in model.relationships:
-        assert rel.type in ("many_to_one", "one_to_many", "one_to_one", "many_to_many")
+    assert model.relationships == []
+    physical_joins = (model.metadata or {}).get("tableau_physical_joins") or []
+    assert len(physical_joins) >= 10
+    for rel in physical_joins:
+        assert rel["type"] in ("many_to_one", "one_to_many", "one_to_one", "many_to_many")
 
 
 # =============================================================================
@@ -417,13 +419,15 @@ def test_shapes_orphan_columns_imported(adapter):
 
 
 def test_multiple_connections_join(adapter):
-    """document_api_multiple_connections.twb: join produces relationship."""
+    """document_api_multiple_connections.twb: join produces SQL and physical join metadata without dangling relationships."""
     _skip_if_missing()
     graph = adapter.parse(REAL_WORLD / "document_api_multiple_connections.twb")
 
-    # Should have a model with SQL (join) and relationships
-    models_with_rels = [m for m in graph.models.values() if len(m.relationships) > 0]
-    assert len(models_with_rels) >= 1
+    models_with_joins = [
+        m for m in graph.models.values() if m.sql and "JOIN" in m.sql and (m.metadata or {}).get("tableau_physical_joins")
+    ]
+    assert len(models_with_joins) >= 1
+    assert all(m.relationships == [] for m in models_with_joins)
 
 
 # =============================================================================

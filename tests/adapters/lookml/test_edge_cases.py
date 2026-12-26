@@ -1442,10 +1442,12 @@ view: native_dt_test {
         graph = adapter.parse(Path(f.name))
         model = graph.get_model("native_dt_test")
 
-        # Check model was created and has SQL (even if placeholder)
+        # explore_source NDTs cannot be lowered to SQL without Looker's explore compiler;
+        # they are marked unsupported_derived_table rather than fabricating `SELECT * FROM <explore>`.
         assert model is not None
-        assert model.table is None  # It's a derived table
-        assert model.sql is not None
+        assert model.table is None
+        assert model.sql is None
+        assert (model.meta or {}).get("unsupported_derived_table") is True
 
 
 # =============================================================================

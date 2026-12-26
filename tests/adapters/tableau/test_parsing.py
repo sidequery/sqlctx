@@ -288,11 +288,15 @@ def test_multi_table_join(adapter):
     assert model.sql is not None
     assert "JOIN" in model.sql
 
-    # Should have a relationship
-    assert len(model.relationships) >= 1
-    rel = model.relationships[0]
-    assert rel.name == "customers"
-    assert rel.type == "many_to_one"
+    # Physical join is baked into SQL; no dangling relationships pointing to non-existent models.
+    assert model.relationships == []
+    physical_joins = (model.metadata or {}).get("tableau_physical_joins") or []
+    assert len(physical_joins) >= 1
+    rel = physical_joins[0]
+    assert rel["name"] == "customers"
+    assert rel["type"] == "many_to_one"
+    assert rel["foreign_key"] == "customer_id"
+    assert rel["primary_key"] == "id"
 
 
 def test_collection_accepts_false_object_graph_tag(adapter, tmp_path):

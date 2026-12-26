@@ -250,12 +250,12 @@ class TestNames:
         assert "male" in sql_lower
 
     def test_names_measures(self):
-        """Names source has measures including derived ones."""
+        """Names source has supported measures; all() ungrouped measures are omitted."""
         names = self.graph.get_model("names")
         metric_names = {m.name for m in names.metrics}
         assert "population" in metric_names
         assert "name_count" in metric_names
-        assert "births_per_100k" in metric_names
+        assert "births_per_100k" not in metric_names
 
     def test_name_count_aggregation(self):
         """name_count is count() should parse as count."""
@@ -269,11 +269,10 @@ class TestNames:
         population = names.get_metric("population")
         assert population.agg == "sum"
 
-    def test_births_per_100k_is_derived(self):
-        """births_per_100k uses all() so it's a derived metric."""
+    def test_births_per_100k_uses_all_and_is_rejected(self):
+        """births_per_100k uses all(), which cannot be represented safely in SQL."""
         names = self.graph.get_model("names")
-        births = names.get_metric("births_per_100k")
-        assert births.type == "derived"
+        assert names.get_metric("births_per_100k") is None
 
     def test_cohort_source_from_pipeline(self):
         """A source-definition pipeline is omitted instead of degraded to its base."""

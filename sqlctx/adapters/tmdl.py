@@ -7,7 +7,13 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sqlctx.adapters.base import BaseAdapter, embeddable_query
+from sqlctx.adapters.base import (
+    BaseAdapter,
+    embeddable_query,
+    reject_unsupported_export,
+    safe_is_within,
+    security_export_problems,
+)
 from sqlctx.adapters.tmdl_parser import TmdlExpression, TmdlNode, TmdlParser, TmdlProperty, merge_documents
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
@@ -15,7 +21,7 @@ from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.fidelity import record_export_feature, record_export_note, record_import_note
-from sqlctx.paths import is_within, output_child
+from sqlctx.paths import output_child
 
 if TYPE_CHECKING:
     from sqlctx_dax.ast import Expr as DaxExpr
@@ -163,6 +169,7 @@ class TMDLAdapter(BaseAdapter):
         suffix = output_path.suffix.lower()
         if suffix in {".pbip", ".pbir", ".bim"} and not output_path.is_dir():
             raise ValueError(f"TMDL export cannot write a {suffix} file. Supply a .tmdl script or a directory")
+        reject_unsupported_export("tmdl", security_export_problems("tmdl", graph.models.values()))
         owned_metrics = [metric for model in graph.models.values() for metric in model.metrics]
         if any(not any(metric is owned for owned in owned_metrics) for metric in graph.metrics.values()):
             unplaced = ", ".join(
@@ -232,7 +239,7 @@ def _pbip_definition(manifest: Path) -> Path:
         if not isinstance(relative, str) or not relative.strip():
             raise ValueError("PBIP requires a local report and datasetReference.byPath.path")
         path = base / relative.replace("\\", "/")
-        if not is_within(path, manifest.parent):
+        if not safe_is_within(path, manifest.parent):
             raise ValueError(f"PBIP path outside the project: {relative}")
         return path.resolve()
 
@@ -260,14 +267,16 @@ def _collect_tmdl_files(source_path: Path) -> tuple[Path, list[Path]]:
             files = sorted(root.rglob("*.tmdl"))
             if not files:
                 raise ValueError("PBIP project has no TMDL definition. BIM/TMSL JSON is unsupported")
-            if any(not is_within(path, root) for path in files):
+            if any(not safe_is_within(path, root) for path in files):
                 raise ValueError("PBIP TMDL file outside the model definition")
             return root, files
         return source_path.parent, [source_path]
 
     definition_dir = source_path / "definition"
     root = definition_dir if definition_dir.is_dir() else source_path
-    files = sorted(root.rglob("*.tmdl"))
+    files = sorted(
+        p for p in root.rglob("*.tmdl") if p.is_file() and not p.is_symlink() and safe_is_within(p, root)
+    )
     if not files:
         raise ValueError(f"No TMDL files found in {source_path}")
     return root, files
@@ -876,7 +885,7 @@ def _apply_relationships(
             primary_key = to_column
         elif rel_type in ("one_to_many", "one_to_one"):
             foreign_key = to_column
-            primary_key = None
+            primary_key = from_column
         elif rel_type == "many_to_many":
             foreign_key = from_column
             primary_key = to_column
@@ -1319,6 +1328,12 @@ def _aggregation_sql(
             f"CASE WHEN COUNT(*) = 0 THEN NULL ELSE COUNT(DISTINCT {column}) "
             f"+ CASE WHEN COUNT(*) > COUNT({column}) THEN 1 ELSE 0 END END"
         )
+    if func == "distinctcountnoblank":
+        # DAX DISTINCTCOUNTNOBLANK returns BLANK when no non-blank values exist,
+        # whereas SQL COUNT(DISTINCT) returns 0. Only COALESCE(..., 0) requests 0.
+        if zero_default:
+            return "count_distinct", column
+        return None, f"NULLIF(COUNT(DISTINCT {column}), 0)"
     if func == "count" and (not data_type or _map_data_type(data_type)[0] == "boolean"):
         return None, None
     if func in {"count", "counta", "countrows"}:
@@ -1337,7 +1352,6 @@ def _aggregation_sql(
         "median": "median",
         "stdev.s": "stddev",
         "var.s": "variance",
-        "distinctcountnoblank": "count_distinct",
     }.get(func)
     return (agg, column) if agg else (None, None)
 
@@ -1473,7 +1487,10 @@ def _extract_dax_agg_from_ast(
         ):
             lhs, rhs = typed_column(right.left, "numeric"), typed_column(right.right, "numeric")
             if lhs and rhs:
-                return None, f"SUM({lhs} * {rhs})"
+                # DAX coerces BLANK to 0 in multiplication, so a non-empty table
+                # with NULL operands yields 0 rather than SQL NULL while an empty
+                # table still yields NULL (DAX BLANK).
+                return None, f"SUM(COALESCE({lhs}, 0) * COALESCE({rhs}, 0))"
         if func == "divide":
             numerator, denominator = aggregate(left, "numeric"), aggregate(right, "numeric")
             if numerator and denominator:
@@ -1525,9 +1542,42 @@ def _match_single_function(expr: str) -> tuple[str, str] | None:
     depth = 1
     idx += 1
     arg_start = idx
+    in_single = False
+    in_double = False
+    in_bracket = False
     while idx < len(expr):
         char = expr[idx]
-        if char == "(":
+        if in_single:
+            if char == "'":
+                if idx + 1 < len(expr) and expr[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_single = False
+            idx += 1
+            continue
+        if in_double:
+            if char == '"':
+                if idx + 1 < len(expr) and expr[idx + 1] == '"':
+                    idx += 2
+                    continue
+                in_double = False
+            idx += 1
+            continue
+        if in_bracket:
+            if char == "]":
+                if idx + 1 < len(expr) and expr[idx + 1] == "]":
+                    idx += 2
+                    continue
+                in_bracket = False
+            idx += 1
+            continue
+        if char == "'":
+            in_single = True
+        elif char == '"':
+            in_double = True
+        elif char == "[":
+            in_bracket = True
+        elif char == "(":
             depth += 1
         elif char == ")":
             depth -= 1
@@ -1546,13 +1596,31 @@ def _parse_dax_column_ref(expression: str) -> tuple[str | None, str | None]:
     if not expr:
         return None, None
 
-    if "[" in expr and "]" in expr:
-        table_part, column_part = expr.split("[", 1)
-        column = column_part.rstrip("]").strip()
-        table = table_part.strip()
-        table = _unquote_identifier(table) if table else None
-        column = _unquote_identifier(column)
-        return table, column
+    if "[" in expr and expr.endswith("]"):
+        in_single = False
+        bracket_idx = -1
+        idx = 0
+        while idx < len(expr):
+            ch = expr[idx]
+            if in_single:
+                if ch == "'":
+                    if idx + 1 < len(expr) and expr[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    in_single = False
+            else:
+                if ch == "'":
+                    in_single = True
+                elif ch == "[":
+                    bracket_idx = idx
+                    break
+            idx += 1
+        if bracket_idx != -1:
+            table_part = expr[:bracket_idx].strip()
+            column_part = expr[bracket_idx + 1 : -1].replace("]]", "]").strip()
+            table = _unquote_identifier(table_part) if table_part else None
+            column = _unquote_identifier(column_part)
+            return table, column
 
     if "." in expr:
         parts = _split_unquoted(expr, ".")
@@ -2102,7 +2170,7 @@ def _export_relationships(graph: SemanticGraph, warnings: list[TmdlExportWarning
             elif rel.type in ("one_to_many", "one_to_one"):
                 from_table = model.name
                 to_table = related.name
-                from_column = _relationship_tmdl_from_column(rel) or model.primary_key
+                from_column = _relationship_tmdl_from_column(rel) or rel.primary_key or model.primary_key
                 to_column = rel.foreign_key or rel.sql_expr
                 from_card = "one"
                 to_card = "many" if rel.type == "one_to_many" else "one"
@@ -2574,7 +2642,7 @@ def _metric_to_dax(metric: Metric, table_name: str, dimensions: list[Dimension] 
 def _is_simple_identifier(value: str) -> bool:
     if not value:
         return False
-    return value.replace("_", "").isalnum()
+    return value.isidentifier()
 
 
 def _map_dimension_type(dimension: Dimension) -> str:
@@ -2653,7 +2721,8 @@ def _is_numeric_literal(text: str) -> bool:
 
 def _format_column_ref(table: str, column: str | None) -> str:
     column_value = column or "id"
-    return f"{_format_identifier(table)}[{_format_identifier(column_value)}]"
+    escaped_column = column_value.replace("]", "]]")
+    return f"{_format_identifier(table)}[{escaped_column}]"
 
 
 def _safe_filename(name: str) -> str:

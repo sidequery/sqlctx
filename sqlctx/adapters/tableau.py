@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from sqlctx.adapters.base import BaseAdapter
+from sqlctx.adapters.base import BaseAdapter, safe_is_within
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
@@ -60,7 +60,7 @@ _PASSTHROUGH_AGGS: set[str] = {"attr", "none", "user"}
 
 # --- Formula patterns ---
 _FIELD_REF_RE = re.compile(r"\[([^\]]+)\]")
-_LOD_RE = re.compile(r"\{\s*(?:FIXED|INCLUDE|EXCLUDE)\b", re.IGNORECASE)
+_LOD_RE = re.compile(r"\{")
 _TABLE_CALC_FUNCS: set[str] = {
     "RUNNING_SUM",
     "RUNNING_AVG",
@@ -72,6 +72,7 @@ _TABLE_CALC_FUNCS: set[str] = {
     "FIRST",
     "LAST",
     "SIZE",
+    "TOTAL",
     "WINDOW_SUM",
     "WINDOW_AVG",
     "WINDOW_MIN",
@@ -87,19 +88,21 @@ _TABLE_CALC_FUNCS: set[str] = {
     "RANK_PERCENTILE",
     "RANK_UNIQUE",
 }
+_UNTRANSLATABLE_FUNC_PREFIXES: tuple[str, ...] = ("SCRIPT_", "MODEL_")
+_ALLOWED_DATEADD_UNITS: frozenset[str] = frozenset(
+    {"year", "quarter", "month", "week", "day", "hour", "minute", "second"}
+)
+_TABLEAU_DATE_LITERAL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TABLEAU_TIMESTAMP_LITERAL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$")
 
 # Regex for function calls: FUNC_NAME(...)
-_FUNC_CALL_RE = re.compile(r"\b([A-Z_]+)\s*\(", re.IGNORECASE)
+_FUNC_CALL_RE = re.compile(r"\b([A-Z_][A-Z0-9_]*)\s*\(", re.IGNORECASE)
 
 # --- Formula replacement patterns ---
 # Each is (pattern, replacement_func_or_str)
 _ZN_RE = re.compile(r"\bZN\s*\(", re.IGNORECASE)
 _IFNULL_RE = re.compile(r"\bIFNULL\s*\(", re.IGNORECASE)
 _IIF_RE = re.compile(r"\bIIF\s*\(", re.IGNORECASE)
-_IF_THEN_RE = re.compile(
-    r"\bIF\s+(.+?)\s+THEN\s+(.+?)(?:\s+ELSEIF\s+(.+?)\s+THEN\s+(.+?))*\s+(?:ELSE\s+(.+?)\s+)?END\b",
-    re.IGNORECASE | re.DOTALL,
-)
 _CONTAINS_RE = re.compile(r"\bCONTAINS\s*\(", re.IGNORECASE)
 _DATETRUNC_RE = re.compile(r"\bDATETRUNC\s*\(", re.IGNORECASE)
 _COUNTD_RE = re.compile(r"\bCOUNTD\s*\(", re.IGNORECASE)
@@ -110,6 +113,7 @@ _DATEADD_RE = re.compile(r"\bDATEADD\s*\(", re.IGNORECASE)
 _MID_RE = re.compile(r"\bMID\s*\(", re.IGNORECASE)
 _FIND_RE = re.compile(r"\bFIND\s*\(", re.IGNORECASE)
 _SIMPLE_SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DOUBLE_EQUALS_RE = re.compile(r"(?<![=!<>])==(?!=)")
 
 # Simple function renames (Tableau name -> SQL name)
 _SIMPLE_RENAMES: list[tuple[re.Pattern, str]] = [
@@ -136,6 +140,7 @@ _TABLEAU_CAST_FUNCS: dict[str, str] = {
 
 # Regex to detect Tableau-only functions that have no SQL equivalent
 _TABLEAU_ONLY_FUNCS: set[str] = {
+    "ATTR",
     "ISMEMBEROF",
     "USERNAME",
     "USERDOMAIN",
@@ -158,17 +163,24 @@ def _has_lod_or_table_calc(formula: str) -> bool:
         return True
     for match in _FUNC_CALL_RE.finditer(formula):
         func_name = match.group(1).upper()
-        if func_name in _TABLE_CALC_FUNCS or func_name in _TABLEAU_ONLY_FUNCS:
+        if (
+            func_name in _TABLE_CALC_FUNCS
+            or func_name in _TABLEAU_ONLY_FUNCS
+            or func_name.startswith(_UNTRANSLATABLE_FUNC_PREFIXES)
+        ):
             return True
     return False
 
 
 def _protect_tableau_literals_and_strip_comments(
     formula: str, *, field_refs: list[tuple[str, int, int]] | None = None, field_names: dict[str, str] | None = None
-) -> tuple[str, list[tuple[str, str, bool]]]:
-    """Protect Tableau strings/field tokens and remove ``//`` comments."""
+) -> tuple[str, list[tuple[str, str, str | None]]]:
+    """Protect Tableau strings, date literals, and field tokens, and remove ``//`` comments.
+
+    Each replacement tuple is ``(sentinel, sql_replacement, raw_string_literal_or_none)``.
+    """
     out: list[str] = []
-    replacements: list[tuple[str, str, bool]] = []
+    replacements: list[tuple[str, str, str | None]] = []
     used_sentinels: set[str] = set()
     i = 0
     while i < len(formula):
@@ -201,10 +213,30 @@ def _protect_tableau_literals_and_strip_comments(
                 resolved = (field_names or {}).get(reference, normalized_field)
                 if field_refs is not None:
                     field_refs.append((reference, i, end + 1))
-                replacements.append((sentinel, _quote_identifier_if_needed(resolved), False))
+                replacements.append((sentinel, _quote_identifier_if_needed(resolved), None))
                 out.append(sentinel)
                 i = end + 1
                 continue
+        if formula[i] == "#":
+            end = formula.find("#", i + 1)
+            if end > i + 1:
+                body = formula[i + 1 : end].strip()
+                date_sql: str | None = None
+                if _TABLEAU_DATE_LITERAL_RE.fullmatch(body):
+                    date_sql = f"DATE '{body}'"
+                elif _TABLEAU_TIMESTAMP_LITERAL_RE.fullmatch(body):
+                    date_sql = f"TIMESTAMP '{body.replace('T', ' ')}'"
+                if date_sql is not None:
+                    nonce = len(replacements)
+                    sentinel = f"__sqlctx_tableau_date_{nonce}__"
+                    while sentinel in formula or sentinel in used_sentinels:
+                        nonce += 1
+                        sentinel = f"__sqlctx_tableau_date_{nonce}__"
+                    used_sentinels.add(sentinel)
+                    replacements.append((sentinel, date_sql, None))
+                    out.append(sentinel)
+                    i = end + 1
+                    continue
         quote = formula[i]
         if quote not in ("'", '"'):
             out.append(quote)
@@ -224,17 +256,18 @@ def _protect_tableau_literals_and_strip_comments(
             value.append(formula[end])
             end += 1
 
+        raw_value = "".join(value)
         if quote == "'":
             normalized = formula[i:end]
         else:
-            normalized = "'" + "".join(value).replace("'", "''") + "'"
+            normalized = "'" + raw_value.replace("'", "''") + "'"
         nonce = len(replacements)
         sentinel = f"'__sqlctx_tableau_literal_{nonce}__'"
         while sentinel in formula or sentinel[1:-1] in formula or sentinel in used_sentinels:
             nonce += 1
             sentinel = f"'__sqlctx_tableau_literal_{nonce}__'"
         used_sentinels.add(sentinel)
-        replacements.append((sentinel, normalized, True))
+        replacements.append((sentinel, normalized, raw_value))
         out.append(sentinel)
         i = end
     return "".join(out), replacements
@@ -264,9 +297,16 @@ def _expanded_calculations(columns: list[ET.Element]) -> dict[str, str | None]:
         refs: list[tuple[str, int, int]] = []
         _protect_tableau_literals_and_strip_comments(formula, field_refs=refs)
         for ref, start, end in reversed(refs):
-            if ref not in calculations:
+            calc_name: str | None = None
+            if ref in calculations:
+                calc_name = ref
+            elif "." in ref:
+                qualifier, leaf = ref.rsplit(".", 1)
+                if qualifier.casefold() != "parameters" and leaf in calculations:
+                    calc_name = leaf
+            if calc_name is None:
                 continue
-            child = expand(ref, depth + 1)
+            child = expand(calc_name, depth + 1)
             if not child:
                 return None
             # A trailing // comment must not swallow the enclosing expression.
@@ -319,26 +359,26 @@ def _find_matching_paren(s: str, open_pos: int) -> int:
 
 
 def _replace_func_balanced(text: str, func_re: re.Pattern, template: str) -> str:
-    """Replace a function call using balanced-paren matching.
+    """Replace a function call using balanced-paren matching (iterative).
 
     template uses {arg} for the extracted argument.
     """
     result = text
-    offset = 0
-    for m in func_re.finditer(text):
-        start = m.start() + offset
-        open_paren = start + len(m.group(0)) - 1  # position of '('
-        adjusted = result
-        close_paren = _find_matching_paren(adjusted, open_paren)
+    pos = 0
+    while True:
+        m = func_re.search(result, pos)
+        if m is None:
+            return result
+        start = m.start()
+        open_paren = m.end() - 1
+        close_paren = _find_matching_paren(result, open_paren)
         if close_paren == -1:
+            pos = m.end()
             continue
-        arg = adjusted[open_paren + 1 : close_paren].strip()
+        arg = result[open_paren + 1 : close_paren].strip()
         replacement = template.format(arg=arg)
-        result = adjusted[:start] + replacement + adjusted[close_paren + 1 :]
-        offset = len(result) - len(text)
-        # Re-scan from scratch since positions shifted
-        return _replace_func_balanced(result, func_re, template)
-    return result
+        result = result[:start] + replacement + result[close_paren + 1 :]
+        pos = start
 
 
 def _replace_field_refs(formula: str) -> str:
@@ -499,16 +539,23 @@ def _strip_comments(text: str) -> str:
 
 def _split_args_balanced(text: str) -> list[str]:
     """Split comma-separated arguments respecting parentheses and string literals."""
-    args = []
+    args: list[str] = []
     depth = 0
-    current = []
+    current: list[str] = []
     in_string = False
-    string_char = None
+    string_char: str | None = None
+    i = 0
+    length = len(text)
 
-    for c in text:
+    while i < length:
+        c = text[i]
         if in_string:
             current.append(c)
             if c == string_char:
+                if i + 1 < length and text[i + 1] == string_char:
+                    current.append(text[i + 1])
+                    i += 2
+                    continue
                 in_string = False
         elif c in ("'", '"'):
             in_string = True
@@ -525,6 +572,7 @@ def _split_args_balanced(text: str) -> list[str]:
             current = []
         else:
             current.append(c)
+        i += 1
 
     if current:
         args.append("".join(current).strip())
@@ -533,22 +581,87 @@ def _split_args_balanced(text: str) -> list[str]:
 
 
 def _translate_iif(text: str) -> str:
-    """Translate IIF(cond, then, else) using balanced-paren argument parsing."""
+    """Translate 3-arg and 4-arg IIF(cond, then, else[, unknown]) iteratively."""
     result = text
-    for m in _IIF_RE.finditer(text):
+    pos = 0
+    while True:
+        m = _IIF_RE.search(result, pos)
+        if m is None:
+            return result
         start = m.start()
         open_paren = m.end() - 1
         close_paren = _find_matching_paren(result, open_paren)
         if close_paren == -1:
+            pos = m.end()
             continue
         inner = result[open_paren + 1 : close_paren]
         args = _split_args_balanced(inner)
-        if len(args) >= 3:
+        if len(args) == 4:
+            cond, then_val, else_val, unknown_val = args[0], args[1], args[2], args[3]
+            replacement = f"CASE WHEN ({cond}) THEN {then_val} WHEN NOT ({cond}) THEN {else_val} ELSE {unknown_val} END"
+            result = result[:start] + replacement + result[close_paren + 1 :]
+            pos = start
+        elif len(args) == 3:
             cond, then_val, else_val = args[0], args[1], args[2]
             replacement = f"CASE WHEN {cond} THEN {then_val} ELSE {else_val} END"
             result = result[:start] + replacement + result[close_paren + 1 :]
-            # Restart since positions shifted
-            return _translate_iif(result)
+            pos = start
+        else:
+            pos = m.end()
+
+
+def _translate_if_then(text: str) -> str:
+    """Translate nested Tableau IF/THEN/ELSEIF/ELSE/END blocks to SQL CASE WHEN in O(N) time."""
+    stack: list[dict] = []
+    edits: list[tuple[int, int, str]] = []
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < length:
+                if text[i] == quote:
+                    if i + 1 < length and text[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < length and (text[i].isalnum() or text[i] == "_"):
+                i += 1
+            word = text[start:i].upper()
+            if word == "CASE":
+                stack.append({"kind": "CASE"})
+            elif word == "IF":
+                stack.append({"kind": "IF", "if_span": (start, i), "elseif_spans": [], "has_then": False})
+            elif word == "THEN":
+                if stack and stack[-1]["kind"] == "IF":
+                    stack[-1]["has_then"] = True
+            elif word == "ELSEIF":
+                if stack and stack[-1]["kind"] == "IF":
+                    stack[-1]["elseif_spans"].append((start, i))
+            elif word == "END":
+                if stack:
+                    frame = stack.pop()
+                    if frame["kind"] == "IF" and frame["has_then"]:
+                        edits.append((frame["if_span"][0], frame["if_span"][1], "CASE WHEN"))
+                        for es, ee in frame["elseif_spans"]:
+                            edits.append((es, ee, "WHEN"))
+            continue
+        i += 1
+
+    if not edits:
+        return text
+    edits.sort(key=lambda item: item[0], reverse=True)
+    result = text
+    for start, end, replacement in edits:
+        result = result[:start] + replacement + result[end:]
     return result
 
 
@@ -571,23 +684,193 @@ def _translate_scalar_extrema(text: str) -> str:
     return text
 
 
-def _convert_string_concat(text: str) -> str:
-    """Convert Tableau's + string concatenation to SQL ||.
+_STRING_CAST_RE = re.compile(r"^CAST\s*\(.*\bAS\s+(?:VARCHAR|TEXT|STRING|CHAR)\s*\)$", re.IGNORECASE | re.DOTALL)
+_STRING_FUNC_RE = re.compile(
+    r"^(?:UPPER|LOWER|TRIM|LTRIM|RTRIM|LEFT|RIGHT|SUBSTRING|REPLACE|CHR|SPACE|SPLIT|REGEXP_REPLACE|REGEXP_EXTRACT|CONCAT)\s*\(",
+    re.IGNORECASE,
+)
+_CONCAT_BOUNDARY_KEYWORDS: frozenset[str] = frozenset(
+    {"CASE", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "NOT", "IN", "IS", "LIKE", "ILIKE", "BETWEEN", "AS"}
+)
 
-    Replaces + with || when at least one adjacent operand is a string-producing
-    expression: a string literal ('...') or a CAST(... AS VARCHAR) result.
-    Only matches VARCHAR casts (not INTEGER/DOUBLE) to avoid breaking arithmetic.
+
+def _has_top_level_pipes(expr: str) -> bool:
+    depth = 0
+    i = 0
+    length = len(expr)
+    while i < length:
+        ch = expr[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < length:
+                if expr[i] == quote:
+                    if i + 1 < length and expr[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and ch == "|" and i + 1 < length and expr[i + 1] == "|":
+            return True
+        i += 1
+    return False
+
+
+def _is_string_producing_operand(operand: str) -> bool:
+    stripped = operand.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("'") and stripped.endswith("'") and len(stripped) >= 2:
+        return True
+    if _has_top_level_pipes(stripped):
+        return True
+    if _STRING_CAST_RE.fullmatch(stripped):
+        return True
+    if _STRING_FUNC_RE.match(stripped):
+        return True
+    if stripped.startswith("(") and _find_matching_paren(stripped, 0) == len(stripped) - 1:
+        return _is_string_producing_operand(stripped[1:-1])
+    return False
+
+
+def _convert_string_concat(text: str) -> str:
+    """Convert Tableau's + string concatenation to SQL ||, including chained + expressions.
+
+    Processes parenthesized sub-expressions recursively, then converts all ``+``
+    operators within any maximal additive chain that contains at least one
+    string-producing operand (string literal, VARCHAR cast, string function, or
+    concatenated sub-expression).
     """
-    result = text
-    prev = None
-    while prev != result:
-        prev = result
-        # 'string' + ... or ... + 'string'
-        result = re.sub(r"('\s*)\+(\s*)", r"\1||\2", result)
-        result = re.sub(r"(\s*)\+(\s*')", r"\1||\2", result)
-        # CAST(... AS VARCHAR) + ... (only VARCHAR, not INTEGER/DOUBLE)
-        result = re.sub(r"(AS\s+VARCHAR\)\s*)\+(\s*)", r"\1||\2", result, flags=re.IGNORECASE)
-    return result
+    # Step 1: recursively transform contents inside parentheses at top level.
+    parts: list[str] = []
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if ch in ("'", '"'):
+            start = i
+            quote = ch
+            i += 1
+            while i < length:
+                if text[i] == quote:
+                    if i + 1 < length and text[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            parts.append(text[start:i])
+            continue
+        if ch == "(":
+            close = _find_matching_paren(text, i)
+            if close != -1:
+                parts.append("(" + _convert_string_concat(text[i + 1 : close]) + ")")
+                i = close + 1
+                continue
+        parts.append(ch)
+        i += 1
+    rewritten = "".join(parts)
+
+    # Step 2: segment top-level expression at non-additive boundaries and convert
+    # all '+' in any chain containing a string-producing operand.
+    def rewrite_segment(segment: str) -> str:
+        plus_positions: list[int] = []
+        depth = 0
+        j = 0
+        seg_len = len(segment)
+        while j < seg_len:
+            c = segment[j]
+            if c in ("'", '"'):
+                quote = c
+                j += 1
+                while j < seg_len:
+                    if segment[j] == quote:
+                        if j + 1 < seg_len and segment[j + 1] == quote:
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            elif depth == 0 and c == "+":
+                plus_positions.append(j)
+            j += 1
+
+        if not plus_positions:
+            return segment
+
+        operands: list[str] = []
+        prev = 0
+        for p in plus_positions:
+            operands.append(segment[prev:p])
+            prev = p + 1
+        operands.append(segment[prev:])
+
+        if not any(_is_string_producing_operand(op) for op in operands):
+            return segment
+        return "||".join(operands)
+
+    out_segments: list[str] = []
+    seg_start = 0
+    depth = 0
+    j = 0
+    rw_len = len(rewritten)
+    while j < rw_len:
+        c = rewritten[j]
+        if c in ("'", '"'):
+            quote = c
+            j += 1
+            while j < rw_len:
+                if rewritten[j] == quote:
+                    if j + 1 < rw_len and rewritten[j + 1] == quote:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            continue
+        if c == "(":
+            depth += 1
+            j += 1
+            continue
+        if c == ")":
+            depth -= 1
+            j += 1
+            continue
+        if depth == 0:
+            if c in (",", ";", "=", "<", ">", "!"):
+                out_segments.append(rewrite_segment(rewritten[seg_start:j]))
+                op_end = j + 1
+                if c in ("<", ">", "!") and op_end < rw_len and rewritten[op_end] in ("=", ">"):
+                    op_end += 1
+                out_segments.append(rewritten[j:op_end])
+                j = op_end
+                seg_start = j
+                continue
+            if c.isalpha() or c == "_":
+                w_start = j
+                j += 1
+                while j < rw_len and (rewritten[j].isalnum() or rewritten[j] == "_"):
+                    j += 1
+                if rewritten[w_start:j].upper() in _CONCAT_BOUNDARY_KEYWORDS:
+                    out_segments.append(rewrite_segment(rewritten[seg_start:w_start]))
+                    out_segments.append(rewritten[w_start:j])
+                    seg_start = j
+                continue
+        j += 1
+
+    out_segments.append(rewrite_segment(rewritten[seg_start:]))
+    return "".join(out_segments)
 
 
 def _translate_formula(formula: str | None, *, field_names: dict[str, str] | None = None) -> tuple[str | None, bool]:
@@ -601,6 +884,9 @@ def _translate_formula(formula: str | None, *, field_names: dict[str, str] | Non
         return (None, True)
 
     protected, protected_replacements = _protect_tableau_literals_and_strip_comments(formula, field_names=field_names)
+    literal_values = {
+        sentinel: raw_value for sentinel, _, raw_value in protected_replacements if raw_value is not None
+    }
 
     # All syntax decisions share the same lexical boundary. Unsupported-looking
     # text inside a literal or comment is never visible to the checks below.
@@ -612,6 +898,9 @@ def _translate_formula(formula: str | None, *, field_names: dict[str, str] | Non
     # Replace [Field] references with quoted column names (string-literal-aware)
     result = _replace_field_refs(result)
 
+    # Tableau '==' equality -> SQL '='
+    result = _DOUBLE_EQUALS_RE.sub("=", result)
+
     # ZN(x) -> COALESCE(x, 0)
     result = _replace_func_balanced(result, _ZN_RE, "COALESCE({arg}, 0)")
 
@@ -621,17 +910,13 @@ def _translate_formula(formula: str | None, *, field_names: dict[str, str] | Non
     # ISNULL(x) -> (x IS NULL)
     result = _replace_func_balanced(result, _ISNULL_RE, "({arg} IS NULL)")
 
-    # IIF(c, t, f) -> CASE WHEN c THEN t ELSE f END (balanced-paren aware)
+    # IIF(c, t, f[, unknown]) -> CASE WHEN ... END (balanced-paren aware)
     result = _translate_iif(result)
 
-    # IF c THEN t ELSE e END -> CASE WHEN c THEN t ELSE e END
-    # Apply repeatedly for nested IF blocks
-    prev = None
-    while prev != result:
-        prev = result
-        result = _IF_THEN_RE.sub(_if_to_case, result)
+    # IF c THEN t ELSEIF ... ELSE e END -> CASE WHEN ... END (O(N), nested-safe)
+    result = _translate_if_then(result)
 
-    # CONTAINS(s, sub) -> s LIKE '%' || sub || '%' (balanced-paren aware)
+    # CONTAINS(s, sub) -> (STRPOS(s, sub) > 0) (balanced-paren aware)
     result = _translate_contains(result)
 
     # DATETRUNC('g', d) -> DATE_TRUNC('g', d)
@@ -648,74 +933,84 @@ def _translate_formula(formula: str | None, *, field_names: dict[str, str] | Non
         func_re = re.compile(rf"\b{func_name}\s*\(", re.IGNORECASE)
         result = _replace_func_balanced(result, func_re, template)
 
-    # DATEADD('unit', n, date) -> date_add(date, INTERVAL (n) unit) (balanced-paren aware)
-    result = _translate_dateadd(result)
+    # DATEADD('unit', n, date) -> date_add(date, INTERVAL (n) unit) (allowlisted units)
+    result, dateadd_ok = _translate_dateadd(result, literal_values=literal_values)
+    if not dateadd_ok:
+        return (formula, False)
 
     # Simple function renames (MID->SUBSTRING, FIND->STRPOS, etc.)
     for pattern, replacement in _SIMPLE_RENAMES:
         result = pattern.sub(replacement, result)
 
     # Tableau uses + for string concatenation; SQL uses ||
-    # Convert + to || when adjacent to a string literal ('...')
     result = _convert_string_concat(result)
 
-    for sentinel, replacement, may_be_unquoted in protected_replacements:
+    for sentinel, replacement, _ in protected_replacements:
         result = result.replace(sentinel, replacement)
-        # DATEADD consumes quotes around its date-part argument. Preserve that
-        # intentional behavior when the argument was protected by a sentinel.
-        if may_be_unquoted:
-            result = result.replace(sentinel[1:-1], replacement[1:-1])
     return (result, True)
 
 
 def _translate_contains(text: str) -> str:
-    """Translate CONTAINS(s, sub) -> s LIKE '%' || sub || '%' with balanced args."""
+    """Translate CONTAINS(s, sub) -> (STRPOS(s, sub) > 0) with balanced args."""
     result = text
-    for m in _CONTAINS_RE.finditer(text):
+    pos = 0
+    while True:
+        m = _CONTAINS_RE.search(result, pos)
+        if m is None:
+            return result
         start = m.start()
         open_paren = m.end() - 1
         close_paren = _find_matching_paren(result, open_paren)
         if close_paren == -1:
+            pos = m.end()
             continue
         inner = result[open_paren + 1 : close_paren]
         args = _split_args_balanced(inner)
         if len(args) >= 2:
             s, sub = args[0], args[1]
-            replacement = f"{s} LIKE '%' || {sub} || '%'"
+            replacement = f"(STRPOS({s}, {sub}) > 0)"
             result = result[:start] + replacement + result[close_paren + 1 :]
-            return _translate_contains(result)
-    return result
+            pos = start
+        else:
+            pos = m.end()
 
 
-def _translate_dateadd(text: str) -> str:
-    """Translate DATEADD('unit', n, date) -> date_add(date, INTERVAL (n) unit) with balanced args."""
+def _translate_dateadd(text: str, *, literal_values: dict[str, str] | None = None) -> tuple[str, bool]:
+    """Translate DATEADD('unit', n, date) -> date_add(date, INTERVAL (n) unit) with allowlisted units."""
     result = text
-    for m in _DATEADD_RE.finditer(text):
+    pos = 0
+    while True:
+        m = _DATEADD_RE.search(result, pos)
+        if m is None:
+            return (result, True)
         start = m.start()
         open_paren = m.end() - 1
         close_paren = _find_matching_paren(result, open_paren)
         if close_paren == -1:
-            continue
+            return (result, False)
         inner = result[open_paren + 1 : close_paren]
         args = _split_args_balanced(inner)
-        if len(args) >= 3:
-            unit = args[0].strip().strip("'\"").lower()
-            amount = args[1].strip()
-            date_expr = args[2].strip()
-            replacement = f"date_add({date_expr}, INTERVAL ({amount}) {unit})"
-            result = result[:start] + replacement + result[close_paren + 1 :]
-            return _translate_dateadd(result)
-    return result
+        if len(args) < 3:
+            return (result, False)
+        raw_unit_arg = args[0].strip()
+        if literal_values is not None and raw_unit_arg in literal_values:
+            unit = literal_values[raw_unit_arg].strip().lower()
+        elif (
+            len(raw_unit_arg) >= 2
+            and raw_unit_arg[0] == raw_unit_arg[-1]
+            and raw_unit_arg[0] in ("'", '"')
+        ):
+            unit = raw_unit_arg[1:-1].strip().lower()
+        else:
+            return (result, False)
+        if unit not in _ALLOWED_DATEADD_UNITS:
+            return (result, False)
+        amount = args[1].strip()
+        date_expr = args[2].strip()
+        replacement = f"date_add({date_expr}, INTERVAL ({amount}) {unit})"
+        result = result[:start] + replacement + result[close_paren + 1 :]
+        pos = start
 
-
-def _if_to_case(match: re.Match) -> str:
-    """Convert IF/THEN/ELSE/END to CASE WHEN."""
-    full = match.group(0)
-    # Simple IF c THEN t ELSE e END
-    # Use a simpler approach: replace IF with CASE WHEN, THEN stays, ELSE stays, END stays
-    result = re.sub(r"\bIF\b", "CASE WHEN", full, count=1, flags=re.IGNORECASE)
-    result = re.sub(r"\bELSEIF\b", "WHEN", result, flags=re.IGNORECASE)
-    return result
 
 
 def _strip_brackets(name: str) -> str:
@@ -911,8 +1206,109 @@ _TABLEAU_NS_PREFIXES = [
 ]
 
 # Regex to strip namespace-prefixed attributes (user:foo='bar' -> user_foo='bar')
-# Only targets attribute positions (preceded by whitespace)
-_NS_ATTR_RE = re.compile(r"(?<=\s)(\w[\w.]*):([\w][\w-]*)(?==)")
+# Applied only to attribute names inside XML start/empty tags (never element text or values).
+_NS_ATTR_RE = re.compile(r"(?<=\s)(\w[\w.]*):([\w][\w-]*)(?=\s*=)")
+_XML_ENCODING_DECL_RE = re.compile(
+    r"""^(<\?xml\b[^>]*?\bencoding\s*=\s*)(["'])([^"']+)\2""",
+    re.IGNORECASE,
+)
+
+
+def _decode_tableau_xml_bytes(content: bytes) -> str:
+    """Decode XML bytes respecting UTF-16/UTF-8 BOMs and XML encoding declarations."""
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = content.decode("utf-16")
+    elif content.startswith(b"\xef\xbb\xbf"):
+        text = content.decode("utf-8-sig")
+    else:
+        head = content[:256].decode("ascii", errors="ignore")
+        decl = _XML_ENCODING_DECL_RE.match(head.lstrip())
+        encoding = decl.group(3) if decl else "utf-8"
+        try:
+            text = content.decode(encoding)
+        except LookupError:
+            text = content.decode("utf-8")
+    # ET.fromstring(str) always re-encodes to UTF-8 internally; normalize encoding declaration
+    # so a UTF-16 declaration does not conflict with UTF-8 re-encoding on retry.
+    return _XML_ENCODING_DECL_RE.sub(r'\1"utf-8"', text, count=1)
+
+
+def _normalize_unbound_xml_attrs(xml_text: str) -> str:
+    """Replace unbound namespace prefixes on attribute names inside XML tags only."""
+    out: list[str] = []
+    i = 0
+    length = len(xml_text)
+    while i < length:
+        lt = xml_text.find("<", i)
+        if lt < 0:
+            out.append(xml_text[i:])
+            break
+        out.append(xml_text[i:lt])
+        if xml_text.startswith("<!--", lt):
+            end = xml_text.find("-->", lt + 4)
+            if end < 0:
+                out.append(xml_text[lt:])
+                break
+            out.append(xml_text[lt : end + 3])
+            i = end + 3
+            continue
+        if xml_text.startswith("<![CDATA[", lt):
+            end = xml_text.find("]]>", lt + 9)
+            if end < 0:
+                out.append(xml_text[lt:])
+                break
+            out.append(xml_text[lt : end + 3])
+            i = end + 3
+            continue
+        if xml_text.startswith(("<?", "</", "<!"), lt):
+            end = xml_text.find(">", lt + 2)
+            if end < 0:
+                out.append(xml_text[lt:])
+                break
+            out.append(xml_text[lt : end + 1])
+            i = end + 1
+            continue
+
+        # Inside a start or empty-element tag: walk attributes respecting quoted values.
+        j = lt + 1
+        tag_parts: list[str] = ["<"]
+        seg_start = j
+        while j < length:
+            ch = xml_text[j]
+            if ch in ("'", '"'):
+                # Normalize any attribute names in the unquoted segment preceding this value.
+                unquoted = xml_text[seg_start:j]
+                unquoted = _NS_ATTR_RE.sub(
+                    lambda m: m.group(0) if m.group(1) in ("xml", "xmlns") else f"{m.group(1)}_{m.group(2)}",
+                    unquoted,
+                )
+                tag_parts.append(unquoted)
+                q_end = xml_text.find(ch, j + 1)
+                if q_end < 0:
+                    tag_parts.append(xml_text[j:])
+                    j = length
+                    seg_start = length
+                    break
+                tag_parts.append(xml_text[j : q_end + 1])
+                j = q_end + 1
+                seg_start = j
+                continue
+            if ch == ">":
+                unquoted = xml_text[seg_start : j + 1]
+                unquoted = _NS_ATTR_RE.sub(
+                    lambda m: m.group(0) if m.group(1) in ("xml", "xmlns") else f"{m.group(1)}_{m.group(2)}",
+                    unquoted,
+                )
+                tag_parts.append(unquoted)
+                j += 1
+                seg_start = j
+                break
+            j += 1
+        if seg_start < j:
+            tag_parts.append(xml_text[seg_start:j])
+        out.append("".join(tag_parts))
+        i = j
+    return "".join(out)
 
 
 class _TableauTreeBuilder(ET.TreeBuilder):
@@ -921,17 +1317,16 @@ class _TableauTreeBuilder(ET.TreeBuilder):
 
 
 def _parse_tableau_xml(content: bytes) -> ET.Element:
-    """Parse Tableau XML, handling undeclared namespace prefixes.
+    """Parse Tableau XML, handling undeclared namespace prefixes and UTF-16 encodings.
 
     Tableau files use namespace-prefixed attributes (e.g. user:ui-builder)
     without always declaring them. This causes ET.parse to fail with
-    "unbound prefix". Normalize those attributes on retry.
+    "unbound prefix". Normalize those attributes inside XML start tags on retry.
     """
     try:
         return ET.fromstring(content, parser=ET.XMLParser(target=_TableauTreeBuilder()))
     except ET.ParseError:
-        # Replace namespace-prefixed attributes with underscored versions
-        normalized = _NS_ATTR_RE.sub(r"\1_\2", content.decode("utf-8"))
+        normalized = _normalize_unbound_xml_attrs(_decode_tableau_xml_bytes(content))
         return ET.fromstring(normalized, parser=ET.XMLParser(target=_TableauTreeBuilder()))
 
 
@@ -1101,18 +1496,8 @@ def _quote_sql_identifier(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
-_NUMERIC_LITERAL_RE = re.compile(r"^-?\d+(\.\d+)?$")
-
-
 def _quote_identifier_if_needed(identifier: str) -> str:
-    """Quote a raw Tableau field name when it is not a simple SQL identifier.
-
-    Passes through numeric literals and already-quoted identifiers unchanged.
-    """
-    if identifier.startswith('"') and identifier.endswith('"'):
-        return identifier
-    if _NUMERIC_LITERAL_RE.match(identifier):
-        return identifier
+    """Quote a raw Tableau field name when it is not a simple SQL identifier."""
     if _SIMPLE_SQL_IDENTIFIER_RE.match(identifier):
         return identifier
     if "." in identifier:
@@ -1121,13 +1506,8 @@ def _quote_identifier_if_needed(identifier: str) -> str:
 
 
 def _quote_column_reference(column_name: str) -> str:
-    """Quote a possibly-qualified column reference.
-
-    Passes through numeric literals unchanged.
-    """
+    """Quote a possibly-qualified column reference."""
     stripped = _strip_brackets(column_name)
-    if _NUMERIC_LITERAL_RE.match(stripped):
-        return stripped
     parts = stripped.split(".")
     return ".".join(_quote_identifier_if_needed(part) for part in parts if part)
 
@@ -1223,7 +1603,10 @@ class TableauAdapter(BaseAdapter):
         graph = SemanticGraph()
         source_path = Path(source)
 
-        paths = sorted(source_path.rglob("*")) if source_path.is_dir() else [source_path]
+        if source_path.is_dir():
+            paths = [p for p in sorted(source_path.rglob("*")) if not p.is_symlink() and safe_is_within(p, source_path)]
+        else:
+            paths = [source_path]
         for path in paths:
             if not path.is_file() and path != source_path:
                 continue
@@ -1280,7 +1663,7 @@ class TableauAdapter(BaseAdapter):
         metadata_lookup = self._build_metadata_lookup(ds_elem)
         fields = self._build_collection_field_sources(metadata_lookup)
         joins: list[_JoinInfo] = []
-        relationships: list[Relationship] = []
+        physical_join_rels: list[Relationship] = []
         collection_info: _CollectionInfo | None = None
         single_owner = None
         connection = ds_elem.find("connection")
@@ -1324,7 +1707,7 @@ class TableauAdapter(BaseAdapter):
                     base_table, joins = self._parse_relation_tree(relation, connection)
                     if joins:
                         sql = self._build_join_sql(base_table, joins, fields)
-                        relationships = self._extract_relationships(joins)
+                        physical_join_rels = self._extract_relationships(joins)
                     elif base_table is not None and base_table.startswith("("):
                         # Returned a subquery/derived expression -> use as SQL.
                         # Strip any outer "AS <alias>" so the generator's own
@@ -1368,8 +1751,6 @@ class TableauAdapter(BaseAdapter):
         # Parse object-graph for relationships (Tableau 2020.2+ data model)
         # The object-graph is a sibling of <connection>, not inside it
         object_graph = self._parse_object_graph(ds_elem, fields, field_names if logical else {})
-        if not relationships and object_graph.relationships:
-            relationships = object_graph.relationships
 
         # Parse columns
         dimensions: list[Dimension] = []
@@ -1443,6 +1824,21 @@ class TableauAdapter(BaseAdapter):
                 target = models[owner[0]] if owner else graph.models[name]
                 target.segments.append(segment)
             return
+        if physical_join_rels:
+            # Physical joins are already baked into model.sql; record them in metadata
+            # instead of emitting dangling Relationship entries referencing non-existent models.
+            model_metadata = {
+                **(model_metadata or {}),
+                "tableau_physical_joins": [
+                    {
+                        "name": rel.name,
+                        "type": rel.type,
+                        "foreign_key": rel.foreign_key,
+                        "primary_key": rel.primary_key,
+                    }
+                    for rel in physical_join_rels
+                ],
+            }
         primary_key = self._infer_primary_key(
             dimensions,
             [metric for metric in metrics if metric.name not in count_tables],
@@ -1459,7 +1855,7 @@ class TableauAdapter(BaseAdapter):
             primary_key=primary_key,
             dimensions=dimensions,
             metrics=metrics,
-            relationships=relationships,
+            relationships=[],
             segments=[segment for _, segment in groups],
             metadata=model_metadata,
         )
@@ -1893,15 +2289,19 @@ class TableauAdapter(BaseAdapter):
                     break
             remaining = _MAX_PACKAGE_XML_BYTES
             for member in sorted(matches, key=lambda item: item.filename):
+                ratio_limit = max(1, member.compress_size) * _MAX_PACKAGE_XML_RATIO
                 if member.file_size > remaining:
                     raise ValueError("Tableau package XML exceeds expanded size limit")
-                if member.file_size > max(1, member.compress_size) * _MAX_PACKAGE_XML_RATIO:
+                if member.file_size > ratio_limit:
                     raise ValueError("Tableau package XML exceeds compression ratio limit")
+                read_limit = min(remaining, ratio_limit)
                 with zf.open(member) as source:
-                    content = source.read(remaining + 1)
-                remaining -= len(content)
-                if remaining < 0:
+                    content = source.read(read_limit + 1)
+                if len(content) > remaining:
                     raise ValueError("Tableau package XML exceeds expanded size limit")
+                if len(content) > ratio_limit:
+                    raise ValueError("Tableau package XML exceeds compression ratio limit")
+                remaining -= len(content)
                 self._parse_xml(content, graph)
 
     def _parse_collection(self, relation_elem: ET.Element, connection: ET.Element) -> _CollectionInfo:
@@ -2308,8 +2708,15 @@ class TableauAdapter(BaseAdapter):
             if not join.column_pairs:
                 continue
 
-            left = [a.rsplit(".", 1)[-1] for a, _ in join.column_pairs]
-            right = [b.rsplit(".", 1)[-1] for _, b in join.column_pairs]
+            left: list[str] = []
+            right: list[str] = []
+            for a, b in join.column_pairs:
+                a_table = a.rsplit(".", 1)[0] if "." in a else None
+                b_table = b.rsplit(".", 1)[0] if "." in b else None
+                if a_table == join.right_table and b_table != join.right_table:
+                    a, b = b, a
+                left.append(a.rsplit(".", 1)[-1])
+                right.append(b.rsplit(".", 1)[-1])
 
             rel_type = "many_to_one"
             if join.join_type == "full":

@@ -136,6 +136,7 @@ class MalloyResolvedQuery:
     raw_definition: str
     location: MalloyLocation
     source_model: str | None
+    declared_name: str | None = None
 
     def __iter__(self):
         """Preserve the legacy raw-definition/location unpacking contract."""
@@ -332,6 +333,7 @@ class MalloyModuleResolver:
                     raw_definition=self._query_definitions[symbol].raw_definition,
                     location=self._query_definitions[symbol].location,
                     source_model=self._query_definitions[symbol].source_name,
+                    declared_name=symbol.declared_name,
                 )
                 for name, symbol in valid_query_symbols.items()
             },
