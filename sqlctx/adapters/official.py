@@ -9,6 +9,7 @@ Only selected presentation hints survive projection to the executable graph.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -29,10 +30,77 @@ from sqlctx.fidelity import (
     record_import_feature,
     record_import_note,
 )
+from sqlctx.paths import is_within
 
 
 class OfficialConverterError(ValueError):
     """The installed converter cannot safely complete this conversion."""
+
+
+_ALLOWED_EXPRESSION_DIALECTS = frozenset(
+    {
+        "ANSI_SQL",
+        "OSSIE_SQL_2026",
+        "DUCKDB",
+        "SNOWFLAKE",
+        "BIGQUERY",
+        "DATABRICKS",
+        "POSTGRES",
+        "POSTGRESQL",
+        "TRINO",
+        "PRESTO",
+        "REDSHIFT",
+        "TSQL",
+        "MYSQL",
+        "CLICKHOUSE",
+        "SPARK",
+        "SQLITE",
+    }
+)
+
+_SAFE_CHILD_ENV_KEYS = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SYSTEMROOT",
+    "WINDIR",
+    "PATHEXT",
+    "COMSPEC",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "NODE_ENV",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+)
+
+
+def _is_ossie_03(document: dict) -> bool:
+    return str(document.get("version") or "").startswith("0.3.")
+
+
+def _sanitized_path_env(raw_path: str | None = None) -> str:
+    value = os.environ.get("PATH", "") if raw_path is None else raw_path
+    clean_entries = []
+    for entry in value.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        clean_entries.append(entry)
+    return os.pathsep.join(clean_entries)
+
+
+def _sanitized_child_env() -> dict[str, str]:
+    env = {key: os.environ[key] for key in _SAFE_CHILD_ENV_KEYS if key in os.environ}
+    env["PATH"] = _sanitized_path_env()
+    return env
 
 
 def _object(value: Any, allowed: set[str], location: str) -> dict:
@@ -54,9 +122,11 @@ def _items(value: Any, location: str, *, nonempty: bool = False) -> list:
 
 
 def _no_templates(value: Any, location: str) -> None:
-    if isinstance(value, str) and any(token in value for token in ("{{", "{%", "${ld.", "${lightdash.")):
-        raise OfficialConverterError(f"{location}: templates, parameters and user attributes are unsupported")
-    if isinstance(value, dict):
+    if isinstance(value, str):
+        lowered = value.lower()
+        if any(token in lowered for token in ("{{", "{%", "${ld.", "${lightdash.")):
+            raise OfficialConverterError(f"{location}: templates, parameters and user attributes are unsupported")
+    elif isinstance(value, dict):
         for key, child in value.items():
             _no_templates(child, f"{location}/{key}")
     elif isinstance(value, list):
@@ -72,6 +142,8 @@ _LIGHTDASH_CARDINALITIES = {
 
 
 def _lightdash_files(source: Path) -> list[Path]:
+    if source.is_symlink():
+        raise OfficialConverterError(f"Symlinked Lightdash source path is not allowed: {source}")
     if source.is_file():
         return [source]
     # Match the official project walk before flattening files into the staging directory.
@@ -88,11 +160,25 @@ def _lightdash_files(source: Path) -> list[Path]:
         "__pycache__",
     }
     files = []
-    for root, directories, names in os.walk(source):
-        directories[:] = [name for name in directories if name not in generated]
+    for root, directories, names in os.walk(source, followlinks=False):
+        kept_dirs = []
+        for name in directories:
+            if name in generated:
+                continue
+            dir_path = Path(root) / name
+            if dir_path.is_symlink() or not is_within(dir_path, source):
+                continue
+            kept_dirs.append(name)
+        directories[:] = kept_dirs
         for name in names:
             path = Path(root) / name
-            if path.suffix in {".yaml", ".yml"} and path.is_file():
+            if path.suffix not in {".yaml", ".yml"}:
+                continue
+            if path.is_symlink():
+                raise OfficialConverterError(f"Symlinked Lightdash file is not allowed: {path}")
+            if not is_within(path, source):
+                raise OfficialConverterError(f"Lightdash file escapes source directory: {path}")
+            if path.is_file():
                 files.append(path)
     return sorted(files)
 
@@ -251,6 +337,23 @@ def _check_lightdash(document: Any, location: str) -> None:
             raise OfficialConverterError(f"{location}: primary_key requires distinct nonempty column names")
     _no_templates(model, location)
 
+    raw_dimensions = _items(model.get("dimensions"), f"{location}/dimensions", nonempty=True)
+    allowed_metric_refs: set[str] = {"TABLE"}
+    model_name = model["name"]
+    for dimension in raw_dimensions:
+        if isinstance(dimension, dict) and isinstance(dimension.get("name"), str) and dimension["name"].strip():
+            dim_name = dimension["name"]
+            allowed_metric_refs.add(dim_name)
+            allowed_metric_refs.add(f"{model_name}.{dim_name}")
+            if isinstance(dimension.get("metrics"), dict):
+                for metric_name in dimension["metrics"]:
+                    allowed_metric_refs.add(metric_name)
+                    allowed_metric_refs.add(f"{model_name}.{metric_name}")
+    if isinstance(model.get("metrics"), dict):
+        for metric_name in model["metrics"]:
+            allowed_metric_refs.add(metric_name)
+            allowed_metric_refs.add(f"{model_name}.{metric_name}")
+
     def metrics(value: Any, where: str) -> None:
         if not isinstance(value, dict):
             raise OfficialConverterError(f"{where}: expected named metrics")
@@ -258,12 +361,19 @@ def _check_lightdash(document: Any, location: str) -> None:
             _object(
                 metric, {"type", "sql", "description", "label", "ai_hint", "percentile", "hidden"}, f"{where}/{name}"
             )
-            if "sql" in metric and (not isinstance(metric["sql"], str) or not metric["sql"].strip()):
-                raise OfficialConverterError(f"{where}/{name}: expected nonempty metric SQL")
+            if "sql" in metric:
+                metric_sql = metric["sql"]
+                if not isinstance(metric_sql, str) or not metric_sql.strip():
+                    raise OfficialConverterError(f"{where}/{name}: expected nonempty metric SQL")
+                for reference in re.findall(r"\$\{([^}]+)\}", metric_sql):
+                    if reference not in allowed_metric_refs:
+                        raise OfficialConverterError(
+                            f"{where}/{name}: unsupported Lightdash reference ${{{reference}}}"
+                        )
             if "hidden" in metric and not isinstance(metric["hidden"], bool):
                 raise OfficialConverterError(f"{where}/{name}: hidden must be a boolean")
 
-    for index, dimension in enumerate(_items(model.get("dimensions"), f"{location}/dimensions", nonempty=True)):
+    for index, dimension in enumerate(raw_dimensions):
         field = _object(
             dimension,
             {
@@ -422,7 +532,7 @@ def _sigma_sql_tree(sql: str, where: str):
     # functions put it first. The resulting SQL is not a portable translation.
     if tree.find(exp.DateAdd, exp.DateDiff):
         raise OfficialConverterError(f"Sigma DateAdd and DateDiff are unsupported for {where}")
-    for like in tree.find_all(exp.Like):
+    for like in tree.find_all((exp.Like, exp.ILike)):
         # Contains, StartsWith and EndsWith use literal substring matching.
         # The converter concatenates % onto an unescaped SQL pattern.
         pattern = like.expression
@@ -455,7 +565,7 @@ def _check_sigma_conversion(native: dict, document: dict, *, importing: bool = F
     from sqlglot import exp
 
     datasets = {dataset["name"]: dataset for dataset in document["datasets"]}
-    dialects = "nonportable_dialects" if document.get("version") == "0.3.0.dev0" else "dialects"
+    dialects = "nonportable_dialects" if _is_ossie_03(document) else "dialects"
     for element in (item for page in native["pages"] for item in page["elements"]):
         name = element.get("name") or element["id"]
         dataset = datasets.get(name)
@@ -647,18 +757,33 @@ class _OfficialAdapter(BaseAdapter):
         executable: str | Path | None = None,
         timeout: float = 60,
     ) -> None:
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a finite positive number")
+        normalized_dialect = expression_dialect.strip().upper() if expression_dialect else None
+        if normalized_dialect is not None and normalized_dialect not in _ALLOWED_EXPRESSION_DIALECTS:
+            raise OfficialConverterError(
+                f"Unsupported expression_dialect {expression_dialect!r}; expected one of: "
+                + ", ".join(sorted(_ALLOWED_EXPRESSION_DIALECTS))
+            )
         self.target_dialect = target_dialect
-        self.expression_dialect = expression_dialect.upper() if expression_dialect else None
+        self.expression_dialect = normalized_dialect
         self.export_scope_name = export_scope_name
         self.schema_version = schema_version
         self.schema_revision = schema_revision
         self.executable = str(executable) if executable is not None else self.command
-        self.timeout = timeout
+        self.timeout = float(timeout)
+
+    def _resolve_executable(self) -> str | None:
+        if os.path.sep in self.executable or (os.path.altsep and os.path.altsep in self.executable):
+            return shutil.which(self.executable)
+        clean_path = _sanitized_path_env()
+        try:
+            return shutil.which(self.executable, path=clean_path)
+        except TypeError:
+            return shutil.which(self.executable)
 
     def _run(self, arguments: list[str], *, exporting: bool = False) -> None:
-        executable = shutil.which(self.executable)
+        executable = self._resolve_executable()
         if executable is None:
             raise OfficialConverterError(
                 f"{self.command} is required: install the official Apache Ossie {self.vendor} converter "
@@ -670,18 +795,22 @@ class _OfficialAdapter(BaseAdapter):
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
+                env=_sanitized_child_env(),
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise OfficialConverterError(f"{self.command} exceeded its {self.timeout:g}s timeout") from exc
         except OSError as exc:
             raise OfficialConverterError(f"Cannot execute {self.command}: {exc}") from exc
-        diagnostics = result.stderr.strip()
-        if diagnostics:
-            warnings.warn(f"{self.command}:\n{diagnostics}", UserWarning, stacklevel=3)
+        stderr_text = (result.stderr or "").strip()
+        stdout_text = (result.stdout or "").strip()
+        combined_parts = [part for part in (stderr_text, stdout_text) if part]
+        diagnostics = "\n".join(combined_parts)
+        if stderr_text:
+            warnings.warn(f"{self.command}:\n{stderr_text}", UserWarning, stacklevel=3)
         if result.returncode:
             raise OfficialConverterError(
-                f"{self.command} failed (exit {result.returncode}): {diagnostics or result.stdout.strip()}"
+                f"{self.command} failed (exit {result.returncode}): {stderr_text or stdout_text}"
             )
         # Both supported CLI contracts have stable issue headers. Reject unknown
         # issues too, so upgrading a converter cannot silently broaden semantics.
@@ -712,7 +841,11 @@ class _OfficialAdapter(BaseAdapter):
             )
 
     @staticmethod
-    def _read(path: Path) -> Any:
+    def _read(path: Path, *, root: Path | None = None) -> Any:
+        if path.is_symlink():
+            raise OfficialConverterError(f"Symlinked converter path is not allowed: {path}")
+        if root is not None and not is_within(path, root):
+            raise OfficialConverterError(f"Converter path escapes working directory: {path}")
         if not path.is_file() or not path.stat().st_size:
             raise OfficialConverterError(f"Converter produced no nonempty output: {path}")
         try:
@@ -727,6 +860,8 @@ class _OfficialAdapter(BaseAdapter):
             raise OfficialConverterError(
                 "Lightdash conversion requires an explicit expression_dialect (--ossie-expression-dialect)"
             )
+        if self.expression_dialect not in _ALLOWED_EXPRESSION_DIALECTS:
+            raise OfficialConverterError(f"Unsupported expression_dialect {self.expression_dialect!r}")
         arguments = ["export" if exporting else "import", "-i", str(source), "-o", str(output)]
         # The CLI accepts OSSIE_SQL_2026 only on import. On export the portable
         # expression already occupies the top-level sql slot, with no dialect to select.
@@ -735,6 +870,8 @@ class _OfficialAdapter(BaseAdapter):
         return [*arguments, "--verbose"]
 
     def _stage_native(self, source: Path, directory: Path) -> Path:
+        if source.is_symlink():
+            raise OfficialConverterError(f"Symlinked source path is not allowed: {source}")
         if not source.exists():
             raise FileNotFoundError(source)
         if self.vendor == "sigma":
@@ -753,7 +890,7 @@ class _OfficialAdapter(BaseAdapter):
         staged.mkdir()
         count = 0
         for path in _lightdash_files(source):
-            document = self._read(path)
+            document = self._read(path, root=source if source.is_dir() else None)
             if path.name == "lightdash.config.yml":
                 # Only the generated connection-free project envelope is accepted.
                 config = _object(document, {"name", "version", "warehouse"}, str(path))
@@ -781,22 +918,22 @@ class _OfficialAdapter(BaseAdapter):
             native_relationships = self._native_relationships(staged)
             output = directory / "model.ossie.yaml"
             self._run(self._arguments(False, staged, output))
-            document = self._read(output)
+            document = self._read(output, root=directory)
             if not isinstance(document, dict) or not document.get("datasets"):
                 raise OfficialConverterError("Official converter returned no executable datasets")
             self._reject_runtime(document)
             if self.vendor == "sigma":
                 self._bind_sigma_metric_references(document)
-            elif self.vendor == "lightdash" and document.get("version") == "0.3.0.dev0":
+            elif self.vendor == "lightdash" and _is_ossie_03(document):
                 _preserve_lightdash_visibility(document)
                 output.write_text(yaml.safe_dump(document, sort_keys=False))
             self._check_counts(self._native_counts(staged), self._ossie_counts(document))
             self._check_relationships(native_relationships, self._ossie_relationships(document))
             if self.vendor == "sigma":
-                _check_sigma_conversion(self._read(staged), document, importing=True)
+                _check_sigma_conversion(self._read(staged, root=directory), document, importing=True)
                 output.write_text(yaml.safe_dump(document, sort_keys=False))
             else:
-                _check_lightdash_conversion([self._read(file) for file in staged.glob("*.yml")], document)
+                _check_lightdash_conversion([self._read(file, root=directory) for file in staged.glob("*.yml")], document)
             record_import_note(
                 "native_presentation",
                 "The official bridge imports executable core semantics. Native IDs and some presentation metadata are omitted.",
@@ -828,14 +965,14 @@ class _OfficialAdapter(BaseAdapter):
         from sqlctx.interchange.ossie.identifier import normalize_identifier
 
         datasets = {dataset["name"]: dataset for dataset in document["datasets"]}
-        dialects = "nonportable_dialects" if document.get("version") == "0.3.0.dev0" else "dialects"
-        for metric in document.get("metrics", []):
-            for entry in metric.get("expression", {}).get(dialects, []):
-                if entry.get("dialect") != "ANSI_SQL":
-                    continue
-                tree = _sigma_sql_tree(entry["expression"], metric["name"])
-                _guard_sigma_division(tree)
-                for column in tree.find_all(exp.Column):
+        is_03 = _is_ossie_03(document)
+        dialect_keys = ("nonportable_dialects", "dialects") if is_03 else ("dialects",)
+
+        def _rewrite_sql(sql: str, metric_name: str, owner_dataset: dict | None = None) -> str:
+            tree = _sigma_sql_tree(sql, metric_name)
+            _guard_sigma_division(tree)
+            for column in tree.find_all(exp.Column):
+                if column.table:
                     if column.table not in datasets:
                         continue
                     dataset = datasets[column.table]
@@ -844,7 +981,31 @@ class _OfficialAdapter(BaseAdapter):
                         continue
                     column.set("table", exp.to_identifier(normalize_identifier(dataset["name"]), quoted=True))
                     column.set("this", exp.to_identifier(normalize_identifier(column.name), quoted=True))
-                entry["expression"] = tree.sql()
+                elif owner_dataset is not None:
+                    names = {field["name"] for field in owner_dataset.get("fields", [])}
+                    if column.name in names:
+                        column.set("this", exp.to_identifier(normalize_identifier(column.name), quoted=True))
+            return tree.sql()
+
+        all_metrics: list[tuple[dict, dict | None]] = [(m, None) for m in document.get("metrics", [])]
+        for dataset in document.get("datasets", []):
+            for metric in dataset.get("metrics", []):
+                all_metrics.append((metric, dataset))
+
+        for metric, owner_dataset in all_metrics:
+            expression = metric.get("expression")
+            if not isinstance(expression, dict):
+                continue
+            portable_sql = expression.get("sql")
+            if isinstance(portable_sql, str) and portable_sql.strip():
+                expression["sql"] = _rewrite_sql(portable_sql, metric["name"], owner_dataset)
+            for key in dialect_keys:
+                for entry in expression.get(key, []):
+                    if not isinstance(entry, dict) or entry.get("dialect") != "ANSI_SQL":
+                        continue
+                    raw_expr = entry.get("expression")
+                    if isinstance(raw_expr, str) and raw_expr.strip():
+                        entry["expression"] = _rewrite_sql(raw_expr, metric["name"], owner_dataset)
 
     @staticmethod
     def _reject_runtime(value: Any) -> None:
@@ -878,7 +1039,7 @@ class _OfficialAdapter(BaseAdapter):
                 sum(len(item.get("relationships", [])) for item in items),
             )
         files = [path] if path.is_file() else sorted(path.rglob("*.yml"))
-        models = [self._read(file) for file in files if file.name != "lightdash.config.yml"]
+        models = [self._read(file, root=path if path.is_dir() else None) for file in files if file.name != "lightdash.config.yml"]
         return (
             len(models),
             sum(len(item["dimensions"]) for item in models),
@@ -932,7 +1093,7 @@ class _OfficialAdapter(BaseAdapter):
             for file in files:
                 if file.name == "lightdash.config.yml":
                     continue
-                model = self._read(file)
+                model = self._read(file, root=path if path.is_dir() else None)
                 for relationship in model.get("joins", []):
                     source, target = model["name"], relationship.get("join")
                     pairs = []
@@ -967,6 +1128,55 @@ class _OfficialAdapter(BaseAdapter):
                 f"expected {expected}, got {actual}"
             )
 
+    @staticmethod
+    def _copy_validated_lightdash_output(output: Path, destination: Path, model_files: list[Path]) -> None:
+        """Copy only validated Lightdash output files without following symlinks."""
+        expected_files: list[Path] = []
+        config_path = output / "lightdash.config.yml"
+        if config_path.is_symlink():
+            raise OfficialConverterError(f"Converter produced symlinked output: {config_path}")
+        if not is_within(config_path, output) or not config_path.is_file():
+            raise OfficialConverterError(f"Converter produced invalid Lightdash config path: {config_path}")
+        expected_files.append(config_path)
+
+        for model_file in model_files:
+            if model_file.is_symlink():
+                raise OfficialConverterError(f"Converter produced symlinked output: {model_file}")
+            if not is_within(model_file, output) or not model_file.is_file():
+                raise OfficialConverterError(f"Converter produced invalid Lightdash model path: {model_file}")
+            expected_files.append(model_file)
+
+        # Reject any symlink or unexpected extra file anywhere in the converter output tree.
+        expected_rel = {file.relative_to(output) for file in expected_files}
+        for root, dirs, files in os.walk(output, followlinks=False):
+            for name in dirs:
+                dpath = Path(root) / name
+                if dpath.is_symlink() or not is_within(dpath, output):
+                    raise OfficialConverterError(f"Converter produced unsafe output directory: {dpath}")
+            for name in files:
+                fpath = Path(root) / name
+                if fpath.is_symlink() or not is_within(fpath, output):
+                    raise OfficialConverterError(f"Converter produced unsafe output file: {fpath}")
+                if fpath.relative_to(output) not in expected_rel:
+                    raise OfficialConverterError(
+                        f"Converter produced unexpected output file: {fpath.relative_to(output)}"
+                    )
+
+        if destination.is_symlink():
+            raise OfficialConverterError(f"Symlinked destination path is not allowed: {destination}")
+        destination.mkdir(parents=True, exist_ok=True)
+        for src in expected_files:
+            rel = src.relative_to(output)
+            dst = destination / rel
+            if dst.is_symlink():
+                raise OfficialConverterError(f"Symlinked destination file is not allowed: {dst}")
+            if not is_within(dst, destination):
+                raise OfficialConverterError(f"Destination path escapes target directory: {dst}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.parent.is_symlink():
+                raise OfficialConverterError(f"Symlinked destination directory is not allowed: {dst.parent}")
+            dst.write_bytes(src.read_bytes())
+
     def export(self, graph: SemanticGraph, output_path: str | Path) -> None:
         try:
             self._export(graph, output_path)
@@ -985,7 +1195,14 @@ class _OfficialAdapter(BaseAdapter):
             )
         if not graph.models:
             raise OfficialConverterError("Cannot export an empty semantic graph")
+        for model_name, model in graph.models.items():
+            if model.security is not None:
+                raise OfficialConverterError(
+                    f"Official {self.vendor} export cannot preserve security policy on model {model_name!r}"
+                )
         destination = Path(output_path)
+        if destination.is_symlink():
+            raise OfficialConverterError(f"Symlinked destination path is not allowed: {destination}")
         if (
             self.vendor == "lightdash"
             and destination.exists()
@@ -1005,26 +1222,30 @@ class _OfficialAdapter(BaseAdapter):
                 portable_only=True,
                 official_compatible=True,
             )
-            document = self._read(source)
+            document = self._read(source, root=directory)
             self._reject_runtime(document)
             output = directory / ("native.json" if self.vendor == "sigma" else "project")
             self._run(self._arguments(True, source, output), exporting=True)
             if self.vendor == "sigma":
-                native = self._read(output)
+                native = self._read(output, root=directory)
                 _check_sigma(native, str(output))
                 self._check_counts(self._ossie_counts(document), self._native_counts(output))
                 self._check_relationships(self._ossie_relationships(document), self._native_relationships(output))
                 _check_sigma_conversion(native, document)
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(output, destination)
+                if destination.is_symlink():
+                    raise OfficialConverterError(f"Symlinked destination path is not allowed: {destination}")
+                destination.write_bytes(output.read_bytes())
             else:
+                if output.is_symlink() or not is_within(output, directory):
+                    raise OfficialConverterError(f"Converter produced unsafe output directory: {output}")
                 models = sorted((output / "lightdash" / "models").glob("*.yml"))
                 if not models:
                     raise OfficialConverterError("Official converter produced no Lightdash model files")
-                native_models = [self._read(file) for file in models]
+                native_models = [self._read(file, root=output) for file in models]
                 for file, model in zip(models, native_models):
                     _check_lightdash(model, str(file))
-                self._read(output / "lightdash.config.yml")
+                self._read(output / "lightdash.config.yml", root=output)
                 self._check_counts(self._ossie_counts(document), self._native_counts(output))
                 self._check_relationships(self._ossie_relationships(document), self._native_relationships(output))
                 _check_lightdash_conversion(native_models, document)
@@ -1032,7 +1253,7 @@ class _OfficialAdapter(BaseAdapter):
                 for file, model in zip(models, native_models):
                     if _bind_lightdash_metrics(model, exported_dataset=datasets[model["name"]]):
                         file.write_text(yaml.safe_dump(model, sort_keys=False))
-                shutil.copytree(output, destination, dirs_exist_ok=True)
+                self._copy_validated_lightdash_output(output, destination, models)
             record_export_feature(
                 "official_converter_delivery",
                 "exact",
