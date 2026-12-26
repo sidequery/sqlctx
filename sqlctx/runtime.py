@@ -45,6 +45,8 @@ def native_authoring() -> bool:
 
     if engine == "rust":
         return True
+    if engine == "python":
+        return False
     return find_spec("sqlglot") is None
 
 

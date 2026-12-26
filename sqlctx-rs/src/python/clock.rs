@@ -16,6 +16,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyfunction]
 #[pyo3(signature = (sql, dialect, instant, local_date, *, timestamp_only=false))]
 fn freeze_current_time(
+    py: Python<'_>,
     sql: &str,
     dialect: &str,
     instant: &str,
@@ -31,8 +32,10 @@ fn freeze_current_time(
         .map(|value| value.parse::<NaiveDate>())
         .transpose()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    with_semantic_stack(|| {
-        Ok(rewrite(sql, dialect, now, today, timestamp_only).unwrap_or_else(|| sql.to_owned()))
+    py.detach(|| {
+        with_semantic_stack(|| {
+            Ok(rewrite(sql, dialect, now, today, timestamp_only).unwrap_or_else(|| sql.to_owned()))
+        })
     })
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }

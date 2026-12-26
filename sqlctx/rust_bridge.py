@@ -53,14 +53,14 @@ def _extension_error(module, name: str):
     return error if isinstance(error, type) and issubclass(error, Exception) else ()
 
 
-def _call_semantic_entrypoint(rust_module, name: str, *args):
+def _call_semantic_entrypoint(rust_module, name: str, *args, **kwargs):
     entrypoint = getattr(rust_module, name, None)
     if not callable(entrypoint):
         raise RustBackendUnavailableError(
             f"Installed Rust backend does not provide {name}; rebuild the extension for semantic input version 1"
         )
     try:
-        return entrypoint(*args)
+        return entrypoint(*args, **kwargs)
     except _extension_error(rust_module, "SecurityError") as error:
         from sqlctx.core.semantic_layer import SecurityError
 
@@ -140,6 +140,16 @@ class PreparedGraph:
     native: object
 
 
+def _matching_prepared(prepared, module, dialect: str):
+    if (
+        prepared is not None
+        and getattr(prepared, "module", None) is module
+        and getattr(prepared, "dialect", None) == dialect
+    ):
+        return prepared
+    return None
+
+
 def prepare_semantic_input(graph: SemanticGraph, module, dialect: str, previous: PreparedGraph | None):
     """Reuse one decoded declaration snapshot per layer, including across different queries."""
     if not callable(getattr(module, "prepare_semantic_input", None)):
@@ -168,7 +178,29 @@ def prepare_semantic_input(graph: SemanticGraph, module, dialect: str, previous:
     return PreparedGraph(module, dialect, prepared)
 
 
-_query_encoder = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
+def _query_json_default(obj):
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, date):
+        return obj.isoformat()
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError("Out of range Decimal values are not JSON compliant")
+        if obj == obj.to_integral_value():
+            integer = int(obj)
+            if -(1 << 63) <= integer < (1 << 63):
+                return integer
+        as_float = float(obj)
+        if Decimal(str(as_float)) == obj:
+            return as_float
+        raise UnsupportedSemanticFeaturesError(["query.decimal_precision"])
+    raise UnsupportedSemanticFeaturesError(["query.non_json_value"])
+
+
+_query_encoder = json.JSONEncoder(allow_nan=False, separators=(",", ":"), default=_query_json_default)
 
 
 def compile_semantic_input(
@@ -182,6 +214,7 @@ def compile_semantic_input(
 ) -> str:
     """Compile through the versioned graph contract; Rust owns SQL generation."""
     module = rust_module if rust_module is not None else get_rust_module()
+    active_prepared = _matching_prepared(prepared, module, input_dialect)
     native = callable(getattr(module, "inspect_transport_sql", None))
     if not native:
         from sqlctx.core.required_filters import validate_required_filters
@@ -209,7 +242,9 @@ def compile_semantic_input(
     sql = _call_semantic_entrypoint(
         module,
         "compile_with_semantic_input",
-        prepared.native if prepared is not None else graph_to_semantic_json(graph, input_dialect=input_dialect),
+        active_prepared.native
+        if active_prepared is not None
+        else graph_to_semantic_json(graph, input_dialect=input_dialect),
         _query_encoder.encode(query),
     )
     if not isinstance(sql, str):
@@ -234,7 +269,7 @@ def compile_ossie_wide_semantic_input(
             module,
             "compile_ossie_wide_with_semantic_input",
             graph_to_semantic_json(graph, input_dialect=input_dialect),
-            json.dumps(query, allow_nan=False),
+            _query_encoder.encode(query),
             dialect,
         )
     except (ValueError, RuntimeError) as error:
@@ -296,22 +331,24 @@ def validate_semantic_input(
 ) -> list[str]:
     """Validate references through the same input contract used by compilation."""
     module = rust_module if rust_module is not None else get_rust_module()
-    if prepared is not None and not filter_context:
-        errors = prepared.native.reference_errors(metrics, dimensions)
+    active_prepared = _matching_prepared(prepared, module, input_dialect)
+    if active_prepared is not None and not filter_context:
+        errors = active_prepared.native.reference_errors(metrics, dimensions)
         if errors is not None:
             return errors
     errors = _call_semantic_entrypoint(
         module,
         "validate_with_semantic_input",
-        prepared.native if prepared is not None else graph_to_semantic_json(graph, input_dialect=input_dialect),
-        json.dumps(
+        active_prepared.native
+        if active_prepared is not None
+        else graph_to_semantic_json(graph, input_dialect=input_dialect),
+        _query_encoder.encode(
             {
                 **(filter_context or {}),
                 "metrics": metrics,
                 "dimensions": dimensions,
                 **({"allow_non_additive_unsafe": True} if allow_non_additive_unsafe else {}),
-            },
-            allow_nan=False,
+            }
         ),
     )
     if not isinstance(errors, list) or not all(isinstance(error, str) for error in errors):
@@ -363,7 +400,7 @@ def rewrite_semantic_input(
             else "rewrite_with_semantic_input_context"
         )
         args.append(
-            json.dumps(
+            _query_encoder.encode(
                 {
                     "user_attributes": user_attributes,
                     "enforce_visibility": enforce_visibility,
@@ -371,8 +408,7 @@ def rewrite_semantic_input(
                     **({"allow_non_additive_unsafe": True} if allow_non_additive_unsafe else {}),
                     **({"output_dialect": output_dialect} if output_dialect is not None else {}),
                     **({"sql_dialect": sql_dialect} if sql_dialect is not None else {}),
-                },
-                allow_nan=False,
+                }
             )
         )
 
@@ -1851,8 +1887,13 @@ def generate_preaggregation_materialization_sql_with_rust(
     options = {}
     if partition_filter:
         options["partition_filter"] = partition_filter
-    return rust_module.generate_preaggregation_materialization_sql(
-        models_yaml, model_for_materialization.name, preagg_name, **options
+    return _call_semantic_entrypoint(
+        rust_module,
+        "generate_preaggregation_materialization_sql",
+        models_yaml,
+        model_for_materialization.name,
+        preagg_name,
+        **options,
     )
 
 
@@ -1909,49 +1950,42 @@ def refresh_preaggregation_with_rust(
     refresh_incremental = bool(refresh_key and refresh_key.incremental)
     refresh_every = refresh_key.every if refresh_key else None
 
-    def _refresh_with_mode(resolved_mode: str | None) -> dict:
-        return rust_module.refresh_preaggregation(
-            connection=connection,
-            source_sql=source_sql,
-            table_name=table_name,
-            mode=resolved_mode,
-            watermark_column=watermark_column,
-            lookback=lookback,
-            from_watermark=from_watermark,
-            to_watermark=to_watermark,
-            dialect=dialect,
-            refresh_incremental=refresh_incremental,
-            refresh_every=refresh_every,
-        )
-
-    try:
-        return _refresh_with_mode(mode)
-    except TypeError:
-        if mode is not None:
-            raise
-
-    resolved_mode: str | None = None
-    if hasattr(rust_module, "plan_preaggregation_refresh_execution"):
-        try:
-            refresh_plan = rust_module.plan_preaggregation_refresh_execution(
-                mode,
-                refresh_incremental,
-                watermark_column,
-                dialect,
-            )
-            planner_mode = refresh_plan.get("mode") if hasattr(refresh_plan, "get") else None
-            if planner_mode is not None:
-                resolved_mode = str(planner_mode)
-        except (TypeError, KeyError, AttributeError):
-            resolved_mode = None
-
+    # Resolve implicit mode upfront so we never retry a side-effectful DB refresh on TypeError.
+    resolved_mode: str | None = mode
     if resolved_mode is None:
-        if hasattr(rust_module, "resolve_preaggregation_refresh_mode"):
-            resolved_mode = rust_module.resolve_preaggregation_refresh_mode(mode, refresh_incremental)
-        else:
-            resolved_mode = "incremental" if refresh_incremental else "full"
+        if hasattr(rust_module, "plan_preaggregation_refresh_execution"):
+            try:
+                refresh_plan = rust_module.plan_preaggregation_refresh_execution(
+                    mode,
+                    refresh_incremental,
+                    watermark_column,
+                    dialect,
+                )
+                planner_mode = refresh_plan.get("mode") if hasattr(refresh_plan, "get") else None
+                if planner_mode is not None:
+                    resolved_mode = str(planner_mode)
+            except (TypeError, KeyError, AttributeError):
+                resolved_mode = None
 
-    return _refresh_with_mode(resolved_mode)
+        if resolved_mode is None:
+            if hasattr(rust_module, "resolve_preaggregation_refresh_mode"):
+                resolved_mode = rust_module.resolve_preaggregation_refresh_mode(mode, refresh_incremental)
+            else:
+                resolved_mode = "incremental" if refresh_incremental else "full"
+
+    return rust_module.refresh_preaggregation(
+        connection=connection,
+        source_sql=source_sql,
+        table_name=table_name,
+        mode=resolved_mode,
+        watermark_column=watermark_column,
+        lookback=lookback,
+        from_watermark=from_watermark,
+        to_watermark=to_watermark,
+        dialect=dialect,
+        refresh_incremental=refresh_incremental,
+        refresh_every=refresh_every,
+    )
 
 
 def extract_preaggregation_patterns_with_rust(queries: list[str]) -> list[dict]:
@@ -2064,6 +2098,7 @@ def _serialize_relationship(relationship, source_model, target_model) -> dict | 
     payload = {
         "name": relationship.name,
         "type": relationship.type,
+        "active": bool(getattr(relationship, "active", True)),
         "foreign_key": foreign_keys[0] if foreign_keys else None,
         "primary_key": primary_keys[0] if primary_keys else None,
         "foreign_key_columns": foreign_keys,
@@ -2076,6 +2111,9 @@ def _serialize_relationship(relationship, source_model, target_model) -> dict | 
         "sql": sql,
         "metadata": getattr(relationship, "metadata", None),
     }
+    target_model_name = getattr(relationship, "target_model", None)
+    if target_model_name is not None:
+        payload["target_model"] = target_model_name
     if relationship.edge_id is not None:
         payload["edge_id"] = relationship.edge_id
     return payload

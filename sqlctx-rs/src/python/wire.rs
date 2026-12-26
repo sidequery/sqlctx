@@ -38,10 +38,8 @@ fn wire_tokens(sql: &str, dialect: &str) -> PyResult<Vec<WireToken>> {
         .collect())
 }
 
-#[pyfunction]
-fn wire_cast(value: String, target: &str, dialect: &str) -> PyResult<String> {
-    let dialect =
-        dialects::parse_dialect(dialect).map_err(|e| PyValueError::new_err(e.to_string()))?;
+fn wire_cast_sql(value: String, target: &str, dialect: &str) -> std::result::Result<String, String> {
+    let dialect = dialects::parse_dialect(dialect).map_err(|e| e.to_string())?;
     let to = match target {
         "date" => DataType::Date,
         "double" => DataType::Double {
@@ -49,20 +47,28 @@ fn wire_cast(value: String, target: &str, dialect: &str) -> PyResult<String> {
             scale: None,
         },
         // BigQuery distinguishes local wall time from instants. Spark and
-        // Databricks accept offset-bearing strings through TIMESTAMP.
+        // Databricks accept offset-bearing strings through TIMESTAMP. T-SQL
+        // preserves offsets only via DATETIMEOFFSET.
         "timestamp" if dialect == DialectType::BigQuery => DataType::Custom {
             name: "DATETIME".into(),
+        },
+        "timestamptz" if dialect == DialectType::TSQL => DataType::Custom {
+            name: "DATETIMEOFFSET".into(),
         },
         "timestamp" | "timestamptz" => DataType::Timestamp {
             precision: None,
             timezone: target == "timestamptz"
                 && !matches!(dialect, DialectType::Spark | DialectType::Databricks),
         },
-        _ => return Err(PyValueError::new_err("Unsupported wire parameter type")),
+        _ => return Err("Unsupported wire parameter type".into()),
     };
-    with_semantic_stack(|| {
-        let cast = Expression::Cast(Box::new(Cast {
-            this: Expression::string(value),
+    if matches!(
+        dialect,
+        DialectType::Redshift | DialectType::Doris | DialectType::StarRocks
+    ) {
+        let literal = super::consumption::format_sql_string_literal(&value, dialect)?;
+        let cast_template = Expression::Cast(Box::new(Cast {
+            this: Expression::null(),
             to,
             trailing_comments: vec![],
             double_colon_syntax: false,
@@ -70,9 +76,28 @@ fn wire_cast(value: String, target: &str, dialect: &str) -> PyResult<String> {
             default: None,
             inferred_type: None,
         }));
-        dialects::emit(cast, DialectType::DuckDB, dialect)
-    })
-    .map_err(|e| PyValueError::new_err(e.to_string()))
+        let rendered = dialects::emit(cast_template, DialectType::DuckDB, dialect)
+            .map_err(|e| e.to_string())?;
+        if let Some(rest) = rendered.strip_prefix("CAST(NULL AS ") {
+            return Ok(format!("CAST({literal} AS {rest}"));
+        }
+        return Err("Unexpected wire cast template rendering".into());
+    }
+    let cast = Expression::Cast(Box::new(Cast {
+        this: Expression::string(value),
+        to,
+        trailing_comments: vec![],
+        double_colon_syntax: false,
+        format: None,
+        default: None,
+        inferred_type: None,
+    }));
+    dialects::emit(cast, DialectType::DuckDB, dialect).map_err(|e| e.to_string())
+}
+
+#[pyfunction]
+fn wire_cast(value: String, target: &str, dialect: &str) -> PyResult<String> {
+    wire_cast_sql(value, target, dialect).map_err(PyValueError::new_err)
 }
 
 fn function(node: &Expression) -> Option<String> {
@@ -157,17 +182,20 @@ fn inspect(parsed: &Expression) -> WireStatement {
 }
 
 #[pyfunction]
-fn inspect_wire_sql(sql: &str, dialect: &str) -> PyResult<String> {
-    let info = with_semantic_stack(|| {
-        let parsed = dialects::parse(sql, dialects::parse_dialect(dialect)?)?;
-        if !parsed.is_statement() && !read_query(&parsed) {
-            return Err(SqlctxError::SqlParse(
-                "Syntax error or unsupported statement".into(),
-            ));
-        }
-        Ok(inspect(&parsed))
-    })
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+fn inspect_wire_sql(py: Python<'_>, sql: &str, dialect: &str) -> PyResult<String> {
+    let info = py
+        .detach(|| {
+            with_semantic_stack(|| {
+                let parsed = dialects::parse(sql, dialects::parse_dialect(dialect)?)?;
+                if !parsed.is_statement() && !read_query(&parsed) {
+                    return Err(SqlctxError::SqlParse(
+                        "Syntax error or unsupported statement".into(),
+                    ));
+                }
+                Ok(inspect(&parsed))
+            })
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     serde_json::to_string(&info).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -175,4 +203,30 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(wire_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(wire_cast, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_wire_sql, m)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_cast_tsql_timestamptz_uses_datetimeoffset() {
+        let sql = wire_cast_sql(
+            "2024-01-01T12:00:00+02:00".into(),
+            "timestamptz",
+            "tsql",
+        )
+        .unwrap();
+        assert!(sql.contains("DATETIMEOFFSET"), "{sql}");
+    }
+
+    #[test]
+    fn wire_cast_escapes_redshift_doris_and_starrocks_literals() {
+        let redshift = wire_cast_sql("' OR 1=1 --".into(), "date", "redshift").unwrap();
+        assert!(redshift.starts_with("CAST(''' OR 1=1 --' AS "), "{redshift}");
+        let doris = wire_cast_sql(r"\' OR 1=1 --".into(), "date", "doris").unwrap();
+        assert!(doris.starts_with(r"CAST('\\'' OR 1=1 --' AS "), "{doris}");
+        let starrocks = wire_cast_sql(r"\' OR 1=1 --".into(), "date", "starrocks").unwrap();
+        assert!(starrocks.starts_with(r"CAST('\\'' OR 1=1 --' AS "), "{starrocks}");
+    }
 }

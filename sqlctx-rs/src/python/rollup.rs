@@ -24,11 +24,17 @@ fn capture_rollup_plan(compile: &Bound<'_, PyAny>) -> PyResult<(String, String)>
     ))
 }
 
-fn duckdb_target(table: &str) -> Result<Box<polyglot_sql::expressions::TableRef>> {
+pub(super) fn duckdb_target(table: &str) -> Result<Box<polyglot_sql::expressions::TableRef>> {
     let invalid = || SqlctxError::Validation(format!("Expected a DuckDB table name: {table}"));
     // Reject a trailing clause or alias instead of silently publishing to
     // the first relation in a more complex FROM expression.
-    let tokens = dialects::tokenize(table, DialectType::DuckDB).map_err(|_| invalid())?;
+    let mut tokens = dialects::tokenize(table, DialectType::DuckDB).map_err(|_| invalid())?;
+    if tokens
+        .last()
+        .is_some_and(|t| t.token_type == polyglot_sql::TokenType::Eof)
+    {
+        tokens.pop();
+    }
     if !matches!(tokens.len(), 1 | 3 | 5)
         || tokens
             .iter()
@@ -38,12 +44,18 @@ fn duckdb_target(table: &str) -> Result<Box<polyglot_sql::expressions::TableRef>
     {
         return Err(invalid());
     }
-    let Expression::Select(select) =
+    let Expression::Select(mut select) =
         dialects::parse(&format!("SELECT * FROM {table}"), DialectType::DuckDB)?
     else {
         return Err(invalid());
     };
-    let mut from = select.from.ok_or_else(invalid)?;
+    let mut from = select.from.take().ok_or_else(invalid)?;
+    select.expressions.clear();
+    select.leading_comments.clear();
+    select.post_select_comments.clear();
+    if *select != polyglot_sql::expressions::Select::new() {
+        return Err(invalid());
+    }
     if from.expressions.len() != 1 {
         return Err(invalid());
     }
@@ -54,33 +66,40 @@ fn duckdb_target(table: &str) -> Result<Box<polyglot_sql::expressions::TableRef>
 }
 
 #[pyfunction]
-fn duckdb_table_parts(table: &str) -> PyResult<(Option<String>, Option<String>, String)> {
-    with_semantic_stack(|| {
-        let target = duckdb_target(table)?;
-        Ok((
-            target.catalog.map(|v| v.name),
-            target.schema.map(|v| v.name),
-            target.name.name,
-        ))
+fn duckdb_table_parts(
+    py: Python<'_>,
+    table: &str,
+) -> PyResult<(Option<String>, Option<String>, String)> {
+    py.detach(|| {
+        with_semantic_stack(|| {
+            let target = duckdb_target(table)?;
+            Ok((
+                target.catalog.map(|v| v.name),
+                target.schema.map(|v| v.name),
+                target.name.name,
+            ))
+        })
     })
     .map_err(invalid)
 }
 
 #[pyfunction]
-fn duckdb_drop_catalog(table: &str) -> PyResult<String> {
-    with_semantic_stack(|| {
-        let mut target = duckdb_target(table)?;
-        target.catalog = None;
-        dialects::configured(DialectType::DuckDB)
-            .generate(&Expression::Table(target))
-            .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))
+fn duckdb_drop_catalog(py: Python<'_>, table: &str) -> PyResult<String> {
+    py.detach(|| {
+        with_semantic_stack(|| {
+            let mut target = duckdb_target(table)?;
+            target.catalog = None;
+            dialects::configured(DialectType::DuckDB)
+                .generate(&Expression::Table(target))
+                .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))
+        })
     })
     .map_err(invalid)
 }
 
 #[pyfunction]
-fn rollup_strict_watermark(source: &str, column: &str) -> PyResult<bool> {
-    with_semantic_stack(|| Ok(crate::runtime::strict_duckdb_watermark(source, column)))
+fn rollup_strict_watermark(py: Python<'_>, source: &str, column: &str) -> PyResult<bool> {
+    py.detach(|| with_semantic_stack(|| Ok(crate::runtime::strict_duckdb_watermark(source, column))))
         .map_err(invalid)
 }
 
@@ -100,39 +119,62 @@ fn rollup_bind_source(sql: &str, owner: &str, table_source: bool) -> PyResult<St
 }
 
 #[pyfunction]
-fn rollup_filter_columns(sql: &str) -> PyResult<Vec<String>> {
-    with_semantic_stack(|| {
-        Ok(core::outer_semantic_column_references(sql)?
-            .into_iter()
-            .map(|column| column.field)
-            .collect())
+fn rollup_filter_columns(py: Python<'_>, sql: &str) -> PyResult<Vec<String>> {
+    use polyglot_sql::traversal::ExpressionWalk;
+    py.detach(|| {
+        with_semantic_stack(|| {
+            let parsed = parse_semantic_expression(sql)?;
+            if parsed.dfs().any(|node| {
+                matches!(
+                    node,
+                    Expression::Select(_)
+                        | Expression::Subquery(_)
+                        | Expression::Union(_)
+                        | Expression::Intersect(_)
+                        | Expression::Except(_)
+                )
+            }) {
+                return Err(SqlctxError::Validation(
+                    "Subquery predicates cannot be matched to rollups".into(),
+                ));
+            }
+            Ok(core::outer_semantic_column_references(sql)?
+                .into_iter()
+                .map(|column| column.field)
+                .collect())
+        })
     })
     .map_err(invalid)
 }
 
 #[pyfunction]
-fn rollup_bucket_filter(sql: &str, field: &str, grain: &str) -> PyResult<bool> {
-    with_semantic_stack(|| {
-        Ok(SqlGenerator::rollup_predicate(
-            &parse_semantic_expression(sql)?,
-            Some((field, grain)),
-        ))
+fn rollup_bucket_filter(py: Python<'_>, sql: &str, field: &str, grain: &str) -> PyResult<bool> {
+    py.detach(|| {
+        with_semantic_stack(|| {
+            Ok(SqlGenerator::rollup_predicate(
+                &parse_semantic_expression(sql)?,
+                Some((field, grain)),
+            ))
+        })
     })
     .map_err(invalid)
 }
 
 #[pyfunction]
-fn rollup_normalized_input(model: &str, sql: &str) -> PyResult<(String, bool)> {
-    with_semantic_stack(|| {
-        let normalized = core::preaggregation_source_expression(
-            &core::Model::new(model, "id"),
-            sql,
-            None,
-            DialectType::DuckDB,
-        )?;
-        let nonnull =
-            SqlGenerator::preaggregation_nonnull_input(&parse_semantic_expression(&normalized)?);
-        Ok((normalized, nonnull))
+fn rollup_normalized_input(py: Python<'_>, model: &str, sql: &str) -> PyResult<(String, bool)> {
+    py.detach(|| {
+        with_semantic_stack(|| {
+            let normalized = core::preaggregation_source_expression(
+                &core::Model::new(model, "id"),
+                sql,
+                None,
+                DialectType::DuckDB,
+            )?;
+            let nonnull = SqlGenerator::preaggregation_nonnull_input(&parse_semantic_expression(
+                &normalized,
+            )?);
+            Ok((normalized, nonnull))
+        })
     })
     .map_err(invalid)
 }

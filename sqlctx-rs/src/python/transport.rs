@@ -112,22 +112,24 @@ fn server_source(sql: &str, dialect: DialectType, filter: bool) -> Result<(&str,
 }
 
 #[pyfunction]
-fn validate_server_filter(sql: &str, dialect: &str) -> PyResult<()> {
-    with_semantic_stack(|| {
-        let dialect = dialects::parse_dialect(dialect)?;
-        let (source, _) = server_source(sql, dialect, true)?;
-        let predicate = dialects::extract_fragment(
-            &format!("SELECT 1 WHERE {source}"),
-            dialect,
-            dialects::Fragment::Predicate,
-        )
-        .map_err(|_| SqlctxError::SqlParse("Invalid filter expression".into()))?;
-        if predicate.dfs().any(non_read) {
-            return Err(SqlctxError::SqlParse(
-                "Filter contains disallowed SQL".into(),
-            ));
-        }
-        Ok(())
+fn validate_server_filter(py: Python<'_>, sql: &str, dialect: &str) -> PyResult<()> {
+    py.detach(|| {
+        with_semantic_stack(|| {
+            let dialect = dialects::parse_dialect(dialect)?;
+            let (source, _) = server_source(sql, dialect, true)?;
+            let predicate = dialects::extract_fragment(
+                &format!("SELECT 1 WHERE {source}"),
+                dialect,
+                dialects::Fragment::Predicate,
+            )
+            .map_err(|_| SqlctxError::SqlParse("Invalid filter expression".into()))?;
+            if predicate.dfs().any(non_read) {
+                return Err(SqlctxError::SqlParse(
+                    "Filter contains disallowed SQL".into(),
+                ));
+            }
+            Ok(())
+        })
     })
     .map_err(|err| PyValueError::new_err(err.to_string()))
 }
@@ -144,6 +146,11 @@ fn cap_query(
     use polyglot_sql::expressions::Literal;
     use TokenType as T;
 
+    let unsupported_set_limit = |limit: Option<&Expression>| match limit {
+        Some(Expression::Fetch(_)) => true,
+        Some(Expression::Limit(l)) => l.percent,
+        _ => false,
+    };
     let (limit, offset) = match parsed {
         Expression::Select(s)
             if s.limit_by.is_none()
@@ -157,9 +164,15 @@ fn cap_query(
         }
         // ClickHouse applies a trailing LIMIT to the last set operand only.
         _ if dialect == DialectType::ClickHouse => return None,
-        Expression::Union(s) => (s.limit.as_deref(), s.offset.is_some()),
-        Expression::Intersect(s) => (s.limit.as_deref(), s.offset.is_some()),
-        Expression::Except(s) => (s.limit.as_deref(), s.offset.is_some()),
+        Expression::Union(s) if !unsupported_set_limit(s.limit.as_deref()) => {
+            (s.limit.as_deref(), s.offset.is_some())
+        }
+        Expression::Intersect(s) if !unsupported_set_limit(s.limit.as_deref()) => {
+            (s.limit.as_deref(), s.offset.is_some())
+        }
+        Expression::Except(s) if !unsupported_set_limit(s.limit.as_deref()) => {
+            (s.limit.as_deref(), s.offset.is_some())
+        }
         _ => return None,
     };
     if limit.is_none() && !offset {
@@ -217,75 +230,87 @@ fn cap_query(
 #[pyfunction]
 #[pyo3(signature = (sql, dialect, require_select, maximum=None))]
 fn server_query_sql(
+    py: Python<'_>,
     sql: &str,
     dialect: &str,
     require_select: bool,
     maximum: Option<u64>,
 ) -> PyResult<String> {
-    with_semantic_stack(|| {
-        let dialect = dialects::parse_dialect(dialect)?;
-        let (source, tokens) = server_source(sql, dialect, false)?;
-        if source.trim().is_empty() {
-            return Err(SqlctxError::SqlParse("Query cannot be empty".into()));
-        }
-        if !require_select && maximum.is_none() {
-            // The semantic transport owns parsing, including extension syntax.
-            return Ok(source.to_owned());
-        }
-        let parsed = dialects::parse(source, dialect)?;
-        if !read_query(&parsed) || parsed.dfs().any(non_read) {
-            return Err(SqlctxError::SqlParse(
-                "Only SELECT statements are allowed".into(),
-            ));
-        }
-        let Some(maximum) = maximum else {
-            return Ok(source.to_owned());
-        };
-        if !matches!(
-            dialect,
-            DialectType::TSQL | DialectType::Fabric | DialectType::Oracle
-        ) {
-            if let Some(capped) = cap_query(source, &tokens, &parsed, dialect, maximum) {
-                return Ok(capped);
+    py.detach(|| {
+        with_semantic_stack(|| {
+            let dialect = dialects::parse_dialect(dialect)?;
+            let (source, tokens) = server_source(sql, dialect, false)?;
+            if source.trim().is_empty() {
+                return Err(SqlctxError::SqlParse("Query cannot be empty".into()));
             }
-        }
-        // Keep the submitted expression intact, especially existing LIMIT,
-        // OFFSET, FETCH, percent and WITH TIES semantics. The newline closes
-        // trailing line comments before the server-owned cap.
-        let result = match dialect {
-            DialectType::TSQL | DialectType::Fabric => {
-                format!("SELECT TOP ({maximum}) * FROM ({source}\n) AS _sqlctx_result")
+            if !require_select && maximum.is_none() {
+                // The semantic transport owns parsing, including extension syntax.
+                return Ok(source.to_owned());
             }
-            DialectType::Oracle => {
-                format!("SELECT * FROM ({source}\n) _sqlctx_result FETCH FIRST {maximum} ROWS ONLY")
+            let parsed = dialects::parse(source, dialect)?;
+            if !read_query(&parsed) || parsed.dfs().any(non_read) {
+                return Err(SqlctxError::SqlParse(
+                    "Only SELECT statements are allowed".into(),
+                ));
             }
-            _ => format!("SELECT * FROM ({source}\n) AS _sqlctx_result LIMIT {maximum}"),
-        };
-        Ok(result)
+            let Some(maximum) = maximum else {
+                return Ok(source.to_owned());
+            };
+            if !matches!(
+                dialect,
+                DialectType::TSQL | DialectType::Fabric | DialectType::Oracle
+            ) {
+                if let Some(capped) = cap_query(source, &tokens, &parsed, dialect, maximum) {
+                    return Ok(capped);
+                }
+            }
+            // Keep the submitted expression intact, especially existing LIMIT,
+            // OFFSET, FETCH, percent and WITH TIES semantics. The newline closes
+            // trailing line comments before the server-owned cap.
+            let result = match dialect {
+                DialectType::TSQL | DialectType::Fabric => {
+                    format!("SELECT TOP ({maximum}) * FROM ({source}\n) AS _sqlctx_result")
+                }
+                DialectType::Oracle => {
+                    format!(
+                        "SELECT * FROM ({source}\n) _sqlctx_result FETCH FIRST {maximum} ROWS ONLY"
+                    )
+                }
+                _ => format!("SELECT * FROM ({source}\n) AS _sqlctx_result LIMIT {maximum}"),
+            };
+            Ok(result)
+        })
     })
     .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
 impl Statement {
     fn inspect(sql: &str, dialect: DialectType) -> Result<Self> {
-        let tokens = dialects::tokenize(sql, dialect)
+        let mut tokens = dialects::tokenize(sql, dialect)
             .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
         if tokens
-            .split(|token| token.token_type == TokenType::Semicolon)
-            .filter(|statement| !statement.is_empty())
-            .count()
-            != 1
+            .last()
+            .is_some_and(|t| t.token_type == TokenType::Eof)
         {
+            tokens.pop();
+        }
+        // Reject leading or embedded semicolons; allow at most a single trailing terminator.
+        let mut statements = tokens
+            .split(|token| token.token_type == TokenType::Semicolon)
+            .filter(|statement| !statement.is_empty());
+        let first_stmt = statements.next();
+        if first_stmt.is_none() || statements.next().is_some() {
             return Err(SqlctxError::SqlParse(
                 "Multiple statements are not supported".into(),
             ));
         }
+        let stmt_tokens = first_stmt.unwrap();
         let mut statement = Self {
-            yardstick: keyword(&tokens[0], "semantic"),
-            describe: keyword(&tokens[0], "describe") || keyword(&tokens[0], "desc"),
+            yardstick: keyword(&stmt_tokens[0], "semantic"),
+            describe: keyword(&stmt_tokens[0], "describe") || keyword(&stmt_tokens[0], "desc"),
             ..Self::default()
         };
-        for (i, pair) in tokens.windows(2).enumerate() {
+        for (i, pair) in stmt_tokens.windows(2).enumerate() {
             if pair[1].token_type == TokenType::LParen {
                 statement.yardstick |= crate::sql::rewriter::MEASURE_TABLE_FUNCTIONS
                     .iter()
@@ -297,13 +322,13 @@ impl Statement {
             statement.measure_definition |= keyword(&pair[0], "to") && keyword(&pair[1], "measure");
             if pair[0].token_type == TokenType::LBrace {
                 let mut end = i + 2;
-                while tokens
+                while stmt_tokens
                     .get(end)
                     .is_some_and(|t| t.token_type == TokenType::Dot)
                 {
                     end += 2;
                 }
-                statement.yardstick |= tokens
+                statement.yardstick |= stmt_tokens
                     .get(end)
                     .is_some_and(|t| t.token_type == TokenType::RBrace);
             }
@@ -340,6 +365,9 @@ impl Statement {
             ));
         }
         statement.visit(&parsed, &mut Vec::new(), true);
+        if statement.tables.is_empty() && !is_safe_table_free_query(&parsed) {
+            statement.unknown_source = true;
+        }
         Ok(statement)
     }
 
@@ -399,10 +427,7 @@ impl Statement {
                         .is_some_and(|from| from.expressions.iter().any(|x| eq(x, child)))
                         || s.joins.iter().any(|join| eq(&join.this, child));
                     self.unknown_source |= source
-                        && !matches!(
-                            child,
-                            Expression::Table(_) | Expression::Subquery(_) | Expression::Values(_)
-                        );
+                        && !matches!(child, Expression::Table(_) | Expression::Subquery(_));
                     source
                 }
                 Expression::Subquery(s) => relation && eq(&s.this, child),
@@ -417,11 +442,218 @@ impl Statement {
     }
 }
 
+fn is_allowed_table_free_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "version"
+            | "current_database"
+            | "current_schema"
+            | "current_schemas"
+            | "current_user"
+            | "current_catalog"
+            | "current_date"
+            | "current_time"
+            | "current_timestamp"
+            | "now"
+            | "lower"
+            | "upper"
+            | "coalesce"
+            | "nullif"
+            | "ifnull"
+            | "nvl"
+            | "abs"
+            | "round"
+            | "ceil"
+            | "ceiling"
+            | "floor"
+            | "length"
+            | "char_length"
+            | "character_length"
+            | "substring"
+            | "substr"
+            | "trim"
+            | "ltrim"
+            | "rtrim"
+            | "concat"
+            | "concat_ws"
+            | "replace"
+            | "left"
+            | "right"
+            | "reverse"
+            | "date_trunc"
+            | "extract"
+            | "year"
+            | "month"
+            | "day"
+            | "hour"
+            | "minute"
+            | "second"
+            | "greatest"
+            | "least"
+            | "typeof"
+            | "pg_typeof"
+    )
+}
+
+fn is_safe_table_free_query(node: &Expression) -> bool {
+    match node {
+        Expression::Select(s) => {
+            s.with.is_none()
+                && s.from.is_none()
+                && s.joins.is_empty()
+                && s.into.is_none()
+                && s.locks.is_empty()
+                && s.lateral_views.is_empty()
+                && node.children().into_iter().all(is_safe_table_free_expr)
+        }
+        Expression::Union(s) => {
+            s.with.is_none()
+                && is_safe_table_free_query(&s.left)
+                && is_safe_table_free_query(&s.right)
+                && s.limit.as_deref().is_none_or(is_safe_table_free_expr)
+                && s.offset.as_deref().is_none_or(is_safe_table_free_expr)
+        }
+        Expression::Intersect(s) => {
+            s.with.is_none()
+                && is_safe_table_free_query(&s.left)
+                && is_safe_table_free_query(&s.right)
+                && s.limit.as_deref().is_none_or(is_safe_table_free_expr)
+                && s.offset.as_deref().is_none_or(is_safe_table_free_expr)
+        }
+        Expression::Except(s) => {
+            s.with.is_none()
+                && is_safe_table_free_query(&s.left)
+                && is_safe_table_free_query(&s.right)
+                && s.limit.as_deref().is_none_or(is_safe_table_free_expr)
+                && s.offset.as_deref().is_none_or(is_safe_table_free_expr)
+        }
+        Expression::Subquery(s) => {
+            is_safe_table_free_query(&s.this)
+                && s.order_by
+                    .as_ref()
+                    .is_none_or(|o| o.expressions.iter().all(|ord| is_safe_table_free_expr(&ord.this)))
+                && s.limit.as_ref().is_none_or(|l| is_safe_table_free_expr(&l.this))
+                && s.offset.as_ref().is_none_or(|o| is_safe_table_free_expr(&o.this))
+        }
+        Expression::Paren(p) => is_safe_table_free_query(&p.this),
+        Expression::Annotated(a) => is_safe_table_free_query(&a.this),
+        _ => false,
+    }
+}
+
+fn is_safe_table_free_expr(node: &Expression) -> bool {
+    match node {
+        Expression::Literal(_)
+        | Expression::Boolean(_)
+        | Expression::Null(_)
+        | Expression::Identifier(_)
+        | Expression::DataType(_)
+        | Expression::CurrentDate(_)
+        | Expression::CurrentTime(_)
+        | Expression::CurrentTimestamp(_)
+        | Expression::CurrentUser(_)
+        | Expression::CurrentSchema(_) => true,
+        Expression::Function(func) => {
+            let allowed_qualifier = func.qualified_name.is_empty()
+                || (func.qualified_name.len() == 1
+                    && func.qualified_name[0]
+                        .name
+                        .eq_ignore_ascii_case("pg_catalog")
+                    && func.name.eq_ignore_ascii_case("version"));
+            allowed_qualifier
+                && is_allowed_table_free_function(&func.name)
+                && func.args.iter().all(is_safe_table_free_expr)
+        }
+        Expression::Anonymous(anon) => {
+            is_allowed_table_free_function(anon.this.get_name())
+                && anon.expressions.iter().all(is_safe_table_free_expr)
+        }
+        Expression::MethodCall(method) => {
+            let pg_catalog_prefix = match &method.this {
+                Expression::Identifier(id) => id.name.eq_ignore_ascii_case("pg_catalog"),
+                Expression::Column(col) => {
+                    col.table.is_none() && col.name.name.eq_ignore_ascii_case("pg_catalog")
+                }
+                _ => false,
+            };
+            pg_catalog_prefix
+                && method.method.name.eq_ignore_ascii_case("version")
+                && method.args.is_empty()
+        }
+        Expression::Alias(_)
+        | Expression::Paren(_)
+        | Expression::Annotated(_)
+        | Expression::Cast(_)
+        | Expression::TryCast(_)
+        | Expression::SafeCast(_)
+        | Expression::Where(_)
+        | Expression::Having(_)
+        | Expression::OrderBy(_)
+        | Expression::Ordered(_)
+        | Expression::Limit(_)
+        | Expression::Offset(_)
+        | Expression::Case(_)
+        | Expression::Add(_)
+        | Expression::Sub(_)
+        | Expression::Mul(_)
+        | Expression::Div(_)
+        | Expression::Mod(_)
+        | Expression::Neg(_)
+        | Expression::Not(_)
+        | Expression::And(_)
+        | Expression::Or(_)
+        | Expression::Eq(_)
+        | Expression::Neq(_)
+        | Expression::Lt(_)
+        | Expression::Lte(_)
+        | Expression::Gt(_)
+        | Expression::Gte(_)
+        | Expression::Is(_)
+        | Expression::Between(_)
+        | Expression::In(_)
+        | Expression::Like(_)
+        | Expression::ILike(_)
+        | Expression::Concat(_)
+        | Expression::DPipe(_)
+        | Expression::BitwiseAnd(_)
+        | Expression::BitwiseOr(_)
+        | Expression::BitwiseXor(_)
+        | Expression::Coalesce(_)
+        | Expression::NullIf(_)
+        | Expression::Abs(_)
+        | Expression::Round(_)
+        | Expression::Ceil(_)
+        | Expression::Floor(_)
+        | Expression::Lower(_)
+        | Expression::Upper(_)
+        | Expression::Length(_)
+        | Expression::Substring(_)
+        | Expression::Trim(_)
+        | Expression::Replace(_)
+        | Expression::Left(_)
+        | Expression::Right(_)
+        | Expression::Reverse(_)
+        | Expression::DateTrunc(_)
+        | Expression::Extract(_)
+        | Expression::Year(_)
+        | Expression::Month(_)
+        | Expression::Day(_)
+        | Expression::Greatest(_)
+        | Expression::Least(_)
+        | Expression::Interval(_)
+        | Expression::Tuple(_)
+        | Expression::Array(_) => node.children().into_iter().all(is_safe_table_free_expr),
+        _ => false,
+    }
+}
+
 #[pyfunction]
-fn inspect_transport_sql(sql: &str, dialect: &str) -> PyResult<String> {
-    let statement =
-        with_semantic_stack(|| Statement::inspect(sql, dialects::parse_dialect(dialect)?))
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+fn inspect_transport_sql(py: Python<'_>, sql: &str, dialect: &str) -> PyResult<String> {
+    let statement = py
+        .detach(|| {
+            with_semantic_stack(|| Statement::inspect(sql, dialects::parse_dialect(dialect)?))
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
     serde_json::to_string(&statement).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
@@ -430,4 +662,52 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(server_query_sql, m)?)?;
     m.add_function(wrap_pyfunction!(looks_like_yardstick_sql, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_transport_sql, m)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_free_passthrough_allows_constants_and_rejects_dangerous_functions_and_ctes() {
+        for safe_sql in [
+            "SELECT 1",
+            "SELECT 1 AS n",
+            "SELECT 1 AS n UNION SELECT 2 AS n",
+            "SELECT current_database()",
+            "SELECT pg_catalog.version()",
+            "SELECT LOWER('ABC')",
+            "SELECT CAST('2024-01-01' AS DATE)",
+            "SELECT CASE WHEN 1 = 1 THEN 'ok' ELSE 'no' END",
+        ] {
+            let stmt = Statement::inspect(safe_sql, DialectType::DuckDB).unwrap();
+            assert!(!stmt.unknown_source, "expected safe passthrough for: {safe_sql}");
+        }
+
+        for unsafe_sql in [
+            "SELECT getenv('SQLCTX_API_AUTH_TOKEN')",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT query_to_xml('SELECT 1', true, true, '')",
+            "SELECT readfile('/etc/passwd')",
+            "SELECT current_setting('ssl_key_file')",
+            "WITH c AS (SELECT pg_read_file('/etc/passwd')) SELECT * FROM c",
+            "SELECT * FROM (VALUES (pg_read_file('/etc/passwd'))) t(x)",
+            "SELECT * FROM read_csv('/etc/passwd')",
+        ] {
+            let stmt = Statement::inspect(unsafe_sql, DialectType::DuckDB).unwrap();
+            assert!(
+                stmt.unknown_source,
+                "expected unknown_source=true to block: {unsafe_sql}"
+            );
+        }
+
+        // Bare VALUES is rejected outright by Statement::inspect.
+        assert!(Statement::inspect("VALUES (pg_read_file('/etc/passwd'))", DialectType::DuckDB).is_err());
+    }
+
+    #[test]
+    fn leading_semicolon_does_not_hide_describe_or_yardstick() {
+        let stmt = Statement::inspect("; DESCRIBE orders", DialectType::DuckDB).unwrap();
+        assert!(stmt.describe);
+    }
 }

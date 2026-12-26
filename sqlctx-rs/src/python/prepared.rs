@@ -2,7 +2,10 @@
 //! are unchanged. Graph version alone misses edits to nested model fields.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Mutex;
 
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple};
 
@@ -13,6 +16,9 @@ use crate::semantic_input::{
 
 type Objects = Vec<Py<PyAny>>;
 type Entries = Vec<[Py<PyAny>; 2]>;
+
+const MAX_CAPTURE_DEPTH: usize = 64;
+const MAX_CAPTURE_NODES: usize = 100_000;
 
 // Hold strong references so identity cannot be recycled. Check every edge
 // (including dict order), and descend only into containers with known state.
@@ -31,8 +37,10 @@ impl Declarations {
         value: &Bound<'_, PyAny>,
         base: &Bound<'_, PyAny>,
         depth: usize,
+        active: &mut HashSet<usize>,
+        visited: &mut HashSet<usize>,
     ) -> PyResult<bool> {
-        if depth > 64 {
+        if depth > MAX_CAPTURE_DEPTH {
             return Ok(false);
         }
         if value.is_none()
@@ -43,49 +51,98 @@ impl Declarations {
         {
             return Ok(true);
         }
-        if let Ok(dict) = value.cast_exact::<PyDict>() {
-            let mut items = Vec::with_capacity(dict.len());
-            for (key, item) in dict.iter() {
-                if !key.is_exact_instance_of::<PyString>()
-                    || !self.capture(&item, base, depth + 1)?
+        let ptr_id = value.as_ptr() as usize;
+        // Reject reference cycles to avoid infinite recursion / uncollectable snapshots.
+        if active.contains(&ptr_id) {
+            return Ok(false);
+        }
+        // Shared DAG nodes already captured and validated need not be re-traversed.
+        if visited.contains(&ptr_id) {
+            return Ok(true);
+        }
+        if visited.len() >= MAX_CAPTURE_NODES {
+            return Ok(false);
+        }
+        active.insert(ptr_id);
+
+        let result = (|| -> PyResult<bool> {
+            if let Ok(dict) = value.cast_exact::<PyDict>() {
+                let mut items = Vec::with_capacity(dict.len());
+                for (key, item) in dict.iter() {
+                    if !key.is_exact_instance_of::<PyString>()
+                        || !self.capture(&item, base, depth + 1, active, visited)?
+                    {
+                        return Ok(false);
+                    }
+                    items.push([key.unbind(), item.unbind()]);
+                }
+                self.dicts.push((dict.clone().unbind(), items));
+            } else if let Ok(list) = value.cast_exact::<PyList>() {
+                let mut items = Vec::with_capacity(list.len());
+                for item in list.iter() {
+                    if !self.capture(&item, base, depth + 1, active, visited)? {
+                        return Ok(false);
+                    }
+                    items.push(item.unbind());
+                }
+                self.lists.push((list.clone().unbind(), items));
+            } else if value.is_instance(base)?
+                && value
+                    .get_type()
+                    .module()?
+                    .to_str()?
+                    .starts_with("sqlctx.core.")
+            {
+                let py = value.py();
+                let dict = value.getattr("__dict__")?.cast_into::<PyDict>()?;
+                if !Self::plain_model(value)?
+                    || !self.capture(&dict, base, depth + 1, active, visited)?
                 {
                     return Ok(false);
                 }
-                items.push([key.unbind(), item.unbind()]);
-            }
-            self.dicts.push((dict.clone().unbind(), items));
-        } else if let Ok(list) = value.cast_exact::<PyList>() {
-            let mut items = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                if !self.capture(&item, base, depth + 1)? {
-                    return Ok(false);
-                }
-                items.push(item.unbind());
-            }
-            self.lists.push((list.clone().unbind(), items));
-        } else if value.is_instance(base)?
-            && value
-                .get_type()
-                .module()?
-                .to_str()?
-                .starts_with("sqlctx.core.")
-        {
-            let py = value.py();
-            let dict = value.getattr("__dict__")?.cast_into::<PyDict>()?;
-            if !Self::plain_model(value)? || !self.capture(&dict, base, depth + 1)? {
+                // Inheritance distinguishes a missing field from an explicit default.
+                let fields = value
+                    .getattr("__pydantic_fields_set__")?
+                    .cast_into::<PySet>()?;
+                let fields = PyFrozenSet::new(py, fields.iter())?;
+                self.models
+                    .push((value.clone().unbind(), dict.unbind(), fields.unbind()));
+            } else {
                 return Ok(false);
             }
-            // Inheritance distinguishes a missing field from an explicit default.
-            let fields = value
-                .getattr("__pydantic_fields_set__")?
-                .cast_into::<PySet>()?;
-            let fields = PyFrozenSet::new(py, fields.iter())?;
-            self.models
-                .push((value.clone().unbind(), dict.unbind(), fields.unbind()));
-        } else {
-            return Ok(false);
+            Ok(true)
+        })();
+
+        active.remove(&ptr_id);
+        if matches!(result, Ok(true)) {
+            visited.insert(ptr_id);
         }
-        Ok(true)
+        result
+    }
+
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for obj in &self.roots {
+            visit.call(obj)?;
+        }
+        for (dict, items) in &self.dicts {
+            visit.call(dict)?;
+            for [k, v] in items {
+                visit.call(k)?;
+                visit.call(v)?;
+            }
+        }
+        for (list, items) in &self.lists {
+            visit.call(list)?;
+            for item in items {
+                visit.call(item)?;
+            }
+        }
+        for (obj, dict, fields) in &self.models {
+            visit.call(obj)?;
+            visit.call(dict)?;
+            visit.call(fields)?;
+        }
+        Ok(())
     }
 
     fn plain_model(value: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -136,7 +193,7 @@ impl Declarations {
 pub(super) struct PreparedInput {
     input: SemanticInput,
     references_only: bool,
-    declarations: Option<Declarations>,
+    declarations: Mutex<Option<Declarations>>,
 }
 
 #[pymethods]
@@ -151,21 +208,44 @@ impl PreparedInput {
     }
 
     fn matches(&self, roots: &Bound<'_, PyTuple>) -> PyResult<bool> {
-        match &self.declarations {
+        let guard = self
+            .declarations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
             Some(declarations) => declarations.matches(roots),
             None => Ok(false),
         }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(guard) = self.declarations.try_lock() {
+            if let Some(declarations) = guard.as_ref() {
+                declarations.traverse(&visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let mut guard = self
+            .declarations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
     }
 }
 
 impl PreparedInput {
     pub(super) fn compile(&self, py: Python<'_>, query: &str) -> PyResult<String> {
-        with_semantic_stack(|| compile_prepared(Cow::Borrowed(&self.input), query, true))
-            .map_err(|error| semantic_input_error(py, error))
+        py.detach(|| {
+            with_semantic_stack(|| compile_prepared(Cow::Borrowed(&self.input), query, true))
+        })
+        .map_err(|error| semantic_input_error(py, error))
     }
 
     pub(super) fn validate(&self, py: Python<'_>, query: &str) -> PyResult<Vec<String>> {
-        with_semantic_stack(|| validate_prepared(Cow::Borrowed(&self.input), query))
+        py.detach(|| with_semantic_stack(|| validate_prepared(Cow::Borrowed(&self.input), query)))
             .map_err(|error| semantic_input_error(py, error))
     }
 }
@@ -178,25 +258,29 @@ pub(super) fn prepare_semantic_input(
 ) -> PyResult<PreparedInput> {
     let base = py.import("pydantic")?.getattr("BaseModel")?;
     let mut state = Declarations::default();
+    let mut active = HashSet::new();
+    let mut visited = HashSet::new();
     let mut reusable = true;
     for root in roots.iter() {
-        if !state.capture(&root, &base, 0)? {
+        if !state.capture(&root, &base, 0, &mut active, &mut visited)? {
             reusable = false;
             break;
         }
         state.roots.push(root.unbind());
     }
-    let json = serialize.call0()?;
-    let json = json.extract::<&str>()?;
-    let (input, references_only) = with_semantic_stack(|| {
-        let input = SemanticInput::decode_scoped(json, true)?;
-        let references_only = input.references_only();
-        Ok((input, references_only))
-    })
-    .map_err(|error| semantic_input_error(py, error))?;
+    let json: String = serialize.call0()?.extract()?;
+    let (input, references_only) = py
+        .detach(|| {
+            with_semantic_stack(|| {
+                let input = SemanticInput::decode_scoped(&json, true)?;
+                let references_only = input.references_only();
+                Ok((input, references_only))
+            })
+        })
+        .map_err(|error| semantic_input_error(py, error))?;
     Ok(PreparedInput {
         input,
         references_only,
-        declarations: reusable.then_some(state),
+        declarations: Mutex::new(reusable.then_some(state)),
     })
 }

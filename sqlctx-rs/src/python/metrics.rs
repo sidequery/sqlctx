@@ -18,54 +18,58 @@ fn infer_metric_aggregation(sql: &str) -> Option<(Option<&'static str>, Option<S
 }
 
 #[pyfunction]
-fn metric_column_references(sql: &str) -> Vec<(Option<String>, String)> {
-    with_semantic_stack(|| {
-        Ok(crate::core::semantic_column_references(sql)?
-            .into_iter()
-            .map(|column| (column.model, column.field))
-            .collect())
+fn metric_column_references(py: Python<'_>, sql: &str) -> Vec<(Option<String>, String)> {
+    py.detach(|| {
+        with_semantic_stack(|| {
+            Ok(crate::core::semantic_column_references(sql)?
+                .into_iter()
+                .map(|column| (column.model, column.field))
+                .collect())
+        })
+        .unwrap_or_default()
     })
-    .unwrap_or_default()
 }
 
 #[pyfunction]
-fn sql_has_aggregate(sql: &str, dialect: &str) -> PyResult<Option<bool>> {
+fn sql_has_aggregate(py: Python<'_>, sql: &str, dialect: &str) -> PyResult<Option<bool>> {
     let source = dialects::parse_dialect(dialect).map_err(|_| {
         pyo3::exceptions::PyValueError::new_err(format!("Unknown dialect '{dialect}'"))
     })?;
-    Ok(with_semantic_stack(|| {
-        let expression = dialects::extract_fragment(
-            &format!("SELECT {sql}"),
-            source,
-            dialects::Fragment::Scalar,
-        )?;
-        Ok(expression.contains(|node| {
-            is_aggregate(node)
-                // SQLGlot classifies these analytic functions as AggFunc.
-                // Match the function itself, since OVER also wraps ROW_NUMBER
-                // and arbitrary scalar calls that aren't valid measures.
-                || matches!(
-                    node,
-                    Expression::WithinGroup(_)
-                        | Expression::Rank(_)
-                        | Expression::DenseRank(_)
-                        | Expression::PercentRank(_)
-                        | Expression::CumeDist(_)
-                        | Expression::NTile(_)
-                        | Expression::Lag(_)
-                        | Expression::Lead(_)
-                        | Expression::FirstValue(_)
-                        | Expression::LastValue(_)
-                        | Expression::NthValue(_)
-                )
-                || matches!(node, Expression::Function(f) if !f.quoted && matches!(
-                    f.name.to_ascii_lowercase().as_str(),
-                    "entropy" | "geometric_mean" | "kurtosis" | "list" | "mode" | "product"
-                        | "skewness" | "variance_pop" | "weighted_avg"
-                ))
-        }))
-    })
-    .ok())
+    Ok(py.detach(|| {
+        with_semantic_stack(|| {
+            let expression = dialects::extract_fragment(
+                &format!("SELECT {sql}"),
+                source,
+                dialects::Fragment::Scalar,
+            )?;
+            Ok(expression.contains(|node| {
+                is_aggregate(node)
+                    // SQLGlot classifies these analytic functions as AggFunc.
+                    // Match the function itself, since OVER also wraps ROW_NUMBER
+                    // and arbitrary scalar calls that aren't valid measures.
+                    || matches!(
+                        node,
+                        Expression::WithinGroup(_)
+                            | Expression::Rank(_)
+                            | Expression::DenseRank(_)
+                            | Expression::PercentRank(_)
+                            | Expression::CumeDist(_)
+                            | Expression::NTile(_)
+                            | Expression::Lag(_)
+                            | Expression::Lead(_)
+                            | Expression::FirstValue(_)
+                            | Expression::LastValue(_)
+                            | Expression::NthValue(_)
+                    )
+                    || matches!(node, Expression::Function(f) if !f.quoted && matches!(
+                        f.name.to_ascii_lowercase().as_str(),
+                        "entropy" | "geometric_mean" | "kurtosis" | "list" | "mode" | "product"
+                            | "skewness" | "variance_pop" | "weighted_avg"
+                    ))
+            }))
+        })
+        .ok()
+    }))
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -96,18 +96,13 @@ use adbc_core::{
     constants,
     options::{OptionConnection, OptionDatabase, OptionValue},
 };
-use pyo3::exceptions::PyKeyError;
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyException, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 #[cfg(feature = "python-adbc")]
-use pyo3::types::{PyBool, PyBytes, PyString};
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBytes, PyString};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple};
 
 type PyRelationshipPath = Vec<(String, String, Vec<String>, Vec<String>, String)>;
-
-static REGISTRY_CONTEXTVAR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 pyo3::create_exception!(sqlctx_rs, UnsupportedSemanticFeaturesError, PyValueError);
 pyo3::create_exception!(sqlctx_rs, SecurityError, PyRuntimeError);
@@ -154,7 +149,8 @@ fn compile_with_semantic_input(
     if let Ok(input) = input_json.cast::<prepared::PreparedInput>() {
         return input.get().compile(py, query_json);
     }
-    crate::semantic_input::compile_with_semantic_input(input_json.extract()?, query_json)
+    let input_str: &str = input_json.extract()?;
+    py.detach(|| crate::semantic_input::compile_with_semantic_input(input_str, query_json))
         .map_err(|error| semantic_input_error(py, error))
 }
 
@@ -165,8 +161,12 @@ fn compile_ossie_wide_with_semantic_input(
     query_json: &str,
     dialect: &str,
 ) -> PyResult<String> {
-    crate::semantic_input::compile_ossie_wide_with_semantic_input(input_json, query_json, dialect)
-        .map_err(|error| semantic_input_error(py, error))
+    py.detach(|| {
+        crate::semantic_input::compile_ossie_wide_with_semantic_input(
+            input_json, query_json, dialect,
+        )
+    })
+    .map_err(|error| semantic_input_error(py, error))
 }
 
 #[pyfunction]
@@ -176,12 +176,15 @@ fn compile_ossie_view_definition(
     sql: &str,
     dialect: &str,
 ) -> PyResult<String> {
-    crate::semantic_input::compile_ossie_view_definition(input_json, sql, dialect)
-        .and_then(|value| {
-            serde_json::to_string(&value)
-                .map_err(|error| SqlctxError::InvalidConfig(error.to_string()))
-        })
-        .map_err(|error| semantic_input_error(py, error))
+    py.detach(|| {
+        crate::semantic_input::compile_ossie_view_definition(input_json, sql, dialect).and_then(
+            |value| {
+                serde_json::to_string(&value)
+                    .map_err(|error| SqlctxError::InvalidConfig(error.to_string()))
+            },
+        )
+    })
+    .map_err(|error| semantic_input_error(py, error))
 }
 
 #[pyfunction]
@@ -193,13 +196,14 @@ fn validate_with_semantic_input(
     if let Ok(input) = input_json.cast::<prepared::PreparedInput>() {
         return input.get().validate(py, query_json);
     }
-    crate::semantic_input::validate_with_semantic_input(input_json.extract()?, query_json)
+    let input_str: &str = input_json.extract()?;
+    py.detach(|| crate::semantic_input::validate_with_semantic_input(input_str, query_json))
         .map_err(|error| semantic_input_error(py, error))
 }
 
 #[pyfunction]
 fn rewrite_with_semantic_input(py: Python<'_>, input_json: &str, sql: &str) -> PyResult<String> {
-    crate::semantic_input::rewrite_with_semantic_input(input_json, sql)
+    py.detach(|| crate::semantic_input::rewrite_with_semantic_input(input_json, sql))
         .map_err(|error| semantic_input_error(py, error))
 }
 
@@ -210,8 +214,10 @@ fn rewrite_with_semantic_input_context(
     sql: &str,
     context_json: &str,
 ) -> PyResult<String> {
-    crate::semantic_input::rewrite_with_semantic_input_context(input_json, sql, context_json)
-        .map_err(|error| semantic_input_error(py, error))
+    py.detach(|| {
+        crate::semantic_input::rewrite_with_semantic_input_context(input_json, sql, context_json)
+    })
+    .map_err(|error| semantic_input_error(py, error))
 }
 
 #[pyfunction]
@@ -221,38 +227,60 @@ fn rewrite_with_semantic_input_context_diagnostics(
     sql: &str,
     context_json: &str,
 ) -> PyResult<String> {
-    crate::semantic_input::rewrite_with_semantic_input_context_diagnostics(
-        input_json,
-        sql,
-        context_json,
-    )
+    py.detach(|| {
+        crate::semantic_input::rewrite_with_semantic_input_context_diagnostics(
+            input_json,
+            sql,
+            context_json,
+        )
+    })
     .map_err(|error| semantic_input_error(py, error))
 }
 
-fn registry_contextvar(py: Python<'_>) -> PyResult<&Py<PyAny>> {
-    REGISTRY_CONTEXTVAR.get_or_try_init(py, || {
+/// Resolve the active layer ContextVar without a process-global static:
+/// delegates to `sqlctx.core.registry._current_layer` when the Python package is
+/// installed, and otherwise stores a per-interpreter ContextVar on `sqlctx_rs`.
+fn registry_contextvar<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(registry) = py.import("sqlctx.core.registry") {
+        if let Ok(var) = registry.getattr("_current_layer") {
+            return Ok(var);
+        }
+    }
+    let sys = py.import("sys")?;
+    let modules = sys.getattr("modules")?;
+    if let Ok(module) = modules.get_item("sqlctx_rs") {
+        if let Ok(var) = module.getattr("_registry_contextvar") {
+            return Ok(var);
+        }
         let contextvars = py.import("contextvars")?;
         let contextvar_type = contextvars.getattr("ContextVar")?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("default", py.None())?;
-        let contextvar = contextvar_type.call(("sqlctx_rs_current_layer",), Some(&kwargs))?;
-        Ok(contextvar.unbind())
-    })
+        let var = contextvar_type.call(("sqlctx_rs_current_layer",), Some(&kwargs))?;
+        let _ = module.setattr("_registry_contextvar", &var);
+        return Ok(var);
+    }
+    let contextvars = py.import("contextvars")?;
+    let contextvar_type = contextvars.getattr("ContextVar")?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("default", py.None())?;
+    contextvar_type.call(("sqlctx_rs_current_layer",), Some(&kwargs))
 }
 
 /// Rewrite SQL using semantic models provided as YAML.
 ///
 /// This is stateless on purpose so Python tests can call it safely across runs.
 #[pyfunction]
-fn rewrite_with_yaml(yaml: &str, sql: &str) -> PyResult<String> {
-    rewrite_with_yaml_native(yaml, sql).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn rewrite_with_yaml(py: Python<'_>, yaml: &str, sql: &str) -> PyResult<String> {
+    py.detach(|| rewrite_with_yaml_native(yaml, sql))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 #[pyfunction]
@@ -388,61 +416,65 @@ fn generate_time_comparison_sql(
 /// - order_by: [str]
 /// - limit: int | null
 #[pyfunction]
-fn compile_with_yaml(yaml: &str, query_yaml: &str) -> PyResult<String> {
-    compile_with_yaml_query_native(yaml, query_yaml).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn compile_with_yaml(py: Python<'_>, yaml: &str, query_yaml: &str) -> PyResult<String> {
+    py.detach(|| compile_with_yaml_query_native(yaml, query_yaml))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Parse native YAML definitions and return a serialized graph payload.
 #[pyfunction]
-fn load_graph_with_yaml(yaml: &str) -> PyResult<String> {
-    load_graph_with_yaml_native(yaml).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn load_graph_with_yaml(py: Python<'_>, yaml: &str) -> PyResult<String> {
+    py.detach(|| load_graph_with_yaml_native(yaml))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Parse SQL file content definitions and return a serialized graph payload.
 #[pyfunction]
-fn load_graph_with_sql(sql_content: &str) -> PyResult<String> {
-    load_graph_with_sql_native(sql_content).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn load_graph_with_sql(py: Python<'_>, sql_content: &str) -> PyResult<String> {
+    py.detach(|| load_graph_with_sql_native(sql_content))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Parse a file without resolving dependencies on other project files.
 #[pyfunction]
-fn parse_sql_file_payload(sql_content: &str) -> PyResult<String> {
-    crate::config::parse_sql_file_payload(sql_content)
+fn parse_sql_file_payload(py: Python<'_>, sql_content: &str) -> PyResult<String> {
+    py.detach(|| crate::config::parse_sql_file_payload(sql_content))
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 /// Parse supported graph definitions from a directory and return a serialized graph payload.
 #[pyfunction]
-fn load_graph_from_directory(path: &str) -> PyResult<String> {
-    load_graph_from_directory_native(path).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn load_graph_from_directory(py: Python<'_>, path: &str) -> PyResult<String> {
+    py.detach(|| load_graph_from_directory_native(path))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Export a native-YAML graph (plus optional graph-level metrics and top-level
@@ -450,18 +482,20 @@ fn load_graph_from_directory(path: &str) -> PyResult<String> {
 #[pyfunction]
 #[pyo3(signature = (models_yaml, graph_metrics_yaml, dialects))]
 fn export_osi(
+    py: Python<'_>,
     models_yaml: &str,
     graph_metrics_yaml: &str,
     dialects: Vec<String>,
 ) -> PyResult<String> {
-    export_osi_yaml_native(models_yaml, graph_metrics_yaml, dialects).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+    py.detach(|| export_osi_yaml_native(models_yaml, graph_metrics_yaml, dialects))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Parse SQL metric/segment definitions and return serialized payload.
@@ -504,26 +538,30 @@ fn parse_sql_statement_blocks_payload(sql: &str) -> PyResult<String> {
     })
 }
 
-/// Set current layer in a Rust-owned ContextVar.
+/// Set current layer in the shared registry ContextVar and return its reset Token.
 #[pyfunction]
 #[pyo3(signature = (layer = None))]
-fn registry_set_current_layer(py: Python<'_>, layer: Option<Py<PyAny>>) -> PyResult<()> {
-    let contextvar = registry_contextvar(py)?.bind(py);
-    match layer {
-        Some(value) => {
-            contextvar.call_method1("set", (value.bind(py),))?;
-        }
-        None => {
-            contextvar.call_method1("set", (py.None(),))?;
-        }
-    }
+fn registry_set_current_layer(py: Python<'_>, layer: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+    let contextvar = registry_contextvar(py)?;
+    let token = match layer {
+        Some(value) => contextvar.call_method1("set", (value.bind(py),))?,
+        None => contextvar.call_method1("set", (py.None(),))?,
+    };
+    Ok(token.unbind())
+}
+
+/// Reset current layer using a Token returned by `registry_set_current_layer`.
+#[pyfunction]
+fn registry_reset_current_layer(py: Python<'_>, token: &Bound<'_, PyAny>) -> PyResult<()> {
+    let contextvar = registry_contextvar(py)?;
+    contextvar.call_method1("reset", (token,))?;
     Ok(())
 }
 
-/// Get current layer from a Rust-owned ContextVar.
+/// Get current layer from the shared registry ContextVar.
 #[pyfunction]
 fn registry_get_current_layer(py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-    let contextvar = registry_contextvar(py)?.bind(py);
+    let contextvar = registry_contextvar(py)?;
     let value = contextvar.call_method0("get")?;
     if value.is_none() {
         Ok(None)
@@ -536,32 +574,39 @@ fn registry_get_current_layer(py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
 ///
 /// Returns a Python-compatible list of validation error strings.
 #[pyfunction]
-fn validate_query_with_yaml(yaml: &str, query_yaml: &str) -> PyResult<Vec<String>> {
-    validate_query_with_yaml_native(yaml, query_yaml).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn validate_query_with_yaml(
+    py: Python<'_>,
+    yaml: &str,
+    query_yaml: &str,
+) -> PyResult<Vec<String>> {
+    py.detach(|| validate_query_with_yaml_native(yaml, query_yaml))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Validate query metric/dimension references against model YAML.
 #[pyfunction]
 fn validate_query_references(
+    py: Python<'_>,
     yaml: &str,
     metrics: Vec<String>,
     dimensions: Vec<String>,
 ) -> PyResult<Vec<String>> {
-    validate_query_references_with_yaml_native(yaml, &metrics, &dimensions).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+    py.detach(|| validate_query_references_with_yaml_native(yaml, &metrics, &dimensions))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Generate materialization SQL for a model pre-aggregation using sqlctx-rs schema.
@@ -574,19 +619,20 @@ fn generate_preaggregation_materialization_sql(
     preagg_name: &str,
     partition_filter: Option<&str>,
 ) -> PyResult<String> {
-    crate::runtime::SqlctxRuntime::from_yaml(yaml)
-        .and_then(|runtime| {
+    py.detach(|| {
+        crate::runtime::SqlctxRuntime::from_yaml(yaml).and_then(|runtime| {
             runtime.materialization_with_partition(model_name, preagg_name, partition_filter)
         })
-        .map_err(|e| match e {
-            SqlctxError::UnsupportedSemanticFeatures { .. } => semantic_input_error(py, e),
-            SqlctxError::Validation(_)
-            | SqlctxError::YamlParse(_)
-            | SqlctxError::InvalidConfig(_)
-            | SqlctxError::FileNotFound(_)
-            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-            _ => PyRuntimeError::new_err(e.to_string()),
-        })
+    })
+    .map_err(|e| match e {
+        SqlctxError::UnsupportedSemanticFeatures { .. } => semantic_input_error(py, e),
+        SqlctxError::Validation(_)
+        | SqlctxError::YamlParse(_)
+        | SqlctxError::InvalidConfig(_)
+        | SqlctxError::FileNotFound(_)
+        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+        _ => PyRuntimeError::new_err(e.to_string()),
+    })
 }
 
 /// Validate engine refresh SQL compatibility with materialized-view restrictions.
@@ -784,17 +830,30 @@ fn extract_first_row_value(row: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>
 }
 
 fn get_current_watermark(
+    py: Python<'_>,
     connection: &Bound<'_, PyAny>,
     table_name: &str,
     watermark_column: &str,
-) -> Option<Py<PyAny>> {
+    allow_missing_table: bool,
+) -> PyResult<Option<Py<PyAny>>> {
     let sql = format!("SELECT MAX({watermark_column}) as max_watermark FROM {table_name}");
-    let cursor = execute_sql(connection, &sql).ok()?;
-    let row = cursor.call_method0("fetchone").ok()?;
-    extract_first_row_value(&row).ok()?
+    let cursor = match execute_sql(connection, &sql) {
+        Ok(cursor) => cursor,
+        Err(err) if allow_missing_table && err.is_instance_of::<PyException>(py) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    let row = cursor.call_method0("fetchone")?;
+    extract_first_row_value(&row)
 }
 
 fn py_value_to_i64(value: &Bound<'_, PyAny>) -> PyResult<i64> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyRuntimeError::new_err(
+            "failed to parse numeric result from database cursor: unexpected bool",
+        ));
+    }
     if let Ok(v) = value.extract::<i64>() {
         return Ok(v);
     }
@@ -802,7 +861,37 @@ fn py_value_to_i64(value: &Bound<'_, PyAny>) -> PyResult<i64> {
         return i64::try_from(v)
             .map_err(|_| PyRuntimeError::new_err("count value exceeded i64 range"));
     }
+    if value.get_type().name().is_ok_and(|n| n == "Decimal")
+        && value.get_type().module().is_ok_and(|m| m == "decimal")
+    {
+        let is_finite: bool = value.call_method0("is_finite")?.extract()?;
+        if !is_finite {
+            return Err(PyRuntimeError::new_err(
+                "non-finite Decimal result from database cursor",
+            ));
+        }
+        let integral = value.call_method0("to_integral_value")?;
+        if !value.eq(&integral)? {
+            return Err(PyRuntimeError::new_err(
+                "non-integral Decimal count result from database cursor",
+            ));
+        }
+        let py = value.py();
+        let py_int = py.get_type::<PyInt>().call1((value,))?;
+        return py_int
+            .extract::<i64>()
+            .map_err(|_| PyRuntimeError::new_err("count value exceeded i64 range"));
+    }
     if let Ok(v) = value.extract::<f64>() {
+        if !v.is_finite()
+            || v.fract() != 0.0
+            || v < (i64::MIN as f64)
+            || v >= 9_223_372_036_854_775_808.0_f64
+        {
+            return Err(PyRuntimeError::new_err(
+                "non-finite or out-of-range float result from database cursor",
+            ));
+        }
         return Ok(v as i64);
     }
     Err(PyRuntimeError::new_err(
@@ -854,8 +943,12 @@ fn map_refresh_planner_error(err: SqlctxError) -> PyErr {
     }
 }
 
-fn table_exists(connection: &Bound<'_, PyAny>, table_name: &str) -> bool {
-    execute_sql(connection, &format!("SELECT 1 FROM {table_name} LIMIT 1")).is_ok()
+fn table_exists(py: Python<'_>, connection: &Bound<'_, PyAny>, table_name: &str) -> PyResult<bool> {
+    match execute_sql(connection, &format!("SELECT 1 FROM {table_name} LIMIT 1")) {
+        Ok(_) => Ok(true),
+        Err(err) if err.is_instance_of::<PyException>(py) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 fn execute_refresh_statements(
@@ -871,19 +964,10 @@ fn execute_refresh_statements(
 // The standalone wheel cannot import sqlctx.core.refresh_transaction. Match
 // its DuckDB transaction ownership and guard naming on raw Python handles.
 fn guarded_duckdb_target(connection: &Bound<'_, PyAny>, table: &str) -> PyResult<String> {
-    use polyglot_sql::{expressions::Expression, DialectType};
-
-    // A dot inside a quoted identifier is not a namespace separator.
-    let parsed = polyglot_sql::parse_one(&format!("SELECT * FROM {table}"), DialectType::DuckDB)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let invalid = || PyValueError::new_err(format!("Expected a DuckDB table name: {table}"));
-    let Expression::Select(select) = parsed else {
-        return Err(invalid());
-    };
-    let from = select.from.as_ref().ok_or_else(invalid)?;
-    let [Expression::Table(target)] = from.expressions.as_slice() else {
-        return Err(invalid());
-    };
+    // Reuse rollup::duckdb_target so trailing clauses (e.g. `orders WHERE 1=1`)
+    // and aliases are strictly rejected.
+    let target =
+        rollup::duckdb_target(table).map_err(|error| PyValueError::new_err(error.to_string()))?;
     let (mut catalog, mut schema): (String, String) =
         execute_sql(connection, "SELECT current_database(), current_schema()")?
             .call_method0("fetchone")?
@@ -1010,13 +1094,14 @@ fn refresh_preaggregation(
             let watermark_column = watermark_column.unwrap_or_default();
             let mut current_watermark = from_watermark;
             if !duckdb && current_watermark.is_none() {
-                current_watermark = get_current_watermark(connection, table_name, watermark_column);
+                current_watermark =
+                    get_current_watermark(py, connection, table_name, watermark_column, true)?;
             }
             if let Some(value) = current_watermark {
                 normalized_watermark = Some(watermark_to_refresh_value(value.bind(py))?);
             }
             if refresh_plan.requires_merge_table_existence_check {
-                merge_target_table_existed = table_exists(connection, table_name);
+                merge_target_table_existed = table_exists(py, connection, table_name)?;
             }
         }
 
@@ -1077,7 +1162,7 @@ fn refresh_preaggregation(
                 .call_method0("fetchone")?;
                 extract_first_row_value(&row)?
             } else {
-                get_current_watermark(connection, table_name, watermark_column)
+                get_current_watermark(py, connection, table_name, watermark_column, false)?
             }
         } else {
             None
@@ -1091,22 +1176,28 @@ fn refresh_preaggregation(
         )
     })();
     if own_transaction {
-        db.call_method0(if result.is_ok() { "commit" } else { "rollback" })?;
+        if result.is_ok() {
+            db.call_method0("commit")?;
+        } else {
+            // Preserve the original refresh error even if rollback fails.
+            let _ = db.call_method0("rollback");
+        }
     }
     result
 }
 
 /// Validate models YAML by loading it into a Rust semantic graph.
 #[pyfunction]
-fn validate_models_yaml(yaml: &str) -> PyResult<bool> {
-    validate_models_yaml_native(yaml).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn validate_models_yaml(py: Python<'_>, yaml: &str) -> PyResult<bool> {
+    py.detach(|| validate_models_yaml_native(yaml))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Validate model payload shape in Rust.
@@ -1120,22 +1211,24 @@ fn validate_model_payload(model_yaml: &str) -> PyResult<bool> {
 
 /// Resolve model inheritance in Rust and return resolved models as YAML.
 #[pyfunction]
-fn resolve_model_inheritance(yaml: &str) -> PyResult<String> {
-    resolve_model_inheritance_with_yaml_native(yaml).map_err(|e| match e {
-        SqlctxError::Validation(msg) => PyValueError::new_err(msg),
-        SqlctxError::SqlGeneration(msg) => PyRuntimeError::new_err(msg),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn resolve_model_inheritance(py: Python<'_>, yaml: &str) -> PyResult<String> {
+    py.detach(|| resolve_model_inheritance_with_yaml_native(yaml))
+        .map_err(|e| match e {
+            SqlctxError::Validation(msg) => PyValueError::new_err(msg),
+            SqlctxError::SqlGeneration(msg) => PyRuntimeError::new_err(msg),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Resolve metric inheritance in Rust and return resolved metrics as YAML.
 #[pyfunction]
-fn resolve_metric_inheritance(metrics_yaml: &str) -> PyResult<String> {
-    resolve_metric_inheritance_native(metrics_yaml).map_err(|e| match e {
-        SqlctxError::Validation(msg) => PyValueError::new_err(msg),
-        SqlctxError::SqlGeneration(msg) => PyRuntimeError::new_err(msg),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn resolve_metric_inheritance(py: Python<'_>, metrics_yaml: &str) -> PyResult<String> {
+    py.detach(|| resolve_metric_inheritance_native(metrics_yaml))
+        .map_err(|e| match e {
+            SqlctxError::Validation(msg) => PyValueError::new_err(msg),
+            SqlctxError::SqlGeneration(msg) => PyRuntimeError::new_err(msg),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 /// Validate metric payload shape in Rust.
@@ -1168,15 +1261,16 @@ fn validate_table_calculation_payload(calculation_yaml: &str) -> PyResult<bool> 
 /// Export semantic graph catalog metadata in Postgres-compatible format.
 #[pyfunction]
 #[pyo3(signature = (yaml, schema = "public"))]
-fn generate_catalog_metadata(yaml: &str, schema: &str) -> PyResult<String> {
-    generate_catalog_metadata_with_yaml_native(yaml, schema).map_err(|e| match e {
-        SqlctxError::Validation(_)
-        | SqlctxError::YamlParse(_)
-        | SqlctxError::InvalidConfig(_)
-        | SqlctxError::FileNotFound(_)
-        | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
-        _ => PyRuntimeError::new_err(e.to_string()),
-    })
+fn generate_catalog_metadata(py: Python<'_>, yaml: &str, schema: &str) -> PyResult<String> {
+    py.detach(|| generate_catalog_metadata_with_yaml_native(yaml, schema))
+        .map_err(|e| match e {
+            SqlctxError::Validation(_)
+            | SqlctxError::YamlParse(_)
+            | SqlctxError::InvalidConfig(_)
+            | SqlctxError::FileNotFound(_)
+            | SqlctxError::Io(_) => PyValueError::new_err(e.to_string()),
+            _ => PyRuntimeError::new_err(e.to_string()),
+        })
 }
 
 #[cfg(feature = "python-adbc")]
@@ -1295,15 +1389,17 @@ fn execute_with_adbc(
 ) -> PyResult<Py<PyAny>> {
     let database_options = merge_database_options(uri, db_kwargs)?;
     let connection_options = merge_connection_options(conn_kwargs, autocommit)?;
-    let payload = execute_with_adbc_native(AdbcExecutionRequest {
+    let request = AdbcExecutionRequest {
         driver: driver.to_string(),
         sql: sql.to_string(),
         uri: uri.map(str::to_owned),
         entrypoint: entrypoint.map(str::to_owned),
         database_options,
         connection_options,
-    })
-    .map_err(|e| adbc_error("rust ADBC execution failed", e))?;
+    };
+    let payload = py
+        .detach(|| execute_with_adbc_native(request))
+        .map_err(|e| adbc_error("rust ADBC execution failed", e))?;
 
     let mut rows: Vec<Py<PyAny>> = Vec::with_capacity(payload.rows.len());
     for row in &payload.rows {
@@ -1729,6 +1825,7 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_sql_model_payload, m)?)?;
     m.add_function(wrap_pyfunction!(parse_sql_statement_blocks_payload, m)?)?;
     m.add_function(wrap_pyfunction!(registry_set_current_layer, m)?)?;
+    m.add_function(wrap_pyfunction!(registry_reset_current_layer, m)?)?;
     m.add_function(wrap_pyfunction!(registry_get_current_layer, m)?)?;
     m.add_function(wrap_pyfunction!(validate_query_with_yaml, m)?)?;
     m.add_function(wrap_pyfunction!(validate_query_references, m)?)?;
