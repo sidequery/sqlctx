@@ -4,15 +4,17 @@ use adbc_core::{
 };
 use adbc_driver_manager::{ManagedConnection, ManagedDatabase, ManagedDriver};
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array, Float16Array,
-    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray,
-    LargeStringArray, RecordBatchReader, StringArray, Time32MillisecondArray, Time32SecondArray,
+    Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
+    Decimal256Array, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int16Array,
+    Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, RecordBatchReader,
+    StringArray, StringViewArray, Time32MillisecondArray, Time32SecondArray,
     Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
     UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Schema, TimeUnit};
+use chrono::{DateTime, NaiveDate, NaiveTime};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -46,7 +48,7 @@ pub struct AdbcArrowIpcResult {
     pub row_count: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdbcExecutionRequest {
     pub driver: String,
     pub sql: String,
@@ -54,6 +56,60 @@ pub struct AdbcExecutionRequest {
     pub entrypoint: Option<String>,
     pub database_options: Vec<(OptionDatabase, OptionValue)>,
     pub connection_options: Vec<(OptionConnection, OptionValue)>,
+}
+
+fn is_sensitive_option_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("pass")
+        || lower.contains("pwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("auth")
+        || lower.contains("key")
+        || lower.contains("jwt")
+        || lower.contains("sig")
+        || lower.contains("credential")
+        || lower == "uri"
+        || lower == "adbc.uri"
+}
+
+impl std::fmt::Debug for AdbcExecutionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let db_opts: Vec<(&str, String)> = self
+            .database_options
+            .iter()
+            .map(|(k, v)| {
+                let key = k.as_ref();
+                let val = if is_sensitive_option_key(key) {
+                    "***".to_string()
+                } else {
+                    format!("{v:?}")
+                };
+                (key, val)
+            })
+            .collect();
+        let conn_opts: Vec<(&str, String)> = self
+            .connection_options
+            .iter()
+            .map(|(k, v)| {
+                let key = k.as_ref();
+                let val = if is_sensitive_option_key(key) {
+                    "***".to_string()
+                } else {
+                    format!("{v:?}")
+                };
+                (key, val)
+            })
+            .collect();
+        f.debug_struct("AdbcExecutionRequest")
+            .field("driver", &self.driver)
+            .field("sql", &self.sql)
+            .field("uri", &self.uri.as_deref().map(ConnectionSpec::redact_url))
+            .field("entrypoint", &self.entrypoint)
+            .field("database_options", &db_opts)
+            .field("connection_options", &conn_opts)
+            .finish()
+    }
 }
 
 /// Pure Rust ADBC executor for semantic queries.
@@ -291,7 +347,177 @@ fn database_option_key(key: &str) -> OptionDatabase {
     }
 }
 
+fn approx_value_bytes(value: &AdbcValue) -> usize {
+    match value {
+        AdbcValue::Null | AdbcValue::Bool(_) => 8,
+        AdbcValue::I64(_) | AdbcValue::U64(_) | AdbcValue::F64(_) => 16,
+        AdbcValue::String(s) => 24 + s.len(),
+        AdbcValue::Bytes(b) => 24 + b.len(),
+    }
+}
+
+impl AdbcExecutionRequest {
+    /// Execute this request while enforcing optional row and byte caps.
+    pub fn execute_bounded(
+        self,
+        max_rows: Option<usize>,
+        max_bytes: Option<usize>,
+    ) -> Result<AdbcExecutionResult> {
+        execute_with_adbc_limits(self, max_rows, max_bytes)
+    }
+
+    /// Execute this request and stream Arrow IPC chunks via callbacks.
+    /// `on_ready` is invoked only after `statement.execute()` succeeds and the
+    /// Arrow schema is known, so HTTP callers can commit `200 OK` safely.
+    pub fn stream_arrow_ipc<R, W>(
+        self,
+        max_rows: Option<usize>,
+        max_bytes: Option<usize>,
+        on_ready: R,
+        mut on_chunk: W,
+    ) -> Result<usize>
+    where
+        R: FnOnce(),
+        W: FnMut(Vec<u8>) -> std::result::Result<(), ()>,
+    {
+        let AdbcExecutionRequest {
+            driver,
+            sql,
+            uri,
+            entrypoint,
+            database_options,
+            connection_options,
+        } = self;
+
+        let database_options =
+            database_options_with_uri(&driver, entrypoint.as_deref(), uri, database_options);
+        let mut managed_driver = load_managed_driver(
+            &driver,
+            entrypoint.as_deref(),
+            AdbcVersion::V110,
+            LOAD_FLAG_DEFAULT,
+            None,
+        )
+        .map_err(|e| adbc_error("failed to load ADBC driver", e))?;
+
+        let database = if database_options.is_empty() {
+            managed_driver.new_database()
+        } else {
+            managed_driver.new_database_with_opts(database_options)
+        }
+        .map_err(|e| adbc_error("failed to create ADBC database", e))?;
+
+        let mut connection = if connection_options.is_empty() {
+            database.new_connection()
+        } else {
+            database.new_connection_with_opts(connection_options)
+        }
+        .map_err(|e| adbc_error("failed to create ADBC connection", e))?;
+
+        let mut statement = connection
+            .new_statement()
+            .map_err(|e| adbc_error("failed to create ADBC statement", e))?;
+        statement
+            .set_sql_query(&sql)
+            .map_err(|e| adbc_error("failed to set SQL query", e))?;
+        let mut reader = statement
+            .execute()
+            .map_err(|e| adbc_error("failed to execute SQL query", e))?;
+
+        let schema = reader.schema();
+        struct CallbackWriter<F> {
+            buf: Vec<u8>,
+            total_bytes: usize,
+            max_bytes: Option<usize>,
+            on_chunk: F,
+            disconnected: bool,
+        }
+        impl<F: FnMut(Vec<u8>) -> std::result::Result<(), ()>> Write for CallbackWriter<F> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.disconnected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "client disconnected",
+                    ));
+                }
+                self.total_bytes = self.total_bytes.saturating_add(data.len());
+                if let Some(limit) = self.max_bytes {
+                    if self.total_bytes > limit {
+                        return Err(std::io::Error::other(format!(
+                            "Arrow IPC response exceeded maximum byte limit ({limit} bytes)"
+                        )));
+                    }
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.buf.is_empty() {
+                    let chunk = std::mem::take(&mut self.buf);
+                    if (self.on_chunk)(chunk).is_err() {
+                        self.disconnected = true;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "client disconnected",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // Notify caller that query execution succeeded and Arrow schema is ready.
+        on_ready();
+
+        let cb_writer = CallbackWriter {
+            buf: Vec::new(),
+            total_bytes: 0,
+            max_bytes,
+            on_chunk: &mut on_chunk,
+            disconnected: false,
+        };
+        let mut writer = StreamWriter::try_new(cb_writer, &schema)
+            .map_err(|e| adbc_error("failed to create Arrow IPC writer", e))?;
+        let _ = writer.get_mut().flush();
+
+        let mut row_count = 0usize;
+        for batch in &mut reader {
+            let batch = batch.map_err(|e| adbc_error("failed reading Arrow batch", e))?;
+            row_count = row_count.saturating_add(batch.num_rows());
+            if let Some(limit) = max_rows {
+                if row_count > limit {
+                    return Err(SqlctxError::InvalidConfig(format!(
+                        "query result exceeded maximum row limit ({limit} rows)"
+                    )));
+                }
+            }
+            writer
+                .write(&batch)
+                .map_err(|e| adbc_error("failed writing Arrow IPC batch", e))?;
+            if writer.get_mut().flush().is_err() {
+                return Ok(row_count);
+            }
+        }
+        writer
+            .finish()
+            .map_err(|e| adbc_error("failed finishing Arrow IPC stream", e))?;
+        let mut inner = writer
+            .into_inner()
+            .map_err(|e| adbc_error("failed finishing Arrow IPC stream", e))?;
+        let _ = inner.flush();
+        Ok(row_count)
+    }
+}
+
 pub fn execute_with_adbc(request: AdbcExecutionRequest) -> Result<AdbcExecutionResult> {
+    execute_with_adbc_limits(request, None, None)
+}
+
+fn execute_with_adbc_limits(
+    request: AdbcExecutionRequest,
+    max_rows: Option<usize>,
+    max_bytes: Option<usize>,
+) -> Result<AdbcExecutionResult> {
     let AdbcExecutionRequest {
         driver,
         sql,
@@ -343,18 +569,39 @@ pub fn execute_with_adbc(request: AdbcExecutionRequest) -> Result<AdbcExecutionR
         .collect();
 
     let mut rows: Vec<Vec<AdbcValue>> = Vec::new();
+    let mut approx_bytes: usize = 0;
     for batch in &mut reader {
         let batch = batch.map_err(|e| adbc_error("failed reading Arrow batch", e))?;
+        if batch.num_columns() > fields.len() {
+            return Err(adbc_error(
+                "Arrow batch column count exceeds schema field count",
+                format!("{} > {}", batch.num_columns(), fields.len()),
+            ));
+        }
         for row_index in 0..batch.num_rows() {
+            if let Some(limit) = max_rows {
+                if rows.len() >= limit {
+                    return Err(SqlctxError::InvalidConfig(format!(
+                        "query result exceeded maximum row limit ({limit} rows)"
+                    )));
+                }
+            }
             let mut values: Vec<AdbcValue> = Vec::with_capacity(batch.num_columns());
             for col_index in 0..batch.num_columns() {
-                let field = &fields[col_index];
+                let field = fields.get(col_index).ok_or_else(|| {
+                    adbc_error("Arrow batch column index out of schema bounds", col_index)
+                })?;
                 let array = batch.column(col_index);
-                values.push(array_cell_to_value(
-                    array.as_ref(),
-                    field.data_type(),
-                    row_index,
-                )?);
+                let cell = array_cell_to_value(array.as_ref(), field.data_type(), row_index)?;
+                approx_bytes = approx_bytes.saturating_add(approx_value_bytes(&cell));
+                values.push(cell);
+            }
+            if let Some(limit) = max_bytes {
+                if approx_bytes > limit {
+                    return Err(SqlctxError::InvalidConfig(format!(
+                        "query result exceeded maximum response size ({limit} bytes)"
+                    )));
+                }
             }
             rows.push(values);
         }
@@ -436,16 +683,17 @@ pub fn write_adbc_arrow_ipc<W: Write>(request: AdbcExecutionRequest, writer: W) 
     Ok(row_count)
 }
 
-fn decimal128_to_string(value: i128, scale: i8) -> String {
+fn format_decimal_digits(negative: bool, digits: String, scale: i8) -> String {
+    if digits == "0" {
+        return "0".to_string();
+    }
     if scale <= 0 {
-        let multiplier = 10_i128.pow((-scale) as u32);
-        return (value * multiplier).to_string();
+        let zeros = (-(scale as i32)) as usize;
+        let sign = if negative { "-" } else { "" };
+        return format!("{sign}{digits}{}", "0".repeat(zeros));
     }
 
-    let negative = value < 0;
-    let digits = value.abs().to_string();
     let scale_usize = scale as usize;
-
     let rendered = if digits.len() <= scale_usize {
         format!("0.{}{}", "0".repeat(scale_usize - digits.len()), digits)
     } else {
@@ -458,6 +706,62 @@ fn decimal128_to_string(value: i128, scale: i8) -> String {
     } else {
         rendered
     }
+}
+
+fn decimal128_to_string(value: i128, scale: i8) -> String {
+    format_decimal_digits(value < 0, value.unsigned_abs().to_string(), scale)
+}
+
+fn decimal256_to_string(value: impl std::fmt::Display, scale: i8) -> String {
+    let raw = value.to_string();
+    if let Some(digits) = raw.strip_prefix('-') {
+        format_decimal_digits(true, digits.to_string(), scale)
+    } else {
+        format_decimal_digits(false, raw, scale)
+    }
+}
+
+fn format_date32(days: i32) -> AdbcValue {
+    const UNIX_EPOCH_CE_DAYS: i64 = 719_163;
+    let ce_days = UNIX_EPOCH_CE_DAYS.saturating_add(i64::from(days));
+    if let Ok(ce_i32) = i32::try_from(ce_days) {
+        if let Some(date) = NaiveDate::from_num_days_from_ce_opt(ce_i32) {
+            return AdbcValue::String(date.format("%Y-%m-%d").to_string());
+        }
+    }
+    AdbcValue::I64(i64::from(days))
+}
+
+fn format_date64(ms: i64) -> AdbcValue {
+    if let Some(dt) = DateTime::from_timestamp_millis(ms) {
+        return AdbcValue::String(dt.format("%Y-%m-%d").to_string());
+    }
+    AdbcValue::I64(ms)
+}
+
+fn format_timestamp(value: i64, unit: &TimeUnit, has_tz: bool) -> AdbcValue {
+    let dt = match unit {
+        TimeUnit::Second => DateTime::from_timestamp(value, 0),
+        TimeUnit::Millisecond => DateTime::from_timestamp_millis(value),
+        TimeUnit::Microsecond => DateTime::from_timestamp_micros(value),
+        TimeUnit::Nanosecond => Some(DateTime::from_timestamp_nanos(value)),
+    };
+    if let Some(dt) = dt {
+        let formatted = if has_tz {
+            dt.to_rfc3339()
+        } else {
+            dt.naive_utc().format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+        };
+        return AdbcValue::String(formatted);
+    }
+    AdbcValue::I64(value)
+}
+
+fn format_time(secs: u32, nanos: u32, fallback: i64) -> AdbcValue {
+    if let Some(t) = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos) {
+        return AdbcValue::String(t.format("%H:%M:%S%.f").to_string());
+    }
+    AdbcValue::I64(fallback)
 }
 
 fn downcast_error(ty: &str) -> SqlctxError {
@@ -576,6 +880,14 @@ fn array_cell_to_value(
                 .value(row_index)
                 .to_string(),
         )),
+        DataType::Utf8View => Ok(AdbcValue::String(
+            array
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| downcast_error("Utf8View"))?
+                .value(row_index)
+                .to_string(),
+        )),
         DataType::Binary => Ok(AdbcValue::Bytes(
             array
                 .as_any()
@@ -592,6 +904,22 @@ fn array_cell_to_value(
                 .value(row_index)
                 .to_vec(),
         )),
+        DataType::BinaryView => Ok(AdbcValue::Bytes(
+            array
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or_else(|| downcast_error("BinaryView"))?
+                .value(row_index)
+                .to_vec(),
+        )),
+        DataType::FixedSizeBinary(_) => Ok(AdbcValue::Bytes(
+            array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .ok_or_else(|| downcast_error("FixedSizeBinary"))?
+                .value(row_index)
+                .to_vec(),
+        )),
         DataType::Decimal128(_, scale) => {
             let value = array
                 .as_any()
@@ -600,98 +928,208 @@ fn array_cell_to_value(
                 .value(row_index);
             Ok(AdbcValue::String(decimal128_to_string(value, *scale)))
         }
-        DataType::Date32 => Ok(AdbcValue::I64(
-            array
+        DataType::Decimal256(_, scale) => {
+            let value = array
+                .as_any()
+                .downcast_ref::<Decimal256Array>()
+                .ok_or_else(|| downcast_error("Decimal256"))?
+                .value(row_index);
+            Ok(AdbcValue::String(decimal256_to_string(value, *scale)))
+        }
+        DataType::Date32 => {
+            let days = array
                 .as_any()
                 .downcast_ref::<Date32Array>()
                 .ok_or_else(|| downcast_error("Date32"))?
-                .value(row_index) as i64,
-        )),
-        DataType::Date64 => Ok(AdbcValue::I64(
-            array
+                .value(row_index);
+            Ok(format_date32(days))
+        }
+        DataType::Date64 => {
+            let ms = array
                 .as_any()
                 .downcast_ref::<Date64Array>()
                 .ok_or_else(|| downcast_error("Date64"))?
-                .value(row_index),
-        )),
-        DataType::Timestamp(unit, _) => match unit {
-            TimeUnit::Second => Ok(AdbcValue::I64(
-                array
+                .value(row_index);
+            Ok(format_date64(ms))
+        }
+        DataType::Timestamp(unit, tz) => {
+            let value = match unit {
+                TimeUnit::Second => array
                     .as_any()
                     .downcast_ref::<TimestampSecondArray>()
                     .ok_or_else(|| downcast_error("Timestamp(second)"))?
                     .value(row_index),
-            )),
-            TimeUnit::Millisecond => Ok(AdbcValue::I64(
-                array
+                TimeUnit::Millisecond => array
                     .as_any()
                     .downcast_ref::<TimestampMillisecondArray>()
                     .ok_or_else(|| downcast_error("Timestamp(millisecond)"))?
                     .value(row_index),
-            )),
-            TimeUnit::Microsecond => Ok(AdbcValue::I64(
-                array
+                TimeUnit::Microsecond => array
                     .as_any()
                     .downcast_ref::<TimestampMicrosecondArray>()
                     .ok_or_else(|| downcast_error("Timestamp(microsecond)"))?
                     .value(row_index),
-            )),
-            TimeUnit::Nanosecond => Ok(AdbcValue::I64(
-                array
+                TimeUnit::Nanosecond => array
                     .as_any()
                     .downcast_ref::<TimestampNanosecondArray>()
                     .ok_or_else(|| downcast_error("Timestamp(nanosecond)"))?
                     .value(row_index),
-            )),
-        },
+            };
+            Ok(format_timestamp(value, unit, tz.is_some()))
+        }
         DataType::Time32(unit) => match unit {
-            TimeUnit::Second => Ok(AdbcValue::I64(
-                array
+            TimeUnit::Second => {
+                let raw = array
                     .as_any()
                     .downcast_ref::<Time32SecondArray>()
                     .ok_or_else(|| downcast_error("Time32(second)"))?
-                    .value(row_index) as i64,
-            )),
-            TimeUnit::Millisecond => Ok(AdbcValue::I64(
-                array
+                    .value(row_index);
+                Ok(if raw >= 0 {
+                    format_time(raw as u32, 0, i64::from(raw))
+                } else {
+                    AdbcValue::I64(i64::from(raw))
+                })
+            }
+            TimeUnit::Millisecond => {
+                let raw = array
                     .as_any()
                     .downcast_ref::<Time32MillisecondArray>()
                     .ok_or_else(|| downcast_error("Time32(millisecond)"))?
-                    .value(row_index) as i64,
-            )),
+                    .value(row_index);
+                Ok(if raw >= 0 {
+                    let secs = (raw / 1_000) as u32;
+                    let nanos = ((raw % 1_000) * 1_000_000) as u32;
+                    format_time(secs, nanos, i64::from(raw))
+                } else {
+                    AdbcValue::I64(i64::from(raw))
+                })
+            }
             _ => Err(SqlctxError::InvalidConfig(
                 "unsupported Time32 unit in Rust ADBC executor".to_string(),
             )),
         },
         DataType::Time64(unit) => match unit {
-            TimeUnit::Microsecond => Ok(AdbcValue::I64(
-                array
+            TimeUnit::Microsecond => {
+                let raw = array
                     .as_any()
                     .downcast_ref::<Time64MicrosecondArray>()
                     .ok_or_else(|| downcast_error("Time64(microsecond)"))?
-                    .value(row_index),
-            )),
-            TimeUnit::Nanosecond => Ok(AdbcValue::I64(
-                array
+                    .value(row_index);
+                Ok(if raw >= 0 {
+                    let secs = (raw / 1_000_000) as u32;
+                    let nanos = ((raw % 1_000_000) * 1_000) as u32;
+                    format_time(secs, nanos, raw)
+                } else {
+                    AdbcValue::I64(raw)
+                })
+            }
+            TimeUnit::Nanosecond => {
+                let raw = array
                     .as_any()
                     .downcast_ref::<Time64NanosecondArray>()
                     .ok_or_else(|| downcast_error("Time64(nanosecond)"))?
-                    .value(row_index),
-            )),
+                    .value(row_index);
+                Ok(if raw >= 0 {
+                    let secs = (raw / 1_000_000_000) as u32;
+                    let nanos = (raw % 1_000_000_000) as u32;
+                    format_time(secs, nanos, raw)
+                } else {
+                    AdbcValue::I64(raw)
+                })
+            }
             _ => Err(SqlctxError::InvalidConfig(
                 "unsupported Time64 unit in Rust ADBC executor".to_string(),
             )),
         },
+        DataType::List(field) => {
+            let list = array
+                .as_any()
+                .downcast_ref::<arrow_array::ListArray>()
+                .ok_or_else(|| downcast_error("List"))?;
+            let child = list.value(row_index);
+            let mut items = Vec::with_capacity(child.len());
+            for i in 0..child.len() {
+                items.push(adbc_value_to_json(array_cell_to_value(
+                    child.as_ref(),
+                    field.data_type(),
+                    i,
+                )?));
+            }
+            Ok(AdbcValue::String(serde_json::Value::Array(items).to_string()))
+        }
+        DataType::LargeList(field) => {
+            let list = array
+                .as_any()
+                .downcast_ref::<arrow_array::LargeListArray>()
+                .ok_or_else(|| downcast_error("LargeList"))?;
+            let child = list.value(row_index);
+            let mut items = Vec::with_capacity(child.len());
+            for i in 0..child.len() {
+                items.push(adbc_value_to_json(array_cell_to_value(
+                    child.as_ref(),
+                    field.data_type(),
+                    i,
+                )?));
+            }
+            Ok(AdbcValue::String(serde_json::Value::Array(items).to_string()))
+        }
+        DataType::FixedSizeList(field, _) => {
+            let list = array
+                .as_any()
+                .downcast_ref::<arrow_array::FixedSizeListArray>()
+                .ok_or_else(|| downcast_error("FixedSizeList"))?;
+            let child = list.value(row_index);
+            let mut items = Vec::with_capacity(child.len());
+            for i in 0..child.len() {
+                items.push(adbc_value_to_json(array_cell_to_value(
+                    child.as_ref(),
+                    field.data_type(),
+                    i,
+                )?));
+            }
+            Ok(AdbcValue::String(serde_json::Value::Array(items).to_string()))
+        }
+        DataType::Struct(fields) => {
+            let struct_array = array
+                .as_any()
+                .downcast_ref::<arrow_array::StructArray>()
+                .ok_or_else(|| downcast_error("Struct"))?;
+            let mut map = serde_json::Map::with_capacity(fields.len());
+            for (idx, field) in fields.iter().enumerate() {
+                let col = struct_array.column(idx);
+                let val = array_cell_to_value(col.as_ref(), field.data_type(), row_index)?;
+                map.insert(field.name().clone(), adbc_value_to_json(val));
+            }
+            Ok(AdbcValue::String(serde_json::Value::Object(map).to_string()))
+        }
         _ => Err(SqlctxError::InvalidConfig(format!(
             "unsupported Arrow datatype in Rust ADBC executor: {data_type:?}"
         ))),
     }
 }
 
+fn adbc_value_to_json(value: AdbcValue) -> serde_json::Value {
+    match value {
+        AdbcValue::Null => serde_json::Value::Null,
+        AdbcValue::Bool(b) => serde_json::Value::Bool(b),
+        AdbcValue::I64(v) => serde_json::Value::Number(v.into()),
+        AdbcValue::U64(v) => serde_json::Value::Number(v.into()),
+        AdbcValue::F64(v) => serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        AdbcValue::String(s) => serde_json::Value::String(s),
+        AdbcValue::Bytes(bytes) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            serde_json::Value::String(format!("0x{hex}"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::DataType;
+    use arrow_schema::{DataType, Field};
+    use std::sync::Arc;
 
     fn assert_single_string_database_option(
         options: &[(OptionDatabase, OptionValue)],
@@ -773,6 +1211,20 @@ mod tests {
         assert_eq!(decimal128_to_string(12345, 2), "123.45");
         assert_eq!(decimal128_to_string(-12345, 2), "-123.45");
         assert_eq!(decimal128_to_string(15, 4), "0.0015");
+        // Edge cases that previously panicked with integer overflow:
+        assert_eq!(
+            decimal128_to_string(i128::MIN, 2),
+            "-1701411834604692317316873037158841057.28"
+        );
+        assert_eq!(
+            decimal128_to_string(1, i8::MIN),
+            format!("1{}", "0".repeat(128))
+        );
+        assert_eq!(
+            decimal128_to_string(i128::MAX, -40),
+            format!("{}{}", i128::MAX, "0".repeat(40))
+        );
+        assert_eq!(decimal128_to_string(0, -10), "0");
     }
 
     #[test]
@@ -795,5 +1247,71 @@ mod tests {
             array_cell_to_value(&array, &DataType::Binary, 0).unwrap(),
             AdbcValue::Bytes(b"abc".to_vec())
         );
+    }
+
+    #[test]
+    fn test_array_cell_to_value_temporal_views_and_nested() {
+        let date = Date32Array::from(vec![Some(19723)]); // 2024-01-01
+        assert_eq!(
+            array_cell_to_value(&date, &DataType::Date32, 0).unwrap(),
+            AdbcValue::String("2024-01-01".to_string())
+        );
+
+        let ts = TimestampMicrosecondArray::from(vec![Some(1_704_067_200_000_000)]);
+        assert_eq!(
+            array_cell_to_value(&ts, &DataType::Timestamp(TimeUnit::Microsecond, None), 0).unwrap(),
+            AdbcValue::String("2024-01-01T00:00:00".to_string())
+        );
+
+        let view = StringViewArray::from(vec![Some("hello")]);
+        assert_eq!(
+            array_cell_to_value(&view, &DataType::Utf8View, 0).unwrap(),
+            AdbcValue::String("hello".to_string())
+        );
+
+        let mut list_builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::Int32Builder::new());
+        list_builder.values().append_value(1);
+        list_builder.values().append_value(2);
+        list_builder.append(true);
+        let list_array = list_builder.finish();
+        let list_dt = list_array.data_type().clone();
+        assert_eq!(
+            array_cell_to_value(&list_array, &list_dt, 0).unwrap(),
+            AdbcValue::String("[1,2]".to_string())
+        );
+
+        let struct_array = arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("k", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![Some("v")])) as Arc<dyn Array>,
+        )]);
+        let struct_dt = struct_array.data_type().clone();
+        assert_eq!(
+            array_cell_to_value(&struct_array, &struct_dt, 0).unwrap(),
+            AdbcValue::String("{\"k\":\"v\"}".to_string())
+        );
+    }
+
+    #[test]
+    fn test_adbc_execution_request_debug_redacts_secrets() {
+        let req = AdbcExecutionRequest {
+            driver: "postgresql".to_string(),
+            sql: "SELECT 1".to_string(),
+            uri: Some("postgresql://alice:s3cr3t@db.example.com/prod?token=tok123".to_string()),
+            entrypoint: None,
+            database_options: vec![(
+                OptionDatabase::Other("password".to_string()),
+                OptionValue::String("pw_hidden".to_string()),
+            )],
+            connection_options: vec![(
+                OptionConnection::Other("auth_token".to_string()),
+                OptionValue::String("bearer_hidden".to_string()),
+            )],
+        };
+        let rendered = format!("{req:?}");
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("tok123"), "{rendered}");
+        assert!(!rendered.contains("pw_hidden"), "{rendered}");
+        assert!(!rendered.contains("bearer_hidden"), "{rendered}");
     }
 }

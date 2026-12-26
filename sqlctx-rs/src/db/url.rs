@@ -31,7 +31,7 @@ pub const DBC_DRIVER_HINTS: &[&str] = &[
 ];
 
 /// Parsed database connection configuration for Rust ADBC execution.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectionSpec {
     pub driver: String,
     pub uri: Option<String>,
@@ -40,6 +40,107 @@ pub struct ConnectionSpec {
     pub adbc_version: AdbcVersion,
     pub load_flags: LoadFlags,
     pub additional_search_paths: Option<Vec<PathBuf>>,
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("pass")
+        || lower.contains("pwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("auth")
+        || lower.contains("key")
+        || lower.contains("jwt")
+        || lower.contains("sig")
+        || lower.contains("credential")
+        || lower == "uri"
+        || lower == "adbc.uri"
+}
+
+impl std::fmt::Debug for ConnectionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_opts: BTreeMap<&str, String> = self
+            .database_options
+            .iter()
+            .map(|(k, v)| {
+                let display = if is_sensitive_key(k) {
+                    "***".to_string()
+                } else {
+                    v.clone()
+                };
+                (k.as_str(), display)
+            })
+            .collect();
+        f.debug_struct("ConnectionSpec")
+            .field("driver", &self.driver)
+            .field(
+                "uri",
+                &self.uri.as_deref().map(ConnectionSpec::redact_url),
+            )
+            .field("database_options", &redacted_opts)
+            .field("entrypoint", &self.entrypoint)
+            .field("adbc_version", &self.adbc_version)
+            .field("load_flags", &self.load_flags)
+            .field("additional_search_paths", &self.additional_search_paths)
+            .finish()
+    }
+}
+
+/// Validate a URL-supplied ADBC driver name against the canonical allowlist,
+/// rejecting library paths, traversal segments, and shared library extensions.
+fn validate_url_driver_name(raw_driver: &str) -> Result<String> {
+    let trimmed = raw_driver.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(SqlctxError::ConnectionUrl(format!(
+            "disallowed ADBC driver '{raw_driver}': URL drivers must be canonical driver names, not paths"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".so")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".pyd")
+        || lower.ends_with(".bundle")
+    {
+        return Err(SqlctxError::ConnectionUrl(format!(
+            "disallowed ADBC driver '{raw_driver}': shared library paths cannot be loaded from URLs"
+        )));
+    }
+    let canonical = lower.strip_prefix("adbc_driver_").unwrap_or(&lower);
+    let normalized = match canonical {
+        "postgres" => "postgresql",
+        "sqlserver" => "mssql",
+        other => other,
+    };
+    if DBC_DRIVER_HINTS.contains(&normalized) || normalized == "spark" {
+        Ok(normalized.to_string())
+    } else {
+        Err(SqlctxError::ConnectionUrl(format!(
+            "unsupported ADBC driver '{raw_driver}'. Supported drivers: {}",
+            DBC_DRIVER_HINTS.join(", ")
+        )))
+    }
+}
+
+fn reject_unsafe_url_options(params: &BTreeMap<String, String>) -> Result<()> {
+    for key in params.keys() {
+        let lower = key.to_ascii_lowercase();
+        if lower == "entrypoint"
+            || lower == "additional_search_paths"
+            || lower == "search_paths"
+            || lower == "driver_path"
+        {
+            return Err(SqlctxError::ConnectionUrl(format!(
+                "URL option '{key}' is disallowed for security reasons"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl ConnectionSpec {
@@ -55,8 +156,66 @@ impl ConnectionSpec {
         }
     }
 
+    /// Redact userinfo passwords and sensitive query parameters from a connection URL.
+    pub fn redact_url(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Ok(mut parsed) = Url::parse(trimmed) {
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+            if !parsed.username().is_empty()
+                && parsed.scheme().eq_ignore_ascii_case("databricks")
+                && parsed.password().is_none()
+            {
+                let _ = parsed.set_username("***");
+            }
+            if parsed.query().is_some() {
+                let pairs: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .map(|(k, v)| {
+                        let key = k.into_owned();
+                        let val = if is_sensitive_key(&key) {
+                            "***".to_string()
+                        } else {
+                            v.into_owned()
+                        };
+                        (key, val)
+                    })
+                    .collect();
+                let mut serializer = form_urlencoded::Serializer::new(String::new());
+                for (k, v) in pairs {
+                    serializer.append_pair(&k, &v);
+                }
+                let encoded = serializer.finish();
+                parsed.set_query(if encoded.is_empty() {
+                    None
+                } else {
+                    Some(&encoded)
+                });
+            }
+            return parsed.to_string();
+        }
+        // Fallback redaction for non-standard forms like `duckdb://md:db?motherduck_token=...`
+        if let Some((before, query)) = trimmed.split_once('?') {
+            let redacted_pairs: Vec<String> = query
+                .split('&')
+                .map(|pair| {
+                    if let Some((k, _)) = pair.split_once('=') {
+                        if is_sensitive_key(k) {
+                            return format!("{k}=***");
+                        }
+                    }
+                    pair.to_string()
+                })
+                .collect();
+            return format!("{before}?{}", redacted_pairs.join("&"));
+        }
+        trimmed.to_string()
+    }
+
     pub fn from_url(raw: &str) -> Result<Self> {
-        if raw.trim().is_empty() {
+        let raw = raw.trim();
+        if raw.is_empty() {
             return Err(SqlctxError::ConnectionUrl(
                 "connection URL cannot be empty".into(),
             ));
@@ -159,7 +318,7 @@ fn parse_duckdb_motherduck_uri(raw: &str) -> Option<ConnectionSpec> {
 }
 
 fn parse_adbc_url(parsed: &Url) -> Result<ConnectionSpec> {
-    let driver = parsed
+    let raw_driver = parsed
         .host_str()
         .or_else(|| parsed.path_segments().and_then(|mut parts| parts.next()))
         .filter(|driver| !driver.is_empty())
@@ -169,15 +328,15 @@ fn parse_adbc_url(parsed: &Url) -> Result<ConnectionSpec> {
                     .into(),
             )
         })?;
+    let driver = validate_url_driver_name(raw_driver)?;
 
     let mut params = query_options(parsed);
-    let entrypoint = params.remove("entrypoint");
-    let mut spec = ConnectionSpec::with_driver(driver);
-    spec.entrypoint = entrypoint;
+    reject_unsafe_url_options(&params)?;
+    let mut spec = ConnectionSpec::with_driver(driver.as_str());
 
     if let Some(uri) = params.remove("uri") {
         spec.uri = Some(uri);
-    } else if let Some(path_uri) = adbc_path_uri(parsed, driver) {
+    } else if let Some(path_uri) = adbc_path_uri(parsed, raw_driver) {
         spec.uri = Some(path_uri);
     }
 
@@ -215,19 +374,22 @@ fn normalize_adbc_path_uri(path: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn parse_adbc_plus_url(raw: &str, scheme: &str, driver: &str) -> Result<ConnectionSpec> {
-    if driver.is_empty() {
+fn parse_adbc_plus_url(raw: &str, scheme: &str, raw_driver: &str) -> Result<ConnectionSpec> {
+    if raw_driver.is_empty() {
         return Err(SqlctxError::ConnectionUrl(
             "adbc+ URLs must include a driver name, e.g. adbc+postgresql://host/db".into(),
         ));
     }
+    let driver = validate_url_driver_name(raw_driver)?;
 
-    let uri = replace_scheme(raw, scheme, driver);
+    let uri = replace_scheme(raw, scheme, &driver);
     let parsed = Url::parse(&uri)?;
-    let mut spec = ConnectionSpec::with_driver(driver);
-    spec.database_options = query_options(&parsed);
-    spec.uri = if matches!(driver, "sqlite" | "duckdb") {
-        Some(file_uri_from_url(driver, &parsed))
+    let params = query_options(&parsed);
+    reject_unsafe_url_options(&params)?;
+    let mut spec = ConnectionSpec::with_driver(driver.as_str());
+    spec.database_options = params;
+    spec.uri = if matches!(driver.as_str(), "sqlite" | "duckdb") {
+        Some(file_uri_from_url(&driver, &parsed))
     } else {
         Some(uri)
     };
@@ -273,12 +435,25 @@ fn query_options(parsed: &Url) -> BTreeMap<String, String> {
 }
 
 fn file_uri_from_url(driver: &str, parsed: &Url) -> String {
-    if driver == "duckdb" {
-        if let Some(host) = parsed.host_str() {
+    if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
+        if driver == "duckdb" {
             if let Some(motherduck) = host.strip_prefix("md:") {
-                return format!("md:{motherduck}");
+                let mut uri = format!("md:{motherduck}{}", parsed.path());
+                if let Some(query) = parsed.query() {
+                    uri.push('?');
+                    uri.push_str(query);
+                }
+                return uri;
             }
         }
+        if host == ":memory:" {
+            return ":memory:".to_string();
+        }
+        let path = parsed.path();
+        if path.is_empty() || path == "/" {
+            return host.to_string();
+        }
+        return format!("{host}{path}");
     }
 
     let path = parsed.path();
@@ -582,5 +757,45 @@ mod tests {
             Some(SqlDialect::Snowflake)
         );
         assert_eq!(spec("trino://host/catalog/schema").sql_dialect(), None);
+    }
+
+    #[test]
+    fn rejects_arbitrary_driver_paths_and_unsafe_adbc_url_options() {
+        for bad_url in [
+            "adbc:///tmp/evil.so",
+            "adbc://evil.so",
+            "adbc://../evil",
+            "adbc://duckdb?entrypoint=evil_sym",
+            "adbc://duckdb?additional_search_paths=/tmp",
+            "adbc+evil.so://host/db",
+            "adbc+postgresql://host/db?entrypoint=evil_sym",
+        ] {
+            assert!(
+                ConnectionSpec::from_url(bad_url).is_err(),
+                "expected URL to be rejected: {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_relative_file_urls_and_redacts_secrets() {
+        assert_eq!(
+            spec("duckdb://file.db").uri.as_deref(),
+            Some("file.db")
+        );
+        assert_eq!(
+            spec("sqlite:///abs/path.db").uri.as_deref(),
+            Some("/abs/path.db")
+        );
+        let spec_with_secret =
+            spec("postgresql://alice:s3cr3t@db.example.com/prod?password=pw2&token=tok123");
+        let debug = format!("{spec_with_secret:?}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(!debug.contains("pw2"), "{debug}");
+        assert!(!debug.contains("tok123"), "{debug}");
+
+        let redacted =
+            ConnectionSpec::redact_url("duckdb://md:analytics?motherduck_token=md_secret_123");
+        assert!(!redacted.contains("md_secret_123"), "{redacted}");
     }
 }
