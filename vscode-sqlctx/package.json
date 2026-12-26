@@ -56,7 +56,7 @@
     "yamlValidation": [
       {
         "fileMatch": ["*.sqlctx.yaml", "*.sqlctx.yml", "sqlctx.yaml", "sqlctx.yml"],
-        "url": "https://raw.githubusercontent.com/sidequery/sqlctx/main/sqlctx-schema.json"
+        "url": "./sqlctx-schema.json"
       }
     ],
     "configuration": {

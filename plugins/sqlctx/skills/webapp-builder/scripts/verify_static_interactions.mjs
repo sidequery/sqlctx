@@ -6,23 +6,72 @@
 
 import process from "node:process";
 
+function requireFlagValue(argv, index, flag) {
+  const value = argv[index + 1];
+  if (value === undefined || value === "" || value.startsWith("-")) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return value;
+}
+
+function isLoopbackHost(hostname) {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (normalized === "localhost" || normalized === "::1") return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(normalized)) {
+    return normalized.split(".").every((octet) => Number(octet) <= 255);
+  }
+  return false;
+}
+
+function validateTargetUrl(rawUrl, allowRemote) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid --url: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported --url scheme '${parsed.protocol}' (only http: and https: are allowed)`);
+  }
+  if (!allowRemote && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `Refusing non-loopback --url host '${parsed.hostname}' without --allow-remote`,
+    );
+  }
+  return parsed.toString();
+}
+
 function parseArgs(argv) {
   const args = {
     headless: true,
     timeout: 10000,
+    allowRemote: false,
   };
   for (let index = 2; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--url") {
-      args.url = argv[++index];
+      args.url = requireFlagValue(argv, index, "--url");
+      index += 1;
     } else if (arg === "--headed") {
       args.headless = false;
+    } else if (arg === "--allow-remote") {
+      args.allowRemote = true;
     } else if (arg === "--timeout") {
-      args.timeout = Number(argv[++index]);
+      const rawTimeout = requireFlagValue(argv, index, "--timeout");
+      index += 1;
+      args.timeout = Number(rawTimeout);
     } else if (arg === "--help" || arg === "-h") {
       args.help = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!args.help) {
+    if (!Number.isFinite(args.timeout) || args.timeout <= 0) {
+      throw new Error(`--timeout must be a positive finite number, got: ${args.timeout}`);
+    }
+    if (args.url) {
+      args.url = validateTargetUrl(args.url, args.allowRemote);
     }
   }
   return args;
@@ -33,9 +82,10 @@ function usage() {
   bunx --bun -p playwright node \${SQLCTX_PLUGIN_ROOT}/skills/webapp-builder/scripts/verify_static_interactions.mjs --url http://127.0.0.1:4519/
 
 Options:
-  --url <url>       App URL to test.
+  --url <url>       App URL to test (http/https; loopback host required unless --allow-remote is set).
+  --allow-remote    Allow navigating to a non-loopback http/https host.
   --headed          Run a headed browser.
-  --timeout <ms>    Per-action timeout. Default: 10000.
+  --timeout <ms>    Per-action timeout (positive finite ms). Default: 10000.
 `;
 }
 

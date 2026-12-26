@@ -5,10 +5,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+
+_UNSAFE_JS_SINK_RE = re.compile(
+    r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|dangerouslySetInnerHTML)\b"
+    r"|\bdocument\.write\s*\("
+    r"|\beval\s*\("
+    r"|\bnew\s+Function\s*\("
+)
+_INLINE_HTML_HANDLER_RE = re.compile(r"<[A-Za-z][^>]*\s+on[a-z]+\s*=", re.IGNORECASE)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -117,10 +126,16 @@ def verify(args: argparse.Namespace) -> dict[str, Any]:
 
     checks["totals_executed"] = _has_executed_result(totals)
     checks["leaderboard_executed"] = _has_executed_result(leaderboard)
+    totals_result = totals.get("result") or {}
+    totals_rows = totals_result.get("sample_rows")
+    totals_sql = totals.get("sql")
     checks["totals_true_total"] = (
-        totals.get("result", {}).get("sample_row_count") == 1
+        bool(totals.get("metrics"))
+        and isinstance(totals_rows, list)
+        and len(totals_rows) == 1
+        and totals_result.get("sample_row_count") == 1
         and not totals.get("dimensions")
-        and "group by" not in (totals.get("sql") or "").lower()
+        and (totals_sql is None or "group by" not in str(totals_sql).lower())
     )
 
     leaderboard_dimension = (leaderboard.get("dimensions") or [""])[0]
@@ -134,28 +149,44 @@ def verify(args: argparse.Namespace) -> dict[str, Any]:
     report["leaderboard_dimension_type"] = dimension_type
     report["explicit_leaderboard_dimension"] = explicit_leaderboard_dimension
 
-    source = "\n".join(
-        path.read_text(encoding="utf-8") for path in (index_path, app_js_path, component_js_path, styles_path)
+    index_source = index_path.read_text(encoding="utf-8")
+    app_js_source = app_js_path.read_text(encoding="utf-8")
+    component_js_source = component_js_path.read_text(encoding="utf-8")
+    styles_source = styles_path.read_text(encoding="utf-8")
+    authored_source = "\n".join((index_source, app_js_source, styles_source))
+    combined_source = "\n".join((authored_source, component_js_source))
+
+    checks["references_app_spec"] = "data/app-spec.json" in authored_source
+    checks["uses_copyable_components"] = (
+        "sqlctx-ui-static.js" in app_js_source
+        and "renderMetricCards" in app_js_source
+        and "renderLeaderboard" in app_js_source
     )
-    checks["references_app_spec"] = "data/app-spec.json" in source
-    checks["uses_copyable_components"] = "sqlctx-ui-static.js" in source and "renderMetricCards" in source
-    checks["has_metric_totals_selector"] = 'data-testid="metric-totals"' in source
-    checks["has_leaderboard_selector"] = 'data-testid="dimension-leaderboard"' in source
-    checks["has_leaderboard_rows_selector"] = 'data-testid="leaderboard-rows"' in source
-    checks["has_filter_pills_selector"] = 'data-testid="filter-pills"' in source
-    checks["has_reset_control"] = 'data-action="reset"' in source
-    checks["has_preview_selector"] = 'data-testid="data-preview"' in source
-    checks["wires_interactive_leaderboard"] = "interactive: true" in source and "onSelect: setFilter" in source
-    checks["wires_interactive_metric_cards"] = "onSelect: ({ metric })" in source
-    checks["has_metric_data_binding"] = "dataset.metric" in source or "data-metric" in source
-    checks["has_dimension_data_binding"] = "dataset.dimension" in source or "data-dimension" in source
-    authored_source = "\n".join(path.read_text(encoding="utf-8") for path in (index_path, app_js_path, styles_path))
-    checks["avoids_inner_html"] = "innerHTML" not in authored_source
-    checks["sparkline_bounded_if_present"] = ".sdm-sparkline" not in source or (
-        "overflow: hidden" in source and 'setAttribute("viewBox"' in source
+    checks["has_metric_totals_selector"] = 'data-testid="metric-totals"' in index_source
+    checks["has_leaderboard_selector"] = 'data-testid="dimension-leaderboard"' in index_source
+    checks["has_leaderboard_rows_selector"] = 'data-testid="leaderboard-rows"' in index_source
+    checks["has_filter_pills_selector"] = 'data-testid="filter-pills"' in index_source
+    checks["has_reset_control"] = 'data-action="reset"' in index_source
+    checks["has_preview_selector"] = 'data-testid="data-preview"' in index_source
+    checks["wires_interactive_leaderboard"] = "interactive: true" in app_js_source and "onSelect: setFilter" in app_js_source
+    checks["wires_interactive_metric_cards"] = "onSelect: ({ metric })" in app_js_source
+    checks["has_metric_data_binding"] = (
+        ("dataset.metric" in authored_source or "data-metric" in authored_source)
+        or ("renderMetricCards" in app_js_source and "data-metric" in component_js_source)
+    )
+    checks["has_dimension_data_binding"] = (
+        ("dataset.dimension" in authored_source or "data-dimension" in authored_source)
+        or ("renderLeaderboard" in app_js_source and "data-dimension" in component_js_source)
+    )
+    checks["avoids_inner_html"] = (
+        _UNSAFE_JS_SINK_RE.search(authored_source) is None
+        and _INLINE_HTML_HANDLER_RE.search(index_source) is None
+    )
+    checks["sparkline_bounded_if_present"] = ".sdm-sparkline" not in authored_source or (
+        "overflow: hidden" in styles_source and ('setAttribute("viewBox"' in combined_source or "viewBox" in combined_source)
     )
     checks["no_persistent_state_gallery"] = not all(
-        text in source
+        text in authored_source
         for text in (
             "Loading: metrics are refreshing",
             "Empty: no rows for the current filter set",

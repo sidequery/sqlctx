@@ -1,3 +1,4 @@
+import * as os from 'node:os';
 import * as vscode from 'vscode';
 import {
   LanguageClient,
@@ -13,37 +14,62 @@ import {
   buildServerCommand,
   getUserServerCommand,
   getStartupFailure,
+  resolveBareCommandOnPath,
 } from './lspConfig';
 
 let client: LanguageClient | undefined;
 
-export async function activate(context: vscode.ExtensionContext) {
-  if (!vscode.workspace.isTrusted) {
+function showMissingCliPrompt(): void {
+  vscode.window
+    ?.showErrorMessage(
+      `sqlctx CLI not found. Install with: ${SQLCTX_INSTALL_COMMAND}`,
+      'Copy Install Command'
+    )
+    ?.then((selection) => {
+      if (selection === 'Copy Install Command') {
+        vscode.env.clipboard.writeText(SQLCTX_INSTALL_COMMAND);
+        vscode.window.showInformationMessage('Install command copied to clipboard');
+      }
+    });
+}
+
+async function startClient(context: vscode.ExtensionContext): Promise<void> {
+  if (client || !vscode.workspace.isTrusted) {
     return;
   }
-  const config = vscode.workspace.getConfiguration('sqlctx');
 
+  const config = vscode.workspace.getConfiguration('sqlctx');
   if (!config.get<boolean>('lsp.enabled', true)) {
     return;
   }
 
-  const command = getUserServerCommand(config.inspect<string>('lsp.path'));
-  const pythonEnabled = config.get<boolean>('lsp.python.enabled', true);
+  const configuredCommand = getUserServerCommand(config.inspect<string>('lsp.path'));
+  const resolvedCommand = resolveBareCommandOnPath(configuredCommand);
+  if (!resolvedCommand) {
+    showMissingCliPrompt();
+    return;
+  }
 
+  const pythonEnabled = config.get<boolean>('lsp.python.enabled', true);
   const watchers = [vscode.workspace.createFileSystemWatcher(SQLCTX_SQL_FILE_GLOB)];
   if (pythonEnabled) {
     for (const glob of SQLCTX_PYTHON_FILE_GLOBS) {
       watchers.push(vscode.workspace.createFileSystemWatcher(glob));
     }
   }
-  for (const watcher of watchers) {
-    context.subscriptions.push(watcher);
-  }
 
-  const serverOptions: ServerOptions = {
-    ...buildServerCommand(command),
-    transport: TransportKind.stdio,
-  };
+  const baseCommand = buildServerCommand(resolvedCommand);
+  const serverOptions: ServerOptions =
+    process.platform === 'win32'
+      ? {
+          ...baseCommand,
+          transport: TransportKind.stdio,
+          options: { cwd: os.homedir() },
+        }
+      : {
+          ...baseCommand,
+          transport: TransportKind.stdio,
+        };
 
   const clientOptions: LanguageClientOptions = {
     documentSelector: buildDocumentSelector(pythonEnabled),
@@ -52,39 +78,61 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   };
 
-  client = new LanguageClient(
+  const nextClient = new LanguageClient(
     'sqlctx',
     'sqlctx Language Server',
     serverOptions,
     clientOptions
   );
+  client = nextClient;
 
   try {
-    await client.start();
+    await nextClient.start();
+    for (const watcher of watchers) {
+      context.subscriptions.push(watcher);
+    }
   } catch (error) {
-    const failure = getStartupFailure(error);
+    if (client === nextClient) {
+      client = undefined;
+    }
+    for (const watcher of watchers) {
+      watcher.dispose?.();
+    }
+    try {
+      await nextClient.dispose?.();
+    } catch {
+      // Ignore cleanup failures after an unsuccessful startup.
+    }
 
+    const failure = getStartupFailure(error);
     if (failure.missingCli) {
-      vscode.window
-        .showErrorMessage(
-          `sqlctx CLI not found. Install with: ${SQLCTX_INSTALL_COMMAND}`,
-          'Copy Install Command'
-        )
-        .then((selection) => {
-          if (selection === 'Copy Install Command') {
-            vscode.env.clipboard.writeText(SQLCTX_INSTALL_COMMAND);
-            vscode.window.showInformationMessage('Install command copied to clipboard');
-          }
-        });
+      showMissingCliPrompt();
     } else {
-      vscode.window.showErrorMessage(`Failed to start sqlctx LSP: ${failure.message}`);
+      vscode.window?.showErrorMessage(`Failed to start sqlctx LSP: ${failure.message}`);
     }
   }
 }
 
+export async function activate(context: vscode.ExtensionContext) {
+  if (!vscode.workspace.isTrusted) {
+    if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
+      context.subscriptions.push(
+        vscode.workspace.onDidGrantWorkspaceTrust(() => {
+          void startClient(context);
+        })
+      );
+    }
+    return;
+  }
+
+  await startClient(context);
+}
+
 export function deactivate(): Thenable<void> | undefined {
-  if (!client) {
+  const active = client;
+  client = undefined;
+  if (!active) {
     return undefined;
   }
-  return client.stop();
+  return active.stop();
 }

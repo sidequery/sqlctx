@@ -9,7 +9,7 @@
   },
   "homepage": "https://github.com/sidequery/sqlctx",
   "repository": "https://github.com/sidequery/sqlctx",
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0-only",
   "keywords": [
     "analytics",
     "semantic-layer",

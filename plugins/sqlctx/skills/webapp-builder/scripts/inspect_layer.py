@@ -10,6 +10,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 def _ref(model_name: str, field_name: str) -> str:
@@ -91,13 +92,18 @@ def _column_name(description: Any) -> str:
 
 def _execute_sample(layer: Any, sql: str, *, sample_rows: int) -> dict[str, Any]:
     result = layer.adapter.execute(sql)
-    columns = [_column_name(desc) for desc in result.description]
-    rows = []
-    for _ in range(max(sample_rows, 0)):
-        row = layer.adapter.fetchone(result)
-        if row is None:
-            break
-        rows.append(row)
+    try:
+        columns = [_column_name(desc) for desc in result.description]
+        rows = []
+        for _ in range(max(sample_rows, 0)):
+            row = layer.adapter.fetchone(result)
+            if row is None:
+                break
+            rows.append(row)
+    finally:
+        close = getattr(result, "close", None)
+        if callable(close):
+            close()
     return {
         "columns": columns,
         "sample_rows": [
@@ -312,71 +318,82 @@ def inspect_layer(args: argparse.Namespace) -> dict[str, Any]:
 
     connection = args.connection
     if args.db:
-        connection = f"duckdb:///{Path(args.db).resolve()}"
+        resolved_db = str(Path(args.db).resolve())
+        connection = f"duckdb:///{quote(resolved_db, safe='/:')}"
 
     layer = SemanticLayer(connection=connection) if connection else SemanticLayer()
-    load_from_directory(layer, str(args.models))
-    generator = SQLGenerator(
-        layer.graph,
-        dialect=layer.dialect,
-        preagg_database=getattr(layer, "preagg_database", None),
-        preagg_schema=getattr(layer, "preagg_schema", None),
-    )
+    try:
+        load_from_directory(layer, str(args.models))
+        generator = SQLGenerator(
+            layer.graph,
+            dialect=layer.dialect,
+            preagg_database=getattr(layer, "preagg_database", None),
+            preagg_schema=getattr(layer, "preagg_schema", None),
+        )
 
-    models = []
-    candidates = []
-    warnings = []
-    execute = bool(args.execute or args.require_execute)
-    if args.execute and not connection:
-        execute = False
-        warnings.append("--execute was requested without --db or --connection, so sample query execution was skipped.")
-    if args.require_execute and not connection:
-        execute = False
-        warnings.append(
-            "--require-execute was requested without --db or --connection, so sample query execution could not run."
-        )
-    for model_name, model in sorted(layer.graph.models.items()):
-        dimensions = list(getattr(model, "dimensions", None) or [])
-        metrics = list(getattr(model, "metrics", None) or [])
-        models.append(
-            {
-                "name": model_name,
-                "table": getattr(model, "table", None),
-                "primary_key": getattr(model, "primary_key", None),
-                "default_time_dimension": getattr(model, "default_time_dimension", None),
-                "default_grain": getattr(model, "default_grain", None),
-                "dimensions": [_field_summary(dim, model_name=model_name) for dim in dimensions],
-                "metrics": [_field_summary(metric, model_name=model_name) for metric in metrics],
-                "relationships": [_relationship_summary(rel) for rel in (getattr(model, "relationships", None) or [])],
-            }
-        )
-        candidates.append(
-            _candidate_for_model(
-                generator,
-                layer,
-                model_name,
-                model,
-                max_metrics=args.max_metrics,
-                max_dimensions=args.max_dimensions,
-                execute=execute,
-                sample_rows=args.sample_rows,
-                leaderboard_dimension=args.leaderboard_dimension,
+        models = []
+        candidates = []
+        warnings = []
+        execute = bool(args.execute or args.require_execute)
+        if args.execute and not connection:
+            execute = False
+            warnings.append("--execute was requested without --db or --connection, so sample query execution was skipped.")
+        if args.require_execute and not connection:
+            execute = False
+            warnings.append(
+                "--require-execute was requested without --db or --connection, so sample query execution could not run."
             )
-        )
+        for model_name, model in sorted(layer.graph.models.items()):
+            dimensions = list(getattr(model, "dimensions", None) or [])
+            metrics = list(getattr(model, "metrics", None) or [])
+            models.append(
+                {
+                    "name": model_name,
+                    "table": getattr(model, "table", None),
+                    "primary_key": getattr(model, "primary_key", None),
+                    "default_time_dimension": getattr(model, "default_time_dimension", None),
+                    "default_grain": getattr(model, "default_grain", None),
+                    "dimensions": [_field_summary(dim, model_name=model_name) for dim in dimensions],
+                    "metrics": [_field_summary(metric, model_name=model_name) for metric in metrics],
+                    "relationships": [_relationship_summary(rel) for rel in (getattr(model, "relationships", None) or [])],
+                }
+            )
+            candidates.append(
+                _candidate_for_model(
+                    generator,
+                    layer,
+                    model_name,
+                    model,
+                    max_metrics=args.max_metrics,
+                    max_dimensions=args.max_dimensions,
+                    execute=execute,
+                    sample_rows=args.sample_rows,
+                    leaderboard_dimension=args.leaderboard_dimension,
+                )
+            )
 
-    graph_metrics = []
-    for metric_name, metric in sorted(layer.graph.metrics.items()):
-        graph_metrics.append(_field_summary(metric, model_name="metrics") | {"name": metric_name, "ref": metric_name})
+        graph_metrics = []
+        for metric_name, metric in sorted(layer.graph.metrics.items()):
+            graph_metrics.append(_field_summary(metric, model_name="metrics") | {"name": metric_name, "ref": metric_name})
 
-    return {
-        "models_path": str(args.models.resolve()),
-        "dialect": layer.dialect,
-        "model_count": len(models),
-        "models": models,
-        "graph_metrics": graph_metrics,
-        "app_candidates": candidates,
-        "warnings": warnings,
-    }
+        return {
+            "models_path": str(args.models.resolve()),
+            "dialect": layer.dialect,
+            "model_count": len(models),
+            "models": models,
+            "graph_metrics": graph_metrics,
+            "app_candidates": candidates,
+            "warnings": warnings,
+        }
+    finally:
+        close_layer = getattr(layer, "close", None)
+        if callable(close_layer):
+            close_layer()
+        else:
+            adapter = getattr(layer, "adapter", None)
+            close_adapter = getattr(adapter, "close", None)
+            if callable(close_adapter):
+                close_adapter()
 
 
 def main() -> int:
