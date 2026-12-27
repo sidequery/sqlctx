@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fmt;
 #[cfg(feature = "runtime-server-adbc")]
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(feature = "runtime-server-adbc")]
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use sqlctx::core::AccessRule;
 #[cfg(feature = "runtime-server-adbc")]
-use sqlctx::db::ConnectionSpec;
+use sqlctx::db::{AdbcCancellation, ConnectionSpec};
 use sqlctx::runtime::interpolate_query_filters;
 #[cfg(feature = "runtime-server-adbc")]
 use sqlctx::{AdbcExecutionRequest, AdbcValue};
@@ -38,7 +38,7 @@ use sqlctx::{Metric, Model, Relationship, RelationshipType, SemanticQuery, Sqlct
 #[cfg(feature = "runtime-server-adbc")]
 use tokio::sync::Semaphore;
 #[cfg(feature = "runtime-server-adbc")]
-use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 /// The built web UI bundle, baked into the binary (synced from webapp/ by scripts/build_webapp.py).
 #[derive(RustEmbed)]
@@ -102,8 +102,6 @@ const DEFAULT_MAX_CONCURRENT_QUERIES: usize = 16;
 const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_RESULT_ROWS: usize = 100_000;
 const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
-#[cfg(all(test, feature = "runtime-server-adbc"))]
-const ARROW_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(feature = "runtime-server-adbc")]
 const ARROW_STREAM_CAPACITY: usize = 8;
 
@@ -186,7 +184,10 @@ struct HttpControls {
 impl fmt::Debug for HttpControls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpControls")
-            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("cors_origins", &self.cors_origins)
             .field("max_request_body_bytes", &self.max_request_body_bytes)
             .field("trust_user_header", &self.trust_user_header)
@@ -220,7 +221,10 @@ impl fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("models_path", &self.models_path)
             .field("bind", &self.bind)
-            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("cors_origins", &self.cors_origins)
             .field("max_request_body_bytes", &self.max_request_body_bytes)
             .field("enforce_visibility", &self.enforce_visibility)
@@ -268,6 +272,8 @@ struct QueryRequest {
     ungrouped: bool,
     #[serde(default)]
     use_preaggregations: bool,
+    #[serde(default)]
+    timezone: Option<String>,
     #[serde(default)]
     parameters: JsonMap<String, JsonValue>,
 }
@@ -430,37 +436,141 @@ fn arrow_response(bytes: Vec<u8>, row_count: usize) -> Response {
     response
 }
 
-#[cfg(all(test, feature = "runtime-server-adbc"))]
-fn arrow_chunked_response(
-    produce: impl FnOnce(&mut ArrowChunkWriter) -> io::Result<()> + Send + 'static,
-) -> Response {
-    let (sender, receiver) = tokio::sync::mpsc::channel(ARROW_STREAM_CAPACITY);
-    let producer = tokio::task::spawn_blocking(move || {
-        // A disconnected request can still be queued on the blocking pool.
-        if sender.is_closed() {
-            return Err(disconnected());
+#[cfg(feature = "runtime-server-adbc")]
+struct ArrowBody {
+    receiver: tokio::sync::mpsc::Receiver<Bytes>,
+    completion: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+#[cfg(feature = "runtime-server-adbc")]
+impl tokio_stream::Stream for ArrowBody {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::future::Future;
+        use std::task::{ready, Poll};
+        let body = self.get_mut();
+        let Some(completion) = &mut body.completion else {
+            return Poll::Ready(None);
+        };
+        if Instant::now() >= body.deadline.deadline() || body.deadline.as_mut().poll(cx).is_ready()
+        {
+            body.receiver.close();
+            body.completion = None;
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Arrow stream timed out",
+            ))));
         }
-        let mut writer = ArrowChunkWriter::new(sender);
-        produce(&mut writer)?;
-        writer.flush()
+        if let Some(chunk) = ready!(body.receiver.poll_recv(cx)) {
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+        // Channel closure alone cannot distinguish a successful EOF from a panic.
+        let result = ready!(std::pin::Pin::new(completion).poll(cx));
+        body.completion = None;
+        Poll::Ready(match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(Err(error)),
+            Err(_) => Some(Err(io::Error::other(
+                "Arrow producer terminated unexpectedly",
+            ))),
+        })
+    }
+}
+
+#[cfg(feature = "runtime-server-adbc")]
+async fn arrow_chunked_response(
+    state: &AppState,
+    timeout: Duration,
+    produce: impl FnOnce(
+            &mut dyn FnMut(),
+            &mut dyn FnMut(Vec<u8>) -> Result<(), ()>,
+            &AdbcCancellation,
+        ) -> sqlctx::Result<usize>
+        + Send
+        + 'static,
+) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid query timeout"))?;
+    let (sender, receiver) = tokio::sync::mpsc::channel(ARROW_STREAM_CAPACITY);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let cancellation = AdbcCancellation::default();
+    let driver_cancel = cancellation.clone();
+    let output = sender.clone();
+    let producer = tokio::task::spawn_blocking(move || {
+        if output.is_closed() || Instant::now() >= deadline {
+            return Ok(());
+        }
+        let mut ready_tx = Some(ready_tx);
+        let result = produce(
+            &mut || {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Ok(()));
+                }
+            },
+            &mut |chunk| {
+                // The body may be completely unpolled when the client is slow.
+                if Instant::now() >= deadline {
+                    return Err(());
+                }
+                tokio::runtime::Handle::current()
+                    .block_on(timeout_at(deadline, output.send(Bytes::from(chunk))))
+                    .map_err(|_| ())?
+                    .map_err(|_| ())
+            },
+            &driver_cancel,
+        );
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(result.map(|_| ()));
+            return Ok(());
+        }
+        result
+            .map(|_| ())
+            .map_err(|_| io::Error::other("Arrow stream execution failed"))
     });
 
-    // A closed channel also occurs on panic. Drain the bounded FIFO first
-    // (the writer may be blocked on space), then require a successful join
-    // before reporting clean EOF. Never expose the panic payload to clients.
-    let completion = tokio_stream::once(producer)
-        .then(|task| async move {
-            match task.await {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(Err(error)),
-                Err(_) => Some(Err(io::Error::other(
-                    "Arrow producer terminated unexpectedly",
-                ))),
-            }
-        })
-        .filter_map(std::convert::identity);
-    let stream = ReceiverStream::new(receiver).map(Ok).chain(completion);
-    let mut response = Body::from_stream(stream).into_response();
+    // Watch independently of body polling, including native calls between batches.
+    // The blocking worker holds the permit until the driver actually stops.
+    let completion = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            outcome = producer => return outcome.unwrap_or_else(|_| {
+                Err(io::Error::other("Arrow producer terminated unexpectedly"))
+            }),
+            _ = sender.closed() => (),
+            _ = sleep_until(deadline) => (),
+        }
+        tokio::task::spawn_blocking(move || cancellation.cancel());
+        Ok(())
+    });
+    let ready = timeout_at(deadline, ready_rx).await;
+    if Instant::now() >= deadline {
+        return Err(json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Query execution timed out",
+        ));
+    }
+    ready
+        .map_err(|_| json_error(StatusCode::GATEWAY_TIMEOUT, "Query execution timed out"))?
+        .map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Query execution terminated unexpectedly",
+            )
+        })?
+        .map_err(|e| sanitize_adbc_error(&e, state))?;
+
+    let mut response = Body::from_stream(ArrowBody {
+        receiver,
+        completion: Some(completion),
+        deadline: Box::pin(sleep_until(deadline)),
+    })
+    .into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -471,69 +581,7 @@ fn arrow_chunked_response(
         "x-sqlctx-arrow-transport",
         HeaderValue::from_static("chunked"),
     );
-    response
-}
-
-#[cfg(all(test, feature = "runtime-server-adbc"))]
-fn disconnected() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "HTTP client disconnected")
-}
-
-#[cfg(all(test, feature = "runtime-server-adbc"))]
-struct ArrowChunkWriter {
-    sender: tokio::sync::mpsc::Sender<Bytes>,
-    buffer: Vec<u8>,
-    chunk_size: usize,
-}
-
-#[cfg(all(test, feature = "runtime-server-adbc"))]
-impl ArrowChunkWriter {
-    fn new(sender: tokio::sync::mpsc::Sender<Bytes>) -> Self {
-        Self {
-            sender,
-            buffer: Vec::with_capacity(ARROW_STREAM_CHUNK_BYTES),
-            chunk_size: ARROW_STREAM_CHUNK_BYTES,
-        }
-    }
-
-    fn flush_buffer(&mut self) -> io::Result<()> {
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
-
-        let mut chunk = Vec::with_capacity(self.chunk_size);
-        std::mem::swap(&mut self.buffer, &mut chunk);
-        self.sender
-            .blocking_send(Bytes::from(chunk))
-            .map_err(|_| disconnected())
-    }
-}
-
-#[cfg(all(test, feature = "runtime-server-adbc"))]
-impl Write for ArrowChunkWriter {
-    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
-        // Small IPC batches may fit entirely in the buffer. Stop fetching
-        // further batches as soon as the consumer disappears.
-        if self.sender.is_closed() {
-            return Err(disconnected());
-        }
-        let bytes_written = buf.len();
-        while !buf.is_empty() {
-            let remaining = self.chunk_size - self.buffer.len();
-            let take = remaining.min(buf.len());
-            self.buffer.extend_from_slice(&buf[..take]);
-            buf = &buf[take..];
-
-            if self.buffer.len() >= self.chunk_size {
-                self.flush_buffer()?;
-            }
-        }
-        Ok(bytes_written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flush_buffer()
-    }
+    Ok(response)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -841,10 +889,7 @@ fn validate_server_filter(filter: &str) -> Result<(), String> {
     {
         tokens.pop();
     }
-    if tokens
-        .iter()
-        .any(|t| t.token_type == TokenType::Semicolon)
-    {
+    if tokens.iter().any(|t| t.token_type == TokenType::Semicolon) {
         return Err("Filter contains disallowed SQL: multi-statement input".to_string());
     }
     let wrapped = format!("SELECT 1 WHERE {trimmed}");
@@ -919,6 +964,7 @@ fn compile_request(
         .with_parameter_values(parameter_values)
         .with_ungrouped(request.ungrouped)
         .with_use_preaggregations(request.use_preaggregations);
+    query.timezone = request.timezone.clone();
     query.enforce_visibility = enforce_visibility;
     query.user_attributes = user_attributes;
 
@@ -1019,7 +1065,7 @@ fn graph_model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValu
                 .dimensions
                 .iter()
                 .find(|d| d.name == model.primary_key)
-                .map_or(true, |d| d.public))
+                .is_none_or(|d| d.public))
     {
         entry.insert("primary_key".to_string(), json!(model.primary_key));
     }
@@ -1029,7 +1075,7 @@ fn graph_model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValu
                 .dimensions
                 .iter()
                 .find(|d| d.name == *default_time_dimension)
-                .map_or(true, |d| d.public)
+                .is_none_or(|d| d.public)
         {
             entry.insert(
                 "default_time_dimension".to_string(),
@@ -1102,7 +1148,7 @@ fn model_detail_json(
             .dimensions
             .iter()
             .find(|d| d.name == model.primary_key)
-            .map_or(true, |d| d.public)
+            .is_none_or(|d| d.public)
     {
         entry.insert("primary_key".to_string(), json!(model.primary_key));
     }
@@ -1134,7 +1180,7 @@ fn model_detail_json(
             model
                 .relationships
                 .iter()
-                .filter(|rel| model_map.contains_key(rel.name.as_str()))
+                .filter(|rel| model_map.contains_key(rel.related_model()))
                 .map(|relationship| relationship_json(model, relationship, model_map))
                 .collect(),
         ),
@@ -1160,7 +1206,7 @@ fn model_detail_json(
                 .dimensions
                 .iter()
                 .find(|d| d.name == *default_time_dimension)
-                .map_or(true, |d| d.public)
+                .is_none_or(|d| d.public)
         {
             entry.insert(
                 "default_time_dimension".to_string(),
@@ -1365,8 +1411,13 @@ async fn compile_query(
     Json(request): Json<QueryRequest>,
 ) -> Result<Json<JsonValue>, (StatusCode, Json<ErrorResponse>)> {
     let user_attrs = resolve_user_attributes(&state, &headers)?;
-    let sql = compile_request(&state.runtime, &request, state.enforce_visibility, user_attrs)
-        .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
+    let sql = compile_request(
+        &state.runtime,
+        &request,
+        state.enforce_visibility,
+        user_attrs,
+    )
+    .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
     Ok(Json(json!({ "sql": sql })))
 }
 
@@ -1378,8 +1429,13 @@ async fn run_query(
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let response_format = resolve_response_format(&format_params, &headers)?;
     let user_attrs = resolve_user_attributes(&state, &headers)?;
-    let sql = compile_request(&state.runtime, &request, state.enforce_visibility, user_attrs)
-        .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
+    let sql = compile_request(
+        &state.runtime,
+        &request,
+        state.enforce_visibility,
+        user_attrs,
+    )
+    .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
     execute_sql_response(&state, sql, None, "/query/run", response_format).await
 }
 
@@ -1446,7 +1502,10 @@ async fn run_raw_sql(
 }
 
 #[cfg(feature = "runtime-server-adbc")]
-fn sanitize_adbc_error(err: &sqlctx::SqlctxError, state: &AppState) -> (StatusCode, Json<ErrorResponse>) {
+fn sanitize_adbc_error(
+    err: &sqlctx::SqlctxError,
+    state: &AppState,
+) -> (StatusCode, Json<ErrorResponse>) {
     let raw = err.to_string();
     let redacted = if let Some(uri) = state.adbc_uri.as_deref() {
         raw.replace(uri, &redact_uri_for_log(uri))
@@ -1460,10 +1519,7 @@ fn sanitize_adbc_error(err: &sqlctx::SqlctxError, state: &AppState) -> (StatusCo
             "Query result exceeded configured row or byte limit",
         )
     } else {
-        json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Query execution failed",
-        )
+        json_error(StatusCode::INTERNAL_SERVER_ERROR, "Query execution failed")
     }
 }
 
@@ -1635,112 +1691,11 @@ async fn execute_sql_arrow_chunked(
         let max_rows = Some(state.max_result_rows);
         let max_bytes = Some(state.max_result_bytes);
         let timeout = Duration::from_secs(state.query_timeout_secs.max(1));
-        let redacted_uri = state.adbc_uri.clone();
-
-        let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(ARROW_STREAM_CAPACITY);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-
-        let producer = tokio::task::spawn_blocking(move || {
+        arrow_chunked_response(state, timeout, move |ready, chunk, cancellation| {
             let _permit = permit;
-            let mut ready_tx = Some(ready_tx);
-            let sender_for_chunk = sender.clone();
-            let outcome = request.stream_arrow_ipc(
-                max_rows,
-                max_bytes,
-                || {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Ok(()));
-                    }
-                },
-                move |chunk| {
-                    if sender_for_chunk.is_closed() {
-                        return Err(());
-                    }
-                    sender_for_chunk
-                        .blocking_send(Bytes::from(chunk))
-                        .map_err(|_| ())
-                },
-            );
-            match outcome {
-                Ok(_) => {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Ok(()));
-                    }
-                    Ok(())
-                }
-                Err(err) => {
-                    let raw = err.to_string();
-                    let redacted = if let Some(uri) = redacted_uri.as_deref() {
-                        raw.replace(uri, &redact_uri_for_log(uri))
-                    } else {
-                        raw
-                    };
-                    eprintln!("sqlctx-server ADBC chunked stream error: {redacted}");
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(redacted));
-                        return Ok(());
-                    }
-                    Err(io::Error::other("Arrow stream execution failed"))
-                }
-            }
-        });
-
-        let ready_result = tokio::task::spawn_blocking(move || match ready_rx.recv_timeout(timeout) {
-            Ok(inner) => Ok(inner),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(json_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "Query execution timed out",
-            )),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Query execution terminated unexpectedly",
-            )),
+            request.stream_arrow_ipc_cancellable(max_rows, max_bytes, ready, chunk, cancellation)
         })
         .await
-        .map_err(|_| {
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Query execution terminated unexpectedly",
-            )
-        })??;
-
-        if let Err(err_msg) = ready_result {
-            if err_msg.contains("exceeded max") {
-                return Err(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Query result exceeded configured row or byte limit",
-                ));
-            }
-            return Err(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Query execution failed",
-            ));
-        }
-
-        let completion = tokio_stream::once(producer)
-            .then(|task| async move {
-                match task.await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(Err(error)),
-                    Err(_) => Some(Err(io::Error::other(
-                        "Arrow producer terminated unexpectedly",
-                    ))),
-                }
-            })
-            .filter_map(std::convert::identity);
-        let stream = ReceiverStream::new(receiver).map(Ok).chain(completion);
-        let mut response = Body::from_stream(stream).into_response();
-        let headers = response.headers_mut();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(ARROW_STREAM_MEDIA_TYPE),
-        );
-        headers.insert("x-sqlctx-dialect", HeaderValue::from_static("generic"));
-        headers.insert(
-            "x-sqlctx-arrow-transport",
-            HeaderValue::from_static("chunked"),
-        );
-        Ok(response)
     }
 }
 
@@ -1808,7 +1763,10 @@ async fn execute_sql_json(
         }
         response.insert("row_count".to_string(), json!(rows.len()));
         response.insert("rows".to_string(), JsonValue::Array(rows));
-        Ok(Json(JsonValue::Object(response)))
+        let response = JsonValue::Object(response);
+        sqlctx::AdbcExecutionResult::check_json_size(&response, state.max_result_bytes)
+            .map_err(|e| sanitize_adbc_error(&e, state))?;
+        Ok(Json(response))
     }
 }
 
@@ -2267,17 +2225,14 @@ fn format_join_condition(
     relationship: &Relationship,
     model_map: &HashMap<&str, &Model>,
 ) -> Option<String> {
-    let related_model = model_map.get(relationship.name.as_str())?;
-    let related_name = relationship.name.as_str();
+    let related_name = relationship.related_model();
+    let related_model = model_map.get(related_name)?;
     let model_name = model.name.as_str();
 
     match relationship.r#type {
         RelationshipType::Cross => Some("TRUE".to_string()),
         RelationshipType::ManyToOne => {
-            let fk = relationship
-                .foreign_key
-                .clone()
-                .unwrap_or_else(|| format!("{related_name}_id"));
+            let fk = relationship.fk();
             let pk = relationship
                 .primary_key
                 .clone()
@@ -2360,6 +2315,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/readyz", get(readyz))
         .route("/health", get(health))
+        // The embedded UI keeps its bearer when session exchange is unsupported.
+        .route(
+            "/auth/session",
+            post(|| async {
+                json_error(StatusCode::NOT_FOUND, "Session exchange is not supported")
+            }),
+        )
         .route("/describe", get(describe))
         .route("/graph", get(graph))
         .route("/models", get(list_models).post(get_models))
@@ -2388,16 +2350,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(all(test, feature = "runtime-server-adbc"))]
 mod arrow_stream_tests {
     use super::*;
+    use tokio_stream::StreamExt;
+
+    fn state() -> AppState {
+        security_tests::test_state(SqlctxRuntime::from_graph(Default::default()), false)
+    }
 
     #[tokio::test]
     async fn chunks_survive_backpressure_and_final_partial_flush() {
-        let response = arrow_chunked_response(|writer| {
-            for index in 0..=ARROW_STREAM_CAPACITY {
-                writer.write_all(&[index as u8])?;
-                writer.flush()?;
-            }
-            writer.write_all(b"tail")
-        });
+        let response =
+            arrow_chunked_response(&state(), Duration::from_secs(5), |ready, chunk, _| {
+                ready();
+                for index in 0..=ARROW_STREAM_CAPACITY {
+                    chunk(vec![index as u8]).unwrap();
+                }
+                chunk(b"tail".to_vec()).unwrap();
+                Ok(0)
+            })
+            .await
+            .unwrap();
         let mut body = response.into_body().into_data_stream();
         for index in 0..=ARROW_STREAM_CAPACITY {
             assert_eq!(&body.next().await.unwrap().unwrap()[..], &[index as u8]);
@@ -2409,22 +2380,27 @@ mod arrow_stream_tests {
     #[tokio::test]
     async fn failed_or_panicked_producer_never_ends_as_clean_eof() {
         for panic in [false, true] {
-            let response = arrow_chunked_response(move |writer| {
-                writer.write_all(b"prefix")?;
-                writer.flush()?;
-                if panic {
-                    panic!("private driver details");
-                }
-                Err(io::Error::other("batch failed"))
-            });
+            let response =
+                arrow_chunked_response(&state(), Duration::from_secs(5), move |ready, chunk, _| {
+                    ready();
+                    chunk(b"prefix".to_vec()).unwrap();
+                    if panic {
+                        panic!("private driver details");
+                    }
+                    Err(sqlctx::SqlctxError::Database(
+                        "private driver details".into(),
+                    ))
+                })
+                .await
+                .unwrap();
             let mut body = response.into_body().into_data_stream();
             assert_eq!(&body.next().await.unwrap().unwrap()[..], b"prefix");
             let error = body.next().await.unwrap().unwrap_err().to_string();
+            assert!(!error.contains("private driver details"));
             if panic {
                 assert!(error.contains("terminated unexpectedly"));
-                assert!(!error.contains("private driver details"));
             } else {
-                assert!(error.contains("batch failed"));
+                assert!(error.contains("execution failed"));
             }
             assert!(body.next().await.is_none());
         }
@@ -2432,41 +2408,101 @@ mod arrow_stream_tests {
 
     #[tokio::test]
     async fn disconnect_stops_partial_writes_before_the_next_flush() {
-        let (ready, writing) = tokio::sync::oneshot::channel();
         let (resume, disconnected) = tokio::sync::oneshot::channel();
         let (done, result) = tokio::sync::oneshot::channel();
-        let response = arrow_chunked_response(move |writer| {
-            writer.write_all(b"header")?;
-            ready.send(()).unwrap();
-            disconnected.blocking_recv().unwrap();
-            let error = writer.write_all(b"batch").unwrap_err();
-            done.send(error.kind()).unwrap();
-            Err(error)
-        });
-        writing.await.unwrap();
+        let response =
+            arrow_chunked_response(&state(), Duration::from_secs(5), move |ready, chunk, _| {
+                ready();
+                disconnected.blocking_recv().unwrap();
+                done.send(chunk(b"batch".to_vec())).unwrap();
+                Ok(0)
+            })
+            .await
+            .unwrap();
         drop(response);
         resume.send(()).unwrap();
-        assert_eq!(result.await.unwrap(), io::ErrorKind::BrokenPipe);
+        assert!(result.await.unwrap().is_err());
     }
 
     #[tokio::test]
-    async fn disconnect_unblocks_writer_on_full_channel() {
-        let (full, ready) = tokio::sync::oneshot::channel();
-        let (done, result) = tokio::sync::oneshot::channel();
-        let response = arrow_chunked_response(move |writer| {
-            for _ in 0..ARROW_STREAM_CAPACITY {
-                writer.write_all(b"x")?;
-                writer.flush()?;
+    async fn disconnect_or_deadline_unblocks_writer_on_full_channel() {
+        for disconnect in [true, false] {
+            let (full, ready) = tokio::sync::oneshot::channel();
+            let (done, result) = tokio::sync::oneshot::channel();
+            let timeout = if disconnect {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(500)
+            };
+            let response = arrow_chunked_response(&state(), timeout, move |ready, chunk, _| {
+                ready();
+                for _ in 0..ARROW_STREAM_CAPACITY {
+                    chunk(vec![1]).unwrap();
+                }
+                full.send(()).unwrap();
+                done.send(chunk(b"blocked".to_vec())).unwrap();
+                Ok(0)
+            })
+            .await
+            .unwrap();
+            ready.await.unwrap();
+            // Do not poll the body while the channel is full.
+            let mut response = Some(response);
+            if disconnect {
+                drop(response.take());
             }
-            writer.write_all(b"blocked")?;
-            full.send(()).unwrap();
-            let error = writer.flush().unwrap_err();
-            done.send(error.kind()).unwrap();
-            Err(error)
-        });
-        ready.await.unwrap();
-        drop(response);
-        assert_eq!(result.await.unwrap(), io::ErrorKind::BrokenPipe);
+            assert!(tokio::time::timeout(Duration::from_secs(3), result)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err());
+            if let Some(response) = response {
+                let error = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("timed out"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_interrupts_batch_fetch_after_schema_is_ready() {
+        let (handle, observe) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = tokio::sync::oneshot::channel();
+        let (done, result) = tokio::sync::oneshot::channel();
+        let response = arrow_chunked_response(
+            &state(),
+            Duration::from_millis(500),
+            move |ready, chunk, cancel| {
+                ready();
+                chunk(b"schema".to_vec()).unwrap();
+                assert!(handle.send(cancel.clone()).is_ok());
+                blocked.blocking_recv().unwrap();
+                done.send(chunk(b"late".to_vec())).unwrap();
+                Ok(0)
+            },
+        )
+        .await
+        .unwrap();
+        let cancel = observe.await.unwrap();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(&body.next().await.unwrap().unwrap()[..], b"schema");
+        let error = tokio::time::timeout(Duration::from_secs(3), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(body.next().await.is_none());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !cancel.is_cancelled() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        resume.send(()).unwrap();
+        assert!(result.await.unwrap().is_err());
     }
 }
 
@@ -2474,7 +2510,7 @@ mod arrow_stream_tests {
 mod security_tests {
     use super::*;
 
-    fn test_state(runtime: SqlctxRuntime, enforce_visibility: bool) -> AppState {
+    pub(super) fn test_state(runtime: SqlctxRuntime, enforce_visibility: bool) -> AppState {
         AppState {
             runtime: Arc::new(runtime),
             enforce_visibility,

@@ -531,6 +531,21 @@ def test_preagg_filter_column_extraction_ignores_subquery_columns():
     assert preagg.name == "by_status"
 
 
+def test_rollup_scalar_subquery_requires_outer_filter_column():
+    rollup = PreAggregation(name="by_status", measures=["revenue"], dimensions=["status"])
+    model = Model(
+        name="orders",
+        table="orders",
+        dimensions=[Dimension(name="status", type="categorical"), Dimension(name="sku", type="categorical")],
+        metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+        pre_aggregations=[rollup],
+    )
+    matcher = PreAggregationMatcher(model)
+    filters = ["sku = (select max(sku) from catalog)"]
+    assert matcher.find_matching_preagg(metrics=["revenue"], filters=filters) is None
+    assert not matcher.explain_query(rollup, ["revenue"], [], filters=filters).matched
+
+
 def test_preagg_granularity_conversion(layer):
     """Test pre-aggregation with granularity conversion."""
     layer.use_preaggregations = True

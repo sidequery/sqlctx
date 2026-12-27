@@ -441,7 +441,7 @@ struct McpClient {
 }
 
 impl McpClient {
-    fn spawn(models_path: &Path, driver: &str, db_path: &Path) -> Self {
+    fn spawn(models_path: &Path, driver: &str, db_path: &Path, max_bytes: Option<usize>) -> Self {
         let mut command = command_with_clean_sqlctx_env(env!("CARGO_BIN_EXE_sqlctx-mcp"));
         command
             .arg("--models")
@@ -454,6 +454,9 @@ impl McpClient {
             .arg(format!("path={}", db_path.to_string_lossy()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if let Some(limit) = max_bytes {
+            command.arg("--max-result-bytes").arg(limit.to_string());
+        }
         let mut child = command.spawn().expect("sqlctx-mcp should spawn");
         let stdin = child.stdin.take().expect("child stdin should be piped");
         let stdout = child.stdout.take().expect("child stdout should be piped");
@@ -533,7 +536,7 @@ fn structured_content(response: &Value) -> Value {
 }
 
 fn run_mcp(driver: &str, models_path: &Path, db_path: &Path) {
-    let mut client = McpClient::spawn(models_path, driver, db_path);
+    let mut client = McpClient::spawn(models_path, driver, db_path, None);
 
     let init = client.request(
         1,
@@ -631,4 +634,117 @@ fn duckdb_adbc_executes_cli_http_and_mcp() {
     run_mcp(&driver, &models_path, &db_path);
 
     fs::remove_dir_all(&dir).expect("temp dir should be removed");
+}
+
+#[test]
+fn duckdb_server_localizes_day_buckets_and_limits_serialized_results() {
+    let Some(driver) = duckdb_driver_path() else {
+        eprintln!("skipping DuckDB ADBC E2E; SQLCTX_TEST_ADBC_DUCKDB_DRIVER is not set");
+        return;
+    };
+    let dir = unique_temp_dir("sqlctx_adbc_server_limits");
+    let models_path = dir.join("models.yml");
+    fs::write(
+        &models_path,
+        r#"
+models:
+- name: events
+  table: events
+  primary_key: id
+  dimensions:
+  - {name: occurred, type: time}
+  - {name: message, type: categorical}
+  metrics:
+  - {name: event_count, agg: count}
+"#,
+    )
+    .unwrap();
+    let db_path = dir.join("events.duckdb");
+    execute_duckdb_sql(&driver, &db_path, "create table events as
+        select id, occurred, repeat('x', 1200) as message from (values
+        (1, timestamp '2024-01-01 01:00:00'), (2, timestamp '2024-01-01 23:00:00')) t(id, occurred)");
+    let bind = free_loopback_addr();
+    let mut command = command_with_clean_sqlctx_env(env!("CARGO_BIN_EXE_sqlctx-server"));
+    command
+        .arg("--models")
+        .arg(&models_path)
+        .arg("--bind")
+        .arg(&bind)
+        .arg("--driver")
+        .arg(&driver)
+        .arg("--entrypoint")
+        .arg(DUCKDB_ENTRYPOINT)
+        .arg("--max-result-bytes")
+        .arg("2048")
+        .arg("--dbopt")
+        .arg(format!("path={}", db_path.to_string_lossy()));
+    let mut child = ChildGuard::new(command.spawn().unwrap());
+    wait_for_server(&bind);
+
+    let query = json!({
+        "dimensions": ["events.occurred__day"],
+        "metrics": ["events.event_count"],
+        "timezone": "America/Los_Angeles"
+    });
+    let (status, compiled) = http_request(&bind, "POST", "/query/compile", Some(query.clone()));
+    assert_eq!(status, 200, "{compiled}");
+    let sql = compiled["sql"].as_str().unwrap();
+    assert!(sql.contains("DATE_TRUNC('day'"), "{sql}");
+    assert!(sql.contains("AT TIME ZONE 'America/Los_Angeles'"), "{sql}");
+    let (status, result) = http_request(&bind, "POST", "/query/run", Some(query));
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["sql"], sql);
+    // Both events occur on January 1 UTC, but the first is still December 31 in LA.
+    assert_eq!(result["row_count"], 2, "{result}");
+    for sql in [
+        "select from_hex(repeat('ff', 1024)) as payload",
+        "select repeat(chr(10), 1200) as payload",
+        "select 1 as repeated_column_name_over_many_rows from range(80)",
+        // The row alone fits. The SQL and row count in the response take it over.
+        "select repeat('x', 1990) as payload",
+    ] {
+        let (status, result) = http_request(&bind, "POST", "/raw", Some(json!({"query": sql})));
+        assert_eq!(status, 413, "{sql}: {result}");
+        assert_eq!(
+            result["error"],
+            "Query result exceeded configured row or byte limit"
+        );
+    }
+    child.kill_and_wait();
+
+    let mut client = McpClient::spawn(&models_path, &driver, &db_path, Some(2048));
+    let init = client.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": { "name": "sqlctx-adbc-test", "version": "0.0.0" }
+        }),
+    );
+    assert!(init.get("error").is_none(), "{init}");
+    client.notify("notifications/initialized", json!({}));
+    // A single 1200-byte message fits as JSON, but MCP includes the text representation too.
+    for (id, request) in [
+        (
+            2,
+            json!({"name":"run_query", "arguments":{"dimensions":["events.message"], "metrics":["events.event_count"]}}),
+        ),
+        (
+            3,
+            json!({"name":"run_sql", "arguments":{"query":"select events.message, events.event_count from events"}}),
+        ),
+        (
+            4,
+            json!({"name":"create_chart", "arguments":{"dimensions":["events.message"], "metrics":["events.event_count"], "width":80, "height":60}}),
+        ),
+    ] {
+        let response = client.request(id, "tools/call", request);
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "Query result exceeded configured row or byte limit"
+        );
+    }
+    client.shutdown();
+    fs::remove_dir_all(&dir).unwrap();
 }

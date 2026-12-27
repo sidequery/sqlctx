@@ -294,17 +294,15 @@ impl Statement {
         {
             tokens.pop();
         }
-        // Reject leading or embedded semicolons; allow at most a single trailing terminator.
+        // Inspect the sole non-empty statement, including after a leading terminator.
         let mut statements = tokens
             .split(|token| token.token_type == TokenType::Semicolon)
             .filter(|statement| !statement.is_empty());
-        let first_stmt = statements.next();
-        if first_stmt.is_none() || statements.next().is_some() {
+        let (Some(stmt_tokens), None) = (statements.next(), statements.next()) else {
             return Err(SqlctxError::SqlParse(
                 "Multiple statements are not supported".into(),
             ));
-        }
-        let stmt_tokens = first_stmt.unwrap();
+        };
         let mut statement = Self {
             yardstick: keyword(&stmt_tokens[0], "semantic"),
             describe: keyword(&stmt_tokens[0], "describe") || keyword(&stmt_tokens[0], "desc"),
@@ -426,8 +424,8 @@ impl Statement {
                         .as_ref()
                         .is_some_and(|from| from.expressions.iter().any(|x| eq(x, child)))
                         || s.joins.iter().any(|join| eq(&join.this, child));
-                    self.unknown_source |= source
-                        && !matches!(child, Expression::Table(_) | Expression::Subquery(_));
+                    self.unknown_source |=
+                        source && !matches!(child, Expression::Table(_) | Expression::Subquery(_));
                     source
                 }
                 Expression::Subquery(s) => relation && eq(&s.this, child),
@@ -529,11 +527,17 @@ fn is_safe_table_free_query(node: &Expression) -> bool {
         }
         Expression::Subquery(s) => {
             is_safe_table_free_query(&s.this)
-                && s.order_by
+                && s.order_by.as_ref().is_none_or(|o| {
+                    o.expressions
+                        .iter()
+                        .all(|ord| is_safe_table_free_expr(&ord.this))
+                })
+                && s.limit
                     .as_ref()
-                    .is_none_or(|o| o.expressions.iter().all(|ord| is_safe_table_free_expr(&ord.this)))
-                && s.limit.as_ref().is_none_or(|l| is_safe_table_free_expr(&l.this))
-                && s.offset.as_ref().is_none_or(|o| is_safe_table_free_expr(&o.this))
+                    .is_none_or(|l| is_safe_table_free_expr(&l.this))
+                && s.offset
+                    .as_ref()
+                    .is_none_or(|o| is_safe_table_free_expr(&o.this))
         }
         Expression::Paren(p) => is_safe_table_free_query(&p.this),
         Expression::Annotated(a) => is_safe_table_free_query(&a.this),
@@ -681,7 +685,10 @@ mod tests {
             "SELECT CASE WHEN 1 = 1 THEN 'ok' ELSE 'no' END",
         ] {
             let stmt = Statement::inspect(safe_sql, DialectType::DuckDB).unwrap();
-            assert!(!stmt.unknown_source, "expected safe passthrough for: {safe_sql}");
+            assert!(
+                !stmt.unknown_source,
+                "expected safe passthrough for: {safe_sql}"
+            );
         }
 
         for unsafe_sql in [
@@ -702,7 +709,10 @@ mod tests {
         }
 
         // Bare VALUES is rejected outright by Statement::inspect.
-        assert!(Statement::inspect("VALUES (pg_read_file('/etc/passwd'))", DialectType::DuckDB).is_err());
+        assert!(
+            Statement::inspect("VALUES (pg_read_file('/etc/passwd'))", DialectType::DuckDB)
+                .is_err()
+        );
     }
 
     #[test]

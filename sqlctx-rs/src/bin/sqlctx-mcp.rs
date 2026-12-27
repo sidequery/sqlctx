@@ -345,10 +345,7 @@ fn validate_server_filter(filter: &str) -> Result<(), String> {
     {
         tokens.pop();
     }
-    if tokens
-        .iter()
-        .any(|t| t.token_type == TokenType::Semicolon)
-    {
+    if tokens.iter().any(|t| t.token_type == TokenType::Semicolon) {
         return Err("Filter contains disallowed SQL: multi-statement input".to_string());
     }
     let wrapped = format!("SELECT 1 WHERE {trimmed}");
@@ -498,8 +495,18 @@ impl SqlctxMcpServer {
             }
             response.insert("rows".to_string(), JsonValue::Array(rows));
             response.insert("row_count".to_string(), json!(row_count));
-            Ok(CallToolResult::structured(JsonValue::Object(response)))
+            self.bounded_tool_result(JsonValue::Object(response))
         }
+    }
+
+    #[cfg(feature = "mcp-adbc")]
+    fn bounded_tool_result(&self, payload: JsonValue) -> Result<CallToolResult, McpError> {
+        // rmcp includes both structuredContent and its JSON text representation.
+        let result = CallToolResult::structured(payload);
+        AdbcExecutionResult::check_json_size(&result, self.max_result_bytes).map_err(|_| {
+            McpError::invalid_params("Query result exceeded configured row or byte limit", None)
+        })?;
+        Ok(result)
     }
 
     #[cfg(feature = "mcp-adbc")]
@@ -600,7 +607,11 @@ impl SqlctxMcpServer {
             .models
             .iter()
             .filter(|model| {
-                model_is_accessible(model, self.enforce_visibility, self.user_attributes.as_ref())
+                model_is_accessible(
+                    model,
+                    self.enforce_visibility,
+                    self.user_attributes.as_ref(),
+                )
             })
             .map(|model| model_summary_json(model, self.enforce_visibility))
             .collect::<Vec<_>>();
@@ -620,7 +631,11 @@ impl SqlctxMcpServer {
             .models
             .iter()
             .filter(|model| {
-                model_is_accessible(model, self.enforce_visibility, self.user_attributes.as_ref())
+                model_is_accessible(
+                    model,
+                    self.enforce_visibility,
+                    self.user_attributes.as_ref(),
+                )
             })
             .map(|model| (model.name.as_str(), model))
             .collect();
@@ -705,30 +720,7 @@ impl SqlctxMcpServer {
             return Ok(CallToolResult::structured(json!({ "sql": sql })));
         }
 
-        #[cfg(not(feature = "mcp-adbc"))]
-        {
-            let _ = sql;
-            Err(McpError::invalid_params(
-                "ADBC execution support is not enabled. Rebuild with feature 'mcp-adbc' to use run_query."
-                    .to_string(),
-                None,
-            ))
-        }
-
-        #[cfg(feature = "mcp-adbc")]
-        {
-            let result = self
-                .execute_sql_with_adbc(&sql, self.max_result_rows, self.max_result_bytes)
-                .await?;
-            let rows = adbc_rows_to_json_rows(&result.columns, &result.rows);
-            let row_count = rows.len();
-
-            Ok(CallToolResult::structured(json!({
-                "sql": sql,
-                "rows": rows,
-                "row_count": row_count
-            })))
-        }
+        self.execute_sql_tool_response(sql, None, "run_query").await
     }
 
     #[tool(
@@ -833,15 +825,18 @@ impl SqlctxMcpServer {
             })
             .await
             .map_err(|_| {
-                McpError::internal_error("Chart rendering task terminated unexpectedly".to_string(), None)
+                McpError::internal_error(
+                    "Chart rendering task terminated unexpectedly".to_string(),
+                    None,
+                )
             })??;
 
-            Ok(CallToolResult::structured(json!({
+            self.bounded_tool_result(json!({
                 "sql": sql,
                 "vega_spec": chart.vega_spec,
                 "png_base64": chart.png_base64,
                 "row_count": chart.row_count
-            })))
+            }))
         }
     }
 }
@@ -879,43 +874,27 @@ impl ServerHandler for SqlctxMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ReadResourceResult, McpError>> + Send + '_ {
         let result = if request.uri == CATALOG_RESOURCE_URI {
-            if self.enforce_visibility || self.user_attributes.is_some() {
-                let payload = graph_payload(
-                    &self.runtime,
-                    self.enforce_visibility,
-                    self.user_attributes.as_ref(),
-                );
-                serde_json::to_string(&payload)
-                    .map_err(|e| {
-                        McpError::internal_error(
-                            format!("failed to serialize catalog metadata: {e}"),
-                            None,
-                        )
-                    })
-                    .map(|catalog| {
-                        ReadResourceResult::new(vec![ResourceContents::text(
-                            catalog,
-                            CATALOG_RESOURCE_URI,
-                        )
-                        .with_mime_type("application/json")])
-                    })
-            } else {
-                self.runtime
-                    .generate_catalog_metadata("public")
-                    .map_err(|e| {
-                        McpError::internal_error(
-                            format!("failed to generate catalog metadata: {e}"),
-                            None,
-                        )
-                    })
-                    .map(|catalog| {
-                        ReadResourceResult::new(vec![ResourceContents::text(
-                            catalog,
-                            CATALOG_RESOURCE_URI,
-                        )
-                        .with_mime_type("application/json")])
-                    })
-            }
+            self.runtime
+                .generate_filtered_catalog_metadata("public", self.enforce_visibility, |model| {
+                    model_is_accessible(
+                        model,
+                        self.enforce_visibility,
+                        self.user_attributes.as_ref(),
+                    )
+                })
+                .map_err(|e| {
+                    McpError::internal_error(
+                        format!("failed to generate catalog metadata: {e}"),
+                        None,
+                    )
+                })
+                .map(|catalog| {
+                    ReadResourceResult::new(vec![ResourceContents::text(
+                        catalog,
+                        CATALOG_RESOURCE_URI,
+                    )
+                    .with_mime_type("application/json")])
+                })
         } else {
             Err(McpError::resource_not_found(
                 format!("resource not found: {}", request.uri),
@@ -994,7 +973,7 @@ fn graph_model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValu
                 .dimensions
                 .iter()
                 .find(|d| d.name == model.primary_key)
-                .map_or(true, |d| d.public))
+                .is_none_or(|d| d.public))
     {
         entry.insert("primary_key".to_string(), json!(model.primary_key));
     }
@@ -1004,7 +983,7 @@ fn graph_model_summary_json(model: &Model, enforce_visibility: bool) -> JsonValu
                 .dimensions
                 .iter()
                 .find(|d| d.name == *default_time_dimension)
-                .map_or(true, |d| d.public)
+                .is_none_or(|d| d.public)
         {
             entry.insert(
                 "default_time_dimension".to_string(),
@@ -1076,7 +1055,7 @@ fn model_detail_json(
             .dimensions
             .iter()
             .find(|d| d.name == model.primary_key)
-            .map_or(true, |d| d.public)
+            .is_none_or(|d| d.public)
     {
         entry.insert("primary_key".to_string(), json!(model.primary_key));
     }
@@ -1108,7 +1087,7 @@ fn model_detail_json(
             model
                 .relationships
                 .iter()
-                .filter(|rel| model_map.contains_key(rel.name.as_str()))
+                .filter(|rel| model_map.contains_key(rel.related_model()))
                 .map(|relationship| relationship_json(model, relationship, model_map))
                 .collect(),
         ),
@@ -1134,7 +1113,7 @@ fn model_detail_json(
                 .dimensions
                 .iter()
                 .find(|d| d.name == *default_time_dimension)
-                .map_or(true, |d| d.public)
+                .is_none_or(|d| d.public)
         {
             entry.insert(
                 "default_time_dimension".to_string(),
@@ -1267,17 +1246,14 @@ fn format_join_condition(
     relationship: &Relationship,
     model_map: &HashMap<&str, &Model>,
 ) -> Option<String> {
-    let related_model = model_map.get(relationship.name.as_str())?;
-    let related_name = relationship.name.as_str();
+    let related_name = relationship.related_model();
+    let related_model = model_map.get(related_name)?;
     let model_name = model.name.as_str();
 
     match relationship.r#type {
         RelationshipType::Cross => Some("TRUE".to_string()),
         RelationshipType::ManyToOne => {
-            let fk = relationship
-                .foreign_key
-                .clone()
-                .unwrap_or_else(|| format!("{related_name}_id"));
+            let fk = relationship.fk();
             let pk = relationship
                 .primary_key
                 .clone()
@@ -1424,8 +1400,7 @@ fn build_chart_payload(
     }
 
     let row_count = rows.len();
-    let png_base64 =
-        render_chart_png_data_url(&rows, &x, &y_cols, &chart_type, width, height);
+    let png_base64 = render_chart_png_data_url(&rows, &x, &y_cols, &chart_type, width, height);
     let vega_spec = build_vega_spec(&rows, &x, &y_cols, &chart_type, title, width, height);
     Ok(ChartPayload {
         vega_spec,

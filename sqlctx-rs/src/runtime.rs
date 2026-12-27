@@ -5254,13 +5254,34 @@ impl SqlctxRuntime {
 
     /// Export semantic graph catalog metadata in Postgres-compatible format.
     pub fn generate_catalog_metadata(&self, schema: &str) -> Result<String> {
+        self.generate_filtered_catalog_metadata(schema, false, |_| true)
+    }
+
+    /// Build the same catalog for a restricted view. Keep composite constraints
+    /// only when all columns on both sides are visible.
+    pub fn generate_filtered_catalog_metadata(
+        &self,
+        schema: &str,
+        enforce_visibility: bool,
+        include_model: impl Fn(&Model) -> bool,
+    ) -> Result<String> {
+        let key_visible = |model: &Model, key: &str| {
+            !enforce_visibility
+                || model
+                    .dimensions
+                    .iter()
+                    .find(|d| d.name == key)
+                    .is_none_or(|d| d.public)
+        };
         let mut tables: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
         let mut columns: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
         let mut constraints: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
         let mut key_column_usage: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
 
-        for model in self.graph.models() {
+        for model in self.graph.models().filter(|model| include_model(model)) {
             let model_primary_keys = model.primary_keys();
+            let visible_primary_key = !model_primary_keys.is_empty()
+                && model_primary_keys.iter().all(|key| key_visible(model, key));
             tables.push(json_object(serde_json::json!({
                 "table_catalog": "sqlctx",
                 "table_schema": schema,
@@ -5272,7 +5293,7 @@ impl SqlctxRuntime {
 
             let mut ordinal_position = 1_i64;
 
-            if !model_primary_keys.is_empty() {
+            if visible_primary_key {
                 constraints.push(json_object(serde_json::json!({
                     "constraint_catalog": "sqlctx",
                     "constraint_schema": schema,
@@ -5318,7 +5339,10 @@ impl SqlctxRuntime {
             }
 
             for dimension in &model.dimensions {
-                if model_primary_keys.iter().any(|key| key == &dimension.name) {
+                if (enforce_visibility && !dimension.public)
+                    || (visible_primary_key
+                        && model_primary_keys.iter().any(|key| key == &dimension.name))
+                {
                     continue;
                 }
 
@@ -5358,6 +5382,9 @@ impl SqlctxRuntime {
             }
 
             for metric in &model.metrics {
+                if enforce_visibility && !metric.public {
+                    continue;
+                }
                 let aggregation = catalog_aggregation_name(metric.agg.as_ref());
                 let data_type = catalog_metric_data_type(aggregation);
                 let mut column = json_object(serde_json::json!({
@@ -5404,14 +5431,13 @@ impl SqlctxRuntime {
                 }
 
                 let foreign_key_columns = relationship.foreign_key_columns();
-                let referenced_table = relationship.name.clone();
-                let referenced_model =
-                    self.graph.get_model(&referenced_table).ok_or_else(|| {
-                        SqlctxError::Validation(format!(
-                            "referenced model '{}' not found while generating catalog metadata",
-                            referenced_table
-                        ))
-                    })?;
+                let referenced_table = relationship.related_model();
+                let referenced_model = self.graph.get_model(referenced_table).ok_or_else(|| {
+                    SqlctxError::Validation(format!(
+                        "referenced model '{}' not found while generating catalog metadata",
+                        referenced_table
+                    ))
+                })?;
                 let referenced_columns = if relationship.primary_key.is_some()
                     || relationship.primary_key_columns.is_some()
                 {
@@ -5419,6 +5445,16 @@ impl SqlctxRuntime {
                 } else {
                     referenced_model.primary_keys()
                 };
+                if !include_model(referenced_model)
+                    || !foreign_key_columns
+                        .iter()
+                        .all(|key| key_visible(model, key))
+                    || !referenced_columns
+                        .iter()
+                        .all(|key| key_visible(referenced_model, key))
+                {
+                    continue;
+                }
                 let constraint_name =
                     format!("{}_{}_fkey", model.name, foreign_key_columns.join("_"));
 

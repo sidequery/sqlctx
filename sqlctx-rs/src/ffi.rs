@@ -749,12 +749,10 @@ fn should_remove_item_statement(
     }
 
     let (explicit_model, adjusted_statement) = extract_model_prefix(statement.trim());
-    let belongs_to_target = explicit_model
-        .as_deref()
-        .map(|model| model.eq_ignore_ascii_case(target_model_name))
-        .unwrap_or_else(|| {
-            block_model_name.is_some_and(|block| block.eq_ignore_ascii_case(target_model_name))
-        });
+    // The legacy session graph uses exact keys for models and fields. Match
+    // insertion and replacement here so a sibling block survives autoload.
+    let belongs_to_target =
+        explicit_model.as_deref().or(block_model_name) == Some(target_model_name);
     if !belongs_to_target {
         return false;
     }
@@ -768,19 +766,15 @@ fn should_remove_item_statement(
         DefinitionKind::Metric => parsed
             .metrics
             .iter()
-            .any(|metric| item_names.iter().any(|n| n.eq_ignore_ascii_case(&metric.name))),
+            .any(|m| item_names.contains(m.name.as_str())),
         DefinitionKind::Dimension => parsed
             .dimensions
             .iter()
-            .any(|dimension| {
-                item_names
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&dimension.name))
-            }),
+            .any(|d| item_names.contains(d.name.as_str())),
         DefinitionKind::Segment => parsed
             .segments
             .iter()
-            .any(|segment| item_names.iter().any(|n| n.eq_ignore_ascii_case(&segment.name))),
+            .any(|s| item_names.contains(s.name.as_str())),
     }
 }
 
@@ -894,10 +888,7 @@ impl Drop for DefinitionsFileLock {
 fn open_lock_file_nofollow(lock_path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     const O_NOFOLLOW: i32 = 0x10000;
     #[cfg(all(
         target_os = "linux",
@@ -970,10 +961,7 @@ fn open_lock_file_nofollow(lock_path: &Path) -> io::Result<fs::File> {
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "refusing to lock non-regular file {}",
-                lock_path.display()
-            ),
+            format!("refusing to lock non-regular file {}", lock_path.display()),
         ));
     }
     Ok(file)
@@ -1431,9 +1419,7 @@ fn add_item_definition(
         Some(DefinitionKind::Metric) => {
             for metric in parsed.metrics {
                 if is_replace {
-                    updated_model
-                        .metrics
-                        .retain(|m| !m.name.eq_ignore_ascii_case(&metric.name));
+                    updated_model.metrics.retain(|m| m.name != metric.name);
                 }
                 persisted_item_names.push(metric.name.clone());
                 updated_model.metrics.push(metric);
@@ -1442,9 +1428,7 @@ fn add_item_definition(
         Some(DefinitionKind::Dimension) => {
             for dim in parsed.dimensions {
                 if is_replace {
-                    updated_model
-                        .dimensions
-                        .retain(|d| !d.name.eq_ignore_ascii_case(&dim.name));
+                    updated_model.dimensions.retain(|d| d.name != dim.name);
                 }
                 persisted_item_names.push(dim.name.clone());
                 updated_model.dimensions.push(dim);
@@ -1453,9 +1437,7 @@ fn add_item_definition(
         Some(DefinitionKind::Segment) => {
             for seg in parsed.segments {
                 if is_replace {
-                    updated_model
-                        .segments
-                        .retain(|s| !s.name.eq_ignore_ascii_case(&seg.name));
+                    updated_model.segments.retain(|s| s.name != seg.name);
                 }
                 persisted_item_names.push(seg.name.clone());
                 updated_model.segments.push(seg);
@@ -1826,8 +1808,7 @@ fn query_references_models(sql: &str, graph: &SemanticGraph) -> bool {
         model_names.contains(&lower) || lower == "metrics"
     };
 
-    if let Ok(ast) =
-        crate::semantic_input::dialects::parse(sql, polyglot_sql::DialectType::DuckDB)
+    if let Ok(ast) = crate::semantic_input::dialects::parse(sql, polyglot_sql::DialectType::DuckDB)
     {
         if let Ok(value) = serde_json::to_value(&ast) {
             fn visit_ast(
@@ -1846,9 +1827,7 @@ fn query_references_models(sql: &str, graph: &SemanticGraph) -> bool {
                                 .and_then(|v| v.get("name"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let catalog_is_null = table
-                                .get("catalog")
-                                .is_none_or(|v| v.is_null());
+                            let catalog_is_null = table.get("catalog").is_none_or(|v| v.is_null());
                             let schema_matches = match table.get("schema") {
                                 None | Some(serde_json::Value::Null) => true,
                                 Some(schema) => schema
@@ -2044,7 +2023,9 @@ mod tests {
     }
 
     fn test_lock() -> MutexGuard<'static, ()> {
-        TEST_MUTEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn assert_success(result: *mut c_char) {
@@ -2380,6 +2361,44 @@ models:
         assert!(rewrite_error.contains("revenue"), "{rewrite_error}");
 
         remove_definitions_file(&db_path);
+    }
+
+    #[test]
+    fn replace_preserves_case_distinct_sidecar_models_and_fields() {
+        let _guard = test_lock();
+        sqlctx_clear();
+        let path = unique_db_path("case_distinct_sidecar");
+        let db = CString::new(path.to_str().unwrap()).unwrap();
+        for sql in [
+            "MODEL (name Orders, table first_orders); METRIC total AS SUM(first_amount);",
+            "MODEL (name orders, table second_orders); METRIC Total AS SUM(other_amount); METRIC total AS SUM(old_amount);",
+        ] {
+            let definition = CString::new(sql).unwrap();
+            assert_success(sqlctx_define(definition.as_ptr(), db.as_ptr(), false));
+        }
+        let replacement = CString::new("METRIC orders.total AS SUM(new_amount);").unwrap();
+        assert_success(sqlctx_add_definition(
+            replacement.as_ptr(),
+            db.as_ptr(),
+            true,
+        ));
+        let verify = || {
+            let graph = graph_snapshot(DEFAULT_CONTEXT_KEY).unwrap();
+            for (model, metric, sql) in [
+                ("Orders", "total", "first_amount"),
+                ("orders", "Total", "other_amount"),
+                ("orders", "total", "new_amount"),
+            ] {
+                let metric = graph.get_model(model).unwrap().get_metric(metric).unwrap();
+                assert!(metric.sql_expr().contains(sql), "{metric:?}");
+            }
+        };
+        verify();
+        sqlctx_clear();
+        assert_success(sqlctx_autoload(db.as_ptr()));
+        verify();
+        sqlctx_clear();
+        remove_definitions_file(&db);
     }
 
     #[test]

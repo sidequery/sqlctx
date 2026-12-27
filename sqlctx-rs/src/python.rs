@@ -98,9 +98,9 @@ use adbc_core::{
 };
 use pyo3::exceptions::{PyException, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple};
 #[cfg(feature = "python-adbc")]
 use pyo3::types::{PyBytes, PyString};
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple};
 
 type PyRelationshipPath = Vec<(String, String, Vec<String>, Vec<String>, String)>;
 
@@ -574,11 +574,7 @@ fn registry_get_current_layer(py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
 ///
 /// Returns a Python-compatible list of validation error strings.
 #[pyfunction]
-fn validate_query_with_yaml(
-    py: Python<'_>,
-    yaml: &str,
-    query_yaml: &str,
-) -> PyResult<Vec<String>> {
+fn validate_query_with_yaml(py: Python<'_>, yaml: &str, query_yaml: &str) -> PyResult<Vec<String>> {
     py.detach(|| validate_query_with_yaml_native(yaml, query_yaml))
         .map_err(|e| match e {
             SqlctxError::Validation(_)

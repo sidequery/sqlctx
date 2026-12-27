@@ -73,10 +73,7 @@ impl std::fmt::Debug for ConnectionSpec {
             .collect();
         f.debug_struct("ConnectionSpec")
             .field("driver", &self.driver)
-            .field(
-                "uri",
-                &self.uri.as_deref().map(ConnectionSpec::redact_url),
-            )
+            .field("uri", &self.uri.as_deref().map(ConnectionSpec::redact_url))
             .field("database_options", &redacted_opts)
             .field("entrypoint", &self.entrypoint)
             .field("adbc_version", &self.adbc_version)
@@ -231,6 +228,14 @@ impl ConnectionSpec {
             return Ok(spec);
         }
 
+        // The conventional shorthand has a colon where a URL parser expects
+        // a host and port. Normalize just this authority, retaining its options.
+        if let Some(suffix) = raw.strip_prefix("duckdb://:memory:") {
+            if suffix.is_empty() || suffix.starts_with('?') {
+                let parsed = Url::parse(&format!("duckdb:///:memory:{suffix}"))?;
+                return parse_standard_url(raw, &parsed);
+            }
+        }
         let parsed = Url::parse(raw)?;
         let scheme = parsed.scheme().to_ascii_lowercase();
 
@@ -412,6 +417,7 @@ fn parse_standard_url(raw: &str, parsed: &Url) -> Result<ConnectionSpec> {
         "postgresql" => ("postgresql", raw.to_string()),
         "redshift" => ("redshift", raw.to_string()),
         "snowflake" => ("snowflake", raw.to_string()),
+        "spark" => ("spark", raw.to_string()),
         "sqlserver" => ("mssql", replace_scheme(raw, "sqlserver", "mssql")),
         "sqlite" => ("sqlite", file_uri_from_url("sqlite", parsed)),
         "teradata" => ("teradata", raw.to_string()),
@@ -424,7 +430,13 @@ fn parse_standard_url(raw: &str, parsed: &Url) -> Result<ConnectionSpec> {
         }
     };
 
-    Ok(ConnectionSpec::with_driver(driver).with_uri(uri))
+    let mut spec = ConnectionSpec::with_driver(driver).with_uri(uri);
+    if driver == "duckdb" {
+        let params = query_options(parsed);
+        reject_unsafe_url_options(&params)?;
+        spec.database_options = params;
+    }
+    Ok(spec)
 }
 
 fn query_options(parsed: &Url) -> BTreeMap<String, String> {
@@ -460,10 +472,18 @@ fn file_uri_from_url(driver: &str, parsed: &Url) -> String {
     if path.is_empty() || path == "/" || path == "/:memory:" {
         return ":memory:".to_string();
     }
-    if path.starts_with("//") {
-        return path[1..].to_string();
-    }
-    path.to_string()
+    let path = if path.starts_with("//") {
+        &path[1..]
+    } else {
+        path
+    };
+    // File URLs are percent encoded. Let the URL library decode paths once,
+    // including native drive letters on Windows and literal percent signs.
+    Url::parse(&format!("file://{path}"))
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
 }
 
 fn bigquery_project_dataset(parsed: &Url) -> (Option<String>, Option<String>) {
@@ -779,10 +799,7 @@ mod tests {
 
     #[test]
     fn preserves_relative_file_urls_and_redacts_secrets() {
-        assert_eq!(
-            spec("duckdb://file.db").uri.as_deref(),
-            Some("file.db")
-        );
+        assert_eq!(spec("duckdb://file.db").uri.as_deref(), Some("file.db"));
         assert_eq!(
             spec("sqlite:///abs/path.db").uri.as_deref(),
             Some("/abs/path.db")

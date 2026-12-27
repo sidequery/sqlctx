@@ -399,6 +399,21 @@ fn http_server_enforces_auth_cors_and_body_limit() {
     assert_eq!(body["error"], "Unauthorized");
     assert!(response.to_ascii_lowercase().contains("www-authenticate"));
 
+    // The embedded UI probes for session exchange, then keeps the bearer
+    // for catalog requests when the backend returns 404.
+    let auth = [("Authorization", "Bearer secret")];
+    let (status, _, _) = http_request_with_headers(&bind, "POST", "/auth/session", None, &auth);
+    assert_eq!(status, 404);
+    for path in ["/describe", "/graph"] {
+        let (status, body, _) = http_request_with_headers(&bind, "GET", path, None, &auth);
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["name"] == "orders"));
+    }
+
     let (status, body, response) = http_request_with_headers(
         &bind,
         "GET",
@@ -536,4 +551,29 @@ fn http_selected_segments_receive_parameter_values() {
     }
     child.kill_and_wait();
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn http_model_details_preserve_roles_and_use_canonical_target_keys() {
+    let bind = free_loopback_addr();
+    let mut command = command_with_clean_sqlctx_env(env!("CARGO_BIN_EXE_sqlctx-server"));
+    command
+        .arg("--models")
+        .arg("../tests/semantic_conformance/fixtures/native/roles.yml")
+        .arg("--bind")
+        .arg(&bind);
+    let mut child = common::ChildGuard::new(command.spawn().unwrap());
+    wait_for_server(&bind);
+    let (status, body, _) = http_request(&bind, "GET", "/models/flights", None);
+    assert_eq!(status, 200, "{body}");
+    let roles = body["relationships"].as_array().unwrap();
+    assert_eq!(roles.len(), 2);
+    for role in ["origin", "destination"] {
+        let details = roles.iter().find(|r| r["name"] == role).unwrap();
+        assert_eq!(
+            details["join_condition"],
+            format!("flights.{role}_id = airports.id")
+        );
+    }
+    child.kill_and_wait();
 }

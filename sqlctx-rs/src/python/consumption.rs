@@ -77,8 +77,8 @@ pub(super) fn format_sql_string_literal(
 
 #[pyfunction]
 fn catalog_literal(value: String, dialect: &str) -> PyResult<String> {
-    let dialect =
-        dialects::parse_dialect(dialect).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let dialect = dialects::parse_dialect(dialect)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     format_sql_string_literal(&value, dialect).map_err(PyValueError::new_err)
 }
 

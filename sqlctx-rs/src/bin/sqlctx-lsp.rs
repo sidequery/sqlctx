@@ -1,7 +1,7 @@
 //! Rust-native LSP server for sqlctx SQL definitions.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value as JsonValue;
 use sqlctx::runtime::parse_sql_statement_blocks_payload;
@@ -747,9 +747,38 @@ fn reference_locations(
     locations
 }
 
+// Keep the version even when an oversized update invalidates the text. A
+// later full snapshot can resume service without closing and reopening.
+struct Snapshot {
+    document: TextDocumentItem,
+    oversized: bool,
+}
+
+impl Snapshot {
+    fn new(mut document: TextDocumentItem) -> Arc<Self> {
+        let oversized = document.text.len() > MAX_DOCUMENT_BYTES;
+        if oversized {
+            document.text = String::new();
+        }
+        Arc::new(Self {
+            document,
+            oversized,
+        })
+    }
+
+    fn active(&self) -> Option<&TextDocumentItem> {
+        (!self.oversized).then_some(&self.document)
+    }
+
+    fn is_current(self: &Arc<Self>, docs: &HashMap<Url, Arc<Snapshot>>) -> bool {
+        docs.get(&self.document.uri)
+            .is_some_and(|current| Arc::ptr_eq(current, self))
+    }
+}
+
 struct Backend {
     client: Client,
-    documents: RwLock<HashMap<Url, TextDocumentItem>>,
+    documents: RwLock<HashMap<Url, Arc<Snapshot>>>,
     publish_gate: tokio::sync::Mutex<()>,
     capabilities: OnceLock<ClientCapabilities>,
 }
@@ -765,22 +794,37 @@ impl Backend {
     }
 
     // Publish diagnostics without holding the documents RwLock across async I/O.
-    // Serialize publishes via publish_gate and re-verify the document version so
-    // stale snapshots never overwrite newer diagnostics or closed documents.
-    async fn publish_snapshot(&self, uri: Url, version: i32, text: String) {
-        let diagnostics = diagnostics_for_text(&text);
-        let versioned = self.supports_versioned_diagnostics();
+    // Version numbers can repeat after a reopen. Verify the exact snapshot
+    // under the publication gate, including empty diagnostics for skipped text.
+    async fn publish_snapshot(&self, snapshot: Arc<Snapshot>) {
+        let diagnostics = snapshot
+            .active()
+            .map(|doc| diagnostics_for_text(&doc.text))
+            .unwrap_or_default();
         let _gate = self.publish_gate.lock().await;
-        let still_current = {
+        {
             let docs = self.documents.read().await;
-            docs.get(&uri).is_some_and(|doc| doc.version == version)
-        };
-        if !still_current {
-            return;
+            if !snapshot.is_current(&docs) {
+                return;
+            }
         }
+        let uri = &snapshot.document.uri;
         self.client
-            .publish_diagnostics(uri, diagnostics, versioned.then_some(version))
+            .publish_diagnostics(
+                uri.clone(),
+                diagnostics,
+                self.supports_versioned_diagnostics()
+                    .then_some(snapshot.document.version),
+            )
             .await;
+        if snapshot.oversized {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("Ignoring document {uri} exceeding {MAX_DOCUMENT_BYTES} bytes"),
+                )
+                .await;
+        }
     }
 
     fn workspace_edit(&self, doc: &TextDocumentItem, edits: Vec<TextEdit>) -> WorkspaceEdit {
@@ -846,28 +890,14 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        let doc = params.text_document;
-        if doc.text.len() > MAX_DOCUMENT_BYTES {
-            self.client
-                .log_message(
-                    MessageType::WARNING,
-                    format!(
-                        "Ignoring document {} exceeding {} bytes",
-                        doc.uri, MAX_DOCUMENT_BYTES
-                    ),
-                )
-                .await;
-            return;
-        }
-        let uri = doc.uri.clone();
-        let version = doc.version;
-        let text = doc.text.clone();
+        let snapshot = Snapshot::new(params.text_document);
+        let uri = snapshot.document.uri.clone();
         let inserted = {
             let mut docs = self.documents.write().await;
             if !docs.contains_key(&uri) && docs.len() >= MAX_OPEN_DOCUMENTS {
                 false
             } else {
-                docs.insert(uri.clone(), doc);
+                docs.insert(uri.clone(), snapshot.clone());
                 true
             }
         };
@@ -883,7 +913,7 @@ impl LanguageServer for Backend {
                 .await;
             return;
         }
-        self.publish_snapshot(uri, version, text).await;
+        self.publish_snapshot(snapshot).await;
     }
 
     async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
@@ -895,43 +925,36 @@ impl LanguageServer for Backend {
         if change.range.is_some() {
             return;
         }
-        if change.text.len() > MAX_DOCUMENT_BYTES {
-            self.client
-                .log_message(
-                    MessageType::WARNING,
-                    format!(
-                        "Ignoring document update for {} exceeding {} bytes",
-                        params.text_document.uri, MAX_DOCUMENT_BYTES
-                    ),
-                )
-                .await;
-            return;
-        }
         let uri = params.text_document.uri;
         let version = params.text_document.version;
         let snapshot = {
             let mut docs = self.documents.write().await;
-            let Some(doc) = docs.get_mut(&uri) else {
+            let Some(previous) = docs.get_mut(&uri) else {
                 return;
             };
-            if version <= doc.version {
+            if version <= previous.document.version {
                 return;
             }
-            doc.version = version;
-            doc.text = change.text;
-            doc.text.clone()
+            *previous = Snapshot::new(TextDocumentItem {
+                uri,
+                version,
+                text: change.text,
+                language_id: previous.document.language_id.clone(),
+            });
+            previous.clone()
         };
-        self.publish_snapshot(uri, version, snapshot).await;
+        self.publish_snapshot(snapshot).await;
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        let snapshot = {
-            let docs = self.documents.read().await;
-            docs.get(&params.text_document.uri)
-                .map(|doc| (doc.uri.clone(), doc.version, doc.text.clone()))
-        };
-        if let Some((uri, version, text)) = snapshot {
-            self.publish_snapshot(uri, version, text).await;
+        let snapshot = self
+            .documents
+            .read()
+            .await
+            .get(&params.text_document.uri)
+            .cloned();
+        if let Some(snapshot) = snapshot {
+            self.publish_snapshot(snapshot).await;
         }
     }
 
@@ -955,7 +978,10 @@ impl LanguageServer for Backend {
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let docs = self.documents.read().await;
-        let Some(doc) = docs.get(&params.text_document_position.text_document.uri) else {
+        let Some(doc) = docs
+            .get(&params.text_document_position.text_document.uri)
+            .and_then(|snapshot| snapshot.active())
+        else {
             return Ok(Some(CompletionResponse::Array(Vec::new())));
         };
         let text = &doc.text;
@@ -997,7 +1023,10 @@ impl LanguageServer for Backend {
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
         let docs = self.documents.read().await;
-        let Some(doc) = docs.get(&params.text_document_position_params.text_document.uri) else {
+        let Some(doc) = docs
+            .get(&params.text_document_position_params.text_document.uri)
+            .and_then(|snapshot| snapshot.active())
+        else {
             return Ok(None);
         };
         let text = &doc.text;
@@ -1038,7 +1067,10 @@ impl LanguageServer for Backend {
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let docs = self.documents.read().await;
-        let Some(doc) = docs.get(&params.text_document.uri) else {
+        let Some(doc) = docs
+            .get(&params.text_document.uri)
+            .and_then(|snapshot| snapshot.active())
+        else {
             return Ok(None);
         };
         let text = &doc.text;
@@ -1063,7 +1095,10 @@ impl LanguageServer for Backend {
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
         let docs = self.documents.read().await;
-        let Some(doc) = docs.get(&params.text_document.uri) else {
+        let Some(doc) = docs
+            .get(&params.text_document.uri)
+            .and_then(|snapshot| snapshot.active())
+        else {
             return Ok(Some(DocumentSymbolResponse::Nested(Vec::new())));
         };
         let text = &doc.text;
@@ -1088,7 +1123,10 @@ impl LanguageServer for Backend {
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
         let docs = self.documents.read().await;
-        let Some(doc) = docs.get(&params.text_document_position_params.text_document.uri) else {
+        let Some(doc) = docs
+            .get(&params.text_document_position_params.text_document.uri)
+            .and_then(|snapshot| snapshot.active())
+        else {
             return Ok(None);
         };
         let text = &doc.text;
@@ -1104,7 +1142,7 @@ impl LanguageServer for Backend {
     ) -> Result<Option<GotoDefinitionResponse>> {
         let docs = self.documents.read().await;
         let uri = params.text_document_position_params.text_document.uri;
-        let Some(doc) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri).and_then(|snapshot| snapshot.active()) else {
             return Ok(None);
         };
         let text = &doc.text;
@@ -1127,7 +1165,7 @@ impl LanguageServer for Backend {
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let docs = self.documents.read().await;
         let uri = params.text_document_position.text_document.uri;
-        let Some(doc) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri).and_then(|snapshot| snapshot.active()) else {
             return Ok(Some(Vec::new()));
         };
         let text = &doc.text;
@@ -1149,7 +1187,7 @@ impl LanguageServer for Backend {
         }
         let docs = self.documents.read().await;
         let uri = params.text_document_position.text_document.uri;
-        let Some(doc) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri).and_then(|snapshot| snapshot.active()) else {
             return Ok(None);
         };
         let text = &doc.text;
@@ -1176,7 +1214,7 @@ impl LanguageServer for Backend {
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let docs = self.documents.read().await;
         let uri = params.text_document.uri;
-        let Some(doc) = docs.get(&uri) else {
+        let Some(doc) = docs.get(&uri).and_then(|snapshot| snapshot.active()) else {
             return Ok(Some(Vec::new()));
         };
         let Some((diagnostic, edit)) =
@@ -1223,6 +1261,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reopened_document_rejects_late_diagnostics_for_the_same_version() {
+        let uri = Url::parse("file:///orders.sql").unwrap();
+        let snapshot = |text: &str| {
+            Snapshot::new(TextDocumentItem {
+                uri: uri.clone(),
+                version: 1,
+                language_id: "sqlctx".into(),
+                text: text.into(),
+            })
+        };
+        let previous = snapshot("MODEL (");
+        let reopened = snapshot("MODEL (name orders, table orders);");
+        let mut docs = HashMap::from([(uri.clone(), previous.clone())]);
+        assert!(previous.is_current(&docs));
+        docs.remove(&uri);
+        docs.insert(uri.clone(), reopened.clone());
+        assert!(reopened.is_current(&docs));
+        assert!(!previous.is_current(&docs));
+    }
+
+    #[test]
     fn missing_name_edit_locates_the_invalid_block_after_comments() {
         for (prefix, line) in [
             ("\n", 1),
@@ -1263,7 +1322,10 @@ mod tests {
     fn completion_context_clamps_huge_line_without_dos() {
         let text = "MODEL (name orders);";
         assert_eq!(get_completion_context(text, u32::MAX, 0), "top_level");
-        assert_eq!(get_completion_context(text, i32::MAX as u32, 0), "top_level");
+        assert_eq!(
+            get_completion_context(text, i32::MAX as u32, 0),
+            "top_level"
+        );
     }
 
     #[test]

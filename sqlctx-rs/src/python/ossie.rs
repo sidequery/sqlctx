@@ -58,8 +58,9 @@ fn ossie_view_ddl(
             if statements.len() != 1 {
                 return Ok(None);
             }
-            let render =
-                |expr: &Expression| dialects::generate_preserving_null_order(expr, dialect, dialect);
+            let render = |expr: &Expression| {
+                dialects::generate_preserving_null_order(expr, dialect, dialect)
+            };
             match statements.remove(0) {
                 Expression::DropView(drop) => {
                     let names: Vec<_> = std::iter::once(&drop.name)
@@ -133,9 +134,7 @@ fn bind(
     }
     node = transform_nodes(node, &mut |child| {
         if let Expression::Table(table) = child {
-            if table.catalog.is_none()
-                && table.schema.is_none()
-                && ctes.contains(&key(&table.name))
+            if table.catalog.is_none() && table.schema.is_none() && ctes.contains(&key(&table.name))
             {
                 return Ok(None);
             }

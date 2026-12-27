@@ -57,7 +57,12 @@ fn snapshot_rewrite_with_warnings(
     native_measure_helpers: bool,
 ) -> SqlctxDiagnosticsResult {
     // Copy FFI inputs inside catch_unwind before entering the protected worker stack.
-    let inputs = guard(|| Ok((optional_arg(snapshot, "snapshot")?, required_arg(sql, "sql")?)));
+    let inputs = guard(|| {
+        Ok((
+            optional_arg(snapshot, "snapshot")?,
+            required_arg(sql, "sql")?,
+        ))
+    });
     diagnostics_result(|| {
         let (snapshot, sql) = inputs?;
         let graph = Snapshot::parse(&snapshot)?.into_graph()?;

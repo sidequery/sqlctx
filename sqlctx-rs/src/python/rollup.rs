@@ -99,8 +99,10 @@ fn duckdb_drop_catalog(py: Python<'_>, table: &str) -> PyResult<String> {
 
 #[pyfunction]
 fn rollup_strict_watermark(py: Python<'_>, source: &str, column: &str) -> PyResult<bool> {
-    py.detach(|| with_semantic_stack(|| Ok(crate::runtime::strict_duckdb_watermark(source, column))))
-        .map_err(invalid)
+    py.detach(|| {
+        with_semantic_stack(|| Ok(crate::runtime::strict_duckdb_watermark(source, column)))
+    })
+    .map_err(invalid)
 }
 
 #[pyfunction]
@@ -118,33 +120,60 @@ fn rollup_bind_source(sql: &str, owner: &str, table_source: bool) -> PyResult<St
     Ok(qualified.replace(&marker, owner))
 }
 
+// Preserve the supported single-column lookup form. All other subqueries
+// need binding information that the rollup matcher does not have.
+fn simple_membership_lookup(predicate: &Expression) -> bool {
+    let Expression::In(set) = predicate else {
+        return false;
+    };
+    let (Expression::Column(outer), Some(Expression::Select(query))) = (&set.this, &set.query)
+    else {
+        return false;
+    };
+    let [Expression::Column(inner)] = query.expressions.as_slice() else {
+        return false;
+    };
+    if inner.table.is_some() || inner.name.name != outer.name.name {
+        return false;
+    }
+    let mut select = query.as_ref().clone();
+    let Some(from) = select.from.take() else {
+        return false;
+    };
+    select.expressions.clear();
+    matches!(from.expressions.as_slice(), [Expression::Table(_)])
+        && select == polyglot_sql::expressions::Select::new()
+}
+
 #[pyfunction]
 fn rollup_filter_columns(py: Python<'_>, sql: &str) -> PyResult<Vec<String>> {
+    py.detach(|| with_semantic_stack(|| checked_filter_columns(sql)))
+        .map_err(invalid)
+}
+
+fn checked_filter_columns(sql: &str) -> Result<Vec<String>> {
     use polyglot_sql::traversal::ExpressionWalk;
-    py.detach(|| {
-        with_semantic_stack(|| {
-            let parsed = parse_semantic_expression(sql)?;
-            if parsed.dfs().any(|node| {
-                matches!(
-                    node,
-                    Expression::Select(_)
-                        | Expression::Subquery(_)
-                        | Expression::Union(_)
-                        | Expression::Intersect(_)
-                        | Expression::Except(_)
-                )
-            }) {
-                return Err(SqlctxError::Validation(
-                    "Subquery predicates cannot be matched to rollups".into(),
-                ));
-            }
-            Ok(core::outer_semantic_column_references(sql)?
-                .into_iter()
-                .map(|column| column.field)
-                .collect())
+    let parsed = parse_semantic_expression(sql)?;
+    if !simple_membership_lookup(&parsed)
+        && parsed.dfs().any(|node| {
+            matches!(
+                node,
+                Expression::Select(_)
+                    | Expression::Subquery(_)
+                    | Expression::Union(_)
+                    | Expression::Intersect(_)
+                    | Expression::Except(_)
+            )
         })
-    })
-    .map_err(invalid)
+    {
+        return Err(SqlctxError::Validation(
+            "Subquery predicates cannot be matched to rollups".into(),
+        ));
+    }
+    Ok(core::outer_semantic_column_references(sql)?
+        .into_iter()
+        .map(|column| column.field)
+        .collect())
 }
 
 #[pyfunction]
@@ -189,4 +218,24 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rollup_bucket_filter, m)?)?;
     m.add_function(wrap_pyfunction!(rollup_normalized_input, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollup_filter_keeps_outer_columns_and_rejects_unsupported_subqueries() {
+        let columns = with_semantic_stack(|| {
+            checked_filter_columns("status IN (SELECT status FROM allowed_statuses)")
+        })
+        .unwrap();
+        assert_eq!(columns, vec!["status"]);
+        for predicate in [
+            "sku = (SELECT max(sku) FROM catalog)",
+            "status IN (SELECT status FROM allowed_statuses WHERE id = orders.id)",
+        ] {
+            assert!(with_semantic_stack(|| checked_filter_columns(predicate)).is_err());
+        }
+    }
 }

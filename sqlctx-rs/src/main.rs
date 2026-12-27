@@ -304,7 +304,9 @@ fn parse_bool_flag_value(flag: &str, raw: &str) -> CliResult<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(format!("{flag} expects a boolean value (true/false), got '{raw}'")),
+        _ => Err(format!(
+            "{flag} expects a boolean value (true/false), got '{raw}'"
+        )),
     }
 }
 
@@ -353,14 +355,19 @@ fn parse_options(args: &[String]) -> CliResult<(ParsedOptions, Vec<String>)> {
                             .or_default()
                             .push(v.to_string());
                         index += 1;
-                    } else if index + 1 < args.len() {
+                    } else {
+                        let value = args
+                            .get(index + 1)
+                            .ok_or_else(|| format!("option '{key}' requires a value"))?;
+                        let next_key = value.split_once('=').map_or(value.as_str(), |(k, _)| k);
+                        if value == "--" || classify_cli_flag(next_key).is_some() {
+                            return Err(format!("option '{key}' requires a value"));
+                        }
                         options
                             .entry(key.to_string())
                             .or_default()
-                            .push(args[index + 1].clone());
+                            .push(value.clone());
                         index += 2;
-                    } else {
-                        return Err(format!("option '{key}' requires a value"));
                     }
                 }
             }
@@ -2328,6 +2335,10 @@ fn prepare_workbench_demo_models_dir() -> CliResult<DemoTempDir> {
 }
 
 fn render_duckdb_connection_url(path: &Path) -> String {
+    #[cfg(feature = "adbc-exec")]
+    if let Ok(url) = url::Url::from_file_path(path) {
+        return format!("duckdb{}", &url[url::Position::AfterScheme..]);
+    }
     let rendered = path.to_string_lossy();
     if path.is_absolute() {
         format!("duckdb://{rendered}")
@@ -2660,14 +2671,20 @@ fn parse_bigquery_history_target(uri: Option<&str>, context: &str) -> CliResult<
             "{context}: BigQuery query-history mode requires a --connection URL or --uri with project information"
         )
     })?;
-    let normalized = raw.strip_prefix("bigquery://").unwrap_or(raw);
-    let (path_part, query_part) = normalized
-        .split_once('?')
-        .map_or((normalized, None), |(path, query)| (path, Some(query)));
-    let project = path_part
-        .split('/')
-        .next()
-        .map(str::trim)
+    let with_scheme;
+    let uri = if raw.contains("://") {
+        raw
+    } else {
+        with_scheme = format!("bigquery://{raw}");
+        &with_scheme
+    };
+    let parsed = url::Url::parse(uri).map_err(|_| format!("{context}: invalid BigQuery URI"))?;
+    // User URLs store the project in the host. The driver form stores it
+    // in the first path segment with an optional endpoint as the host.
+    let project = parsed
+        .host_str()
+        .filter(|host| !host.contains('.'))
+        .or_else(|| parsed.path_segments()?.find(|part| !part.is_empty()))
         .unwrap_or_default();
     if !is_safe_sql_identifier_fragment(project) {
         return Err(format!(
@@ -2676,11 +2693,11 @@ fn parse_bigquery_history_target(uri: Option<&str>, context: &str) -> CliResult<
     }
 
     let mut location = "us".to_string();
-    if let Some(query) = query_part {
-        for (key, value) in parse_query_pairs(query) {
-            if (key == "location" || key == "region") && !value.trim().is_empty() {
-                location = value.trim().to_ascii_lowercase();
-            }
+    for (key, value) in parsed.query_pairs() {
+        if (key.eq_ignore_ascii_case("location") || key.eq_ignore_ascii_case("region"))
+            && !value.trim().is_empty()
+        {
+            location = value.trim().to_ascii_lowercase();
         }
     }
     if !is_safe_sql_identifier_fragment(&location) {
@@ -2880,21 +2897,6 @@ fn normalize_adbc_driver_name(driver: &str) -> String {
 }
 
 #[cfg(feature = "adbc-exec")]
-fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|fragment| !fragment.trim().is_empty())
-        .filter_map(|fragment| {
-            let (key, value) = fragment.split_once('=').unwrap_or((fragment, ""));
-            if key.trim().is_empty() {
-                return None;
-            }
-            Some((key.trim().to_string(), value.to_string()))
-        })
-        .collect()
-}
-
-#[cfg(feature = "adbc-exec")]
 pub(crate) fn parse_connection_url_to_adbc(connection: &str) -> CliResult<AdbcConnectionUrlParts> {
     let spec = ConnectionSpec::from_url(connection).map_err(|err| {
         let redacted = redact_connection_url(connection);
@@ -2903,7 +2905,12 @@ pub(crate) fn parse_connection_url_to_adbc(connection: &str) -> CliResult<AdbcCo
     let db_options = spec
         .database_options
         .into_iter()
-        .map(|(key, value)| (OptionDatabase::from(key.as_str()), OptionValue::String(value)))
+        .map(|(key, value)| {
+            (
+                OptionDatabase::from(key.as_str()),
+                OptionValue::String(value),
+            )
+        })
         .collect();
     Ok((spec.driver, spec.uri, db_options))
 }
@@ -3230,8 +3237,78 @@ SELECT revenue FROM orders
         );
         assert!(pos.is_empty());
 
-        let unknown: Vec<String> = ["--enforce-visibilty"].iter().map(|s| s.to_string()).collect();
+        let unknown: Vec<String> = ["--enforce-visibilty"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert!(super::parse_options(&unknown).is_err());
+    }
+
+    #[test]
+    fn missing_option_values_do_not_consume_switches() {
+        for flag in ["--dry-run", "--dry-run=true", "--"] {
+            let args = ["--output".into(), flag.into()];
+            assert!(super::parse_options(&args)
+                .unwrap_err()
+                .contains("requires a value"));
+        }
+        let (opts, _) = super::parse_options(&["--output=--dry-run".into()]).unwrap();
+        assert_eq!(
+            super::option_value(&opts, "--output").as_deref(),
+            Some("--dry-run")
+        );
+    }
+
+    #[cfg(feature = "adbc-exec")]
+    #[test]
+    fn bigquery_history_uses_project_and_region_from_both_url_forms() {
+        let input = "bigquery://my-proj/dataset?location=EU";
+        let (_, normalized, _) = parse_connection_url_to_adbc(input).unwrap();
+        for uri in [
+            input,
+            normalized.as_deref().unwrap(),
+            "bigquery://example.com/my-proj?Location=EU",
+        ] {
+            let history =
+                super::build_preagg_query_history_sql("bigquery", Some(uri), 7, 10, "test")
+                    .unwrap();
+            assert!(
+                history.contains("my-proj.region-eu.INFORMATION_SCHEMA.JOBS_BY_PROJECT"),
+                "{history}"
+            );
+        }
+    }
+
+    #[cfg(feature = "adbc-exec")]
+    #[test]
+    fn workbench_file_url_roundtrips_special_characters() {
+        let path = std::env::temp_dir().join("My Data 東京 %20 #1.duckdb");
+        let url = render_duckdb_connection_url(&path);
+        let (_, uri, _) = parse_connection_url_to_adbc(&url).unwrap();
+        assert_eq!(uri.as_deref(), path.to_str());
+    }
+
+    #[cfg(feature = "adbc-exec")]
+    #[test]
+    fn cli_connection_url_preserves_duckdb_options_and_direct_schemes() {
+        use adbc_core::options::OptionValue;
+        let (_, uri, options) = parse_connection_url_to_adbc(
+            "duckdb:///srv/warehouse.duckdb?access_mode=read_only&threads=1",
+        )
+        .unwrap();
+        assert_eq!(uri.as_deref(), Some("/srv/warehouse.duckdb"));
+        assert_eq!(options.len(), 2);
+        for (name, expected) in [("access_mode", "read_only"), ("threads", "1")] {
+            assert!(options.iter().any(|(key, val)| key.as_ref() == name
+                && matches!(val, OptionValue::String(v) if v == expected)));
+        }
+        assert!(parse_connection_url_to_adbc("duckdb:///data.db?entrypoint=other").is_err());
+        let (_, memory, _) = parse_connection_url_to_adbc("duckdb://:memory:").unwrap();
+        assert_eq!(memory.as_deref(), Some(":memory:"));
+        let spark = "spark://host:10000/db";
+        let (driver, uri, _) = parse_connection_url_to_adbc(spark).unwrap();
+        assert_eq!(driver, "spark");
+        assert_eq!(uri.as_deref(), Some(spark));
     }
 
     #[test]
@@ -3251,10 +3328,11 @@ SELECT revenue FROM orders
     #[test]
     fn preagg_identifier_validation_and_quoted_guard_suffix() {
         assert!(super::validate_sql_identifier_part("analytics_db", "--preagg-database").is_ok());
-        assert!(
-            super::validate_sql_identifier_part("db; DROP TABLE users --", "--preagg-database")
-                .is_err()
-        );
+        assert!(super::validate_sql_identifier_part(
+            "db; DROP TABLE users --",
+            "--preagg-database"
+        )
+        .is_err());
         assert_eq!(
             super::append_table_suffix("\"main\".\"orders\"", "__sqlctx_refresh_guard"),
             "\"main\".\"orders__sqlctx_refresh_guard\""

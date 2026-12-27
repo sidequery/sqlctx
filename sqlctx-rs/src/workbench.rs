@@ -214,10 +214,7 @@ impl fmt::Debug for WorkbenchApp {
             .field("should_quit", &self.should_quit)
             .field(
                 "connection",
-                &self
-                    .connection
-                    .as_deref()
-                    .map(super::redact_connection_url),
+                &self.connection.as_deref().map(super::redact_connection_url),
             )
             .field("chart_mode", &self.chart_mode)
             .finish()
@@ -723,7 +720,8 @@ impl WorkbenchApp {
             MouseEventKind::ScrollUp => {
                 if rect_contains(rects.models, col, row) && !self.models.is_empty() {
                     self.selected_model_index = self.selected_model_index.saturating_sub(1);
-                    self.model_list_state.select(Some(self.selected_model_index));
+                    self.model_list_state
+                        .select(Some(self.selected_model_index));
                 }
                 return;
             }
@@ -731,7 +729,8 @@ impl WorkbenchApp {
                 if rect_contains(rects.models, col, row) && !self.models.is_empty() {
                     self.selected_model_index =
                         (self.selected_model_index + 1).min(self.models.len() - 1);
-                    self.model_list_state.select(Some(self.selected_model_index));
+                    self.model_list_state
+                        .select(Some(self.selected_model_index));
                 }
                 return;
             }

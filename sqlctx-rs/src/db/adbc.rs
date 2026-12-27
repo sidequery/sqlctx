@@ -17,6 +17,7 @@ use arrow_schema::{DataType, Schema, TimeUnit};
 use chrono::{DateTime, NaiveDate, NaiveTime};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::core::SemanticGraph;
 use crate::error::{Result, SqlctxError};
@@ -25,7 +26,8 @@ use crate::sql::{QueryRewriter, SemanticQuery, SqlGenerator};
 use super::result::ExecutionResult;
 use super::url::ConnectionSpec;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(untagged)]
 pub enum AdbcValue {
     Null,
     Bool(bool),
@@ -347,12 +349,106 @@ fn database_option_key(key: &str) -> OptionDatabase {
     }
 }
 
-fn approx_value_bytes(value: &AdbcValue) -> usize {
-    match value {
-        AdbcValue::Null | AdbcValue::Bool(_) => 8,
-        AdbcValue::I64(_) | AdbcValue::U64(_) | AdbcValue::F64(_) => 16,
-        AdbcValue::String(s) => 24 + s.len(),
-        AdbcValue::Bytes(b) => 24 + b.len(),
+/// One cancellation handle per query. A weak reference avoids extending the
+/// driver lifetime if the response body outlives the producer.
+#[derive(Clone, Default)]
+pub struct AdbcCancellation {
+    state: Arc<Mutex<CancellationState>>,
+}
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: bool,
+    connection: Weak<ManagedConnection>,
+}
+
+impl AdbcCancellation {
+    /// Interrupt a pending read on an ADBC 1.1 driver. Run on a blocking
+    /// thread as cancellation can itself wait on the driver.
+    pub fn cancel(&self) {
+        let connection = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.cancelled = true;
+            std::mem::take(&mut state.connection).upgrade()
+        };
+        if let Some(connection) = connection {
+            let _ = connection.as_ref().clone().cancel();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(SqlctxError::Database("Arrow stream cancelled".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Count actual UTF-8 output without allocating a second copy of the payload.
+struct JsonBudget {
+    remaining: usize,
+    limit: usize,
+}
+
+impl JsonBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            limit,
+        }
+    }
+
+    fn exceeded(&self) -> SqlctxError {
+        SqlctxError::InvalidConfig(format!(
+            "query result exceeded maximum response size ({} bytes)",
+            self.limit
+        ))
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| self.exceeded())?;
+        Ok(())
+    }
+
+    fn measure(&mut self, value: &impl serde::Serialize) -> Result<()> {
+        serde_json::to_writer(&mut *self, value).map_err(|err| {
+            if err.is_io() {
+                self.exceeded()
+            } else {
+                adbc_error("failed serializing query result", err)
+            }
+        })
+    }
+}
+
+impl Write for JsonBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("JSON byte limit reached"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl AdbcExecutionResult {
+    /// Check the final transport envelope, including SQL, metadata and escaping.
+    pub fn check_json_size(response: &impl serde::Serialize, max_bytes: usize) -> Result<()> {
+        JsonBudget::new(max_bytes).measure(response)
     }
 }
 
@@ -374,12 +470,35 @@ impl AdbcExecutionRequest {
         max_rows: Option<usize>,
         max_bytes: Option<usize>,
         on_ready: R,
-        mut on_chunk: W,
+        on_chunk: W,
     ) -> Result<usize>
     where
         R: FnOnce(),
         W: FnMut(Vec<u8>) -> std::result::Result<(), ()>,
     {
+        self.stream_arrow_ipc_cancellable(
+            max_rows,
+            max_bytes,
+            on_ready,
+            on_chunk,
+            &AdbcCancellation::default(),
+        )
+    }
+
+    /// Stream IPC with best-effort driver cancellation during batch reads.
+    pub fn stream_arrow_ipc_cancellable<R, W>(
+        self,
+        max_rows: Option<usize>,
+        max_bytes: Option<usize>,
+        on_ready: R,
+        mut on_chunk: W,
+        cancellation: &AdbcCancellation,
+    ) -> Result<usize>
+    where
+        R: FnOnce(),
+        W: FnMut(Vec<u8>) -> std::result::Result<(), ()>,
+    {
+        cancellation.check()?;
         let AdbcExecutionRequest {
             driver,
             sql,
@@ -420,10 +539,21 @@ impl AdbcExecutionRequest {
         statement
             .set_sql_query(&sql)
             .map_err(|e| adbc_error("failed to set SQL query", e))?;
+        // Each request owns its connection. The driver's statement mutex is
+        // held through execute(), so cancellation must use the independent
+        // connection handle, which also remains valid during batch reads.
+        let cancel_target = Arc::new(connection);
+        cancellation
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connection = Arc::downgrade(&cancel_target);
+        cancellation.check()?;
         let mut reader = statement
             .execute()
             .map_err(|e| adbc_error("failed to execute SQL query", e))?;
 
+        cancellation.check()?;
         let schema = reader.schema();
         struct CallbackWriter<F> {
             buf: Vec<u8>,
@@ -478,10 +608,15 @@ impl AdbcExecutionRequest {
         };
         let mut writer = StreamWriter::try_new(cb_writer, &schema)
             .map_err(|e| adbc_error("failed to create Arrow IPC writer", e))?;
-        let _ = writer.get_mut().flush();
+        writer
+            .get_mut()
+            .flush()
+            .map_err(|e| adbc_error("failed sending Arrow schema", e))?;
 
         let mut row_count = 0usize;
-        for batch in &mut reader {
+        loop {
+            cancellation.check()?;
+            let Some(batch) = reader.next() else { break };
             let batch = batch.map_err(|e| adbc_error("failed reading Arrow batch", e))?;
             row_count = row_count.saturating_add(batch.num_rows());
             if let Some(limit) = max_rows {
@@ -494,9 +629,10 @@ impl AdbcExecutionRequest {
             writer
                 .write(&batch)
                 .map_err(|e| adbc_error("failed writing Arrow IPC batch", e))?;
-            if writer.get_mut().flush().is_err() {
-                return Ok(row_count);
-            }
+            writer
+                .get_mut()
+                .flush()
+                .map_err(|e| adbc_error("failed sending Arrow batch", e))?;
         }
         writer
             .finish()
@@ -504,7 +640,9 @@ impl AdbcExecutionRequest {
         let mut inner = writer
             .into_inner()
             .map_err(|e| adbc_error("failed finishing Arrow IPC stream", e))?;
-        let _ = inner.flush();
+        inner
+            .flush()
+            .map_err(|e| adbc_error("failed sending Arrow end marker", e))?;
         Ok(row_count)
     }
 }
@@ -569,7 +707,21 @@ fn execute_with_adbc_limits(
         .collect();
 
     let mut rows: Vec<Vec<AdbcValue>> = Vec::new();
-    let mut approx_bytes: usize = 0;
+    // Charge rows while consuming batches, before the server clones column
+    // names or expands binary cells into arrays of JSON numbers.
+    let mut budget = max_bytes.map(JsonBudget::new);
+    let mut row_overhead = 2usize; // braces
+    if let Some(budget) = &mut budget {
+        // An empty result serializes no column names. Measure the per-row
+        // overhead independently and only charge it for materialized rows.
+        let mut names = JsonBudget::new(usize::MAX);
+        for (index, field) in fields.iter().enumerate() {
+            names.measure(field.name())?;
+            names.charge(1 + usize::from(index != 0))?; // colon and comma
+        }
+        row_overhead = row_overhead.saturating_add(names.limit - names.remaining);
+        budget.charge(2)?; // array brackets
+    }
     for batch in &mut reader {
         let batch = batch.map_err(|e| adbc_error("failed reading Arrow batch", e))?;
         if batch.num_columns() > fields.len() {
@@ -586,6 +738,9 @@ fn execute_with_adbc_limits(
                     )));
                 }
             }
+            if let Some(budget) = &mut budget {
+                budget.charge(row_overhead.saturating_add(usize::from(!rows.is_empty())))?;
+            }
             let mut values: Vec<AdbcValue> = Vec::with_capacity(batch.num_columns());
             for col_index in 0..batch.num_columns() {
                 let field = fields.get(col_index).ok_or_else(|| {
@@ -593,15 +748,10 @@ fn execute_with_adbc_limits(
                 })?;
                 let array = batch.column(col_index);
                 let cell = array_cell_to_value(array.as_ref(), field.data_type(), row_index)?;
-                approx_bytes = approx_bytes.saturating_add(approx_value_bytes(&cell));
-                values.push(cell);
-            }
-            if let Some(limit) = max_bytes {
-                if approx_bytes > limit {
-                    return Err(SqlctxError::InvalidConfig(format!(
-                        "query result exceeded maximum response size ({limit} bytes)"
-                    )));
+                if let Some(budget) = &mut budget {
+                    budget.measure(&cell)?;
                 }
+                values.push(cell);
             }
             rows.push(values);
         }
@@ -684,7 +834,7 @@ pub fn write_adbc_arrow_ipc<W: Write>(request: AdbcExecutionRequest, writer: W) 
 }
 
 fn format_decimal_digits(negative: bool, digits: String, scale: i8) -> String {
-    if digits == "0" {
+    if scale <= 0 && digits == "0" {
         return "0".to_string();
     }
     if scale <= 0 {
@@ -1041,71 +1191,60 @@ fn array_cell_to_value(
                 "unsupported Time64 unit in Rust ADBC executor".to_string(),
             )),
         },
-        DataType::List(field) => {
-            let list = array
-                .as_any()
-                .downcast_ref::<arrow_array::ListArray>()
-                .ok_or_else(|| downcast_error("List"))?;
-            let child = list.value(row_index);
-            let mut items = Vec::with_capacity(child.len());
-            for i in 0..child.len() {
-                items.push(adbc_value_to_json(array_cell_to_value(
-                    child.as_ref(),
-                    field.data_type(),
-                    i,
-                )?));
-            }
-            Ok(AdbcValue::String(serde_json::Value::Array(items).to_string()))
-        }
-        DataType::LargeList(field) => {
-            let list = array
-                .as_any()
-                .downcast_ref::<arrow_array::LargeListArray>()
-                .ok_or_else(|| downcast_error("LargeList"))?;
-            let child = list.value(row_index);
-            let mut items = Vec::with_capacity(child.len());
-            for i in 0..child.len() {
-                items.push(adbc_value_to_json(array_cell_to_value(
-                    child.as_ref(),
-                    field.data_type(),
-                    i,
-                )?));
-            }
-            Ok(AdbcValue::String(serde_json::Value::Array(items).to_string()))
-        }
-        DataType::FixedSizeList(field, _) => {
-            let list = array
-                .as_any()
-                .downcast_ref::<arrow_array::FixedSizeListArray>()
-                .ok_or_else(|| downcast_error("FixedSizeList"))?;
-            let child = list.value(row_index);
-            let mut items = Vec::with_capacity(child.len());
-            for i in 0..child.len() {
-                items.push(adbc_value_to_json(array_cell_to_value(
-                    child.as_ref(),
-                    field.data_type(),
-                    i,
-                )?));
-            }
-            Ok(AdbcValue::String(serde_json::Value::Array(items).to_string()))
-        }
-        DataType::Struct(fields) => {
-            let struct_array = array
-                .as_any()
-                .downcast_ref::<arrow_array::StructArray>()
-                .ok_or_else(|| downcast_error("Struct"))?;
-            let mut map = serde_json::Map::with_capacity(fields.len());
-            for (idx, field) in fields.iter().enumerate() {
-                let col = struct_array.column(idx);
-                let val = array_cell_to_value(col.as_ref(), field.data_type(), row_index)?;
-                map.insert(field.name().clone(), adbc_value_to_json(val));
-            }
-            Ok(AdbcValue::String(serde_json::Value::Object(map).to_string()))
-        }
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::Struct(_) => Ok(AdbcValue::String(
+            array_cell_to_json(array, row_index)?.to_string(),
+        )),
         _ => Err(SqlctxError::InvalidConfig(format!(
             "unsupported Arrow datatype in Rust ADBC executor: {data_type:?}"
         ))),
     }
+}
+
+// Only the outer collection is encoded as a string in the flat ADBC API.
+// Keep nested collections typed until that last serialization.
+fn array_cell_to_json(array: &dyn Array, row: usize) -> Result<serde_json::Value> {
+    if array.is_null(row) {
+        return Ok(serde_json::Value::Null);
+    }
+    let child = match array.data_type() {
+        DataType::List(_) => array
+            .as_any()
+            .downcast_ref::<arrow_array::ListArray>()
+            .ok_or_else(|| downcast_error("List"))?
+            .value(row),
+        DataType::LargeList(_) => array
+            .as_any()
+            .downcast_ref::<arrow_array::LargeListArray>()
+            .ok_or_else(|| downcast_error("LargeList"))?
+            .value(row),
+        DataType::FixedSizeList(_, _) => array
+            .as_any()
+            .downcast_ref::<arrow_array::FixedSizeListArray>()
+            .ok_or_else(|| downcast_error("FixedSizeList"))?
+            .value(row),
+        DataType::Struct(fields) => {
+            let structure = array
+                .as_any()
+                .downcast_ref::<arrow_array::StructArray>()
+                .ok_or_else(|| downcast_error("Struct"))?;
+            let mut object = serde_json::Map::with_capacity(fields.len());
+            for (field, column) in fields.iter().zip(structure.columns()) {
+                object.insert(
+                    field.name().clone(),
+                    array_cell_to_json(column.as_ref(), row)?,
+                );
+            }
+            return Ok(serde_json::Value::Object(object));
+        }
+        ty => return Ok(adbc_value_to_json(array_cell_to_value(array, ty, row)?)),
+    };
+    let items = (0..child.len())
+        .map(|i| array_cell_to_json(child.as_ref(), i))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::Value::Array(items))
 }
 
 fn adbc_value_to_json(value: AdbcValue) -> serde_json::Value {
@@ -1129,7 +1268,6 @@ fn adbc_value_to_json(value: AdbcValue) -> serde_json::Value {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field};
-    use std::sync::Arc;
 
     fn assert_single_string_database_option(
         options: &[(OptionDatabase, OptionValue)],
@@ -1225,6 +1363,9 @@ mod tests {
             format!("{}{}", i128::MAX, "0".repeat(40))
         );
         assert_eq!(decimal128_to_string(0, -10), "0");
+        assert_eq!(decimal128_to_string(0, 2), "0.00");
+        assert_eq!(decimal256_to_string(0, 2), "0.00");
+        assert_eq!(decimal256_to_string(0, -10), "0");
     }
 
     #[test]
@@ -1290,6 +1431,72 @@ mod tests {
             array_cell_to_value(&struct_array, &struct_dt, 0).unwrap(),
             AdbcValue::String("{\"k\":\"v\"}".to_string())
         );
+    }
+
+    #[test]
+    fn nested_arrow_cells_preserve_json_types() {
+        use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
+        let fields = vec![Field::new("label", DataType::Utf8, true)];
+        let mut list = ListBuilder::new(StructBuilder::from_fields(fields, 1));
+        list.values()
+            .field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("[text]");
+        list.values().append(true);
+        list.append(true);
+        let list = list.finish();
+        let outer = arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("rows", list.data_type().clone(), true)),
+            Arc::new(list.clone()) as Arc<dyn Array>,
+        )]);
+        let decode = |array: &dyn Array| {
+            let AdbcValue::String(text) = array_cell_to_value(array, array.data_type(), 0).unwrap()
+            else {
+                panic!("expected JSON string")
+            };
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        assert_eq!(decode(&list), serde_json::json!([{"label": "[text]"}]));
+        assert_eq!(
+            decode(&outer),
+            serde_json::json!({"rows": [{"label": "[text]"}]})
+        );
+    }
+
+    #[test]
+    fn json_budget_counts_escaped_text_binary_names_and_envelopes() {
+        let name = "customer_".repeat(30);
+        let row =
+            serde_json::json!({(name): AdbcValue::Bytes(vec![255; 1024]), "label": "é\\\"\n"});
+        let payload = serde_json::json!({"rows": [row, row], "sql": "select 1", "row_count": 2});
+        let encoded = serde_json::to_vec(&payload).unwrap();
+        assert!(encoded.len() > 8192);
+        assert!(AdbcExecutionResult::check_json_size(&payload, encoded.len()).is_ok());
+        assert!(AdbcExecutionResult::check_json_size(&payload, encoded.len() - 1).is_err());
+    }
+
+    #[test]
+    fn cancelled_arrow_request_stops_before_driver_access() {
+        let handle = AdbcCancellation::default();
+        handle.clone().cancel();
+        let request = AdbcExecutionRequest {
+            driver: "duckdb".into(),
+            sql: "SELECT 1".into(),
+            uri: None,
+            entrypoint: None,
+            database_options: vec![],
+            connection_options: vec![],
+        };
+        let error = request
+            .stream_arrow_ipc_cancellable(
+                None,
+                None,
+                || panic!("cancelled request became ready"),
+                |_| Ok(()),
+                &handle,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
     }
 
     #[test]

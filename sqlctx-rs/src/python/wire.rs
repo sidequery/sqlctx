@@ -38,7 +38,11 @@ fn wire_tokens(sql: &str, dialect: &str) -> PyResult<Vec<WireToken>> {
         .collect())
 }
 
-fn wire_cast_sql(value: String, target: &str, dialect: &str) -> std::result::Result<String, String> {
+fn wire_cast_sql(
+    value: String,
+    target: &str,
+    dialect: &str,
+) -> std::result::Result<String, String> {
     let dialect = dialects::parse_dialect(dialect).map_err(|e| e.to_string())?;
     let to = match target {
         "date" => DataType::Date,
@@ -211,22 +215,23 @@ mod tests {
 
     #[test]
     fn wire_cast_tsql_timestamptz_uses_datetimeoffset() {
-        let sql = wire_cast_sql(
-            "2024-01-01T12:00:00+02:00".into(),
-            "timestamptz",
-            "tsql",
-        )
-        .unwrap();
+        let sql = wire_cast_sql("2024-01-01T12:00:00+02:00".into(), "timestamptz", "tsql").unwrap();
         assert!(sql.contains("DATETIMEOFFSET"), "{sql}");
     }
 
     #[test]
     fn wire_cast_escapes_redshift_doris_and_starrocks_literals() {
         let redshift = wire_cast_sql("' OR 1=1 --".into(), "date", "redshift").unwrap();
-        assert!(redshift.starts_with("CAST(''' OR 1=1 --' AS "), "{redshift}");
+        assert!(
+            redshift.starts_with("CAST(''' OR 1=1 --' AS "),
+            "{redshift}"
+        );
         let doris = wire_cast_sql(r"\' OR 1=1 --".into(), "date", "doris").unwrap();
         assert!(doris.starts_with(r"CAST('\\'' OR 1=1 --' AS "), "{doris}");
         let starrocks = wire_cast_sql(r"\' OR 1=1 --".into(), "date", "starrocks").unwrap();
-        assert!(starrocks.starts_with(r"CAST('\\'' OR 1=1 --' AS "), "{starrocks}");
+        assert!(
+            starrocks.starts_with(r"CAST('\\'' OR 1=1 --' AS "),
+            "{starrocks}"
+        );
     }
 }
