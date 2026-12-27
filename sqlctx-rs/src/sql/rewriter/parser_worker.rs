@@ -7,8 +7,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use polyglot_sql::Expression;
-
 use crate::error::{Result, SqlctxError};
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -35,15 +33,19 @@ impl WorkerPool {
             let max_workers = std::thread::available_parallelism()
                 .map(|count| count.get().clamp(2, 8))
                 .unwrap_or(4);
-            WorkerPool {
-                state: Mutex::new(PoolState {
-                    idle: Vec::new(),
-                    total: 0,
-                    max_workers,
-                }),
-                available: Condvar::new(),
-            }
+            Self::new(max_workers)
         })
+    }
+
+    fn new(max_workers: usize) -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                idle: Vec::new(),
+                total: 0,
+                max_workers,
+            }),
+            available: Condvar::new(),
+        }
     }
 
     fn spawn_worker() -> Result<WorkerHandle> {
@@ -161,7 +163,13 @@ pub(super) fn run_with_result<T: Send + 'static>(
         return guarded_run(work);
     }
 
-    let pool = WorkerPool::global();
+    run_in_pool(WorkerPool::global(), work)
+}
+
+fn run_in_pool<T: Send + 'static>(
+    pool: &WorkerPool,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     let mut handle = pool.checkout()?;
     let (result_tx, result_rx) = mpsc::channel();
     let job: Job = Box::new(move || {
@@ -203,46 +211,39 @@ pub(super) fn run_with_result<T: Send + 'static>(
     }
 }
 
-pub(super) fn run(
-    parse: impl FnOnce() -> Result<Vec<Expression>> + Send + 'static,
-) -> Result<Vec<Expression>> {
-    run_with_result(parse)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
     fn worker_id() -> std::thread::ThreadId {
-        let (sender, receiver) = mpsc::channel();
-        run(move || {
-            sender.send(std::thread::current().id()).unwrap();
-            Ok(vec![])
-        })
-        .unwrap();
-        receiver.recv().unwrap()
+        run_with_result(|| Ok(std::thread::current().id())).unwrap()
     }
 
     #[test]
     fn reuses_worker_after_success_error_and_panic() {
-        let id = worker_id();
+        // Other tests submit work concurrently. Only an isolated pool
+        // guarantees the same worker across separate checkouts.
+        let pool = WorkerPool::new(1);
+        let pool_id = || run_in_pool(&pool, || Ok(std::thread::current().id())).unwrap();
+        let id = pool_id();
         assert_ne!(id, std::thread::current().id());
-        assert_eq!(worker_id(), id);
-        let error = run(|| Err(SqlctxError::SqlParse("bad SQL".into()))).unwrap_err();
+        assert_eq!(pool_id(), id);
+        let error =
+            run_in_pool::<()>(&pool, || Err(SqlctxError::SqlParse("bad SQL".into()))).unwrap_err();
         assert!(error.to_string().contains("bad SQL"));
-        let error = run(|| panic!("parser panic regression")).unwrap_err();
+        let error = run_in_pool::<()>(&pool, || panic!("parser panic regression")).unwrap_err();
         assert!(error
             .to_string()
             .contains("Polyglot parser thread panicked"));
-        assert_eq!(worker_id(), id);
+        assert_eq!(pool_id(), id);
     }
 
     #[test]
     fn nested_parser_calls_use_current_worker() {
-        run(|| {
+        run_with_result(|| {
             assert_eq!(worker_id(), std::thread::current().id());
-            Ok(vec![])
+            Ok(())
         })
         .unwrap();
     }
@@ -252,10 +253,10 @@ mod tests {
         let (started, started_receiver) = mpsc::channel();
         let (release, release_receiver) = mpsc::channel();
         let blocked = std::thread::spawn(move || {
-            run(move || {
+            run_with_result(move || {
                 started.send(()).unwrap();
                 release_receiver.recv().unwrap();
-                Ok(vec![])
+                Ok(())
             })
         });
         started_receiver
@@ -263,7 +264,10 @@ mod tests {
             .unwrap();
         let (finished, finished_receiver) = mpsc::channel();
         let independent = std::thread::spawn(move || {
-            let result = super::super::parse_sql_with_large_stack("SELECT 1");
+            let result = super::super::parse_sql_with_dialect(
+                "SELECT 1",
+                polyglot_sql::DialectType::Generic,
+            );
             finished
                 .send(result.map(|statements| statements.len()))
                 .unwrap();

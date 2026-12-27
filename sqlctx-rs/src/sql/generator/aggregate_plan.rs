@@ -863,6 +863,16 @@ pub(super) fn try_generate(
     generate_populations(generator, query, false)
 }
 
+/// A native fanout request must split actual aggregate leaves. Falling back
+/// to the unchanged query would select the same route recursively.
+pub(super) fn generate_fanout(
+    generator: &SqlGenerator<'_>,
+    query: &SemanticQuery,
+) -> Result<String> {
+    generate_populations(generator, query, false)?
+        .ok_or_else(|| unsupported("cross_grain_query_shape"))
+}
+
 fn generate_populations(
     generator: &SqlGenerator<'_>,
     query: &SemanticQuery,
@@ -1558,7 +1568,12 @@ fn generate_populations(
         }));
         sql.push_str(&format!("\n{}", generator.emit_expression(&clause)?));
     }
-    generator.append_limit_offset(&mut sql, query.limit, query.offset, !query.order_by.is_empty());
+    generator.append_limit_offset(
+        &mut sql,
+        query.limit,
+        query.offset,
+        !query.order_by.is_empty(),
+    );
     if used_rollup {
         sql.push_str(ROLLUP_MARKER);
     }

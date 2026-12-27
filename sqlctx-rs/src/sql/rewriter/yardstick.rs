@@ -559,8 +559,7 @@ impl Lowerer<'_, '_> {
                     } else {
                         next
                     };
-                    window =
-                        Some(sql[stream[index].span.start..stream[end].span.end].to_owned());
+                    window = Some(sql[stream[index].span.start..stream[end].span.end].to_owned());
                 }
                 if stream
                     .get(end + 1)
@@ -2691,12 +2690,11 @@ impl Lowerer<'_, '_> {
                                             .get_dimension(&name)
                                             .filter(|_| !membership::projected(model))
                                         {
-                                            let expression = self.expression(
-                                                &substitute_model_alias(
+                                            let expression =
+                                                self.expression(&substitute_model_alias(
                                                     dimension.sql_expr(),
                                                     alias,
-                                                )?,
-                                            )?;
+                                                )?)?;
                                             return self.remap(
                                                 expression,
                                                 &[model_name, alias],

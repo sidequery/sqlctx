@@ -487,6 +487,13 @@ pub(super) fn try_generate(
             .iter()
             .map(|dimension| quote(&dimension.alias))
             .collect();
+        let projection = grouped_selects
+            .iter()
+            .cloned()
+            .chain(metrics.iter().map(|metric| quote(&metric.alias)))
+            .chain(std::iter::once("_is_total".to_string()))
+            .collect::<Vec<_>>()
+            .join(", ");
         grouped_selects.extend(metric_selections.iter().cloned());
         grouped_selects.push("0 AS _is_total".to_string());
 
@@ -498,7 +505,7 @@ pub(super) fn try_generate(
         total_selects.push("1 AS _is_total".to_string());
 
         format!(
-            "WITH __snapshot_rows AS (\n{raw}\n)\nSELECT * FROM (\nSELECT {}\nFROM (SELECT {}\nFROM __snapshot_rows) AS __snapshot_values\nGROUP BY {positions}{having_clause}\nUNION ALL\nSELECT {}\nFROM (SELECT {}\nFROM __snapshot_rows) AS __snapshot_total\n) AS __snapshot_totals",
+            "WITH __snapshot_rows AS (\n{raw}\n)\nSELECT {projection} FROM (\nSELECT {}\nFROM (SELECT {}\nFROM __snapshot_rows) AS __snapshot_values\nGROUP BY {positions}{having_clause}\nUNION ALL\nSELECT {}\nFROM (SELECT {}\nFROM __snapshot_rows) AS __snapshot_total{having_clause}\n) AS __snapshot_totals",
             grouped_selects.join(", "),
             marked.join(", "),
             total_selects.join(", "),
@@ -547,7 +554,11 @@ pub(super) fn try_generate(
                     .map(|(_, parsed)| &parsed.alias)
             })
             .ok_or_else(|| unsupported("order_by"))?;
-        ordering.push(format!("{} {direction}", quote(alias)).trim_end().to_owned());
+        ordering.push(
+            format!("{} {direction}", quote(alias))
+                .trim_end()
+                .to_owned(),
+        );
     }
     if !ordering.is_empty() {
         sql.push_str(&format!("\nORDER BY {}", ordering.join(", ")));

@@ -305,12 +305,9 @@ fn ossie_input(source: &str, dialect: DialectType) -> Result<Vec<Expression>> {
         parse_rewrite_input(&source, dialect)?
     } else {
         let authored = source.to_owned();
-        let parsed = run_parser(move || {
-            Ok(vec![crate::semantic_input::dialects::parse(
-                &authored, dialect,
-            )?])
-        })?
-        .remove(0);
+        let parsed = run_with_large_stack(move || {
+            crate::semantic_input::dialects::parse(&authored, dialect)
+        })?;
         // Snowflake's generator omits WINDOW declarations. Resolve them in
         // their authored SELECT scope before any dialect generation can lose them.
         let parsed = inline_declared_windows(parsed)?;
@@ -2988,7 +2985,10 @@ fn byte_offset(offsets: &[usize], index: usize) -> Result<usize> {
         .ok_or_else(|| error("token span out of bounds"))
 }
 
-fn apply_non_overlapping_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> Result<String> {
+fn apply_non_overlapping_edits(
+    source: &str,
+    mut edits: Vec<(usize, usize, String)>,
+) -> Result<String> {
     edits.sort_by_key(|(start, end, _)| (*start, *end));
     let mut prev_end = 0usize;
     for &(start, end, _) in &edits {
@@ -3783,7 +3783,9 @@ mod view_binding_tests {
         .unwrap();
         assert!(had_measure);
         assert!(
-            rewritten.to_ascii_uppercase().contains("SELECT DISTINCT TO_MEASURE("),
+            rewritten
+                .to_ascii_uppercase()
+                .contains("SELECT DISTINCT TO_MEASURE("),
             "DISTINCT must stay outside TO_MEASURE: {rewritten}"
         );
     }

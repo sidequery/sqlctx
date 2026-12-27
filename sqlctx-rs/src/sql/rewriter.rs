@@ -223,18 +223,14 @@ impl<'a> QueryRewriter<'a> {
     }
 }
 
-pub(super) fn parse_sql_with_large_stack(sql: &str) -> Result<Vec<Expression>> {
-    parse_sql_with_dialect(sql, DialectType::Generic)
-}
-
 fn parse_sql_with_dialect(sql: &str, dialect: DialectType) -> Result<Vec<Expression>> {
     let sql = sql.to_owned();
-    run_parser(move || polyglot_parse(&sql, dialect))
+    run_with_large_stack(move || polyglot_parse(&sql, dialect))
 }
 
 fn parse_rewrite_input(sql: &str, input_dialect: DialectType) -> Result<Vec<Expression>> {
     let sql = sql.to_owned();
-    run_parser(move || {
+    run_with_large_stack(move || {
         // Transpilation invokes the same recursive parser as the final parse.
         // Keep both stages on the established parser worker; running source
         // normalization on the caller bypassed its stack protection.
@@ -255,12 +251,6 @@ pub(super) fn run_with_large_stack<T: Send + 'static>(
     {
         parser_worker::run_with_result(work)
     }
-}
-
-fn run_parser(
-    parse: impl FnOnce() -> Result<Vec<Expression>> + Send + 'static,
-) -> Result<Vec<Expression>> {
-    run_with_large_stack(parse)
 }
 
 fn resolve_model_ref<'a>(

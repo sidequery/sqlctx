@@ -232,7 +232,10 @@ fn wide_edges(graph: &SemanticGraph) -> HashMap<String, Vec<Edge>> {
             || rel.primary_key.is_some()
         {
             rel.primary_key_columns()
-        } else if let Some(pks) = pk_model.map(Model::primary_keys).filter(|pks| !pks.is_empty()) {
+        } else if let Some(pks) = pk_model
+            .map(Model::primary_keys)
+            .filter(|pks| !pks.is_empty())
+        {
             pks
         } else {
             rel.primary_key_columns()
@@ -250,7 +253,10 @@ fn wide_edges(graph: &SemanticGraph) -> HashMap<String, Vec<Edge>> {
                 let (from_keys, to_keys) = if rel.r#type == RelationshipType::OneToOne {
                     (resolved_pk(rel, Some(model)), rel.foreign_key_columns())
                 } else {
-                    (rel.foreign_key_columns(), resolved_pk(rel, graph.get_model(to)))
+                    (
+                        rel.foreign_key_columns(),
+                        resolved_pk(rel, graph.get_model(to)),
+                    )
                 };
                 edges.entry(from.clone()).or_default().push(Edge {
                     from: from.clone(),
@@ -1261,7 +1267,9 @@ impl<'a, 'g> Planner<'a, 'g> {
                 row_id.push('_');
             }
             let row_number_expr = match self.generator.dialect {
-                DialectType::TSQL => format!("ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS {row_id}"),
+                DialectType::TSQL => {
+                    format!("ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS {row_id}")
+                }
                 DialectType::Snowflake => format!("ROW_NUMBER() OVER (ORDER BY NULL) AS {row_id}"),
                 _ => format!("ROW_NUMBER() OVER () AS {row_id}"),
             };
@@ -1448,7 +1456,10 @@ impl<'a, 'g> Planner<'a, 'g> {
         if keys.is_empty() {
             ctes.push("__ossie_keys AS (SELECT 1 AS __ossie_singleton)".into());
         } else {
-            let union_op = if self.generator.dialect == DialectType::BigQuery {
+            let union_op = if matches!(
+                self.generator.dialect,
+                DialectType::BigQuery | DialectType::ClickHouse
+            ) {
                 " UNION DISTINCT "
             } else {
                 " UNION "
@@ -1559,6 +1570,50 @@ mod tests {
                 .get("customers")
                 .is_some_and(|list| list.iter().any(|e| e.to == "orders")),
             "forward_only relationship must not add reverse wide edge"
+        );
+    }
+
+    #[test]
+    fn clickhouse_wide_keys_are_distinct_across_metric_branches() {
+        use crate::adapters::ossie::{
+            OssieConsumerProfile, OssieForwardAdapter, OssieSerialization, OssieTarget,
+        };
+        let document = serde_json::json!({
+            "version":"0.3.0.dev0", "name":"shop", "datasets":[
+                {"name":"customers", "source":"raw_customers", "fields":[
+                    {"name":"customer_id","expression":{"sql":"customer_id"}},
+                    {"name":"region","expression":{"sql":"region"}}
+                ], "metrics":[{"name":"customers_count","expression":{"sql":"COUNT(*)"}}]},
+                {"name":"orders", "source":"raw_orders", "fields":[
+                    {"name":"buyer","expression":{"sql":"buyer"}}
+                ], "metrics":[{"name":"orders_count","expression":{"sql":"COUNT(*)"}}]}
+            ],
+            "relationships":[{"name":"customer_orders","from":"orders","to":"customers",
+                "from_columns":["buyer"], "to_columns":["customer_id"], "cardinality":"ManyToOne"}]
+        });
+        let graph = OssieForwardAdapter
+            .select_scope(
+                &document.to_string(),
+                OssieSerialization::Json,
+                OssieConsumerProfile::OssieCore,
+                OssieTarget::ClickHouse,
+                None,
+            )
+            .unwrap()
+            .into_graph()
+            .unwrap();
+        let sql = SqlGenerator::new(&graph)
+            .with_dialect(DialectType::ClickHouse)
+            .generate_ossie_wide(&serde_json::json!({
+                "dimensions":["customers.region"],
+                "metrics":["customers.customers_count", "orders.orders_count"]
+            }))
+            .unwrap();
+        assert!(
+            sql.contains(
+                "FROM __ossie_branch0 UNION DISTINCT SELECT __ossie_d0 FROM __ossie_branch1"
+            ),
+            "{sql}"
         );
     }
 

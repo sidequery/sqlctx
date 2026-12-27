@@ -432,11 +432,12 @@ impl Bindings {
             if self.strict_fields && dimension.is_none() && metric.is_none() {
                 return Err(self.unknown_field(&reference));
             }
-            // Validate original public/private fields, not the synthetic metric
-            // name. Expand declared dimensions to their SQL expressions so
-            // computed/renamed dimensions resolve to physical columns.
+            // Validate original public/private fields before installing the
+            // synthetic metric. Strict fields bind through declared dimensions.
             self.aggregate_inputs.push(reference.clone());
-            if let Some(dimension) = dimension {
+            // Ordinary ad hoc aggregates read physical columns, even when
+            // the model exposes a calculated dimension under the same name.
+            if let Some(dimension) = dimension.filter(|_| self.strict_fields) {
                 let dim_sql = dimension.sql_with_granularity(granularity);
                 let dim_sql = crate::core::replace_model_placeholder(&dim_sql, None)
                     .unwrap_or_else(|_| dim_sql.replace("{model}.", ""));

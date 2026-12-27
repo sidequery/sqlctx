@@ -3,8 +3,8 @@
 
 use polyglot_sql::{traversal::ExpressionWalk, DialectType, Expression};
 
-use crate::error::SqlctxError;
 use super::rewriter::run_with_large_stack;
+use crate::error::SqlctxError;
 
 fn is_query(expression: &Expression) -> bool {
     match expression {
