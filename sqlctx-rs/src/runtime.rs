@@ -3620,13 +3620,22 @@ pub fn shape_preaggregation_refresh_result(
     }
 }
 
+#[cfg(feature = "python")]
+pub(crate) fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
+    classify_duckdb_watermark(source, column, false).unwrap_or(false)
+}
+
 // Only a mandatory outer comparison excludes the boundary from DELETE.
 // A strict predicate inside a subquery or an OR does not constrain all rows.
 #[cfg(any(feature = "python", feature = "adbc-exec"))]
-pub(crate) fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
+pub(crate) fn classify_duckdb_watermark(
+    source: &str,
+    column: &str,
+    reject_partial: bool,
+) -> Result<bool> {
     use polyglot_sql::Expression;
     if source.matches("{WATERMARK}").count() != 1 {
-        return false;
+        return Ok(false);
     }
     let mut marker = "__sqlctx_watermark".to_owned();
     while source.contains(&marker) {
@@ -3636,10 +3645,10 @@ pub(crate) fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
         &source.replace("{WATERMARK}", &marker),
         DialectType::DuckDB,
     ) else {
-        return false;
+        return Ok(false);
     };
     let Some(predicate) = &query.where_clause else {
-        return false;
+        return Ok(false);
     };
     let mut predicates = vec![&predicate.this];
     while let Some(expr) = predicates.pop() {
@@ -3662,13 +3671,47 @@ pub(crate) fn strict_duckdb_watermark(source: &str, column: &str) -> bool {
             }
             expr
         }
-        if matches!(unnest(field), Expression::Column(c) if c.name.name.eq_ignore_ascii_case(column.trim_matches('"')))
-            && matches!(unnest(bound), Expression::Column(c) if c.name.name == marker)
-        {
-            return true;
+        let Expression::Column(input) = unnest(field) else {
+            continue;
+        };
+        if !matches!(unnest(bound), Expression::Column(c) if c.name.name == marker) {
+            continue;
         }
+        let same_name = input.name.name.eq_ignore_ascii_case(column);
+        let mut direct = false;
+        for projection in &query.expressions {
+            match unnest(projection) {
+                Expression::Star(star)
+                    if same_name
+                        && star.except.is_none()
+                        && star.replace.is_none()
+                        && star.rename.is_none() =>
+                {
+                    direct = true
+                }
+                Expression::Column(c) if same_name && c.name.name.eq_ignore_ascii_case(column) => {
+                    direct = true
+                }
+                Expression::Alias(alias) if alias.alias.name.eq_ignore_ascii_case(column) => {
+                    // A strict bound on raw rows cannot replace a truncated bucket.
+                    if !matches!(unnest(&alias.this), Expression::Column(c) if c.name.name.eq_ignore_ascii_case(&input.name.name))
+                    {
+                        direct = false;
+                        break;
+                    }
+                    direct = true;
+                }
+                _ => {}
+            }
+        }
+        if !direct && reject_partial {
+            return Err(SqlctxError::Validation(
+                "An exclusive watermark on a transformed column cannot replace a complete bucket. Use an inclusive source bound aligned to the rollup grain.".into()
+            ));
+        }
+        return Ok(direct);
     }
-    false
+    Ok(false)
 }
 
 #[cfg(any(feature = "python", feature = "adbc-exec"))]
@@ -3677,11 +3720,12 @@ fn duckdb_refresh_template(
     column: &str,
     threshold: &str,
     automatic: bool,
-) -> (String, bool) {
+    replace: bool,
+) -> Result<(String, bool)> {
     let single = source.matches("{WATERMARK}").count() == 1;
-    let strict = single && strict_duckdb_watermark(source, column);
+    let strict = classify_duckdb_watermark(source, column.trim_matches('"'), replace)?;
     if !automatic {
-        return (source.replace("{WATERMARK}", threshold), strict);
+        return Ok((source.replace("{WATERMARK}", threshold), strict));
     }
     let key = regex::escape(column.trim_matches('"'));
     let field = format!(r#"(?:(?:\w+|"[^"]+")\.)?"?{key}"?"#);
@@ -3703,10 +3747,10 @@ fn duckdb_refresh_template(
             predicate.range(),
             &format!("({threshold} IS NULL OR {comparison})"),
         );
-        return (sql, strict);
+        return Ok((sql, strict));
     }
     let lower = format!("COALESCE({threshold}, '-infinity')");
-    (source.replace("{WATERMARK}", &lower), strict)
+    Ok((source.replace("{WATERMARK}", &lower), strict))
 }
 
 /// DuckDB execution only. The caller holds the target's write guard in one
@@ -3751,7 +3795,8 @@ pub fn duckdb_refresh_statements(
     let replace = mode == "merge" || lookback.is_some();
     let template = source
         .contains("{WATERMARK}")
-        .then(|| duckdb_refresh_template(source, column, &threshold, from.is_none()));
+        .then(|| duckdb_refresh_template(source, column, &threshold, from.is_none(), replace))
+        .transpose()?;
     let strict = template.as_ref().is_some_and(|(_, strict)| *strict);
     let op = if strict || (!replace && from.is_none()) {
         ">"
@@ -4234,6 +4279,9 @@ pub(crate) fn infer_metric_aggregation(sql: &str) -> Option<MetricAggregation> {
             Expression::Min(agg) => ("min", agg),
             Expression::Max(agg) => ("max", agg),
             Expression::Median(agg) => ("median", agg),
+            Expression::ApproxCountDistinct(agg) | Expression::ApproxDistinct(agg) => {
+                ("approx_count_distinct", agg)
+            }
             Expression::Stddev(agg) => ("stddev", agg),
             Expression::StddevPop(agg) => ("stddev_pop", agg),
             Expression::Variance(agg) | Expression::VarSamp(agg) => ("variance", agg),
@@ -4260,6 +4308,7 @@ pub(crate) fn infer_metric_aggregation(sql: &str) -> Option<MetricAggregation> {
                     "variance_pop" => "variance_pop",
                     "average" => "avg",
                     "count_distinct" | "countdistinct" => "count_distinct",
+                    "approx_count_distinct" | "approx_distinct" => "approx_count_distinct",
                     _ => return Ok(None),
                 };
                 return Ok(Some(if function.distinct {
@@ -6564,6 +6613,12 @@ type: one_to_many
 
     #[test]
     fn metric_inference_preserves_modifiers_and_quoted_parentheses() {
+        for function in ["APPROX_COUNT_DISTINCT", "APPROX_DISTINCT"] {
+            assert_eq!(
+                parse_simple_metric_aggregation(&format!("{function}(user_id)")),
+                Some(("approx_count_distinct".into(), Some("user_id".into())))
+            );
+        }
         assert!(matches!(
             infer_metric_aggregation("SUM(DISTINCT amount)"),
             Some(MetricAggregation::Complete)

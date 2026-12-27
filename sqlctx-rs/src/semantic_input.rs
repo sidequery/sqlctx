@@ -973,11 +973,16 @@ fn decode_model(value: Value, path: &str, query_scoped: bool) -> Result<Model> {
                 .as_deref()
                 .is_none_or(|sql| sql.is_empty() || sql == "*")
         {
-            if primary_keys.is_empty() {
+            // A cohort counts its grouped entities, not the model's primary key.
+            let counts_entities = metric.r#type == crate::core::MetricType::Cohort
+                && metric
+                    .entity
+                    .as_deref()
+                    .is_some_and(|entity| !entity.trim().is_empty());
+            if primary_keys.is_empty() && !counts_entities {
                 return Err(unsupported("metric.count_distinct_primary_key"));
             }
-            // Keep the default distinct input distinct from explicit raw SQL.
-            // The generator resolves it through the same key expression used by joins.
+            // Leave the default input for the corresponding generator to resolve.
             metric.sql = None;
         }
     }
@@ -3615,6 +3620,32 @@ mod tests {
             let models = config.into_models().unwrap();
             assert!(models[0].primary_keys().is_empty());
         }
+    }
+
+    #[test]
+    fn cohort_distinct_uses_the_entity_without_a_model_key() {
+        let mut source = input();
+        source["models"][0]["metrics"] = json!([{
+            "name":"buyers", "type":"cohort", "entity":"status", "agg":"count_distinct",
+            "inner_metrics":[{"name":"cnt", "agg":"count"}], "having":"cnt >= 1"
+        }]);
+        let sql =
+            compile_with_semantic_input(&source.to_string(), r#"{"metrics":["orders.buyers"]}"#)
+                .unwrap();
+        assert!(
+            sql.contains(r#"COUNT(DISTINCT cohort_sub."status")"#),
+            "{sql}"
+        );
+
+        // Merely naming an entity does not supply the missing key for ordinary counts.
+        source["models"][0]["metrics"] = json!([{
+            "name":"buyers", "entity":"status", "agg":"count_distinct"
+        }]);
+        assert!(matches!(
+            SemanticInput::from_json(&source.to_string()),
+            Err(SqlctxError::UnsupportedSemanticFeatures { capabilities })
+                if capabilities == ["metric.count_distinct_primary_key"]
+        ));
     }
 
     #[test]

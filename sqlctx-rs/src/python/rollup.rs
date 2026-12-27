@@ -137,11 +137,21 @@ fn rollup_normalized_input(model: &str, sql: &str) -> PyResult<(String, bool)> {
     .map_err(invalid)
 }
 
+/// Reject incomplete replacement buckets before modifying the rollup.
+#[pyfunction]
+fn rollup_replacement_watermark(py: Python<'_>, source: &str, column: &str) -> PyResult<bool> {
+    py.detach(|| {
+        with_semantic_stack(|| crate::runtime::classify_duckdb_watermark(source, column, true))
+    })
+    .map_err(invalid)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(capture_rollup_plan, m)?)?;
     m.add_function(wrap_pyfunction!(duckdb_table_parts, m)?)?;
     m.add_function(wrap_pyfunction!(duckdb_drop_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(rollup_strict_watermark, m)?)?;
+    m.add_function(wrap_pyfunction!(rollup_replacement_watermark, m)?)?;
     m.add_function(wrap_pyfunction!(rollup_bind_source, m)?)?;
     m.add_function(wrap_pyfunction!(rollup_filter_columns, m)?)?;
     m.add_function(wrap_pyfunction!(rollup_bucket_filter, m)?)?;

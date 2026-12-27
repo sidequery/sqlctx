@@ -5791,7 +5791,7 @@ impl<'a> SqlGenerator<'a> {
         Ok(format!("({})", self.emit_expression(&source)?))
     }
 
-    fn rollup_boundary(value: &Expression, grain: &str) -> bool {
+    fn rollup_boundary(value: &Expression, grain: &str, dialect: DialectType) -> bool {
         use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Weekday};
         use polyglot_sql::expressions::DataType;
 
@@ -5838,7 +5838,16 @@ impl<'a> SqlGenerator<'a> {
             "hour" => time.second() == 0 && time.minute() == 0,
             _ if time.num_seconds_from_midnight() != 0 => false,
             "day" => true,
-            "week" => time.weekday() == Weekday::Mon,
+            "week" => match dialect {
+                DialectType::DuckDB
+                | DialectType::PostgreSQL
+                | DialectType::BigQuery
+                | DialectType::Spark
+                | DialectType::Databricks => time.weekday() == Weekday::Mon,
+                DialectType::ClickHouse | DialectType::TSQL => time.weekday() == Weekday::Sun,
+                // Session-dependent week starts cannot establish bucket alignment.
+                _ => false,
+            },
             "month" => time.day() == 1,
             "quarter" => time.day() == 1 && matches!(time.month(), 1 | 4 | 7 | 10),
             "year" => time.ordinal() == 1,
@@ -5846,8 +5855,18 @@ impl<'a> SqlGenerator<'a> {
         }
     }
 
+    #[cfg(feature = "python")]
     pub(crate) fn rollup_predicate(expression: &Expression, bucket: Option<(&str, &str)>) -> bool {
-        let accepts = |child: &Expression| Self::rollup_predicate(child, bucket);
+        Self::rollup_predicate_for_dialect(expression, bucket, DialectType::DuckDB)
+    }
+
+    fn rollup_predicate_for_dialect(
+        expression: &Expression,
+        bucket: Option<(&str, &str)>,
+        dialect: DialectType,
+    ) -> bool {
+        let accepts =
+            |child: &Expression| Self::rollup_predicate_for_dialect(child, bucket, dialect);
         let is_bucket = |child: &Expression| {
             matches!(child, Expression::Column(column) if !column.join_mark
                 && bucket.is_some_and(|(name, _)| column.name.name == name))
@@ -5857,11 +5876,10 @@ impl<'a> SqlGenerator<'a> {
         match expression {
             Expression::Column(column) => !column.join_mark && !is_bucket(expression),
             Expression::Literal(_) => true,
-            Expression::Gte(binary) | Expression::Lt(binary) if is_bucket(&binary.left) => {
-                bucket.is_some_and(|(_, grain)| Self::rollup_boundary(&binary.right, grain))
-            }
+            Expression::Gte(binary) | Expression::Lt(binary) if is_bucket(&binary.left) => bucket
+                .is_some_and(|(_, grain)| Self::rollup_boundary(&binary.right, grain, dialect)),
             Expression::Lte(binary) | Expression::Gt(binary) if is_bucket(&binary.right) => {
-                bucket.is_some_and(|(_, grain)| Self::rollup_boundary(&binary.left, grain))
+                bucket.is_some_and(|(_, grain)| Self::rollup_boundary(&binary.left, grain, dialect))
             }
             Expression::Eq(binary)
             | Expression::Neq(binary)
@@ -5902,7 +5920,11 @@ impl<'a> SqlGenerator<'a> {
             let Ok(expression) = parse_semantic_expression(filter) else {
                 return Ok(None);
             };
-            if !Self::rollup_predicate(&expression, bucket) {
+            if !Self::rollup_predicate_for_dialect(
+                &expression,
+                bucket,
+                self.emitted_dialect.unwrap_or(self.dialect),
+            ) {
                 return Ok(None);
             }
             let Ok(references) = semantic_column_references(filter) else {

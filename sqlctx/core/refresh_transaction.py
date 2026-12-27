@@ -70,6 +70,12 @@ def strict_watermark_predicate(source_sql: str, column: str, *, reject_partial: 
     truncated-bucket templates (e.g. ``DATE_TRUNC('day', ts) AS ts``) never drop
     same-bucket rows during incremental replacement.
     """
+    if native_authoring():
+        from sqlctx_rs import rollup_replacement_watermark, rollup_strict_watermark
+
+        classify = rollup_replacement_watermark if reject_partial else rollup_strict_watermark
+        return classify(source_sql, column)
+
     import sqlglot
     from sqlglot import exp
 
@@ -102,10 +108,6 @@ def strict_watermark_predicate(source_sql: str, column: str, *, reject_partial: 
                         "Use an inclusive source bound aligned to the rollup grain."
                     )
                 return False
-            if native_authoring():
-                from sqlctx_rs import rollup_strict_watermark
-
-                return rollup_strict_watermark(source_sql, left.name)
             return True
     return False
 
@@ -236,6 +238,6 @@ def refresh_transaction(connection: Any, table_name: str) -> Iterator[DuckDBTarg
     def caller_transaction_pending() -> bool:
         # A separate cursor cannot see the writer's transaction. Use a
         # relation so checking its ID does not consume the writer's result.
-        return db.sql("SELECT current_transaction_id()").fetchone()[0] == initial_id
+        return db.sql("SELECT current_transaction_id()").fetchall()[0][0] == initial_id
 
     notify_connection_mutated(connection, pending=None if owns_transaction else caller_transaction_pending)

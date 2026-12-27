@@ -28,7 +28,7 @@ _INTERVAL_RE = re.compile(
 def _parse_table_identifier_parts(table_name: str) -> list[tuple[str, bool]]:
     """Strictly parse 1-3 dot-separated SQL identifier parts, rejecting SQL injection."""
     if not isinstance(table_name, str) or not table_name.strip() or "\x00" in table_name:
-        raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+        raise ValueError(f"Invalid SQL table name: {table_name!r}")
     text = table_name.strip()
     n = len(text)
     i = 0
@@ -64,7 +64,7 @@ def _parse_table_identifier_parts(table_name: str) -> list[tuple[str, bool]]:
             parts.append((raw_part, False))
         if i < n:
             if text[i] != "." or i + 1 >= n:
-                raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+                raise ValueError(f"Invalid SQL table name: {table_name!r}")
             i += 1
     if not (1 <= len(parts) <= 3):
         raise ValueError(f"SQL table identifier must have 1 to 3 parts: {table_name!r}")

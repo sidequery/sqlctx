@@ -79,12 +79,13 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
 
         # Check if this is an expression metric with inline aggregations
         # (e.g., SUM(x) / SUM(y), COUNT(DISTINCT col) * 1.0).
-        # Keep these dependency-free: the aggregations are inline, not metric references.
+        # Derived expressions may mix raw inputs and genuine metric references.
         # Use the shared detector so behavior is consistent across parser call sites.
         from sqlctx.sql.aggregation_detection import sql_has_aggregate
 
-        if not metric_obj.type and sql_has_aggregate(metric_obj.sql):
-            # Expression metric with inline aggregations - no measure dependencies
+        inline = sql_has_aggregate(metric_obj.sql)
+        if inline and not metric_obj.type:
+            # Untyped inline aggregates are complete expressions.
             return deps
 
         # Use graph to resolve references if available
@@ -111,7 +112,7 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
 
                     # Never fall back to unrelated models or unqualified graph metrics
                     # when the expression explicitly qualified a model/alias.
-                    if not resolved:
+                    if not resolved and not inline:
                         deps.add(qualified_ref)
                     continue
 
@@ -149,7 +150,7 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
                             pass
 
                 # If not resolved, keep as-is (might be a metric not yet added)
-                if not resolved:
+                if not resolved and not inline:
                     deps.add(ref)
         else:
             # Without graph, preserve any explicit qualifier so callers (such as
