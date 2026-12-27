@@ -585,6 +585,10 @@ def _execution_table_for_model(model) -> tuple[tuple[str | None, str | None, str
     return (None, None, f"exec_{normalized}"), True
 
 
+def _execution_dimension_type(dimension) -> str:
+    return {"time": "DATE", "numeric": "DOUBLE", "boolean": "BOOLEAN"}.get(dimension.type, "VARCHAR")
+
+
 def _pick_execution_query(graph):
     for model in graph.models.values():
         execution_table_parts, requires_table_override = _execution_table_for_model(model)
@@ -628,6 +632,21 @@ def _pick_execution_query(graph):
                     continue
 
                 column_types = dict(base_column_types)
+                # A snapshot reads its ordering and partition fields even when
+                # the query selects only the aggregate. Use physical inputs.
+                snapshot_window = None
+                if metric.non_additive_dimension:
+                    groupings = metric.non_additive_window_groupings or []
+                    for name in (metric.non_additive_dimension, *groupings):
+                        dimension = model.get_dimension(name)
+                        if dimension is None:
+                            continue
+                        columns, _, ok = _extract_sql_columns(dimension.sql_expr)
+                        if ok:
+                            for column in columns:
+                                column_types.setdefault(column, _execution_dimension_type(dimension))
+                        if not groupings and dimension.type == "time" and _extract_plain_sql_column(dimension.sql_expr):
+                            snapshot_window = metric.non_additive_window
                 if metric.agg == "count" and (metric.sql is None or metric.sql.strip() in {"", "*"}):
                     if not column_types:
                         column_types["id"] = "INTEGER"
@@ -663,6 +682,7 @@ def _pick_execution_query(graph):
                     "query_kind": "metric",
                     "field_name": metric.name,
                     "metric_agg": metric.agg,
+                    "snapshot_window": snapshot_window,
                     "table_name": model.table,
                     "execution_table_parts": execution_table_parts,
                     "execution_table_ref": _table_parts_to_reference(execution_table_parts),
@@ -691,14 +711,7 @@ def _pick_execution_query(graph):
                     continue
                 plain_dimension_column = _extract_plain_sql_column(dimension.sql_expr)
                 column_types = dict(base_column_types)
-                if dimension.type == "time":
-                    dimension_type = "DATE"
-                elif dimension.type == "numeric":
-                    dimension_type = "DOUBLE"
-                elif dimension.type == "boolean":
-                    dimension_type = "BOOLEAN"
-                else:
-                    dimension_type = "VARCHAR"
+                dimension_type = _execution_dimension_type(dimension)
                 for column in dimension_columns or {"id"}:
                     column_types[column] = dimension_type
                 return {
@@ -877,7 +890,10 @@ def _assert_execution_result_contract(query_spec: dict, rows: list[tuple], fixtu
             return
 
         if metric_agg == "sum":
-            assert value == 3.0, f"{fixture_path}: expected sum=3.0 from synthetic rows, got {value}"
+            # Synthetic dates increase with the measure values (1 then 2).
+            # An unpartitioned snapshot retains just the selected date.
+            expected = {None: 3.0, "min": 1.0, "max": 2.0}[query_spec.get("snapshot_window")]
+            assert value == expected, f"{fixture_path}: expected sum={expected} from synthetic rows, got {value}"
         elif metric_agg == "avg":
             assert value == 1.5, f"{fixture_path}: expected avg=1.5 from synthetic rows, got {value}"
         elif metric_agg == "min":

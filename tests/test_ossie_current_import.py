@@ -306,6 +306,24 @@ def test_selected_vendor_metric_has_to_bind_declared_logical_members(tmp_path, s
     assert OssieAdapter().parse_document(write(tmp_path, data)).valid
 
 
+def test_current_vendor_sql_syntax_is_checked_only_on_selection(tmp_path):
+    data = document()
+    expression = data["metrics"][0]["expression"]
+    expression["nonportable_dialects"] = [{"dialect": "DUCKDB", "expression": "SUM("}]
+    adapter = OssieAdapter()
+    result = adapter.parse_document(write(tmp_path, data))
+    assert result.valid and result.executable, result.diagnostics
+    assert result.document.to_parsed_data()["metrics"][0]["expression"] == expression
+
+    del expression["sql"]
+    with pytest.raises(OssieImportError) as raised:
+        adapter.parse(write(tmp_path, data))
+    assert any(
+        diagnostic.code == "ossie.lowering.expression_invalid" and diagnostic.json_pointer == "/metrics/0/expression"
+        for diagnostic in raised.value.diagnostics
+    )
+
+
 @pytest.mark.parametrize("key", ["dialects", "custom_extensions"])
 def test_current_rejects_old_keys(tmp_path, key):
     data = document()
