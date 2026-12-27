@@ -20,13 +20,15 @@ def _use_rust() -> bool:
     return True
 
 
-def compile_graph(graph: SemanticGraph, *, dialect="duckdb", base_model=None, **query) -> str:
+def compile_graph(graph: SemanticGraph, *, dialect="duckdb", base_model=None, timezone=None, **query) -> str:
     """Use the graph handoff directly, without a layer or optional fallback."""
     if _use_rust():
         if "parameters" in query:
             query["parameter_values"] = query.pop("parameters")
+        if timezone is not None:
+            query["timezone"] = timezone
         return compile_semantic_input(graph, {**query, "dialect": dialect, "consumption_base_model": base_model})
-    return SQLGenerator(graph, dialect=dialect, base_model=base_model).generate(**query)
+    return SQLGenerator(graph, dialect=dialect, base_model=base_model, timezone=timezone).generate(**query)
 
 
 def query_rewriter(graph: SemanticGraph, *, dialect="duckdb") -> QueryRewriter:

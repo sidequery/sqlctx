@@ -123,11 +123,15 @@ impl RelativeDate {
         let expr_lower = expr.to_lowercase();
         let expr_lower = expr_lower.trim();
 
-        // For single day expressions - exact match
+        // Include the whole calendar day for both DATE and TIMESTAMP inputs.
         match expr_lower {
             "today" | "yesterday" | "tomorrow" => {
-                let sql = Self::parse(expr)?;
-                return Some(format!("{column} = {sql}"));
+                let (start, end) = match expr_lower {
+                    "yesterday" => ("CURRENT_DATE - 1", "CURRENT_DATE"),
+                    "tomorrow" => ("CURRENT_DATE + 1", "CURRENT_DATE + 2"),
+                    _ => ("CURRENT_DATE", "CURRENT_DATE + 1"),
+                };
+                return Some(format!("{column} >= {start} AND {column} < {end}"));
             }
             _ => {}
         }
@@ -224,6 +228,20 @@ mod tests {
         assert!(RelativeDate::to_range("this month", "order_date")
             .unwrap()
             .contains("INTERVAL '1 month'"));
+    }
+
+    #[test]
+    fn single_days_have_adjacent_half_open_bounds() {
+        for (day, expected) in [
+            ("yesterday", "ts >= CURRENT_DATE - 1 AND ts < CURRENT_DATE"),
+            ("today", "ts >= CURRENT_DATE AND ts < CURRENT_DATE + 1"),
+            (
+                "tomorrow",
+                "ts >= CURRENT_DATE + 1 AND ts < CURRENT_DATE + 2",
+            ),
+        ] {
+            assert_eq!(RelativeDate::to_range(day, "ts").as_deref(), Some(expected));
+        }
     }
 
     #[test]

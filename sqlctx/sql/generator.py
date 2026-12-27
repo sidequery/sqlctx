@@ -56,6 +56,10 @@ def _date_trunc_simple_cached(granularity: str, column_expr: str, dialect: str) 
 # Time grains whose buckets are whole days.
 DATE_GRANULARITIES = frozenset({"day", "week", "month", "quarter", "year"})
 
+# A calendar bucket spanning multiple days needs a separate snapshot key.
+# Day and finer declared grains retain all tied rows at the selected grain.
+_SNAPSHOT_BUCKETS = DATE_GRANULARITIES - {"day"}
+
 _dialect_cache: dict[str, Dialect] = {}
 _tls = threading.local()
 
@@ -578,7 +582,7 @@ class SQLGenerator:
         if (f"{owner}.{field}", None) not in (parsed_dims or ()):
             return False
         dimension = self.graph.get_model(owner).get_dimension(field)
-        return not (dimension and dimension.type == "time" and dimension.granularity)
+        return not (dimension and dimension.type == "time" and dimension.granularity in _SNAPSHOT_BUCKETS)
 
     def _plan_semi_additive(
         self,
@@ -3481,12 +3485,11 @@ class SQLGenerator:
                 select_cols.append(f"{raw_sql} AS {self._quote_alias(alias)}")
                 columns_added.add(alias)
 
-        # Project raw un-truncated snapshot keys for semi-additive time dimensions
-        # whose default granularity truncates their regular projection.
+        # A coarse calendar bucket can contain multiple snapshots.
         if semi_additive:
             for non_additive_dim, _window, _groupings in semi_additive.values():
                 dim_obj = model.get_dimension(non_additive_dim)
-                if dim_obj is not None and dim_obj.type == "time" and dim_obj.granularity:
+                if dim_obj is not None and dim_obj.type == "time" and dim_obj.granularity in _SNAPSHOT_BUCKETS:
                     raw_snap_alias = f"__sqlctx_snapshot_raw_{non_additive_dim}"
                     if raw_snap_alias not in columns_added:
                         raw_snap_base = key_expressions.get(non_additive_dim) or self._dimension_base_expr(dim_obj)
@@ -5145,7 +5148,7 @@ class SQLGenerator:
             cte_field = field_name
             if field_name in non_additive_dims and metric_model is not None:
                 dim_obj = metric_model.get_dimension(field_name)
-                if dim_obj is not None and dim_obj.type == "time" and dim_obj.granularity:
+                if dim_obj is not None and dim_obj.type == "time" and dim_obj.granularity in _SNAPSHOT_BUCKETS:
                     cte_field = f"__sqlctx_snapshot_raw_{field_name}"
             inner_selects.append(f"{self._cte_ref(metric_model_name, cte_field)} AS {self._quote_alias(internal_name)}")
 
@@ -7172,7 +7175,11 @@ JOIN cohort_sizes c USING (cohort_date){order_clause}"""
             group_by = "\nGROUP BY\n  " + ",\n  ".join(str(i + 1) for i in range(len(dim_aliases)))
 
         order_clause = self._specialized_order_clause(order_by, [*dim_aliases, metric.name])
-        rate_expr = self._safe_divide_sql("COUNT(DISTINCT conversions.entity)", "COUNT(DISTINCT base_events.entity)")
+        # DuckDB conversion rates historically use FLOAT, including repeating fractions.
+        numerator = "COUNT(DISTINCT conversions.entity)"
+        if self.dialect == "duckdb":
+            numerator += "::FLOAT"
+        rate_expr = self._safe_divide_sql(numerator, "COUNT(DISTINCT base_events.entity)")
         sql = f"""
 WITH base_events AS (
   SELECT

@@ -1,4 +1,4 @@
-"""Regression tests for deep-review fixes in Python SQL generator, rewriter, Yardstick, and Ossie."""
+"""Run shared SQL regressions on the selected engine and check Python helper contracts."""
 
 from __future__ import annotations
 
@@ -16,21 +16,20 @@ from sqlctx.core.time_intelligence import TimeComparison, TrailingPeriod, genera
 from sqlctx.sql.aggregation_detection import expression_has_aggregate
 from sqlctx.sql.cte_references import rename_ctes_in_fragment, rewrite_subqueries
 from sqlctx.sql.frozen_time import freeze_current_time
-from sqlctx.sql.generator import SQLGenerator
 from sqlctx.sql.lookml_expression import (
     fold_lookml_aggregate_filters,
     generator_column_nulling_suffices,
     lookml_expression_has_subquery,
     strip_aggregate_all,
 )
-from sqlctx.sql.query_rewriter import QueryRewriter
 from sqlctx.sql.rendering import render_sql
 from sqlctx.sql.table_calc_processor import TableCalculationProcessor
 from sqlctx.validation import QueryValidationError
+from tests.engine_helpers import _use_rust, compile_graph, query_rewriter
 
 
 def _orders_customers_layer() -> SemanticLayer:
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="customers",
@@ -105,6 +104,7 @@ def test_limit_offset_validation_rejects_injection_and_bools():
 def test_tsql_pagination_uses_offset_fetch():
     layer = _orders_customers_layer()
     sql = layer.compile(metrics=["orders.revenue"], dimensions=["orders.region"], limit=5, offset=2, dialect="tsql")
+    assert sqlglot.parse_one(sql, read="tsql").args.get("order") is not None
     assert "OFFSET 2 ROWS" in sql
     assert "FETCH " in sql and "5 ROWS ONLY" in sql
     assert "\nLIMIT " not in sql
@@ -146,8 +146,21 @@ def test_left_join_not_promoted_for_is_null_coalesce_distinct_or_cross_or():
     assert rows_or == [(350.0,)]
 
 
+def test_null_filter_preserves_unmatched_rows_in_each_measure_branch():
+    layer = _orders_customers_layer()
+    # Customer 2 matches order 3 with a NULL tier. Order 4 has no customer,
+    # so it contributes revenue but cannot contribute a customer count.
+    rows = layer.query(
+        metrics=["orders.revenue", "customers.customer_count"],
+        dimensions=["orders.status"],
+        filters=["customers.tier IS NULL"],
+        order_by=["orders.status"],
+    ).fetchall()
+    assert rows == [("paid", 200.0, 0), ("shipped", 70.0, 1)]
+
+
 def test_exists_rls_subquery_does_not_corrupt_inner_columns():
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="orders",
@@ -178,7 +191,7 @@ def test_exists_rls_subquery_does_not_corrupt_inner_columns():
 
 
 def test_unqualified_model_scoped_cohort_metric_enforces_security():
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="events",
@@ -203,13 +216,13 @@ def test_unqualified_model_scoped_cohort_metric_enforces_security():
         )
     )
     with pytest.raises(SecurityError):
-        SQLGenerator(layer.graph).generate(metrics=["power_users"], user_attributes=None)
+        compile_graph(layer.graph, metrics=["power_users"], user_attributes=None)
 
 
 def test_preagg_disabled_when_security_row_filters_active_and_where_parenthesized():
     from sqlctx.core.pre_aggregation import PreAggregation
 
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="orders",
@@ -237,7 +250,7 @@ def test_preagg_disabled_when_security_row_filters_active_and_where_parenthesize
 
 
 def test_semi_additive_default_month_granularity_and_with_totals():
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="balances",
@@ -300,9 +313,8 @@ def test_semi_additive_default_month_granularity_and_with_totals():
     ]
 
 
-@pytest.mark.parametrize("groupings", [None, ["account"]])
-def test_raw_snapshot_detail_survives_totals(groupings):
-    layer = SemanticLayer(engine="python", fallback=False)
+def _snapshot_layer(groupings) -> SemanticLayer:
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="history",
@@ -323,6 +335,12 @@ def test_raw_snapshot_detail_survives_totals(groupings):
             ],
         )
     )
+    return layer
+
+
+@pytest.mark.parametrize("groupings", [None, ["account"]])
+def test_raw_snapshot_detail_survives_totals(groupings):
+    layer = _snapshot_layer(groupings)
     layer.adapter.execute(
         "create table history(id int, account int, snapshot date, amount int); "
         "insert into history values (1, 1, '2024-01-01', 10), (2, 1, '2024-01-02', 20), (3, 2, '2024-01-01', 5)"
@@ -335,6 +353,10 @@ def test_raw_snapshot_detail_survives_totals(groupings):
     ).fetchall()
     assert rows == [(date(2024, 1, 1), 15, 0), (date(2024, 1, 2), 20, 0), (None, 25 if groupings else 20, 1)]
 
+
+@pytest.mark.parametrize("groupings", [None, ["account"]])
+def test_snapshot_tsql_pagination(groupings):
+    layer = _snapshot_layer(groupings)
     query = dict(metrics=["history.balance"], dimensions=["history.account"], dialect="tsql")
     zero = layer.compile(**query, limit=0, offset=3)
     parsed = sqlglot.parse_one(zero, read="tsql")
@@ -342,7 +364,8 @@ def test_raw_snapshot_detail_survives_totals(groupings):
     assert parsed.args.get("offset") is None
     assert "TOP" in zero and "FETCH" not in zero
     positive = layer.compile(**query, limit=2, offset=3)
-    assert "OFFSET 3 ROWS FETCH NEXT 2 ROWS ONLY" in positive
+    assert sqlglot.parse_one(positive, read="tsql").args.get("order") is not None
+    assert "OFFSET 3 ROWS FETCH NEXT 2 ROWS ONLY" in " ".join(positive.split())
 
 
 def test_nullable_join_filter_time_fields_do_not_change_grouping_or_precision():
@@ -375,19 +398,20 @@ def test_raw_timestamp_axis_localizes_before_mtd_partition():
             ],
         )
     )
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.adapter.execute(
         "create table sales(id int, ts timestamp, amount int); "
         "insert into sales values (1,'2024-01-31 23:00:00',100), (2,'2024-02-01 02:00:00',50), (3,'2024-02-01 08:00:00',25)"
     )
-    generator = SQLGenerator(graph, timezone="America/New_York")
     for field in ["sales.ts", "sales.ts__hour"]:
-        sql = generator.generate(metrics=["sales.mtd"], dimensions=[field], order_by=[field])
+        sql = compile_graph(
+            graph, timezone="America/New_York", metrics=["sales.mtd"], dimensions=[field], order_by=[field]
+        )
         assert [row[2] for row in layer.adapter.execute(sql).fetchall()] == [100, 150, 25]
 
 
 def test_cumulative_grain_to_date_no_double_timezone_localization():
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="sales",
@@ -423,7 +447,7 @@ def test_cumulative_grain_to_date_no_double_timezone_localization():
 
 
 def test_relative_date_ast_preserves_compound_or_and_non_time_columns():
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="campaigns",
@@ -468,7 +492,7 @@ def test_postgres_safe_divide_and_prior_period_quarter():
 
 
 def test_multistep_conversion_rejects_window_and_resolves_step_dimensions():
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     definition = dict(
         name="funnel",
         type="conversion",
@@ -506,7 +530,7 @@ def test_multistep_conversion_rejects_window_and_resolves_step_dimensions():
 
 
 def test_model_name_with_cte_substring_not_corrupted():
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="sales_cte_data",
@@ -569,7 +593,7 @@ def test_frozen_time_preserves_ctes_aliases_struct_keys_and_handles_overflow():
 
 def test_rewriter_blocks_plain_from_join_semantic_and_handles_uppercase_model():
     layer = _orders_customers_layer()
-    rewriter = QueryRewriter(layer.graph, dialect="duckdb")
+    rewriter = query_rewriter(layer.graph, dialect="duckdb")
     with pytest.raises(ValueError, match="Explicit JOINs involving semantic models"):
         rewriter.rewrite("SELECT orders.revenue FROM plain_tbl JOIN orders ON plain_tbl.id = orders.id", strict=True)
 
@@ -672,7 +696,7 @@ def test_rewriter_qualify_distinct_on_window_filter_and_constant_having():
     assert rows_don == [("EU", "paid", 100.0), ("US", "paid", 250.0)]
 
     # Case-insensitive CTE collision check
-    rewriter = QueryRewriter(layer.graph, dialect="duckdb")
+    rewriter = query_rewriter(layer.graph, dialect="duckdb")
     with pytest.raises(ValueError, match="conflicts with an internally generated name"):
         rewriter.rewrite("WITH ORDERS_CTE AS (SELECT 1 AS x) SELECT revenue FROM orders", strict=True)
 
@@ -752,7 +776,7 @@ def test_ossie_clickhouse_wide_and_discovery_and_relational_guards():
     from sqlctx.sql.ossie_relational import OssieQueryError, compile_ossie_relational_query
     from sqlctx.sql.ossie_wide import compile_ossie_wide_extended
 
-    layer = SemanticLayer(engine="python", fallback=False)
+    layer = SemanticLayer(fallback=not _use_rust())
     layer.add_model(
         Model(
             name="orders",
@@ -856,8 +880,8 @@ def test_model_reference_case_matches_cte_capture_and_dialect_quoting():
     for name in ["orders", "ORDERS"]:
         sql = f"with raw_orders as (select 1 as amount) select revenue from {name}"
         assert layer.sql(sql).fetchall() == [(420,)]
-    rewriter = QueryRewriter(layer.graph, dialect="postgres", use_rust_rewriter=False)
-    physical = 'select id from "Orders"'
+    rewriter = query_rewriter(layer.graph, dialect="postgres")
+    physical = 'SELECT id FROM "Orders"'
     assert rewriter.rewrite(physical) == physical
     assert "SUM(" in rewriter.rewrite("select revenue from ORDERS").upper()
 
@@ -865,7 +889,7 @@ def test_model_reference_case_matches_cte_capture_and_dialect_quoting():
 def test_explain_clause_subqueries_matches_execution():
     layer = _orders_customers_layer()
     layer.adapter.execute("create table targets (r double); insert into targets values (420), (999)")
-    rewriter = QueryRewriter(layer.graph, use_rust_rewriter=False)
+    rewriter = query_rewriter(layer.graph)
     for predicate, expected in [
         ("r in (select revenue from orders)", [(420,)]),
         ("exists (select revenue from orders)", [(420,), (999,)]),
@@ -873,7 +897,15 @@ def test_explain_clause_subqueries_matches_execution():
         sql = f"select r from targets where {predicate} order by r"
         plan = rewriter.explain(sql)
         assert plan.rewritten_sql == rewriter.rewrite(sql)
-        assert len(plan.semantic_islands) == 1
+        if _use_rust():
+            # Native explain reports a single rewriter candidate for the entire statement.
+            assert plan.source_kind == "rust"
+            assert plan.chosen_plan == "rust_semantic_rewriter"
+            assert [(p.name, p.valid) for p in plan.candidate_plans] == [(plan.chosen_plan, True)]
+        else:
+            assert len(plan.semantic_islands) == 1
+            assert plan.semantic_islands[0]["source_kind"] == "clause_subquery"
+            assert plan.semantic_islands[0]["metrics"] == ["orders.revenue"]
         assert layer.adapter.execute(plan.rewritten_sql).fetchall() == expected
 
 

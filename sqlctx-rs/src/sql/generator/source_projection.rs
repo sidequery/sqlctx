@@ -117,6 +117,80 @@ fn collect(
 }
 
 impl SqlGenerator<'_> {
+    // Outer WHERE runs against the projected sources. Resolve semantic
+    // dimensions to those inputs without adding them to the SELECT grain.
+    // In particular a bare time filter reads the original timestamp even
+    // when its selected dimension has a default day/month grain.
+    pub(super) fn expand_join_filters(
+        &self,
+        filters: &[String],
+        base: &str,
+        paths: &HashMap<String, JoinPath>,
+    ) -> Result<Vec<String>> {
+        let mut expanded = Vec::with_capacity(filters.len());
+        for filter in filters {
+            let sql = self.expand_relative_dates(filter);
+            let mut replacements = HashMap::new();
+            for column in crate::core::outer_semantic_column_references(&sql)? {
+                let Some(owner) = column.model.as_deref() else {
+                    continue;
+                };
+                let name = owner.strip_suffix("_cte").unwrap_or(owner);
+                let Some(model) = self.graph.get_model(name) else {
+                    continue;
+                };
+                if owner != name && physical_segments(model) {
+                    continue;
+                }
+                let (field, grain) = column
+                    .field
+                    .rsplit_once("__")
+                    .filter(|_| model.get_dimension(&column.field).is_none())
+                    .map_or((column.field.as_str(), None), |(field, grain)| {
+                        (field, Some(grain))
+                    });
+                let Some(dimension) = model.get_dimension(field) else {
+                    continue;
+                };
+                let alias = self.model_alias(name);
+                let mut source = if dimension.window.is_some() {
+                    format!(
+                        "{}.{}",
+                        self.quote_identifier(&alias),
+                        self.quote_identifier(&Self::window_dimension_alias(dimension))
+                    )
+                } else if crate::core::semantic_key_names(self.graph, model).contains(field) {
+                    self.key_sql(model, field, Some(&alias))?
+                } else {
+                    self.dimension_select_expression(dimension, &alias)?
+                };
+                if let Some(grain) = grain {
+                    self.validate_time_granularity(name, field, grain)?;
+                    source = self.date_trunc_sql(grain, &source)?;
+                }
+                let reference = DimensionRef {
+                    model: name.to_owned(),
+                    name: field.to_owned(),
+                    alias: column.field.clone(),
+                    granularity: grain.map(str::to_owned),
+                };
+                let source = self.matched_dimension_sql(source, &reference, base, paths)?;
+                replacements.insert((column.model, column.field), format!("({source})"));
+            }
+            if replacements.is_empty() {
+                expanded.extend(self.expand_filters(std::slice::from_ref(filter))?);
+            } else {
+                let rendered =
+                    self.emit_expression(&crate::core::replace_outer_semantic_columns(
+                        parse_semantic_expression(&sql)?,
+                        &replacements,
+                    )?)?;
+                expanded.push(format!("({rendered})"));
+            }
+        }
+        Ok(expanded)
+    }
+
     /// Polyglot's generated child walker includes typed aggregate payloads.
     pub(super) fn query_source_columns(
         &self,

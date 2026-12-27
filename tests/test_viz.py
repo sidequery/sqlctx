@@ -1072,6 +1072,9 @@ def test_chart_library_renders_html():
 
 
 def test_crossfilter_example_pushes_filters_to_semantic_sql():
+    import sqlglot
+    from sqlglot import exp
+
     layer = build_layer(large_records=1_000)
     chart = _build_chart(layer, "orders_200k", "Revenue Performance Explorer")
     session = chart.crossfilter()
@@ -1088,7 +1091,9 @@ def test_crossfilter_example_pushes_filters_to_semantic_sql():
     assert "orders_200k.channel = 'Sales'" in response["filter_expressions"]
     assert "orders_200k.created_at >= DATE '2023-06-01'" in response["filter_expressions"]
     assert "orders_200k.revenue <= 999999999.0" in response["filter_expressions"]
-    assert "WHERE channel = 'Sales'" in response["sql"]
+    where = sqlglot.parse_one(response["sql"], read="duckdb").find(exp.Where)
+    assert where is not None and exp.column("channel").eq("Sales") in where.this.flatten()
+    assert {row["channel"] for row in response["rows"]} == {"Sales"}
     assert "HAVING" in response["sql"]
     assert response["row_count"] > 0
     assert response["views"]["kpis"]["order_count"] > 0

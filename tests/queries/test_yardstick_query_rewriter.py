@@ -2669,25 +2669,20 @@ FROM nullable_sales;
     load_from_directory(layer, tmp_path)
 
     query = "SEMANTIC SELECT COALESCE(region, 'Unknown') AS region_bucket, AGGREGATE(revenue) AS revenue FROM nullable_sales_v"
-    rewriter = QueryRewriter(layer.graph, dialect=layer.adapter.dialect)
-    rewritten = rewriter.rewrite(query)
-
-    # Guardrail: expression-dimension correlation must not rely on bare SELECT aliases
-    # on Python engine (which fail on PostgreSQL and measure-before-dim in DuckDB).
-    if rewriter._rust_module is None:
-        assert "IS NOT DISTINCT FROM (region_bucket)" not in rewritten
-        pg_rewritten = QueryRewriter(layer.graph, dialect="postgres").rewrite(query)
-        assert "region_bucket)" not in pg_rewritten
-        measure_first = (
-            "SEMANTIC SELECT AGGREGATE(revenue) AS revenue, COALESCE(region, 'Unknown') AS region_bucket "
-            "FROM nullable_sales_v"
-        )
-        assert sorted(layer.sql(measure_first).fetchall(), key=lambda r: r[1]) == [
-            (75.0, "EU"),
-            (100.0, "US"),
-            (75.0, "Unknown"),
-        ]
+    # A correlation must bind the outer grouping key even when its alias follows the measure.
+    for dialect in (layer.adapter.dialect, "postgres"):
+        rewritten = QueryRewriter(layer.graph, dialect=dialect).rewrite(query)
+        assert rewritten.lower().count("region_bucket") == 1
     assert sorted(layer.sql(query).fetchall()) == [("EU", 75.0), ("US", 100.0), ("Unknown", 75.0)]
+    measure_first = (
+        "SEMANTIC SELECT AGGREGATE(revenue) AS revenue, COALESCE(region, 'Unknown') AS region_bucket "
+        "FROM nullable_sales_v"
+    )
+    assert sorted(layer.sql(measure_first).fetchall(), key=lambda r: r[1]) == [
+        (75.0, "EU"),
+        (100.0, "US"),
+        (75.0, "Unknown"),
+    ]
 
 
 def test_yardstick_default_alias_not_applied_with_non_semantic_join(tmp_path):

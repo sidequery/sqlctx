@@ -202,6 +202,53 @@ impl QueryRewriter<'_> {
         if select.into.is_some() || !select.locks.is_empty() {
             return Err(unsupported());
         }
+        // Resolve the spelling in this scope before validating the model
+        // or its required filters. An input CTE always owns its own name.
+        let resolve = |table: &TableRef| -> Option<String> {
+            if self.rename_only
+                || (table.schema.is_none()
+                    && table.catalog.is_none()
+                    && ctes.contains_key(&table.name.name.to_ascii_lowercase()))
+            {
+                return None;
+            }
+            if self.names_model(table) {
+                return Some(table.name.name.clone());
+            }
+            if table.name.quoted
+                && !matches!(
+                    self.emitted_dialect.get(),
+                    Some(DialectType::DuckDB | DialectType::Generic | DialectType::SQLite)
+                )
+            {
+                return None;
+            }
+            let mut matches = self
+                .graph
+                .model_instances()
+                .filter(|model| model.eq_ignore_ascii_case(&table.name.name));
+            let name = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            let mut canonical = table.clone();
+            canonical.name.name = name.to_owned();
+            self.names_model(&canonical).then(|| name.to_owned())
+        };
+        if let Some(Expression::Table(table)) = select
+            .from
+            .as_mut()
+            .and_then(|from| from.expressions.first_mut())
+        {
+            if let Some(name) = resolve(table) {
+                if name != table.name.name {
+                    if table.alias.is_none() {
+                        table.alias = Some(table.name.clone());
+                    }
+                    table.name.name = name;
+                }
+            }
+        }
         let semantic_leaf = !self.rename_only
             && select.from.as_ref().is_some_and(|from| {
                 from.expressions.first().is_some_and(|source| {
@@ -211,6 +258,23 @@ impl QueryRewriter<'_> {
                         && self.names_model(table))
                 })
             });
+        for join in &mut select.joins {
+            if let Expression::Table(table) = &mut join.this {
+                if let Some(name) = resolve(table) {
+                    if !semantic_leaf {
+                        return Err(SqlctxError::Validation(
+                            "Explicit JOINs involving semantic models require a semantic model in FROM or a semantic subquery.".into()
+                        ));
+                    }
+                    if name != table.name.name {
+                        if table.alias.is_none() {
+                            table.alias = Some(table.name.clone());
+                        }
+                        table.name.name = name;
+                    }
+                }
+            }
+        }
         // Inspect the caller's WHERE and explicit GROUP BY before lowering
         // combines them with HAVING, JOIN predicates and implicit grouping.
         if semantic_leaf && self.required_filters {
@@ -465,6 +529,31 @@ fn validate_table(table: &TableRef) -> Result<()> {
 mod tests {
     use super::*;
     use crate::core::{Dimension, Metric, Model};
+
+    #[test]
+    fn grouped_semantic_window_preserves_filter_and_result_clauses() {
+        let mut graph = SemanticGraph::new();
+        graph
+            .add_model(
+                Model::new("orders", "id")
+                    .with_table("raw_orders")
+                    .with_dimension(Dimension::categorical("region"))
+                    .with_metric(Metric::sum("revenue", "amount")),
+            )
+            .unwrap();
+        let sql = QueryRewriter::new(&graph).rewrite(
+            "SELECT region, SUM(revenue) FILTER (WHERE region = 'US') OVER () AS total FROM ORDERS HAVING 1 = 0"
+        ).unwrap();
+        assert!(
+            sql.contains("raw_orders") && sql.contains("OVER ()"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("SUM(__semantic_query.") && sql.contains("FILTER"),
+            "{sql}"
+        );
+        assert!(sql.rfind("WHERE 1 = 0") > sql.rfind("raw_orders"), "{sql}");
+    }
 
     #[test]
     fn undeclared_nested_fields_are_security_errors_only_with_controls() {

@@ -603,7 +603,7 @@ impl<'a> SqlGenerator<'a> {
         let (where_filters, mut having_filters) =
             self.split_filters(&all_filters, &alias_collisions)?;
         let (cte_where_filters, where_filters) =
-            self.classify_filters_for_cte_pushdown(where_filters, &cte_models);
+            self.classify_filters_for_cte_pushdown(where_filters, &cte_models, Some(&base_model));
         let mut raw_metric_dependencies = HashSet::new();
         for metric_ref in &metric_refs {
             self.collect_simple_metric_dependencies(
@@ -999,7 +999,7 @@ impl<'a> SqlGenerator<'a> {
                     let denom = metric.denominator.as_deref().unwrap_or("1");
                     let num_sql = self.expand_derived_metric(num, &metric_ref.model)?;
                     let denom_sql = self.expand_derived_metric(denom, &metric_ref.model)?;
-                    format!("({num_sql}) / NULLIF({denom_sql}, 0)")
+                    self.safe_divide_sql(&num_sql, &denom_sql)
                 }
                 MetricType::Cumulative
                 | MetricType::TimeComparison
@@ -1111,7 +1111,11 @@ impl<'a> SqlGenerator<'a> {
         }
 
         if !where_filters.is_empty() {
-            let filter_sql = self.expand_filters(&where_filters)?;
+            let filter_sql = if join_paths.is_empty() {
+                self.expand_filters(&where_filters)?
+            } else {
+                self.expand_join_filters(&where_filters, &base_model, &join_paths)?
+            };
             sql.push_str(&format!("WHERE {}\n", filter_sql.join(" AND ")));
         }
 
@@ -1180,12 +1184,17 @@ impl<'a> SqlGenerator<'a> {
             sql.push_str(&format!("ORDER BY {}\n", order_by.join(", ")));
         }
 
-        // LIMIT clause
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("LIMIT {limit}\n"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("OFFSET {offset}\n"));
+        // LIMIT / OFFSET clause
+        let mut pagination = String::new();
+        self.append_limit_offset(
+            &mut pagination,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
+        if !pagination.is_empty() {
+            sql.push_str(pagination.trim_start_matches('\n'));
+            sql.push('\n');
         }
 
         let source_columns = self.query_source_columns(&sql)?;
@@ -2883,7 +2892,7 @@ impl<'a> SqlGenerator<'a> {
         }
 
         let (pushdown_by_model, remaining_filters) =
-            self.classify_filters_for_cte_pushdown(non_window_filters, &model_order);
+            self.classify_filters_for_cte_pushdown(non_window_filters, &model_order, None);
         // Query-level row predicates define one population across all leaves.
         // A predicate owned by one model must still restrict its siblings.
         let mut child_filters = model_order
@@ -3030,12 +3039,12 @@ impl<'a> SqlGenerator<'a> {
             sql.push_str(&format!("\nORDER BY {}", order_by.join(", ")));
         }
 
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(
+            &mut sql,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
 
         Ok(sql)
     }
@@ -3730,10 +3739,14 @@ impl<'a> SqlGenerator<'a> {
                         format!("({base_alias} - {prev_value_col})")
                     }
                     crate::core::ComparisonCalculation::PercentChange => format!(
-                        "(({base_alias} - {prev_value_col}) / NULLIF({prev_value_col}, 0) * 100)"
+                        "({} * 100)",
+                        self.safe_divide_sql(
+                            &format!("{base_alias} - {prev_value_col}"),
+                            prev_value_col,
+                        )
                     ),
                     crate::core::ComparisonCalculation::Ratio => {
-                        format!("({base_alias} / NULLIF({prev_value_col}, 0))")
+                        format!("({})", self.safe_divide_sql(&base_alias, prev_value_col))
                     }
                 };
                 let value = self.fill_metric_expression(metric, expr)?;
@@ -3756,7 +3769,7 @@ impl<'a> SqlGenerator<'a> {
                 let prev_denom_col = &previous_columns[&metric_ref.alias];
                 let value = self.fill_metric_expression(
                     metric,
-                    format!("{numerator_alias} / NULLIF({prev_denom_col}, 0)"),
+                    self.safe_divide_sql(&numerator_alias, prev_denom_col),
                 )?;
                 final_selects.push(format!(
                     "{value} AS {}",
@@ -3830,12 +3843,12 @@ impl<'a> SqlGenerator<'a> {
             sql.push_str(&format!("\nORDER BY {}", order_parts.join(", ")));
         }
 
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(
+            &mut sql,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
 
         if used_rollup {
             sql.push_str(ROLLUP_MARKER);
@@ -4318,19 +4331,15 @@ impl<'a> SqlGenerator<'a> {
                     .join(",\n  ")
             )
         };
-        let order_clause = self.simple_order_clause(order_by);
-        let limit_clause = limit
-            .map(|value| format!("\nLIMIT {value}"))
-            .unwrap_or_default();
-        let offset_clause = offset
-            .map(|value| format!("\nOFFSET {value}"))
-            .unwrap_or_default();
+        let order_clause = self.simple_order_clause(order_by)?;
 
-        Ok(format!(
-            "WITH {}\nSELECT\n  {}\nFROM step_1{join_section}{group_by}{order_clause}{limit_clause}{offset_clause}",
+        let mut sql = format!(
+            "WITH {}\nSELECT\n  {}\nFROM step_1{join_section}{group_by}{order_clause}",
             ctes.join(",\n"),
             select_parts.join(",\n  ")
-        ))
+        );
+        self.append_limit_offset(&mut sql, limit, offset, !order_clause.is_empty());
+        Ok(sql)
     }
 
     fn generate_cohort_query(
@@ -4438,21 +4447,17 @@ impl<'a> SqlGenerator<'a> {
                     .join(", ")
             )
         };
-        let order_clause = self.simple_order_clause(order_by);
-        let limit_clause = limit
-            .map(|value| format!("\nLIMIT {value}"))
-            .unwrap_or_default();
-        let offset_clause = offset
-            .map(|value| format!("\nOFFSET {value}"))
-            .unwrap_or_default();
+        let order_clause = self.simple_order_clause(order_by)?;
 
-        Ok(format!(
-            "WITH cohort_sub AS (\n  SELECT\n    {}\n  FROM {from_clause}{filter_clause}\n  GROUP BY\n    {}\n  HAVING {}\n)\nSELECT\n  {}\nFROM cohort_sub{group_by}{order_clause}{limit_clause}{offset_clause}",
+        let mut sql = format!(
+            "WITH cohort_sub AS (\n  SELECT\n    {}\n  FROM {from_clause}{filter_clause}\n  GROUP BY\n    {}\n  HAVING {}\n)\nSELECT\n  {}\nFROM cohort_sub{group_by}{order_clause}",
             select_parts.join(",\n    "),
             group_parts.join(",\n    "),
             self.raw_filter_for_model(model, having)?,
             final_selects.join(",\n  ")
-        ))
+        );
+        self.append_limit_offset(&mut sql, limit, offset, !order_clause.is_empty());
+        Ok(sql)
     }
 
     fn default_time_dimension<'b>(&self, model: &'b Model) -> Option<&'b crate::core::Dimension> {
@@ -4730,6 +4735,10 @@ impl<'a> SqlGenerator<'a> {
 
     fn date_trunc_sql(&self, granularity: &str, column_expr: &str) -> Result<String> {
         let column_expr = self.localize_to_timezone(column_expr)?;
+        self.date_trunc_local_sql(granularity, &column_expr)
+    }
+
+    fn date_trunc_local_sql(&self, granularity: &str, column_expr: &str) -> Result<String> {
         if self.dialect == DialectType::BigQuery {
             Ok(format!(
                 "DATE_TRUNC({}, {})",
@@ -4772,23 +4781,117 @@ impl<'a> SqlGenerator<'a> {
         format!("INTERVAL '{num} {unit}'")
     }
 
-    fn simple_order_clause(&self, order_by: &[String]) -> String {
-        if order_by.is_empty() {
-            return String::new();
+    pub(super) fn safe_divide_sql(&self, numerator: &str, denominator: &str) -> String {
+        match self.dialect {
+            DialectType::PostgreSQL
+            | DialectType::Redshift
+            | DialectType::CockroachDB
+            | DialectType::Materialize
+            | DialectType::RisingWave => {
+                format!("CAST(({numerator}) AS DOUBLE PRECISION) / NULLIF(({denominator}), 0)")
+            }
+            DialectType::TSQL => {
+                format!("CAST(({numerator}) AS FLOAT) / NULLIF(({denominator}), 0)")
+            }
+            DialectType::SQLite => {
+                format!("CAST(({numerator}) AS REAL) / NULLIF(({denominator}), 0)")
+            }
+            DialectType::Trino | DialectType::Presto => {
+                format!("CAST(({numerator}) AS DOUBLE) / NULLIF(({denominator}), 0)")
+            }
+            _ => format!("({numerator}) / NULLIF(({denominator}), 0)"),
         }
-        let mut order_fields = Vec::new();
-        for field in order_by {
-            let mut parts = field.split_whitespace();
-            let field_ref = parts.next().unwrap_or(field);
-            let suffix = parts.collect::<Vec<&str>>().join(" ");
-            let field_name = field_ref.split('.').next_back().unwrap_or(field_ref);
-            if suffix.is_empty() {
-                order_fields.push(field_name.to_string());
-            } else {
-                order_fields.push(format!("{field_name} {suffix}"));
+    }
+
+    pub(super) fn safe_divide_canonical_sql(&self, numerator: &str, denominator: &str) -> String {
+        match self.dialect {
+            DialectType::PostgreSQL
+            | DialectType::Redshift
+            | DialectType::CockroachDB
+            | DialectType::Materialize
+            | DialectType::RisingWave
+            | DialectType::TSQL
+            | DialectType::SQLite
+            | DialectType::Trino
+            | DialectType::Presto => {
+                format!("CAST(({numerator}) AS DOUBLE) / NULLIF(({denominator}), 0)")
+            }
+            _ => format!("({numerator}) / NULLIF(({denominator}), 0)"),
+        }
+    }
+
+    pub(super) fn append_limit_offset(
+        &self,
+        sql: &mut String,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        has_order_by: bool,
+    ) {
+        if limit.is_none() && offset.is_none() {
+            return;
+        }
+        if self.dialect == DialectType::TSQL {
+            if !has_order_by {
+                sql.push_str("\nORDER BY (SELECT NULL)");
+            }
+            let skip = offset.unwrap_or(0);
+            sql.push_str(&format!("\nOFFSET {skip} ROWS"));
+            if let Some(limit) = limit {
+                sql.push_str(&format!("\nFETCH NEXT {limit} ROWS ONLY"));
+            }
+        } else {
+            if let Some(limit) = limit {
+                sql.push_str(&format!("\nLIMIT {limit}"));
+            } else if self.dialect == DialectType::MySQL && offset.is_some() {
+                sql.push_str("\nLIMIT 18446744073709551615");
+            }
+            if let Some(offset) = offset {
+                sql.push_str(&format!("\nOFFSET {offset}"));
             }
         }
-        format!("\nORDER BY {}", order_fields.join(", "))
+    }
+
+    fn simple_order_clause(&self, order_by: &[String]) -> Result<String> {
+        if order_by.is_empty() {
+            return Ok(String::new());
+        }
+        let mut order_fields = Vec::new();
+        for raw in order_by {
+            let (field_ref, suffix) = crate::sql::split_order_field(raw, &[]);
+            let field_ref = field_ref.trim();
+            if field_ref.is_empty() {
+                return Err(SqlctxError::Validation(format!(
+                    "Invalid ORDER BY clause: '{raw}'"
+                )));
+            }
+            let rendered = if field_ref.bytes().all(|b| b.is_ascii_digit()) {
+                let ordinal = field_ref.parse::<usize>().map_err(|_| {
+                    SqlctxError::Validation(format!("Invalid ORDER BY ordinal: '{raw}'"))
+                })?;
+                if ordinal == 0 {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY ordinal: '{raw}'"
+                    )));
+                }
+                ordinal.to_string()
+            } else {
+                let parsed = parse_semantic_expression(field_ref).map_err(|_| {
+                    SqlctxError::Validation(format!("Invalid ORDER BY clause: '{raw}'"))
+                })?;
+                let Expression::Column(col) = parsed else {
+                    return Err(SqlctxError::Validation(format!(
+                        "Invalid ORDER BY clause: '{raw}'"
+                    )));
+                };
+                self.quote_identifier(&col.name.name)
+            };
+            if suffix.is_empty() {
+                order_fields.push(rendered);
+            } else {
+                order_fields.push(format!("{rendered} {suffix}"));
+            }
+        }
+        Ok(format!("\nORDER BY {}", order_fields.join(", ")))
     }
 
     fn validate_identifier(&self, value: &str, label: &str) -> Result<()> {
@@ -5153,12 +5256,12 @@ impl<'a> SqlGenerator<'a> {
             };
             sql.push_str(&format!("\nORDER BY {}", order_parts.join(", ")));
         }
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(
+            &mut sql,
+            query.limit,
+            query.offset,
+            !query.order_by.is_empty(),
+        );
         super::explain::record(|| {
             serde_json::json!({
                 "kind": "rollup_selected", "model": model_name, "name": preagg.name, "route": "join_key"
@@ -6120,12 +6223,7 @@ impl<'a> SqlGenerator<'a> {
         if !order_by.is_empty() {
             sql.push_str(&format!("\nORDER BY {}", order_by.join(", ")));
         }
-        if let Some(limit) = limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(&mut sql, limit, offset, !order_by.is_empty());
         Ok(sql)
     }
 
@@ -6180,6 +6278,7 @@ impl<'a> SqlGenerator<'a> {
         &self,
         conjuncts: Vec<String>,
         cte_models: &[String],
+        base: Option<&str>,
     ) -> CtePushdownClassification {
         let cte_model_set: HashSet<&str> = cte_models.iter().map(String::as_str).collect();
         let mut pushdown_filters: HashMap<String, Vec<String>> = HashMap::new();
@@ -6202,6 +6301,12 @@ impl<'a> SqlGenerator<'a> {
                     .next()
                     .expect("one referenced model")
                     .clone();
+                if base.is_some_and(|base| base != model_name)
+                    && !join_kind::rejects_unmatched(&filter_part, &model_name)
+                {
+                    main_filters.push(filter_part);
+                    continue;
+                }
                 pushdown_filters
                     .entry(model_name)
                     .or_default()
@@ -6403,6 +6508,7 @@ impl<'a> SqlGenerator<'a> {
 
         for filter in filters {
             let mut replacements = HashMap::new();
+            let mut target_raw_replacements: HashMap<String, String> = HashMap::new();
             for column in crate::core::outer_semantic_column_references(filter)? {
                 if column
                     .model
@@ -6417,7 +6523,7 @@ impl<'a> SqlGenerator<'a> {
                 // columns physical even when a semantic field shadows them.
                 // Ordinary model.field filters still expand the dimension.
                 if column.model.as_deref() == Some(&alias) && physical_segments(model) {
-                    let source = self.quote_identifier(&column.field);
+                    let source = Self::quote_canonical_identifier(&column.field);
                     replacements.insert((column.model, column.field), source);
                     continue;
                 }
@@ -6432,15 +6538,18 @@ impl<'a> SqlGenerator<'a> {
                         (field, Some(grain))
                     });
                 let mut source = if computed_keys.contains(field) {
-                    self.key_sql(model, field, None)?
+                    let key_expr = crate::core::key_expression(model, field, None, SOURCE_DIALECT)?;
+                    crate::semantic_input::dialects::emit(key_expr, SOURCE_DIALECT, SOURCE_DIALECT)
+                        .map(|s| s.trim_end().to_string())
+                        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?
                 } else if let Some(dimension) = model.get_dimension(field) {
-                    let source = dimension
-                        .sql
-                        .clone()
-                        .unwrap_or_else(|| self.quote_identifier(&dimension.name))
-                        .replace("{model}", model_name);
+                    let dim_raw = if let Some(sql) = dimension.sql.as_deref() {
+                        crate::core::replace_model_placeholder(sql, Some(model_name))?
+                    } else {
+                        Self::quote_canonical_identifier(&dimension.name)
+                    };
                     let mut inputs = HashMap::new();
-                    for input in semantic_column_references(&source)? {
+                    for input in semantic_column_references(&dim_raw)? {
                         if input
                             .model
                             .as_deref()
@@ -6452,35 +6561,69 @@ impl<'a> SqlGenerator<'a> {
                         }
                         inputs.insert(
                             (input.model, input.field.clone()),
-                            self.quote_identifier(&input.field),
+                            Self::quote_canonical_identifier(&input.field),
                         );
                     }
-                    self.emit_expression(&crate::core::replace_semantic_columns(
-                        parse_semantic_expression(&source)?,
+                    let rewritten = crate::core::replace_semantic_columns(
+                        parse_semantic_expression(&dim_raw)?,
                         &inputs,
-                    )?)?
+                    )?;
+                    crate::semantic_input::dialects::emit(rewritten, SOURCE_DIALECT, SOURCE_DIALECT)
+                        .map(|s| s.trim_end().to_string())
+                        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?
                 } else {
-                    self.quote_identifier(&column.field)
+                    Self::quote_canonical_identifier(&column.field)
                 };
                 if let Some(grain) = grain {
-                    source = self.date_trunc_sql(grain, &source)?;
+                    if self.timezone.as_deref().is_some_and(|tz| !tz.is_empty()) {
+                        let target_source =
+                            self.emit_expression(&parse_semantic_expression(&source)?)?;
+                        let target_trunc = self.date_trunc_sql(grain, &target_source)?;
+                        let placeholder =
+                            format!("__sqlctx_cte_trunc_{}", target_raw_replacements.len());
+                        target_raw_replacements.insert(placeholder.clone(), target_trunc);
+                        replacements.insert((column.model, column.field), placeholder);
+                        continue;
+                    } else {
+                        source =
+                            self.grain_typed(grain, format!("DATE_TRUNC('{grain}', {source})"));
+                    }
                 }
-                let replacement =
-                    match polyglot_sql::parse_one(&format!("SELECT {source}"), self.dialect) {
-                        Ok(Expression::Select(select))
-                            if matches!(select.expressions.as_slice(), [Expression::Column(_)]) =>
-                        {
-                            source
-                        }
-                        _ => format!("({source})"),
-                    };
+                let replacement = match crate::semantic_input::dialects::parse(
+                    &format!("SELECT {source}"),
+                    SOURCE_DIALECT,
+                ) {
+                    Ok(Expression::Select(select))
+                        if matches!(select.expressions.as_slice(), [Expression::Column(_)]) =>
+                    {
+                        source
+                    }
+                    _ => format!("({source})"),
+                };
                 replacements.insert((column.model, column.field), replacement);
             }
-            let filter_sql = self.emit_expression(&crate::core::replace_outer_semantic_columns(
-                parse_semantic_expression(filter)?,
-                &replacements,
-            )?)?;
-            expanded.push(self.expand_relative_dates(&filter_sql));
+            // Resolve date literals while the declared dimension type is
+            // still available, before binding physical column names.
+            let predicate = self.rewrite_relative_dates_ast(parse_semantic_expression(filter)?)?;
+            let rewritten = crate::core::replace_outer_semantic_columns(predicate, &replacements)?;
+            let rewritten = if target_raw_replacements.is_empty() {
+                rewritten
+            } else {
+                polyglot_sql::transform_map(rewritten, &|node| {
+                    if let Expression::Column(col) = &node {
+                        if col.table.is_none() {
+                            if let Some(raw_sql) = target_raw_replacements.get(&col.name.name) {
+                                return Ok(Expression::Raw(Raw {
+                                    sql: format!("({raw_sql})"),
+                                }));
+                            }
+                        }
+                    }
+                    Ok(node)
+                })
+                .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?
+            };
+            expanded.push(self.emit_expression(&rewritten)?);
         }
 
         Ok(expanded)
@@ -6678,6 +6821,19 @@ impl<'a> SqlGenerator<'a> {
             && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
     }
 
+    pub(super) fn quote_canonical_identifier(identifier: &str) -> String {
+        let preserve_case = identifier
+            .chars()
+            .any(|character| character.is_ascii_uppercase());
+        if Self::is_simple_identifier(identifier) && !preserve_case {
+            crate::semantic_input::dialects::configured(SOURCE_DIALECT)
+                .generate(&Expression::Identifier(Identifier::new(identifier)))
+                .expect("identifier generation is infallible")
+        } else {
+            format!("\"{}\"", identifier.replace('"', "\"\""))
+        }
+    }
+
     fn quote_identifier(&self, identifier: &str) -> String {
         // Rewriter leaves use DuckDB before final target emission. Preserve
         // case there too so a PostgreSQL wrapper can reference the same alias.
@@ -6858,7 +7014,7 @@ impl<'a> SqlGenerator<'a> {
                 let den_sql = self
                     .metric_expression_for_reference(den_ref, &model_name, visited)?
                     .unwrap_or_else(|| den_ref.to_string());
-                format!("({num_sql}) / NULLIF({den_sql}, 0)")
+                self.safe_divide_sql(&num_sql, &den_sql)
             }
             _ => metric.to_sql(Some(&alias)),
         };
@@ -7148,15 +7304,10 @@ impl<'a> SqlGenerator<'a> {
             }
         }
         let parsed = crate::core::replace_semantic_columns(parsed, &keys)?;
+        let parsed = self.rewrite_relative_dates_ast(parsed)?;
         let graph = self.graph;
 
         let rewritten = polyglot_sql::transform_map(parsed, &|node| {
-            if let Some(Literal::String(value)) = crate::core::literal(&node) {
-                if let Some(sql_date) = RelativeDate::parse(value) {
-                    return Ok(Expression::Raw(Raw { sql: sql_date }));
-                }
-            }
-
             if let Expression::Column(col) = &node {
                 if let Some(table) = &col.table {
                     if let Some(model) = graph.get_model(&table.name) {
@@ -7218,62 +7369,24 @@ impl<'a> SqlGenerator<'a> {
                 }
             }
 
-            // Expand relative date expressions in quoted strings
-            // e.g., "created_at >= 'last 7 days'" -> "created_at >= CURRENT_DATE - 7"
-            expanded_filter = self.expand_relative_dates(&expanded_filter);
-
             expanded.push(expanded_filter);
         }
 
         Ok(expanded)
     }
 
-    /// Expand relative date expressions in a filter string
     fn expand_relative_dates(&self, filter: &str) -> String {
-        static COMPARISON: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r#"^(.+?)\s*(>=|<=|<>|!=|>|<|=)\s*['"](.+?)['"]$"#)
-                .expect("valid relative date comparison regex")
-        });
-        if let Some(cap) = COMPARISON.captures(filter.trim()) {
-            let column = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let operator = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-            let value = cap.get(3).map(|m| m.as_str()).unwrap_or("");
-
-            if RelativeDate::is_relative_date(value) {
-                if operator == "=" {
-                    if let Some(range_sql) = RelativeDate::to_range(value, column) {
-                        return range_sql;
-                    }
-                } else if matches!(operator, "!=" | "<>") {
-                    if let Some(range_sql) = RelativeDate::to_range(value, column) {
-                        return format!("NOT ({range_sql})");
-                    }
-                    if let Some(sql_date) = RelativeDate::parse(value) {
-                        return format!("{column} <> {sql_date}");
-                    }
-                } else if matches!(operator, ">=" | ">" | "<=" | "<") {
-                    if let Some(sql_date) = RelativeDate::parse(value) {
-                        return format!("{column} {operator} {sql_date}");
-                    }
-                }
-            }
+        if !filter.contains('\'') {
+            return filter.to_owned();
         }
-
-        let mut result = filter.to_string();
-
-        // Find quoted strings and try to parse as relative dates
-        static QUOTED: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"'([^']+)'").unwrap());
-        for cap in QUOTED.captures_iter(filter) {
-            let quoted = &cap[0];
-            let inner = &cap[1];
-
-            if let Some(sql_date) = RelativeDate::parse(inner) {
-                result = result.replace(quoted, &sql_date);
-            }
-        }
-
-        result
+        self.parse_where_expr(filter)
+            .and_then(|parsed| self.rewrite_relative_dates_ast(parsed))
+            .and_then(|rewritten| {
+                crate::semantic_input::dialects::emit(rewritten, SOURCE_DIALECT, SOURCE_DIALECT)
+                    .map(|sql| sql.trim_end().to_owned())
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+            })
+            .unwrap_or_else(|_| filter.to_owned())
     }
 
     /// Check each source grain against the edges actually used by this query.

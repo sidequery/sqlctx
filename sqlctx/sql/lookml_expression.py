@@ -723,7 +723,7 @@ def generator_column_nulling_suffices(sql: str) -> bool:
     )
 
 
-def _tree_fold_is_safe(tree: exp.Expression) -> bool:
+def _tree_fold_is_safe(tree: exp.Expression, *, allow_distinct_count_args: bool = False) -> bool:
     """Whether wrapping every aggregate input in a parsed tree produces valid semantics."""
     if any(tree.find_all(exp.List)) or any(tree.find_all(exp.ArrayAgg)):
         return False
@@ -736,7 +736,12 @@ def _tree_fold_is_safe(tree: exp.Expression) -> bool:
         primary_columns = {id(column) for column in (aggregate.this.find_all(exp.Column) if aggregate.this else [])}
         if any(id(column) not in primary_columns for column in aggregate.find_all(exp.Column)):
             return False
-    return all(len(node.expressions) <= 1 for node in tree.find_all(exp.Distinct))
+    # Import can mask each COUNT(DISTINCT a, b) input separately. Keep the
+    # single-argument requirement for export and all other aggregates.
+    return all(
+        len(node.expressions) <= 1 or (allow_distinct_count_args and isinstance(node.parent, exp.Count))
+        for node in tree.find_all(exp.Distinct)
+    )
 
 
 def complete_sql_fold_is_safe(sql: str) -> bool:
@@ -959,7 +964,7 @@ def fold_lookml_aggregate_filters(sql: str, filters: list[str], *, force: bool =
     parsed_filters = [parse_lookml_expression(filter_sql) for filter_sql in filters]
     if (
         parsed is None
-        or not _tree_fold_is_safe(parsed.tree)
+        or not _tree_fold_is_safe(parsed.tree, allow_distinct_count_args=True)
         or any(not _predicate_fragment_is_safe(filter_sql, item) for filter_sql, item in zip(filters, parsed_filters))
     ):
         return None

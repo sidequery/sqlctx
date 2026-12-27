@@ -3,6 +3,7 @@ import pytest
 
 from sqlctx import SemanticLayer
 from sqlctx.adapters.yardstick import YardstickAdapter
+from tests.engine_helpers import _use_rust
 from tests.queries.yardstick_replay_runtime import replay_runtime
 
 
@@ -265,8 +266,8 @@ def test_using_key_owned_by_physical_table_before_measure_view(context_runtime):
     ) == [(1, 2, 10, 1), (2, 1, 20, 1), (3, 1, None, 0)]
 
 
-def test_python_using_key_inferred_from_intermediate_physical_relation():
-    with SemanticLayer(engine="python", fallback=False) as layer:
+def test_using_key_inferred_from_intermediate_physical_relation():
+    with SemanticLayer(fallback=not _use_rust()) as layer:
         runtime = replay_runtime(layer, YardstickAdapter())
         runtime.execute(
             "create table join_keys(y int); insert into join_keys values (1), (3); "

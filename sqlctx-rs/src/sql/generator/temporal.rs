@@ -507,6 +507,124 @@ impl SqlGenerator<'_> {
         columns
     }
 
+    fn is_relative_date_input(&self, expr: &Expression) -> bool {
+        use polyglot_sql::expressions::DataType;
+        let column = match expr {
+            Expression::Paren(paren) => return self.is_relative_date_input(&paren.this),
+            Expression::DateTrunc(_)
+            | Expression::TimestampTrunc(_)
+            | Expression::DatetimeTrunc(_) => return true,
+            // DuckDB can also parse DATE_TRUNC as a generic function.
+            Expression::Function(function) => {
+                return !function.quoted
+                    && function.name.eq_ignore_ascii_case("DATE_TRUNC")
+                    && function.args.len() == 2;
+            }
+            Expression::Cast(cast) | Expression::TryCast(cast) | Expression::SafeCast(cast) => {
+                return matches!(cast.to, DataType::Date | DataType::Timestamp { .. });
+            }
+            Expression::Column(column) => column,
+            _ => return false,
+        };
+        let field = &column.name.name;
+        let dimension_type = |model: &Model| {
+            model
+                .get_dimension(field)
+                .or_else(|| {
+                    field
+                        .rsplit_once("__")
+                        .and_then(|(base, _)| model.get_dimension(base))
+                })
+                .map(|dimension| dimension.r#type == crate::core::DimensionType::Time)
+        };
+        if let Some(table) = &column.table {
+            let owner = table.name.strip_suffix("_cte").unwrap_or(&table.name);
+            return self
+                .graph
+                .get_model(owner)
+                .is_some_and(|model| dimension_type(model).unwrap_or(true));
+        }
+        // Undeclared source columns still support relative dates. A named
+        // categorical dimension, however, may contain a literal like 'today'.
+        let mut declared = false;
+        for is_time in self.graph.models().filter_map(dimension_type) {
+            if is_time {
+                return true;
+            }
+            declared = true;
+        }
+        !declared
+    }
+
+    pub(super) fn rewrite_relative_dates_ast(&self, expr: Expression) -> Result<Expression> {
+        fn replace_point(value: &mut Expression) -> Result<()> {
+            if let Some(Literal::String(text)) = crate::core::literal(value) {
+                if let Some(date) = RelativeDate::parse(text) {
+                    *value = parse_semantic_expression(&date)?;
+                }
+            }
+            Ok(())
+        }
+        let rewrite = |mut node: Expression| -> Result<Expression> {
+            let negate = matches!(node, Expression::Neq(_));
+            match &mut node {
+                Expression::Eq(binary) | Expression::Neq(binary)
+                    if self.is_relative_date_input(&binary.left) =>
+                {
+                    if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
+                        if RelativeDate::is_relative_date(value) {
+                            let left = polyglot_sql::generate(&binary.left, SOURCE_DIALECT)
+                                .map_err(|err| SqlctxError::SqlGeneration(err.to_string()))?;
+                            if let Some(range) = RelativeDate::to_range(value, &left) {
+                                let prefix = if negate { "NOT " } else { "" };
+                                return self.parse_where_expr(&format!("{prefix}({range})"));
+                            }
+                            replace_point(&mut binary.right)?;
+                        }
+                    }
+                }
+                Expression::Gt(binary)
+                | Expression::Gte(binary)
+                | Expression::Lt(binary)
+                | Expression::Lte(binary)
+                    if self.is_relative_date_input(&binary.left) =>
+                {
+                    replace_point(&mut binary.right)?
+                }
+                Expression::In(values) if self.is_relative_date_input(&values.this) => {
+                    for value in &mut values.expressions {
+                        replace_point(value)?;
+                    }
+                }
+                Expression::Between(range) if self.is_relative_date_input(&range.this) => {
+                    replace_point(&mut range.low)?;
+                    replace_point(&mut range.high)?;
+                }
+                _ => {}
+            }
+            Ok(node)
+        };
+        // Nested query columns have their own bindings. Never infer their
+        // types from the outer semantic model.
+        polyglot_sql::traversal::transform_all_pruned(
+            expr,
+            &|node| rewrite(node).map_err(|err| polyglot_sql::Error::Internal(err.to_string())),
+            &|node| {
+                !matches!(
+                    node,
+                    Expression::Select(_)
+                        | Expression::Subquery(_)
+                        | Expression::Union(_)
+                        | Expression::Intersect(_)
+                        | Expression::Except(_)
+                        | Expression::Values(_)
+                        | Expression::Lambda(_)
+                )
+            },
+        )
+        .map_err(|err| SqlctxError::SqlGeneration(err.to_string()))
+    }
+
     pub(super) fn cumulative_window_sql(
         &self,
         metric: &Metric,
@@ -528,7 +646,22 @@ impl SqlGenerator<'_> {
                 TimeGrain::Quarter => "quarter",
                 TimeGrain::Year => "year",
             };
-            partitions.push(self.date_trunc_sql(grain, time_column)?);
+            // Buckets were localized when the base query grouped the time
+            // dimension. Only raw timestamps still need a timezone conversion.
+            let bucketed = dimensions.iter().any(|dimension| {
+                format!("base.{}", self.quote_identifier(&dimension.alias)) == time_column
+                    && (dimension.granularity.is_some()
+                        || self
+                            .graph
+                            .get_model(&dimension.model)
+                            .and_then(|model| model.get_dimension(&dimension.name))
+                            .is_some_and(|field| field.granularity.is_some()))
+            });
+            partitions.push(if bucketed {
+                self.date_trunc_local_sql(grain, time_column)?
+            } else {
+                self.date_trunc_sql(grain, time_column)?
+            });
         }
         let partition = if partitions.is_empty() {
             String::new()

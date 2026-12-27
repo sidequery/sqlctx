@@ -69,7 +69,10 @@ def result(layer, **query):
 def test_unique_entities_and_inclusive_window(layer):
     # u1 and u3 convert; u2 is late, u4 early, u7 has only a forbidden target,
     # u8 has no timestamp; repeated u1 and NULL identities do not add denominator.
-    assert result(layer)[0][0] == pytest.approx(2 / 6)
+    # The public DuckDB rate is FLOAT. An approximate comparison also accepts
+    # DOUBLE, which produces a different value for this repeating fraction.
+    expected = layer.adapter.execute("select cast(1.0 / 3 as float)").fetchone()[0]
+    assert result(layer) == [(expected,)]
 
 
 def test_attribution_uses_base_event_dimension(layer):

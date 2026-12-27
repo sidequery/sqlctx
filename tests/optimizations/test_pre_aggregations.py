@@ -1386,7 +1386,15 @@ def test_lambda_preaggregation_unions_batch_rollup_with_fresh_source(layer):
     the full-source baseline: older buckets come from the rollup, recent-only rows
     from the source, counted exactly once."""
     _lambda_orders_layer(layer)
-    layer.add_model(_lambda_orders_model())
+    # The entire boundary day must come from source, including midnight,
+    # even when a stale copy exists in the batch and the split is at noon.
+    layer.conn.execute("""
+        insert into orders values
+            (6, 'completed', 11, '2024-04-01 00:00:00'),
+            (7, 'pending', 13, '2024-04-01 16:00:00')
+    """)
+    layer.conn.execute("insert into orders_preagg_lam values ('2024-04-01', 'completed', 999, 1)")
+    layer.add_model(_lambda_orders_model(build_range_end="'2024-04-01 12:00:00'"))
 
     preagg_sql = layer.compile(
         metrics=["orders.revenue", "orders.count"],
@@ -1399,19 +1407,12 @@ def test_lambda_preaggregation_unions_batch_rollup_with_fresh_source(layer):
         order_by=["status"],
         use_preaggregations=False,
     ).fetchall()
+    # Archive old source rows after computing the baseline. A raw scan,
+    # an overlapping batch or a missing midnight row must change the result.
+    layer.conn.execute("delete from orders where created_at < '2024-04-01'")
     preagg_rows = layer.adapter.execute(preagg_sql).fetchall()
 
-    # Reads the batch rollup table, the source table, and unions them.
-    assert "orders_preagg_lam" in preagg_sql
-    assert "UNION ALL" in preagg_sql
-    assert "FROM orders" in preagg_sql
-    # Partial-state columns are re-aggregated over the union.
-    assert "SUM(revenue_raw)" in preagg_sql
-    assert "SUM(count_raw)" in preagg_sql
-    # Disjoint split aligned to the build_range_end bucket boundary (no double count / gap).
-    assert "created_at_day < DATE_TRUNC('day', CAST(('2024-04-01') AS TIMESTAMP))" in preagg_sql
-    assert "created_at >= DATE_TRUNC('day', CAST(('2024-04-01') AS TIMESTAMP))" in preagg_sql
-
+    assert baseline_rows == [("completed", 418, 4), ("pending", 72, 3)]
     assert preagg_rows == baseline_rows
 
 

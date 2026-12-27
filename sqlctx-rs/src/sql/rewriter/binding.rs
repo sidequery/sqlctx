@@ -546,6 +546,22 @@ impl Bindings {
                 self.validate_subquery(node.clone(), &HashSet::new(), None)?;
                 return Ok(Some(node.clone()));
             }
+            if matches!(node, Expression::WindowFunction(_)) {
+                // The window head and its FILTER operate on grouped results.
+                // Bind their inputs without hoisting the aggregate out of OVER.
+                return transform_nodes(node.clone(), &mut |child| {
+                    if matches!(
+                        child,
+                        Expression::Select(_) | Expression::Subquery(_) | Expression::Column(_)
+                    ) {
+                        return self
+                            .expression(child.clone(), order_aliases, having_outputs)
+                            .map(Some);
+                    }
+                    Ok(None)
+                })
+                .map(Some);
+            }
             if aggregate_name(node).is_some() {
                 return self.add_aggregate(node).map(Some);
             }
@@ -819,6 +835,8 @@ impl QueryRewriter<'_> {
             remainder.fetch = None;
         }
         remainder.distinct = false;
+        remainder.distinct_on = None;
+        remainder.qualify = None;
         remainder.leading_comments.clear();
         remainder.post_select_comments.clear();
         if remainder != Select::new() {
@@ -917,6 +935,14 @@ impl QueryRewriter<'_> {
             )?;
         }
         let selected_dimensions = bindings.query.dimensions.len();
+        if let Some(keys) = &mut select.distinct_on {
+            for key in keys {
+                *key = bindings.expression(key.clone(), None, Some(&projections))?;
+            }
+        }
+        if let Some(qualify) = &mut select.qualify {
+            qualify.this = bindings.expression(qualify.this.clone(), None, Some(&projections))?;
+        }
         if let Some(order) = &mut select.order_by {
             for item in &mut order.expressions {
                 if matches!(&item.this, Expression::Column(column)
@@ -956,11 +982,18 @@ impl QueryRewriter<'_> {
             // Aggregate calls and SELECT aliases refer to the grouped result.
             // Keep ordinary model predicates eligible for the planner's
             // metric filter and rollup routing.
-            let postprocess = filter.this.dfs().any(|node| {
-                aggregate_name(node).is_some()
-                    || matches!(node, Expression::Column(col)
+            // A constant HAVING applies to the aggregate result, including
+            // the one row COUNT returns for an empty input.
+            let postprocess = !filter
+                .this
+                .dfs()
+                .any(|node| matches!(node, Expression::Column(_)))
+                || filter.this.dfs().any(|node| {
+                    aggregate_name(node).is_some()
+                        || matches!(node, Expression::Column(col)
                         if col.table.is_none() && aliases.contains(&col.name.name))
-            }) || !bindings.group_keys.is_empty();
+                })
+                || !bindings.group_keys.is_empty();
             if postprocess {
                 // Keep the same scope restrictions as ordinary filters.
                 if filter
@@ -1038,6 +1071,8 @@ impl QueryRewriter<'_> {
         outer.offset = select.offset;
         outer.fetch = select.fetch;
         outer.distinct = select.distinct;
+        outer.distinct_on = select.distinct_on;
+        outer.qualify = select.qualify;
         Ok(*outer)
     }
 
