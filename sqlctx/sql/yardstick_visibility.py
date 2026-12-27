@@ -169,6 +169,12 @@ class YardstickVisibility:
             names = {name.lower() for name in columns}
             if not columns and relation.alias_or_name in sources:
                 names = {name.lower() for name in source_columns(sources[relation.alias_or_name]) or []}
+            # USING requires a matching column on the left. If no declared
+            # source supplies it and only one preceding schema is unknown,
+            # that relation owns the key, even when it is a physical table.
+            if index and len(self.unknown_sources) == 1:
+                for key in self.joins[index - 1].args.get("using") or []:
+                    self.owners.setdefault(key.name.lower(), self.unknown_sources.copy())
             if not names or "*" in names:
                 self.unknown_sources.add(alias)
             if index and self.joins[index - 1].method == "NATURAL":
