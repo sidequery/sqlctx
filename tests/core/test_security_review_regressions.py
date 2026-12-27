@@ -16,6 +16,7 @@ from sqlctx.core.consumption import (
 from sqlctx.core.governance import Deprecation
 from sqlctx.core.inheritance import merge_metric, merge_model
 from sqlctx.core.parameter import Parameter, ParameterSet
+from sqlctx.core.pre_aggregation import PreAggregation
 from sqlctx.core.required_filters import validate_required_filters, validate_required_filters_sql
 from sqlctx.core.security import enforce_field_visibility, evaluate_access, policy_environments, render_row_filter
 from sqlctx.core.semantic_graph import SemanticGraph
@@ -27,6 +28,7 @@ from sqlctx.core.transport_security import (
     is_safe_constant_passthrough_sql,
     rewrite_transport_sql,
 )
+from sqlctx.runtime import authoring_engine
 from sqlctx.semantic_handoff import UnsupportedSemanticFeaturesError, graph_to_semantic_input
 from sqlctx.sql.fragment import protected_sql_spans, replace_outside_sql_protected
 from tests.optional_dep_stubs import NativeTransportStub
@@ -35,6 +37,29 @@ from tests.optional_dep_stubs import NativeTransportStub
 
 
 class TestTemplateSandboxAndDialects:
+    @pytest.fixture(autouse=True)
+    def _python_renderer(self):
+        with authoring_engine("python"):
+            yield
+
+    def test_capture_only_executed_outputs(self):
+        params = {"region": Parameter(name="region", type="string")}
+        conditional = "{% if default %}region = {{ 'US' }}{% else %}region = {{ region }}{% endif %}"
+        assert render_parameter_template(conditional, {"default": False, "region": "NZ"}, params) == "region = 'NZ'"
+        repeated = "region IN ({% for item in items %}{{ 'US' }}{% if not loop.last %}, {% endif %}{% endfor %})"
+        assert render_parameter_template(repeated, {"items": [1, 2]}, params) == "region IN ('US', 'US')"
+        assert (
+            render_row_filter(
+                conditional.replace("if default", "if user.default").replace("{{ region }}", "{{ user.region }}"),
+                {"default": False, "region": "NZ"},
+            )
+            == "region = 'NZ'"
+        )
+        assert (
+            render_row_filter(repeated.replace("in items", "in user.items"), {"items": [1, 2]})
+            == "region IN ('US', 'US')"
+        )
+
     @pytest.mark.parametrize(
         "payload",
         [
@@ -90,6 +115,28 @@ class TestTemplateSandboxAndDialects:
 
 
 class TestParameterValidationAndInterpolation:
+    @pytest.mark.parametrize("engine", ["python", "rust"])
+    def test_simple_interpolation_is_typed_and_preserves_other_text(self, engine):
+        if engine == "rust":
+            pytest.importorskip("sqlctx_rs")
+        with authoring_engine(engine):
+            ps = ParameterSet(
+                {
+                    "active": Parameter(name="active", type="yesno"),
+                    "label": Parameter(name="label", type="string", allowed_values=["O'Brien"]),
+                    "missing": Parameter(name="missing", type="string"),
+                },
+                {"active": "false", "label": "O'Brien"},
+                dialect="duckdb",
+            )
+            assert ps.interpolate("{{ active }}, '{{ label }}%', {{unknown}}, {{ missing }}") == (
+                "FALSE, 'O''Brien%', {{unknown}}, NULL"
+            )
+            assert ps.interpolate("{{ active }}, '{{ 1 + 2 }}'", allow_templates=False) == "FALSE, '{{ 1 + 2 }}'"
+            ps.values["label"] = "other"
+            with pytest.raises(ValueError, match="allowed_values"):
+                ps.interpolate("{{ label }}")
+
     def test_plain_placeholder_quote_inversion_sqli_neutralized(self):
         params = {"prefix": Parameter(name="prefix", type="string")}
         ps = ParameterSet(params, {"prefix": " OR 1=1 -- "}, dialect="duckdb")
@@ -172,6 +219,70 @@ class TestParameterValidationAndInterpolation:
 
 
 class TestSecurityPolicyAndVisibility:
+    @pytest.mark.parametrize(("value", "literal"), [(None, "NULL"), (False, "FALSE"), (23, "23")])
+    def test_row_filter_preserves_types_in_padded_author_quotes(self, value, literal):
+        assert render_row_filter("subject IS NOT DISTINCT FROM '  {{ user.subject }} '", {"subject": value}) == (
+            f"subject IS NOT DISTINCT FROM {literal}"
+        )
+        assert render_row_filter("tag = 'id:{{ user.subject }}'", {"subject": value}) == f"tag = 'id:{literal}'"
+
+    @pytest.mark.parametrize("alias", ["total", "Gross revenue", "Gross DESC"])
+    def test_public_metric_order_alias_and_parameter_context(self, alias):
+        import sqlglot
+
+        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+            layer.add_model(
+                Model(
+                    name="orders",
+                    table="raw_orders",
+                    primary_key="id",
+                    dimensions=[
+                        Dimension(name="status", type="categorical"),
+                        Dimension(name="amount", type="numeric", public=False),
+                    ],
+                    metrics=[Metric(name="amount__sum", agg="sum", sql="amount")],
+                )
+            )
+            layer.graph.add_parameter(Parameter(name="state", type="string", allowed_values=["paid"]))
+            layer.adapter.execute(
+                "create table raw_orders as select * from (values (1,'paid',10),(2,'new',20)) t(id,status,amount)"
+            )
+            sql = layer.compile(
+                metrics=["orders.amount__sum"],
+                dimensions=["orders.status"],
+                aliases={"orders.amount__sum": alias},
+                order_by=[alias + " desc"],
+                filters=["orders.`status` = {{ state }}"],
+                parameters={"state": "paid"},
+                dialect="mysql",
+            )
+            assert layer.adapter.execute(sqlglot.transpile(sql, read="mysql", write="duckdb")[0]).fetchall() == [
+                ("paid", 10)
+            ]
+
+    @pytest.mark.parametrize("use_explore", [False, True])
+    def test_query_filter_literal_stays_literal(self, use_explore):
+        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+            layer.add_model(
+                Model(
+                    name="orders",
+                    table="raw_orders",
+                    dimensions=[Dimension(name="label", type="categorical")],
+                    metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+                    required_filters=["label"],
+                )
+            )
+            layer.graph.add_parameter(Parameter(name="state", type="string", default_value="active"))
+            layer.adapter.execute(
+                "create table raw_orders as select * from (values ('{{ 1 + 2 }}',10),('3',20)) t(label, amount)"
+            )
+            layer.add_explore(Explore(name="sales", model="orders", allowed_filter_fields=["label"]))
+            assert layer.query(
+                metrics=["orders.revenue"],
+                filters=["orders.label = '{{ 1 + 2 }}'"],
+                explore="sales" if use_explore else None,
+            ).fetchall() == [(10,)]
+
     def test_policy_environments_sandboxed_and_cleared_globals(self):
         access_env, rf_env = policy_environments()
         assert access_env.globals == {}
@@ -322,6 +433,77 @@ class TestSecurityPolicyAndVisibility:
 
 
 class TestTransportSecurity:
+    @pytest.mark.parametrize("model", ["yardstick", "sqlctx_query"])
+    def test_native_plain_model_with_table_function_name(self, model):
+        pytest.importorskip("sqlctx_rs")
+        with SemanticLayer(engine="rust", fallback=False, auto_register=False, enforce_visibility=True) as layer:
+            layer.add_model(
+                Model(name=model, table="raw_orders", metrics=[Metric(name="revenue", agg="sum", sql="amount")])
+            )
+            layer.adapter.execute("create table raw_orders as select 11 as amount")
+            assert layer.sql(f"select revenue from {model}").fetchall() == [(11,)]
+
+    def test_visibility_accepts_generated_conversion_scopes(self):
+        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+            layer.add_model(
+                Model(
+                    name="events",
+                    table="event_rows",
+                    primary_key="id",
+                    dimensions=[
+                        Dimension(name="user_id", type="numeric"),
+                        Dimension(name="event_type", type="categorical"),
+                        Dimension(name="event_time", type="time", granularity="day"),
+                    ],
+                    metrics=[
+                        Metric(
+                            name="converted",
+                            type="conversion",
+                            entity="user_id",
+                            base_event="signup",
+                            conversion_event="buy",
+                        )
+                    ],
+                    security=SecurityPolicy(row_filters=["tenant = {{ user.tenant }}"]),
+                )
+            )
+            layer.adapter.execute("""create table event_rows as select * from (values
+            (1, 1, 'signup', date '2024-01-01', 1), (2, 1, 'buy', date '2024-01-02', 1),
+            (3, 2, 'signup', date '2024-01-01', 1), (4, 2, 'buy', date '2024-01-02', 2)
+            ) t(id,user_id,event_type,event_time,tenant)""")
+            assert layer.sql("select converted from events", user_attributes={"tenant": 1}).fetchall() == [(0.5,)]
+
+    def test_visibility_accepts_generated_join_key_rollup(self):
+        with SemanticLayer(
+            engine="python", auto_register=False, enforce_visibility=True, use_preaggregations=True
+        ) as layer:
+            layer.add_model(
+                Model(
+                    name="orders",
+                    table="order_rows",
+                    primary_key="id",
+                    dimensions=[Dimension(name="customer_id", type="numeric")],
+                    metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+                    relationships=[Relationship(name="customers", type="many_to_one", foreign_key="customer_id")],
+                    pre_aggregations=[
+                        PreAggregation(name="by_customer", measures=["revenue"], dimensions=["customer_id"])
+                    ],
+                )
+            )
+            layer.add_model(
+                Model(
+                    name="customers",
+                    table="customer_rows",
+                    primary_key="id",
+                    dimensions=[Dimension(name="region", type="categorical")],
+                )
+            )
+            layer.adapter.execute("create table orders_preagg_by_customer as select 1 customer_id, 12 revenue_raw")
+            layer.adapter.execute("create table customer_rows as select 1 id, 'west' region")
+            query = "select orders.revenue, customers.region from orders order by customers.region"
+            assert layer.explain_sql(query).chosen_plan == "join_key_preaggregation"
+            assert layer.sql(query).fetchall() == [(12, "west")]
+
     def _secured_layer(self) -> SemanticLayer:
         layer = SemanticLayer(engine="python", auto_register=False, enforce_visibility=True)
         layer.adapter.execute("CREATE TABLE orders_tbl (id INT, status VARCHAR, secret_col VARCHAR)")
@@ -390,7 +572,6 @@ class TestTransportSecurity:
             "SELECT * FROM yardstick('orders', 'cnt')",
             "SELECT * FROM sqlctx_query('orders', 'cnt')",
             "WITH s AS (SELECT id FROM orders) SELECT r.* FROM s JOIN secret_model r ON TRUE",
-            "SELECT status FROM orders UNION ALL SELECT status FROM ORDERS",
         ],
     )
     def test_python_transport_blocks_all_bypasses_with_security_error(self, query):
@@ -398,6 +579,32 @@ class TestTransportSecurity:
         try:
             with pytest.raises(SecurityError):
                 rewrite_transport_sql(layer, query, user_attributes={}, transport="test", strict=False)
+        finally:
+            layer.adapter.close()
+
+    def test_mixed_case_union_requires_two_scoped_branches(self):
+        from sqlctx.sql.query_rewriter import QueryRewriter
+
+        layer = self._secured_layer()
+        try:
+            layer.adapter.execute("insert into orders_tbl values (2, 'pending', 'other')")
+            layer.graph.models["orders"].security = SecurityPolicy(row_filters=["id = {{ user.order_id }}"])
+            attributes = {"order_id": 1}
+            query = "SELECT status FROM orders UNION ALL SELECT status FROM ORDERS"
+            # Older planners leave the uppercase branch untouched. The
+            # transport must reject that partial rewrite. When both spellings
+            # resolve, each branch must independently apply the row filter.
+            upper = QueryRewriter(layer.graph, use_rust_rewriter=False, enforce_visibility=True).explain(
+                "SELECT status FROM ORDERS", strict=False, user_attributes=attributes
+            )
+            if upper.chosen_plan == "passthrough_plain_sql":
+                with pytest.raises(SecurityError, match="unrewritten source"):
+                    rewrite_transport_sql(layer, query, user_attributes=attributes, transport="test", strict=False)
+            else:
+                rewritten = rewrite_transport_sql(
+                    layer, query, user_attributes=attributes, transport="test", strict=False
+                )
+                assert layer.adapter.execute(rewritten).fetchall() == [("paid",), ("paid",)]
         finally:
             layer.adapter.close()
 
@@ -601,6 +808,22 @@ class TestRequiredFiltersSchemaExposureAndConsumption:
         with pytest.raises(ValidationError):
             SchemaExposure(**{"except": ["SSN"], "private": ["ssn"]})
 
+    def test_negation_propagates_to_all_nested_predicates(self):
+        graph = self._required_graph()
+        predicate = "NOT (event_date < '2024-01-01' OR status = 'cancelled' OR status = 'pending')"
+        validate_required_filters(graph, metrics=["events.cnt"], dimensions=["events.test_name"], filters=[predicate])
+        validate_required_filters_sql(graph, f"SELECT test_name, cnt FROM events WHERE {predicate} GROUP BY test_name")
+
+    @pytest.mark.parametrize("engine", ["python", "rust"])
+    def test_order_reference_parity(self, engine):
+        if engine == "rust":
+            pytest.importorskip("sqlctx_rs")
+        with authoring_engine(engine):
+            assert expression_field_references(
+                ["amount DESC NULLS LAST", "orders.status ASC"], "orders", order=True
+            ) == {"orders.amount", "orders.status"}
+
+    @authoring_engine("python")
     def test_consumption_order_and_fromless_correlated_subquery_and_qualify(self):
         # order=True in Python fallback handles DESC NULLS LAST
         refs = expression_field_references(["amount DESC NULLS LAST", "orders.status ASC"], "orders", order=True)

@@ -313,10 +313,11 @@ def _validate_query_statement(sql: str, dialect: str, transport: str) -> None:
         raise SecurityError(f"{transport} refused a non-read query while security controls are active.")
 
 
-def _has_unrewritten_sources(rewritten_sql: str, layer: Any, *, chosen_plan: str) -> bool:
+def _has_unrewritten_sources(rewritten_sql: str, layer: Any, *, chosen_plan: str, generated_sql: list[str]) -> bool:
     """Verify post-rewrite that zero unrewritten source/model table references remain.
 
-    In a secured rewrite, physical table reads may only appear inside a
+    Population and join-key plans can place physical reads directly in
+    generated SELECTs. Other physical table reads may only appear inside a
     generated ``<model>_cte`` (or authorized rollup table when no security policy
     is declared). Any raw ``exp.Table`` left in an outer ``SELECT``, outer
     ``JOIN``, ``UNION`` branch, or unrewritten user CTE indicates a partial
@@ -334,6 +335,23 @@ def _has_unrewritten_sources(rewritten_sql: str, layer: Any, *, chosen_plan: str
         scopes = traverse_scope(parsed)
     except Exception:
         return True
+
+    generated_selects = None
+
+    def was_generated(select: exp.Expression | None) -> bool:
+        # Only parse compiler output when we encounter an otherwise unaccounted
+        # source. Match the complete SELECT including joins and predicates.
+        nonlocal generated_selects
+        if generated_selects is None:
+            try:
+                generated_selects = {
+                    scope
+                    for sql in generated_sql
+                    for scope in sqlglot.parse_one(sql, dialect=layer.dialect).find_all(exp.Select)
+                }
+            except sqlglot.errors.SqlglotError:
+                return False
+        return select in generated_selects
 
     graph = layer.graph
     if getattr(graph, "_adjacency_dirty", False):
@@ -384,7 +402,7 @@ def _has_unrewritten_sources(rewritten_sql: str, layer: Any, *, chosen_plan: str
         if target is None:
             continue
         if not isinstance(target, (exp.Table, exp.Subquery)):
-            if enclosing_model_cte(clause) is None:
+            if enclosing_model_cte(clause) is None and not was_generated(clause.find_ancestor(exp.Select)):
                 return True
 
     for scope in scopes:
@@ -395,7 +413,7 @@ def _has_unrewritten_sources(rewritten_sql: str, layer: Any, *, chosen_plan: str
             source_full = source.sql(dialect=layer.dialect).lower()
             source_name = source.name.lower()
             if cte_alias is None:
-                if source_name in rollup_tables or source_full in rollup_tables:
+                if source_name in rollup_tables or source_full in rollup_tables or was_generated(scope.expression):
                     continue
                 return True
             allowed = cte_allowed_tables[cte_alias]
@@ -577,6 +595,7 @@ def _plan_python_transport_sql(
             )
 
     if secured:
+        rewriter._generated_sql = []
         try:
             explanation = rewriter.explain(query, strict=strict, user_attributes=user_attributes)
         except ValueError as exc:
@@ -584,6 +603,7 @@ def _plan_python_transport_sql(
             if (
                 "Ossie relational queries are unavailable" in message
                 or "while semantic security controls are active" in message
+                or message.startswith("Explicit JOINs involving semantic models require a semantic model in FROM")
             ):
                 raise SecurityError(message) from exc
             raise
@@ -603,7 +623,7 @@ def _plan_python_transport_sql(
                 "transport so access gates, row filters, and column restrictions are enforced."
             )
         if explanation.chosen_plan != "passthrough_plain_sql" and _has_unrewritten_sources(
-            explanation.rewritten_sql, layer, chosen_plan=explanation.chosen_plan
+            explanation.rewritten_sql, layer, chosen_plan=explanation.chosen_plan, generated_sql=rewriter._generated_sql
         ):
             raise SecurityError(
                 f"{transport} refused SQL containing unrewritten source references while security "

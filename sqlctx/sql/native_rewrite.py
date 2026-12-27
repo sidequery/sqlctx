@@ -162,8 +162,6 @@ def _yardstick_reference(models: dict, statement: dict) -> bool:
     if statement["yardstick"]:
         return True
     for name, _, _ in statement["tables"]:
-        if name.lower() in MEASURE_TABLE_FUNCTIONS:
-            return True
         model = models.get(name.lower())
         if model is not None and "yardstick" in (model.metadata or {}):
             if any(metric.name.lower() in statement["columns"] for metric in model.metrics):

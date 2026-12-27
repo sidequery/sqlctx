@@ -64,6 +64,13 @@ class Parameter(BaseModel):
     def __hash__(self) -> int:
         return hash(self.name)
 
+    def _default(self) -> Any:
+        if self.default_to_today and self.type == "date":
+            from datetime import date
+
+            return date.today().isoformat()
+        return self.default_value
+
     def format_value(self, value: Any, dialect: str | None = None) -> str:
         """Format parameter value for SQL interpolation.
 
@@ -77,24 +84,10 @@ class Parameter(BaseModel):
         Raises:
             ValueError: If value is invalid for parameter type or outside allowed_values
         """
+        value = self._validated_value(value)
         if value is None:
-            if self.default_to_today and self.type == "date":
-                from datetime import date
-
-                value = date.today().isoformat()
-            else:
-                value = self.default_value
-
-        if value is None:
-            if self.allowed_values is not None and not _in_allowed_values(None, self.allowed_values):
-                raise ValueError(f"Parameter '{self.name}' value None is not in allowed_values")
-            if self.type == "unquoted":
-                raise ValueError(f"Unquoted parameter '{self.name}' cannot be None")
             return "NULL"
-
         if self.type in {"string", "date"}:
-            if self.allowed_values is not None and not _in_allowed_values(value, self.allowed_values):
-                raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
             from sqlctx.runtime import native_authoring
 
             if native_authoring():
@@ -107,6 +100,26 @@ class Parameter(BaseModel):
             # Dialects differ on backslash escaping; let their literal generator
             # preserve the value. Date coercion remains the database's job.
             return _format_sql_string_literal(str(value), dialect=dialect)
+        if self.type == "yesno":
+            return "TRUE" if value else "FALSE"
+        return str(value)
+
+    def _validated_value(self, value: Any) -> Any:
+        """Return the same validated scalar to the Python and native SQL lexers."""
+        if value is None:
+            value = self._default()
+
+        if value is None:
+            if self.allowed_values is not None and not _in_allowed_values(None, self.allowed_values):
+                raise ValueError(f"Parameter '{self.name}' value None is not in allowed_values")
+            if self.type == "unquoted":
+                raise ValueError(f"Unquoted parameter '{self.name}' cannot be None")
+            return None
+
+        if self.type in {"string", "date"}:
+            if self.allowed_values is not None and not _in_allowed_values(value, self.allowed_values):
+                raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
+            return str(value)
         elif self.type == "number":
             # Reject booleans (bool is a subclass of int in Python) and non-finite floats.
             if isinstance(value, bool):
@@ -115,7 +128,6 @@ class Parameter(BaseModel):
                 if not math.isfinite(value):
                     raise ValueError(f"Invalid numeric value: {value}")
                 numeric_value: int | float = value
-                formatted = str(value)
             elif isinstance(value, str):
                 try:
                     parsed = float(value)
@@ -124,14 +136,13 @@ class Parameter(BaseModel):
                 if not math.isfinite(parsed):
                     raise ValueError(f"Invalid numeric value: {value}")
                 numeric_value = parsed
-                formatted = str(parsed)
             else:
                 raise ValueError(f"Numeric parameter must be int, float, or numeric string, got {type(value).__name__}")
             if self.allowed_values is not None and not (
                 _in_allowed_values(value, self.allowed_values) or _in_allowed_values(numeric_value, self.allowed_values)
             ):
                 raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
-            return formatted
+            return numeric_value
         elif self.type == "unquoted":
             # Unquoted (for table names, column names, etc.)
             # This is inherently dangerous - validate against strict identifier regex.
@@ -161,7 +172,7 @@ class Parameter(BaseModel):
                 _in_allowed_values(value, self.allowed_values) or _in_allowed_values(bool_value, self.allowed_values)
             ):
                 raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
-            return "TRUE" if bool_value else "FALSE"
+            return bool_value
         else:
             if self.allowed_values is not None and not _in_allowed_values(value, self.allowed_values):
                 raise ValueError(f"Parameter '{self.name}' value {value!r} is not in allowed_values")
@@ -205,13 +216,7 @@ class ParameterSet:
         if name in self.values:
             return self.values[name]
 
-        # Use default
-        if param.default_to_today and param.type == "date":
-            from datetime import date
-
-            return date.today().isoformat()
-
-        return param.default_value
+        return param._default()
 
     def format(self, name: str) -> str:
         """Get formatted parameter value for SQL.
@@ -249,9 +254,11 @@ class ParameterSet:
         if not self.parameters or not is_sql_template(sql):
             return sql
 
-        if not allow_templates:
+        # Simple placeholders share validation and preserve unknown names even
+        # when native authoring is selected. Only authored expressions need Jinja.
+        if not allow_templates or not is_sql_template(_SIMPLE_PARAM_RE.sub("", sql)):
             marker_prefix = "sqlctx_value_" + uuid.uuid4().hex + "_"
-            outputs: dict[str, tuple[Any, Parameter | None, str | None]] = {}
+            outputs: dict[str, tuple[Any, Parameter, None]] = {}
 
             def replace_known(match: re.Match[str]) -> str:
                 param_name = match.group(1)
@@ -264,6 +271,29 @@ class ParameterSet:
             rendered = _SIMPLE_PARAM_RE.sub(replace_known, sql)
             if not outputs:
                 return sql
+            from sqlctx.runtime import native_authoring
+
+            if native_authoring():
+                # Use the native SQL lexer without exposing the original template
+                # text to MiniJinja. Only our generated names become expressions.
+                escaped = marker_prefix + "brace"
+                rendered = rendered.replace("{", escaped)
+                definitions = {}
+                context = {}
+                for marker, (value, param, _) in outputs.items():
+                    value = param._validated_value(value)
+                    if value is None:
+                        expression = "(none)"
+                    else:
+                        expression = marker
+                        # The original allowlist was checked before coercion.
+                        # Only pass the normalized type and value to the lexer.
+                        definitions[marker] = Parameter.model_construct(name=marker, type=param.type)
+                        context[marker] = value
+                    rendered = rendered.replace(marker, "{{ " + expression + " }}")
+                return render_parameter_template(rendered, context, definitions, dialect=self.dialect).replace(
+                    escaped, "{"
+                )
             return _substitute_markers_in_sql(rendered, outputs, dialect=self.dialect)
 
         context = {name: self.get(name) for name in self.parameters}

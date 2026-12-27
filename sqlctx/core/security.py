@@ -116,6 +116,7 @@ def enforce_field_visibility(
     *,
     dialect: str | None = None,
     parameters: dict[str, Any] | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> None:
     """Reject every reference to a non-public or undeclared semantic field.
 
@@ -178,7 +179,7 @@ def enforce_field_visibility(
                     granularity_matched = True
                 except ValueError:
                     pass
-        return exact, base_dim, granularity_matched
+        return exact, base_dim if granularity_matched else None, granularity_matched
 
     def check_field_visibility(model_name: str, field_name: str, *, require_declared: bool = True) -> None:
         resolved = resolve_model(model_name)
@@ -314,6 +315,7 @@ def enforce_field_visibility(
     from sqlctx.core.parameter import ParameterSet
     from sqlctx.core.template import is_sql_template
     from sqlctx.sql.fragment import replace_outside_sql_protected
+    from sqlctx.sql.order_by import split_order_field
 
     param_set = ParameterSet(graph.parameters, parameters, dialect=dialect) if graph.parameters else None
 
@@ -321,13 +323,13 @@ def enforce_field_visibility(
         text = raw
         if param_set is not None and is_sql_template(text):
             try:
-                text = param_set.interpolate(text)
+                text = param_set.interpolate(text, allow_templates=False)
             except Exception as exc:
                 raise SecurityError(f"Could not interpolate expression for visibility enforcement: {raw!r}") from exc
         # Support internal {model}.field predicates safely during AST parse.
         has_model_placeholder = "{model}" in text
         if has_model_placeholder:
-            text = replace_outside_sql_protected(text, "{model}", "__sqlctx_model_placeholder")
+            text = replace_outside_sql_protected(text, "{model}", "__sqlctx_model_placeholder", dialect=dialect)
         wrapper = f"SELECT 1 ORDER BY {text}" if is_order else f"SELECT 1 WHERE {text}"
         try:
             statement = parse_one(wrapper, read=dialect)
@@ -343,7 +345,13 @@ def enforce_field_visibility(
     parsed_items: list[tuple[exp.Expression, bool]] = []
     for raw in filters or []:
         parsed_items.append((parse_expression(raw, is_order=False), False))
+    # Use the generator's exact field and suffix rules, including names with
+    # spaces. Only an alias of a checked projection is a valid output name.
+    projections = [*(metrics or []), *(dimensions or [])]
+    order_names = [*projections, *(name for ref, name in (aliases or {}).items() if ref in projections)]
     for raw in order_by or []:
+        if split_order_field(raw, order_names)[0] in order_names:
+            continue
         parsed_items.append((parse_expression(raw, is_order=True), True))
 
     for clause, _is_order in parsed_items:
@@ -480,7 +488,7 @@ def render_row_filter(filter_template: str, user_attributes: dict, *, dialect: s
             violates sandbox rules, has invalid SQL quoting, or an attribute has
             an unsupported type.
     """
-    from jinja2 import StrictUndefined, TemplateError, UndefinedError, nodes
+    from jinja2 import StrictUndefined, TemplateError, UndefinedError, nodes, pass_context
     from jinja2.visitor import NodeTransformer
     from sqlglot import Dialect
     from sqlglot.errors import TokenError
@@ -498,7 +506,9 @@ def render_row_filter(filter_template: str, user_attributes: dict, *, dialect: s
     emit_filter = "_sqlctx_policy_emit_" + uuid.uuid4().hex
     outputs: dict[str, Any] = {}
 
-    def capture(value):
+    # Capture only emitted values, never compile-time constants in dead branches.
+    @pass_context
+    def capture(_context, value):
         # Validate eagerly (including StrictUndefined / non-finite / unsupported types).
         _sql_literal(value, dialect=dialect)
         marker = marker_prefix + str(len(outputs)) + "_end"
@@ -549,6 +559,11 @@ def render_row_filter(filter_template: str, user_attributes: dict, *, dialect: s
         if token is None or marker not in token.text:
             raise SecurityError(f"Row filter {filter_template!r} output requires a SQL value context")
         if token.token_type in {TokenType.STRING, TokenType.BYTE_STRING}:
+            if token.token_type == TokenType.STRING and token.text.strip() == marker:
+                # Quotes surrounding only one placeholder are author padding.
+                # Retain the SQL type for NULL, booleans and numeric attributes.
+                replacements[(token.start, token.end + 1)] = _sql_literal(value, dialect=dialect)
+                continue
             prefix = rendered[token.start : start]
             if token.token_type == TokenType.BYTE_STRING or dialect_name in _BACKSLASH_ESCAPE_DIALECTS:
                 if (len(prefix) - len(prefix.rstrip("\\"))) % 2:

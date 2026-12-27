@@ -1,6 +1,6 @@
 """Template rendering for SQL fields."""
 
-from jinja2 import TemplateError, TemplateSyntaxError, Undefined
+from jinja2 import TemplateError, TemplateSyntaxError, Undefined, pass_context
 from jinja2.exceptions import SecurityError as JinjaSecurityError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -142,7 +142,10 @@ def render_parameter_template(sql: str, context: dict, parameters: dict, dialect
     emit_filter = "_sqlctx_emit_" + uuid.uuid4().hex
     outputs = {}
 
-    def capture(value, name):
+    # This filter mutates outputs. Constant folding would capture markers for
+    # untaken branches or reuse one marker across multiple loop iterations.
+    @pass_context
+    def capture(_context, value, name):
         marker = marker_prefix + str(len(outputs)) + "_end"
         if isinstance(value, Undefined) and name is not None and name not in parameters and name not in context:
             outputs[marker] = (value, None, f"{{{{ {name} }}}}")

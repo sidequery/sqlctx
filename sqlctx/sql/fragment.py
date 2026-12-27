@@ -120,8 +120,9 @@ _BRACKET_IDENTIFIER_DIALECTS = frozenset({"tsql", "mssql", "sqlserver"})
 def _is_simple_bracket_identifier(sql: str, start: int, end: int) -> bool:
     """Return whether ``sql[start:end]`` is a standalone single-word bracket identifier.
 
-    Rejects array literals (``[{model}.a, {model}.b]``), placeholders
-    (``[{model}]``), and array subscripts (``arr[idx]``, ``arr[0]``, ``f()[i]``).
+    Rejects array literals (``[{model}.a, {model}.b]``) and array subscripts
+    (``arr[idx]``, ``arr[0]``, ``f()[i]``). A standalone ``[{model}]`` is
+    ambiguous without a dialect. Preserve it for adapter round trips.
     """
     if end <= start + 2 or sql[end - 1] != "]":
         return False
@@ -130,6 +131,8 @@ def _is_simple_bracket_identifier(sql: str, start: int, end: int) -> bool:
     if start > 0 and (sql[start - 1].isalnum() or sql[start - 1] in "_)]"):
         return False
     inner = sql[start + 1 : end - 1]
+    if inner == "{model}":
+        return True
     return bool(inner) and (inner[0].isalpha() or inner[0] == "_") and all(c.isalnum() or c == "_" for c in inner)
 
 

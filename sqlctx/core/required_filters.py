@@ -104,7 +104,7 @@ def _references(graph, expression, models, aliases=None) -> set[str]:
     return references
 
 
-def _filter_conjunct_references(graph, expression, models, aliases=None) -> set[str]:
+def _filter_conjunct_references(graph, expression, models, aliases=None, *, negated=False) -> set[str]:
     """Extract fields constrained on EVERY path of a boolean predicate.
 
     Top-level AND conjuncts union their referenced fields, while OR branches
@@ -114,28 +114,14 @@ def _filter_conjunct_references(graph, expression, models, aliases=None) -> set[
     """
     from sqlglot import exp
 
-    while isinstance(expression, exp.Paren):
+    while isinstance(expression, (exp.Paren, exp.Not)):
+        if isinstance(expression, exp.Not):
+            negated = not negated
         expression = expression.this
-    if isinstance(expression, exp.And):
-        return _filter_conjunct_references(graph, expression.this, models, aliases) | _filter_conjunct_references(
-            graph, expression.expression, models, aliases
-        )
-    if isinstance(expression, exp.Or):
-        return _filter_conjunct_references(graph, expression.this, models, aliases) & _filter_conjunct_references(
-            graph, expression.expression, models, aliases
-        )
-    if isinstance(expression, exp.Not):
-        inner = expression.this
-        while isinstance(inner, exp.Paren):
-            inner = inner.this
-        if isinstance(inner, exp.And):
-            return _filter_conjunct_references(graph, inner.this, models, aliases) & _filter_conjunct_references(
-                graph, inner.expression, models, aliases
-            )
-        if isinstance(inner, exp.Or):
-            return _filter_conjunct_references(graph, inner.this, models, aliases) | _filter_conjunct_references(
-                graph, inner.expression, models, aliases
-            )
+    if isinstance(expression, (exp.And, exp.Or)):
+        left = _filter_conjunct_references(graph, expression.this, models, aliases, negated=negated)
+        right = _filter_conjunct_references(graph, expression.expression, models, aliases, negated=negated)
+        return left | right if isinstance(expression, exp.And) != negated else left & right
     return _references(graph, expression, models, aliases)
 
 

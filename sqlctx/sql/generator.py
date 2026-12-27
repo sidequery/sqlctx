@@ -359,7 +359,9 @@ class SQLGenerator:
             if not aggregates or parsed.find(exp.Select, exp.Subquery, exp.Window):
                 return None
             conditions = [
-                _parse_fragment(replace_outside_sql_protected(predicate, "{model}", owner), self.dialect)
+                _parse_fragment(
+                    replace_outside_sql_protected(predicate, "{model}", owner, dialect=self.dialect), self.dialect
+                )
                 for predicate in metric.filters
             ]
             predicate = exp.and_(*conditions)
@@ -421,10 +423,14 @@ class SQLGenerator:
             parsed = None
             try:
                 if not metric.sql_is_complete and not metric.agg and metric.sql and not ordinary:
-                    parsed = _parse_fragment(replace_outside_sql_protected(metric.sql, "{model}", owner), self.dialect)
+                    parsed = _parse_fragment(
+                        replace_outside_sql_protected(metric.sql, "{model}", owner, dialect=self.dialect), self.dialect
+                    )
                     return lower_formula(metric, owner, parsed)
                 if metric.sql_is_complete and metric.sql:
-                    parsed = _parse_fragment(replace_outside_sql_protected(metric.sql, "{model}", owner), self.dialect)
+                    parsed = _parse_fragment(
+                        replace_outside_sql_protected(metric.sql, "{model}", owner, dialect=self.dialect), self.dialect
+                    )
                     aggregation = aggregate_types.get(type(parsed))
                     if aggregation is None:
                         return lower_formula(metric, owner, parsed)
@@ -468,7 +474,7 @@ class SQLGenerator:
             for predicate in metric.filters:
                 try:
                     expression = _parse_fragment(
-                        replace_outside_sql_protected(predicate, "{model}", owner), self.dialect
+                        replace_outside_sql_protected(predicate, "{model}", owner, dialect=self.dialect), self.dialect
                     )
                 except SqlglotError:
                     # Active queries retain ordinary filter validation; unrelated
@@ -1006,7 +1012,9 @@ class SQLGenerator:
         for f in filters:
             # Resolve {model} placeholders to the actual model name before
             # parsing, so sqlglot can handle the expression as valid SQL.
-            f_resolved = replace_outside_sql_protected(f, "{model}", self._quote_identifier(model_name))
+            f_resolved = replace_outside_sql_protected(
+                f, "{model}", self._quote_identifier(model_name), dialect=self.dialect
+            )
             try:
                 parsed = _parse_fragment(f_resolved, self.dialect)
                 for column in parsed.find_all(exp.Column):
@@ -1051,7 +1059,7 @@ class SQLGenerator:
                 for column in parsed.find_all(exp.Column):
                     if not column.table and column.name in dim_map:
                         source = replace_outside_sql_protected(
-                            dim_map[column.name], "{model}", self._quote_identifier(model.name)
+                            dim_map[column.name], "{model}", self._quote_identifier(model.name), dialect=self.dialect
                         )
                         replacement = _parse_fragment(source, self.dialect)
                         # Strip model-qualified refs from the replacement so
@@ -1074,7 +1082,9 @@ class SQLGenerator:
         """Resolve a pushed semantic filter against the model's raw source."""
         model_name = model.name
         source_alias = "t" if model.sql else None
-        resolved_filter = replace_outside_sql_protected(filter_sql, "{model}", self._quote_identifier(model_name))
+        resolved_filter = replace_outside_sql_protected(
+            filter_sql, "{model}", self._quote_identifier(model_name), dialect=self.dialect
+        )
         try:
             parsed = _parse_fragment(resolved_filter, self.dialect)
         except SqlglotError:
@@ -1753,6 +1763,9 @@ class SQLGenerator:
                 filters,
                 order_by,
                 segments,
+                dialect=self.dialect,
+                parameters=parameters,
+                aliases=aliases,
             )
 
         # Semi-additive (non_additive_dimension) metrics use nested per-leaf window
@@ -1793,14 +1806,29 @@ class SQLGenerator:
 
         # Interpolate parameters into filters if provided
         from sqlctx.core.parameter import ParameterSet
+        from sqlctx.core.transport_security import controls_are_active
 
         param_set = ParameterSet(self.graph.parameters, parameters, dialect=self.dialect)
-        filters = [param_set.interpolate(f) for f in filters]
+        # Plain programmatic queries historically support explicitly authored
+        # block templates. SQL rewrites and controlled queries accept only
+        # declared placeholders. A Jinja-looking string literal is always data.
+        allow_blocks = (
+            bool(filters and self.graph.parameters)
+            and not _explicit_projection
+            and not self.base_model
+            and not controls_are_active(self)
+        )
+        filters = [
+            param_set.interpolate(f, allow_templates=allow_blocks and f.lstrip().startswith(("{%", "{#")))
+            for f in filters
+        ]
         validated_filters = []
         for f in filters:
-            source = replace_outside_sql_protected(f, "{model}", "__sqlctx_model_placeholder")
+            source = replace_outside_sql_protected(f, "{model}", "__sqlctx_model_placeholder", dialect=self.dialect)
             rendered = parse_query_fragment(source, self.dialect, query_ctes=_query_ctes).sql(dialect=self.dialect)
-            validated_filters.append(replace_outside_sql_protected(rendered, "__sqlctx_model_placeholder", "{model}"))
+            validated_filters.append(
+                replace_outside_sql_protected(rendered, "__sqlctx_model_placeholder", "{model}", dialect=self.dialect)
+            )
         # Recursive planners receive previously validated caller predicates and
         # trusted model predicates separately, preserving their original boundary.
         filters = validated_filters + list(_resolved_filters)
@@ -2466,7 +2494,7 @@ class SQLGenerator:
             return "0" if metric.agg in ("count", "count_distinct", "approx_count_distinct") else None
         if not metric.sql:
             return None
-        sql = replace_outside_sql_protected(metric.sql, "{model}", "__sqlctx_source")
+        sql = replace_outside_sql_protected(metric.sql, "{model}", "__sqlctx_source", dialect=self.dialect)
         expression = parse_sql_fragment(sql, self.dialect)
         if expression is None or expression.find(exp.Window, exp.Query):
             return None
@@ -2828,7 +2856,9 @@ class SQLGenerator:
             if metric.sql:
                 owner = self.graph.metric_owners.get(metric.name)
                 if owner and self._is_aggregate_leaf(metric):
-                    add_sql_columns(replace_outside_sql_protected(metric.sql, "{model}", owner), owner)
+                    add_sql_columns(
+                        replace_outside_sql_protected(metric.sql, "{model}", owner, dialect=self.dialect), owner
+                    )
                 else:
                     add_sql_columns(metric.sql)
 
@@ -2983,7 +3013,9 @@ class SQLGenerator:
             self._ensure_sql_dimension(model_name, dimension)
             if dimension.sql_expr == column and not dimension.window:
                 return self._quote_identifier(column)
-            source = replace_outside_sql_protected(dimension.sql_expr, "{model}", self._quote_identifier(model.name))
+            source = replace_outside_sql_protected(
+                dimension.sql_expr, "{model}", self._quote_identifier(model.name), dialect=self.dialect
+            )
             try:
                 tree = _parse_fragment(source, self.dialect)
             except SqlglotError:
@@ -3337,7 +3369,9 @@ class SQLGenerator:
                     base_sql = self._entity_key_sql([key_source(column) for column in pk_cols])
                 else:
                     base_sql = replace_model_placeholder(measure.sql_expr)
-                    if "{%" in base_sql and "{%" in mask_sql_literals_comments_and_quoted_identifiers(base_sql):
+                    if "{%" in base_sql and "{%" in mask_sql_literals_comments_and_quoted_identifiers(
+                        base_sql, dialect=self.dialect
+                    ):
                         raise QueryValidationError(
                             f"Unresolved template in metric '{model_name}.{measure_name}': "
                             "render parameter expressions before compilation"
@@ -5256,10 +5290,11 @@ class SQLGenerator:
             for field in order_by:
                 field_ref, suffix = split_order_field(field, [*output_aliases, *output_aliases.values()])
                 direction = f" {suffix}" if suffix else ""
-                if field_ref in output_aliases:
-                    field_alias = self._quote_alias(output_aliases[field_ref])
-                elif field_ref in output_aliases.values():
-                    field_alias = self._quote_alias(field_ref)
+                if field_ref in output_aliases or field_ref in output_aliases.values():
+                    # The order_by builder reads generic SQL. Let the final
+                    # dialect generator render its identifier delimiters.
+                    name = output_aliases.get(field_ref, field_ref)
+                    field_alias = exp.to_identifier(name, quoted=not self._is_simple_identifier(name)).sql()
                 elif "." in field_ref:
                     field_alias = field_ref.split(".", 1)[1]
                 else:
@@ -5914,7 +5949,9 @@ class SQLGenerator:
                 # Bind only real input columns, preserving literals and longer
                 # names sharing a measure prefix. Bare inputs belong to the
                 # declaring model even if a joined table exposes the same name.
-                formula = replace_outside_sql_protected(formula, "{model}", self._quote_identifier(metric_model_name))
+                formula = replace_outside_sql_protected(
+                    formula, "{model}", self._quote_identifier(metric_model_name), dialect=self.dialect
+                )
 
                 def bind_input(column: exp.Column, _source: str) -> str | None:
                     owner = self._sql_model_instance(column.table) if column.table else metric_model_name
@@ -5949,7 +5986,7 @@ class SQLGenerator:
 
     def _population_row_sql(self, sql: str, model, metric_type: str, source_alias: str = "") -> str:
         """Bind a population metric's row expression to its single source."""
-        source = replace_outside_sql_protected(sql, "{model}", self._quote_identifier(model.name))
+        source = replace_outside_sql_protected(sql, "{model}", self._quote_identifier(model.name), dialect=self.dialect)
         tree = _parse_fragment(source, self.dialect)
         if tree.find(exp.AggFunc, exp.Window, exp.Query, exp.Subquery):
             raise QueryValidationError(f"Expected a source-row expression (metric.{metric_type}_non_row_expression)")
@@ -6128,7 +6165,7 @@ class SQLGenerator:
             inner_select_cols.append(f"{expression} AS {quote_alias(name)}")
 
         def bind_result(expression: str) -> str:
-            source = replace_outside_sql_protected(expression, "{model}", "cohort_sub")
+            source = replace_outside_sql_protected(expression, "{model}", "cohort_sub", dialect=self.dialect)
             tree = _parse_fragment(source, self.dialect)
             if tree.find(exp.AggFunc, exp.Window, exp.Query, exp.Subquery):
                 raise QueryValidationError(
@@ -6369,7 +6406,7 @@ WHERE {having_clause}{group_by}{order_clause}{limit_clause}{offset_clause}"""
             if "{model}" not in expression:
                 return expression
             if model.sql:
-                return replace_outside_sql_protected(expression, "{model}", "t")
+                return replace_outside_sql_protected(expression, "{model}", "t", dialect=self.dialect)
             return self._strip_model_prefixes([expression], model.name)[0]
 
         cohort_event = source_row(metric.cohort_event)
@@ -6433,7 +6470,10 @@ WHERE {having_clause}{group_by}{order_clause}{limit_clause}{offset_clause}"""
         # metric references leaked into WHERE as nonexistent physical columns.
         for filter_sql in all_filters:
             parsed_filter = _parse_fragment(
-                replace_outside_sql_protected(filter_sql, "{model}", self._quote_identifier(model.name)), self.dialect
+                replace_outside_sql_protected(
+                    filter_sql, "{model}", self._quote_identifier(model.name), dialect=self.dialect
+                ),
+                self.dialect,
             )
             references_metric = any(
                 (not column.table or column.table == model.name)
@@ -7107,7 +7147,10 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
                 qualified = []
                 for predicate in predicates:
                     expression = _parse_fragment(
-                        replace_outside_sql_protected(predicate, "{model}", self._quote_identifier(owner)), self.dialect
+                        replace_outside_sql_protected(
+                            predicate, "{model}", self._quote_identifier(owner), dialect=self.dialect
+                        ),
+                        self.dialect,
                     )
                     for column in expression.find_all(exp.Column):
                         if not column.table and not _column_is_bound_in_select(column, self.dialect):
