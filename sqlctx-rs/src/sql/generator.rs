@@ -3056,16 +3056,14 @@ impl<'a> SqlGenerator<'a> {
 
     /// NULL-safe equality for join keys across target dialects.
     pub(super) fn null_safe_equality(&self, left: &str, right: &str) -> String {
-        if matches!(
-            self.emitted_dialect.unwrap_or(self.dialect),
-            DialectType::BigQuery
-                | DialectType::ClickHouse
-                | DialectType::MySQL
-                | DialectType::TSQL
-        ) {
-            format!("({left} = {right} OR ({left} IS NULL AND {right} IS NULL))")
-        } else {
-            format!("{left} IS NOT DISTINCT FROM {right}")
+        match self.emitted_dialect.unwrap_or(self.dialect) {
+            // ClickHouse needs a recognizable equality key in JOIN ON. Expanding
+            // NULL equality into an OR leaves only a residual filter (error 403).
+            DialectType::ClickHouse => format!("isNotDistinctFrom({left}, {right})"),
+            DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL => {
+                format!("({left} = {right} OR ({left} IS NULL AND {right} IS NULL))")
+            }
+            _ => format!("{left} IS NOT DISTINCT FROM {right}"),
         }
     }
 
@@ -3081,13 +3079,7 @@ impl<'a> SqlGenerator<'a> {
                 // also agree on being NULL.
                 format!("ARRAY[{left}] = ARRAY[{right}] AND ({left} IS NULL) = ({right} IS NULL)")
             }
-            DialectType::BigQuery
-            | DialectType::ClickHouse
-            | DialectType::MySQL
-            | DialectType::TSQL => {
-                format!("({left} = {right} OR ({left} IS NULL AND {right} IS NULL))")
-            }
-            _ => format!("{left} IS NOT DISTINCT FROM {right}"),
+            _ => self.null_safe_equality(left, right),
         }
     }
 

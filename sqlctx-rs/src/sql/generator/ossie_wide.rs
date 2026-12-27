@@ -1615,14 +1615,22 @@ mod tests {
             ),
             "{sql}"
         );
+        for branch in 0..2 {
+            assert!(
+                sql.contains(&format!(
+                    "LEFT JOIN __ossie_branch{branch} b{branch} ON isNotDistinctFrom(k.__ossie_d0, b{branch}.__ossie_d0)"
+                )),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
-    fn clickhouse_null_safe_equality_avoids_is_not_distinct_from() {
+    fn clickhouse_null_safe_equality_uses_a_join_key() {
         let graph = SemanticGraph::new();
         let ch = SqlGenerator::new(&graph).with_dialect(DialectType::ClickHouse);
-        let eq = ch.null_safe_equality("k.d0", "b0.d0");
-        assert!(!eq.contains("IS NOT DISTINCT FROM"), "{eq}");
-        assert!(eq.contains("IS NULL"), "{eq}");
+        let expected = "isNotDistinctFrom(k.d0, b0.d0)";
+        assert_eq!(ch.null_safe_equality("k.d0", "b0.d0"), expected);
+        assert_eq!(ch.full_join_null_safe_equality("k.d0", "b0.d0"), expected);
     }
 }
