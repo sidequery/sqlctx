@@ -8,11 +8,11 @@ Detailed compatibility documents describe field-level limitations where they exi
 
 | Format | Aliases | Input | Extensions | Import | Export | Dedicated test files | Detailed compatibility |
 |---|---|---|---|---:|---:|---:|---|
-| `atscale-sml` | `atscale`, `sml` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 4 | Registry summary only |
-| `bsl` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 2 | Registry summary only |
+| `atscale-sml` | `atscale`, `sml` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 5 | Registry summary only |
+| `bsl` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 3 | Registry summary only |
 | `cube` | `cubejs`, `cube-js` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 12 | [Detailed guide](cube.md) |
 | `gooddata` | `good-data` | `file_or_directory` | `.json` | Registered | Yes | 3 | [Detailed guide](bi-adapters.md#gooddata-ldm) |
-| `graphene` | `gsql` | `file_or_directory` | `.gsql` | Registered | No | 1 | [Detailed guide](graphene.md) |
+| `graphene` | `gsql` | `file_or_directory` | `.gsql` | Registered | No | 2 | [Detailed guide](graphene.md) |
 | `hex` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 8 | [Detailed guide](../adapter-fidelity-yaml.md#hex) |
 | `holistics` | `aml` | `file_or_directory` | `.aml` | Registered | Yes | 6 | [Detailed guide](../adapter-fidelity-yaml.md#holistics) |
 | `lightdash` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 0 | [Detailed guide](lightdash.md) |
@@ -23,9 +23,9 @@ Detailed compatibility documents describe field-level limitations where they exi
 | `ossie` | `apache-ossie`, `osi`, `open-semantic-interchange` | `file_or_directory` | `.yml`, `.yaml`, `.json` | Registered | Yes | 5 | [Detailed guide](ossie.md) |
 | `rill` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 8 | Registry summary only |
 | `sigma` | — | `file` | `.json` | Registered | Yes | 0 | [Detailed guide](sigma.md) |
-| `snowflake` | `cortex`, `snowflake-cortex` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 9 | [Detailed guide](snowflake.md) |
+| `snowflake` | `cortex`, `snowflake-cortex` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 10 | [Detailed guide](snowflake.md) |
 | `sqlctx` | `native` | `file` | `.yml`, `.yaml`, `.sql` | Registered | Yes | 2 | Registry summary only |
-| `superset` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 5 | Registry summary only |
+| `superset` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 6 | Registry summary only |
 | `tableau` | — | `file_or_directory` | `.tds`, `.twb`, `.tdsx`, `.twbx` | Registered | No | 5 | [Detailed guide](bi-adapters.md#tableau) |
 | `thoughtspot` | `thought-spot`, `tml` | `file_or_directory` | `.tml`, `.yml`, `.yaml` | Registered | Yes | 5 | [Detailed guide](bi-adapters.md#thoughtspot-tml) |
 | `tmdl` | `powerbi`, `power-bi` | `file_or_directory` | `.tmdl`, `.pbip` | Registered | Yes | 5 | [Detailed guide](bi-adapters.md#power-bi-tmdl) |
