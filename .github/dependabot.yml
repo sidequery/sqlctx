@@ -1,5 +1,5 @@
-# Security updates only: open-pull-requests-limit: 0 turns off routine version
-# updates and does not limit security updates.
+# Security updates only for uv/cargo: open-pull-requests-limit: 0 turns off routine
+# version updates and does not limit security updates.
 # Bun lockfiles are omitted because Dependabot has no security updates for them.
 version: 2
 updates:
@@ -23,4 +23,20 @@ updates:
     groups:
       rust-security:
         applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
         patterns: ["*"]

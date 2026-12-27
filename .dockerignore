@@ -10,6 +10,8 @@
 !docker-entrypoint.sh
 !Cargo.toml
 !Cargo.lock
+!crates/sqlctx-pyo3/Cargo.toml
+!crates/sqlctx-pyo3/src/**
 !crates/dax-parser/Cargo.toml
 !crates/dax-parser/src/**
 !crates/dax-pyo3/Cargo.toml

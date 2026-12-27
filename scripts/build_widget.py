@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not (JS_ROOT / "node_modules").exists():
-        subprocess.run(["bun", "install"], cwd=JS_ROOT, check=True)
+        subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=JS_ROOT, check=True)
 
     if not args.check:
         subprocess.run(["bun", "run", "build"], cwd=JS_ROOT, check=True)
@@ -62,8 +63,14 @@ def main(argv: list[str] | None = None) -> int:
             check=True,
         )
         build_css(css_candidate)
-        if not files_match(candidate, TARGET) or not files_match(css_candidate, CSS_TARGET):
-            print(f"out of sync: {TARGET.relative_to(ROOT)}")
+        mismatched = [
+            target
+            for generated, target in ((candidate, TARGET), (css_candidate, CSS_TARGET))
+            if not files_match(generated, target)
+        ]
+        if mismatched:
+            for target in mismatched:
+                print(f"out of sync: {target.relative_to(ROOT)}", file=sys.stderr)
             return 1
 
     print("widget JavaScript and CSS bundles are in sync")

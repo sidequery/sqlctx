@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -16,21 +15,15 @@ pytest.importorskip("pyarrow")
 
 from fastapi.testclient import TestClient
 
-from tests.optional_dep_stubs import ensure_fake_mcp
-
-_mcp_modules_before = {name for name in sys.modules if name == "mcp" or name.startswith("mcp.")}
-ensure_fake_mcp()
-
 from sqlctx import Dimension, Metric, Model, SecurityPolicy, SemanticLayer
 from sqlctx.api_server import create_app
 from sqlctx.core.semantic_layer import SecurityError
-from sqlctx.mcp_server import get_models, get_semantic_graph, initialize_layer
-from sqlctx.mcp_server import run_query as mcp_run_query
-from sqlctx.mcp_server import run_sql as mcp_run_sql
+from tests.optional_dep_stubs import scoped_fake_mcp
 
-for _module_name in list(sys.modules):
-    if (_module_name == "mcp" or _module_name.startswith("mcp.")) and _module_name not in _mcp_modules_before:
-        sys.modules.pop(_module_name, None)
+with scoped_fake_mcp():
+    from sqlctx.mcp_server import get_models, get_semantic_graph, initialize_layer
+    from sqlctx.mcp_server import run_query as mcp_run_query
+    from sqlctx.mcp_server import run_sql as mcp_run_sql
 
 
 def _model() -> Model:

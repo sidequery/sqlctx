@@ -11,6 +11,8 @@ fixtures:
         sql_contains: [SUM, orders, status]
     rewrite_queries:
       - name: revenue_by_status_sql
+        expected_result: expected/result.json
+        result_columns: [total_revenue, status]
         sql: SELECT orders.total_revenue, orders.status FROM orders ORDER BY orders.total_revenue DESC
         sql_contains: [SUM, GROUP BY, ORDER BY, total_revenue]
 
@@ -37,6 +39,8 @@ fixtures:
         sql_contains: [JOIN, customers, total_revenue]
     rewrite_queries:
       - name: revenue_by_country_sql
+        expected_result: expected/result.json
+        result_columns: [total_revenue, country]
         sql: SELECT orders.total_revenue, customers.country FROM orders ORDER BY customers.country
         sql_contains: [JOIN, customers, SUM, country]
 

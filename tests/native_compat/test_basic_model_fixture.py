@@ -152,10 +152,31 @@ def test_native_fixture_loads_compiles_and_executes(fixture, query_manifest):
 @pytest.mark.parametrize(("fixture", "rewrite_manifest"), fixture_rewrite_cases())
 def test_native_fixture_rewrites_semantic_sql(fixture, rewrite_manifest):
     fixture_root = FIXTURE_SUITE_ROOT / fixture["name"]
-    layer = SemanticLayer()
-    load_from_directory(layer, fixture_root / "models")
+    with SemanticLayer() as layer:
+        load_from_directory(layer, fixture_root / "models")
 
-    rewritten = QueryRewriter(layer.graph).rewrite(rewrite_manifest["sql"])
+        rewritten = QueryRewriter(layer.graph).rewrite(rewrite_manifest["sql"])
 
-    for token in rewrite_manifest.get("sql_contains") or []:
-        assert token.lower() in rewritten.lower()
+        for token in rewrite_manifest.get("sql_contains") or []:
+            assert token.lower() in rewritten.lower()
+
+        seed = fixture.get("seed")
+        if not seed:
+            return
+
+        layer.adapter.execute((fixture_root / seed).read_text())
+        relation = layer.adapter.execute(rewritten)
+        rows = relation.fetchall()
+        assert rows, f"Rewritten SQL returned no rows: {rewritten}"
+
+        expected_result = rewrite_manifest.get("expected_result")
+        if expected_result:
+            result_columns = rewrite_manifest.get("result_columns") or [
+                column[0] for column in getattr(relation, "description", []) or []
+            ]
+            actual = [
+                {column: normalize_value(value) for column, value in zip(result_columns, row, strict=True)}
+                for row in rows
+            ]
+            expected = json.loads((fixture_root / expected_result).read_text())
+            assert actual == expected

@@ -5,14 +5,17 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-pyodide:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
 
@@ -51,15 +54,15 @@ jobs:
           assert "workbench" in extras
           PY
 
-      - name: Install Pyodide and dependencies
-        run: npm install pyodide glob
+      - name: Install pinned Pyodide
+        run: npm install --no-save pyodide@0.29.5
 
       - name: Test sqlctx in Pyodide
         run: |
           cat > test_pyodide.mjs << 'EOF'
           import { loadPyodide } from 'pyodide';
-          import { readFileSync } from 'fs';
-          import { globSync } from 'glob';
+          import { readdirSync, readFileSync } from 'fs';
+          import { join } from 'path';
 
           async function main() {
             const pyodide = await loadPyodide();
@@ -67,8 +70,8 @@ jobs:
             console.log('Loading Pyodide packages (pydantic has compatible typing-extensions)...');
             await pyodide.loadPackage(['micropip', 'pydantic', 'pyyaml', 'jinja2']);
 
-            // Find the built wheel
-            const wheels = globSync('dist/*.whl');
+            // Find the built wheel using built-in fs (no external glob dependency).
+            const wheels = readdirSync('dist').filter(name => name.endsWith('.whl')).map(name => join('dist', name));
             if (wheels.length === 0) {
               throw new Error('No wheel file found in dist/');
             }

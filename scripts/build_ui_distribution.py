@@ -5,18 +5,33 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY = ROOT / "webapp" / "src" / "ui.ts"
-STATIC_ENTRY = ROOT / "webapp" / "src" / "static-api.tsx"
+WEBAPP = ROOT / "webapp"
+ENTRY = WEBAPP / "src" / "ui.ts"
+STATIC_ENTRY = WEBAPP / "src" / "static-api.tsx"
 DEST = ROOT / "plugins" / "sqlctx" / "skills" / "webapp-builder" / "assets" / "ui-dist"
 
 
+def _local_tailwindcss() -> Path:
+    bin_dir = WEBAPP / "node_modules" / ".bin"
+    candidate = bin_dir / ("tailwindcss.cmd" if os.name == "nt" else "tailwindcss")
+    if not candidate.is_file():
+        raise FileNotFoundError(
+            f"Local tailwindcss binary not found at {candidate}; run 'bun install --frozen-lockfile' in webapp/"
+        )
+    return candidate
+
+
 def build(target: Path) -> None:
+    if not (WEBAPP / "node_modules").exists():
+        subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=WEBAPP, check=True)
+
     target.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -48,17 +63,16 @@ def build(target: Path) -> None:
     )
     subprocess.run(
         [
-            "bunx",
-            "tailwindcss",
+            str(_local_tailwindcss()),
             "-c",
-            str(ROOT / "webapp" / "tailwind.config.ts"),
+            str(WEBAPP / "tailwind.config.ts"),
             "-i",
-            str(ROOT / "webapp" / "src" / "index.css"),
+            str(WEBAPP / "src" / "index.css"),
             "-o",
             str(target / "sqlctx-ui.css"),
             "--minify",
         ],
-        cwd=ROOT / "webapp",
+        cwd=WEBAPP,
         check=True,
     )
 

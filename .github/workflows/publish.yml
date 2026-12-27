@@ -17,6 +17,9 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     # Match CI's browser-test runner; locked Playwright rejects Ubuntu 26.04.
@@ -29,7 +32,7 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
@@ -94,20 +97,21 @@ jobs:
           echo "VERSION=$NEW_VERSION" >> $GITHUB_ENV
 
       - name: Install bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
+          version: '0.12.14'
           enable-cache: false
 
       - name: Set up Python
         run: uv python install 3.12
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install dependencies
         run: uv sync --locked --extra dev
@@ -126,8 +130,8 @@ jobs:
           PY
 
       # Recovery of tags from before the default changed still needs [rust].
-      - name: Install Rust, DAX and app dependencies
-        run: uv sync --locked --extra dev --extra rust --extra dax --extra apps
+      - name: Install Rust, DAX, server, widget, workbench, and app dependencies
+        run: uv sync --locked --extra dev --extra rust --extra dax --extra apps --extra serve --extra postgres --extra widget --extra workbench
 
       - name: Install browser test runtime
         run: uv run python -m playwright install --with-deps chromium
@@ -192,8 +196,13 @@ jobs:
           uv lock
           # Re-lock can move packages that only extras install (e.g. sqlglotc); plain
           # `uv run` would leave those stale and validate a mismatched environment.
-          uv sync --extra dev --extra dax --extra apps
+          uv sync --extra dev --extra dax --extra apps --extra serve --extra postgres --extra widget --extra workbench
           uv run python scripts/generate_man_page.py
+
+      - name: Install locked frontend dependencies
+        run: |
+          bun install --frozen-lockfile --cwd webapp
+          bun install --frozen-lockfile --cwd js
 
       - name: Validate release tree
         run: |
@@ -243,7 +252,7 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Upload sdist and sqlctx wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ steps.source.outputs.commit }}-base
           path: dist/*
@@ -269,17 +278,17 @@ jobs:
             target: x86_64-pc-windows-msvc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.publish.outputs.commit }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Build abi3 wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: build
           args: --release --locked --manifest-path crates/dax-pyo3/Cargo.toml --out crates/dax-pyo3/dist
@@ -287,7 +296,7 @@ jobs:
           target: ${{ matrix.target }}
 
       - name: Upload abi3 wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ needs.publish.outputs.commit }}-dax-${{ matrix.os }}-${{ matrix.target }}
           path: crates/dax-pyo3/dist/*.whl
@@ -319,17 +328,17 @@ jobs:
             target: x86_64-pc-windows-msvc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.publish.outputs.commit }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Build abi3 wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           working-directory: sqlctx-rs
           command: build
@@ -338,8 +347,9 @@ jobs:
           target: ${{ matrix.target }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
+          version: '0.12.14'
           enable-cache: false
 
       - name: Smoke runtime wheel
@@ -349,7 +359,7 @@ jobs:
 
       - name: Download matching sqlctx wheel
         if: matrix.manylinux != 'musllinux_1_2'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: dist-${{ needs.publish.outputs.commit }}-base
           path: dist
@@ -364,7 +374,7 @@ jobs:
       - name: Smoke standalone musllinux wheel
         if: matrix.manylinux == 'musllinux_1_2'
         run: |
-          docker run --rm -v "$PWD:/src:ro" -w /tmp ghcr.io/astral-sh/uv:python3.12-alpine sh -ec '
+          docker run --rm -v "$PWD:/src:ro" -w /tmp ghcr.io/astral-sh/uv:0.12.14-python3.12-alpine sh -ec '
             apk add --no-cache libgcc
             uv pip install --python "$(command -v python)" --no-index /src/sqlctx-rs/dist/*.whl
             python -I /src/sqlctx-rs/tests/python_wheel_smoke.py
@@ -372,7 +382,7 @@ jobs:
           '
 
       - name: Upload abi3 wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ needs.publish.outputs.commit }}-runtime-${{ matrix.os }}-${{ matrix.target }}
           path: sqlctx-rs/dist/*.whl
@@ -389,21 +399,21 @@ jobs:
       TAG: ${{ needs.publish.outputs.tag }}
       SOURCE_COMMIT: ${{ needs.publish.outputs.commit }}
     permissions:
-      id-token: write
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.publish.outputs.commit }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
+          version: '0.12.14'
           enable-cache: false
 
       - name: Download distributions
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           # Reuse successful matrix jobs from previous attempts of the same
@@ -468,7 +478,7 @@ jobs:
         run: printf '%s %s\n' "$SOURCE_COMMIT" "$TAG" > "$RUNNER_TEMP/docker-source.txt"
 
       - name: Upload Docker release source
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docker-source-${{ github.run_attempt }}
           path: ${{ runner.temp }}/docker-source.txt

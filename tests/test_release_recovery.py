@@ -268,8 +268,23 @@ def test_docker_manual_and_invalid_release_sources(repository, tmp_path):
         source.write_text(invalid + "\n")
         run_step("Resolve commit and version", env, jobs=DOCKER_JOBS, success=False)
     assert not Path(env["GITHUB_OUTPUT"]).exists()
-    run_step("Resolve commit and version", {**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}, jobs=DOCKER_JOBS)
+    manual = {**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}
+    for tag in (None, "", "main", "v1.2.5", "v9.9.9"):
+        inputs = {"INPUT_TAG": tag} if tag is not None else {}
+        run_step("Resolve commit and version", {**manual, **inputs}, jobs=DOCKER_JOBS, success=False)
+    assert not Path(env["GITHUB_OUTPUT"]).exists()
+    run_step("Resolve commit and version", {**manual, "INPUT_TAG": TAG}, jobs=DOCKER_JOBS)
     assert set(Path(env["GITHUB_OUTPUT"]).read_text().splitlines()) == {f"sha={sha}", "version=1.2.4", "latest=true"}
+
+    Path("pyproject.toml").write_text('version = "1.2.6"\n')
+    git("commit", "-am", "advance main")
+    manual.update(INPUT_TAG=TAG, GITHUB_OUTPUT=str(tmp_path / "older-release"))
+    run_step("Resolve commit and version", manual, jobs=DOCKER_JOBS)
+    assert set(Path(manual["GITHUB_OUTPUT"]).read_text().splitlines()) == {
+        f"sha={sha}",
+        "version=1.2.4",
+        "latest=false",
+    }
 
 
 def test_artifact_selection_reuses_successful_targets_across_attempts():
