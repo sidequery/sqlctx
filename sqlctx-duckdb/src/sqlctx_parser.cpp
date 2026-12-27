@@ -30,7 +30,9 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/valid_checker.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
@@ -325,7 +327,12 @@ unique_ptr<SQLStatement> ParseCompatibilityStatement(const string &sql, const Pa
             if (ParseSqlctxDefinition(nested_sql) || Keyword(tokens, first_token, "SEMANTIC")) {
                 auto child = ParseCompatibilityStatement(nested_sql, options);
                 Parser parser(WithoutOverrides(options));
-                parser.ParseQuery(sql.substr(0, tokens[nested].start) + "SELECT 1");
+                auto prefix = sql.substr(0, tokens[nested].start);
+                if (Keyword(tokens, 0, "PREPARE") && nested > 3 && tokens[2].text == "(") {
+                    ApplySqlctxPrepareTypes(*child, sql.substr(tokens[2].start, tokens[nested - 1].start - tokens[2].start));
+                    prefix = sql.substr(0, tokens[2].start) + " AS ";
+                }
+                parser.ParseQuery(prefix + "SELECT 1");
                 auto statement = std::move(parser.statements.at(0));
                 if (statement->type == StatementType::EXPLAIN_STATEMENT) {
                     statement->Cast<ExplainStatement>().stmt = std::move(child);
@@ -443,6 +450,7 @@ struct ModelBinding {
     const SqlctxModelInfo *model;
     bool semantic_schema;
     shared_ptr<RelationUse> use;
+    bool qualified_only = false;
 };
 using ModelScope = case_insensitive_map_t<ModelBinding>;
 using CteNames = case_insensitive_set_t;
@@ -506,14 +514,13 @@ public:
         }
         if (node.type != QueryNodeType::SELECT_NODE) return found;
         auto &select = node.Cast<SelectNode>();
-        auto outer_scope = std::move(inherited);
-        for (auto &name : ctes) outer_scope[name] = {};
-        auto scope = outer_scope;
+        auto scope = std::move(inherited);
+        for (auto &name : ctes) scope[name] = {};
         vector<shared_ptr<RelationUse>> uses;
         vector<string> sources;
         SiblingPhysical sibling;
         if (select.from_table) {
-            CollectTables(*select.from_table, outer_scope, scope, ctes, cte_columns, found, uses, sources, sibling);
+            CollectTables(*select.from_table, scope, ctes, cte_columns, found, uses, sources, sibling);
         }
         // A lone model source owns unqualified names that are not output aliases.
         auto prev_lone = lone_model;
@@ -658,21 +665,24 @@ private:
 #endif
     }
 
-    void CollectTables(TableRef &ref, const ModelScope &outer_scope, ModelScope &scope, const CteNames &ctes,
+    void CollectTables(TableRef &ref, ModelScope &scope, const CteNames &ctes,
                        const case_insensitive_map_t<case_insensitive_set_t> &cte_columns, bool &found,
                        vector<shared_ptr<RelationUse>> &uses, vector<string> &sources, SiblingPhysical &sibling) {
         if (ref.type == TableReferenceType::JOIN) {
             auto &join = ref.Cast<JoinRef>();
-            CollectTables(*join.left, outer_scope, scope, ctes, cte_columns, found, uses, sources, sibling);
-            CollectTables(*join.right, outer_scope, scope, ctes, cte_columns, found, uses, sources, sibling);
+            CollectTables(*join.left, scope, ctes, cte_columns, found, uses, sources, sibling);
+            CollectTables(*join.right, scope, ctes, cte_columns, found, uses, sources, sibling);
             return;
         }
         // Semantic relations compiled ahead of this pass are ordinary SQL.
-        // Non-LATERAL derived tables do not inherit left-sibling FROM scope.
+        // DuckDB infers lateral references. Retain left aliases for qualified
+        // references, without claiming bare names in the derived table.
         if (ref.type == TableReferenceType::SUBQUERY) {
             auto &sub = ref.Cast<SubqueryRef>();
             if (!compiled.count(&ref)) {
-                found |= Query(*sub.subquery->node, outer_scope, ctes, cte_columns);
+                auto lateral = scope;
+                for (auto &entry : lateral) entry.second.qualified_only = true;
+                found |= Query(*sub.subquery->node, std::move(lateral), ctes, cte_columns);
             }
             CollectQueryColumns(*sub.subquery->node, ref.column_name_alias, sibling.columns);
         }
@@ -844,7 +854,7 @@ private:
                 auto original = SqlctxName(names[0]);
                 bool sibling_physical = sibling.HasColumn(original);
                 for (auto &binding : scope) {
-                    if (!binding.second.model) continue;
+                    if (!binding.second.model || binding.second.qualified_only) continue;
                     // Do not claim an unqualified column owned by a joined
                     // physical sibling as a semantic field of a shadowed model.
                     if (sibling_physical && binding.second.use && !explicit_semantic) {
@@ -1444,14 +1454,47 @@ private:
         return model_fields[base];
     }
 
+    // Resolve sibling output names only if a bare WHERE reference could
+    // otherwise change the grain. A bind-only probe accounts for VALUES,
+    // column alias lists, stars and table functions without running the query.
+    struct FilterSiblings {
+        vector<TableRef *> pending;
+        case_insensitive_set_t columns;
+        bool unknown = false;
+
+        bool MayOwn(ClientContext &context, SelectNode &select, const string &name) {
+            if (unknown || columns.count(name)) return true;
+            for (auto *source : pending) {
+                auto probe = make_uniq<SelectNode>();
+                probe->from_table = source->Copy();
+                probe->select_list.push_back(make_uniq<StarExpression>());
+                probe->cte_map = select.cte_map.Copy();
+                try {
+                    auto bound = Binder::CreateBinder(context)->Bind(*probe);
+                    for (auto &column : bound.names) columns.insert(SqlctxName(column));
+                } catch (const std::exception &exception) {
+                    // Correlated sources can require their enclosing binder.
+                    // Keep the original predicate for DuckDB to resolve.
+                    auto type = ErrorData(exception).Type();
+                    if (type != ExceptionType::BINDER && type != ExceptionType::CATALOG &&
+                        type != ExceptionType::PARAMETER_NOT_RESOLVED) throw;
+                    unknown = true;
+                    return true;
+                }
+            }
+            pending.clear();
+            return columns.count(name);
+        }
+    };
+
     void Select(SelectNode &select, const CteNames &ctes) {
         vector<Relation> found;
         vector<StoredBinding> bindings;
-        bool has_other_sources = false;
-        if (select.from_table) Collect(select.from_table, false, found, bindings, ctes, has_other_sources);
+        FilterSiblings siblings;
+        if (select.from_table) Collect(select.from_table, false, found, bindings, ctes, siblings);
         auto found_before = found.size();
         RouteMeasureCalls(select, found, bindings, ctes);
-        if (found.size() < found_before) has_other_sources = true;
+        if (found.size() < found_before) siblings.unknown = true;
         auto normalize = [&](unique_ptr<ParsedExpression> &expression) { StoredQualifiers(*expression, bindings); };
         Expressions(select, normalize);
         auto nested = [&](unique_ptr<ParsedExpression> &expression) { Subqueries(*expression, ctes); };
@@ -1465,7 +1508,7 @@ private:
             Conjuncts(std::move(select.where_clause), conjuncts);
             vector<unique_ptr<ParsedExpression>> remaining;
             for (auto &conjunct : conjuncts) {
-                auto target = FilterTarget(*conjunct, found, has_other_sources);
+                auto target = FilterTarget(*conjunct, found, siblings, select);
                 if (target) target->filters.push_back(std::move(conjunct));
                 else remaining.push_back(std::move(conjunct));
             }
@@ -1664,23 +1707,23 @@ private:
     }
 
     void Collect(unique_ptr<TableRef> &slot, bool nullable, vector<Relation> &found,
-                 vector<StoredBinding> &bindings, const CteNames &ctes, bool &has_other_sources) {
+                 vector<StoredBinding> &bindings, const CteNames &ctes, FilterSiblings &siblings) {
         auto &ref = *slot;
         switch (ref.type) {
         case TableReferenceType::JOIN: {
             auto &join = ref.Cast<JoinRef>();
             bool left_nullable = join.type == JoinType::RIGHT || join.type == JoinType::OUTER;
             bool right_nullable = join.type == JoinType::LEFT || join.type == JoinType::OUTER;
-            Collect(join.left, nullable || left_nullable, found, bindings, ctes, has_other_sources);
-            Collect(join.right, nullable || right_nullable, found, bindings, ctes, has_other_sources);
+            Collect(join.left, nullable || left_nullable, found, bindings, ctes, siblings);
+            Collect(join.right, nullable || right_nullable, found, bindings, ctes, siblings);
             return;
         }
         case TableReferenceType::SUBQUERY:
-            has_other_sources = true;
+            siblings.pending.push_back(&ref);
             Query(*ref.Cast<SubqueryRef>().subquery->node, ctes);
             return;
         case TableReferenceType::SHOW_REF: {
-            has_other_sources = true;
+            siblings.unknown = true;
             auto &show = ref.Cast<ShowRef>();
             if (show.query) Query(*show.query, ctes);
             return;
@@ -1690,7 +1733,7 @@ private:
         case TableReferenceType::BASE_TABLE:
             break;
         default:
-            has_other_sources = true;
+            siblings.pending.push_back(&ref);
             return;
         }
         auto &table = ref.Cast<BaseTableRef>();
@@ -1704,7 +1747,7 @@ private:
         auto catalog_name = table.catalog_name;
 #endif
         if (catalog_name.empty() && schema.empty() && ctes.count(name)) {
-            has_other_sources = true;
+            siblings.pending.push_back(&ref);
             return;
         }
         auto &current = GetCatalog("");
@@ -1740,7 +1783,7 @@ private:
             ResolveSqlctxMeasureView(context, catalog_name, schema, name, target, model_key);
         }
         if (!model_key.empty()) {
-            has_other_sources = true;
+            siblings.unknown = true;
             if (!stored) RefreshSqlctxNativeMeasureView(context, target);
             auto alias = ref.alias.empty() ? name : SqlctxName(ref.alias);
             bindings.push_back({target.catalog, target.schema, target.name, alias});
@@ -1771,13 +1814,9 @@ private:
             changed = true;
             return;
         }
-        if (!StringUtil::CIEquals(schema, "semantic")) {
-            has_other_sources = true;
-            return;
-        }
         // A user-created semantic schema keeps its physical relations.
-        if (SqlctxPhysicalRelationExists(context, name, catalog_name)) {
-            has_other_sources = true;
+        if (!StringUtil::CIEquals(schema, "semantic") || SqlctxPhysicalRelationExists(context, name, catalog_name)) {
+            siblings.pending.push_back(&ref);
             return;
         }
         auto &catalog = GetCatalog(catalog_name);
@@ -1795,7 +1834,7 @@ private:
         // computing their metrics in a derived table below AGGREGATE.
         if (entry->second->is_measure_view && StringUtil::CIEquals(catalog.snapshot.catalog,
                 SqlctxName(DatabaseManager::GetDefaultDatabase(context)))) {
-            has_other_sources = true;
+            siblings.unknown = true;
             return;
         }
         Relation relation;
@@ -1963,7 +2002,7 @@ private:
 
     // The relation a predicate can filter directly: it reads only dimensions of
     // one relation that is never NULL-extended, without aggregates or subqueries.
-    Relation *FilterTarget(ParsedExpression &predicate, vector<Relation> &found, bool has_other_sources) {
+    Relation *FilterTarget(ParsedExpression &predicate, vector<Relation> &found, FilterSiblings &siblings, SelectNode &select) {
         Relation *target = nullptr;
         bool pushable = true;
         std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expression) {
@@ -1989,7 +2028,7 @@ private:
 #endif
                 // Unqualified columns in a join with physical/non-semantic
                 // sources may belong to another source or be ambiguous.
-                if (has_other_sources && count == 1) {
+                if (count == 1 && siblings.MayOwn(context, select, SqlctxName(column.GetColumnName()))) {
                     pushable = false;
                     return;
                 }
@@ -3131,6 +3170,89 @@ public:
 };
 
 } // namespace
+
+// DuckDB parses typed PREPARE but rejects its type list during transformation.
+// Parse each type in CAST position instead, retaining the host's type grammar
+// and parameter numbering on every occurrence, including during rebind.
+void ApplySqlctxPrepareTypes(SQLStatement &statement, const string &type_list) {
+    auto tokens = Tokens(type_list);
+    if (tokens.size() < 3 || tokens.front().text != "(" || tokens.back().text != ")") {
+        throw ParserException("Expected a PREPARE parameter type list");
+    }
+    vector<unique_ptr<ParsedExpression>> casts;
+    idx_t start = 1;
+    int depth = 0;
+    Parser parser(SqlctxBuiltinParserOptions());
+    for (idx_t i = 1; i < tokens.size(); ++i) {
+        auto &word = tokens[i].text;
+        if (depth == 0 && (word == "," || word == ")")) {
+            if (i == start || (word == ")" && i + 1 != tokens.size())) {
+                throw ParserException("Expected a PREPARE parameter type");
+            }
+            auto type = type_list.substr(tokens[start].start, tokens[i].start - tokens[start].start);
+            auto parsed = parser.ParseExpressionList("CAST(NULL AS " + type + ")");
+            if (parsed.size() != 1 || parsed[0]->GetExpressionClass() != ExpressionClass::CAST) {
+                throw ParserException("Expected a PREPARE parameter type");
+            }
+            casts.push_back(std::move(parsed[0]));
+            start = i + 1;
+        } else if (word == "(" || word == "[") {
+            ++depth;
+        } else if (word == ")" || word == "]") {
+            --depth;
+        }
+    }
+    if (start != tokens.size() || casts.size() != statement.named_param_map.size()) {
+        throw ParserException("PREPARE type count must match the number of parameters");
+    }
+
+    SQLStatement *body = &statement;
+    if (statement.type == StatementType::EXTENSION_STATEMENT) {
+        auto &extension = statement.Cast<ExtensionStatement>();
+        if (extension.extension.plan_function == sqlctx_plan) {
+            body = static_cast<SqlctxParseData &>(*extension.parse_data).statement.get();
+        }
+    }
+    auto query = body ? QueryInStatement(*body, true) : nullptr;
+    if (!query) throw ParserException("Typed PREPARE requires a query");
+    std::function<void(unique_ptr<ParsedExpression> &)> apply;
+    apply = [&](unique_ptr<ParsedExpression> &expr) {
+        if (!expr) return;
+        if (expr->GetExpressionClass() == ExpressionClass::PARAMETER) {
+            auto &parameter = expr->Cast<ParameterExpression>();
+#if SQLCTX_NEW_EXPRESSION_API
+            auto entry = statement.named_param_map.find(parameter.Identifier());
+#else
+            auto entry = statement.named_param_map.find(parameter.identifier);
+#endif
+            if (entry == statement.named_param_map.end() || !entry->second || entry->second > casts.size()) {
+                throw ParserException("Missing PREPARE type for %s", parameter.ToString());
+            }
+            auto typed = casts[entry->second - 1]->Copy();
+            if (expr->HasAlias()) {
+                typed->SetAlias(expr->GetAlias());
+                expr->ClearAlias();
+            }
+#if SQLCTX_NEW_EXPRESSION_API
+            typed->Cast<CastExpression>().ChildMutable() = std::move(expr);
+#else
+            typed->Cast<CastExpression>().child = std::move(expr);
+#endif
+            expr = std::move(typed);
+            return;
+        }
+        if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+#if SQLCTX_NEW_EXPRESSION_API
+            auto &subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
+#else
+            auto &subquery = expr->Cast<SubqueryExpression>().subquery;
+#endif
+            if (subquery) ParsedExpressionIterator::EnumerateQueryNodeChildren(*subquery->node, apply);
+        }
+        ParsedExpressionIterator::EnumerateChildren(*expr, apply);
+    };
+    ParsedExpressionIterator::EnumerateQueryNodeChildren(*query->node, apply);
+}
 
 void QualifySqlctxPhysicalSources(ClientContext &context, QueryNode &query, const SqlctxCatalogSnapshot &snapshot,
                                   bool explicit_semantic) {

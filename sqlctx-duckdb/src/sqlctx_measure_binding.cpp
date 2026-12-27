@@ -224,6 +224,8 @@ public:
             if (entry.second && entry.second->query_node) {
                 Query(*entry.second->query_node);
                 auto holder = make_uniq<SelectNode>();
+                // Window binding serializes each scope as a standalone SELECT.
+                holder->select_list.push_back(ConstantExpression::Integer(1));
                 holder->cte_map.map.insert(entry.first, entry.second->Copy());
                 ctes.push_back(std::move(holder));
             }
@@ -291,8 +293,10 @@ public:
         if (ref->type == TableReferenceType::PIVOT) {
             auto &pivot = ref->Cast<PivotRef>();
             Table(pivot.source);
-            ParsedExpressionIterator::EnumerateTableRefChildren(*ref,
-                [&](unique_ptr<ParsedExpression> &expr) { Expression(expr); });
+            for (auto &aggregate : pivot.aggregates) Expression(aggregate);
+            for (auto &column : pivot.pivots) {
+                for (auto &expr : column.pivot_expressions) Expression(expr);
+            }
             return;
         }
         ParsedExpressionIterator::EnumerateTableRefChildren(*ref,
@@ -488,30 +492,24 @@ bool RequiresSqlctxAggregateLowering(QueryNode &query) {
     };
     inspect_table = [&](TableRef &table) {
         if (required) return;
+        // DuckDB already descends into joins, FROM subqueries, CTEs and
+        // pivot inputs. Only inspect fields omitted by its recursive walker.
         if (table.type == TableReferenceType::TABLE_FUNCTION) {
             auto &fn = table.Cast<TableFunctionRef>();
-            if (fn.function) inspect(fn.function);
             if (fn.subquery && fn.subquery->node) inspect_query(*fn.subquery->node);
-        } else if (table.type == TableReferenceType::SUBQUERY) {
-            auto &sub = table.Cast<SubqueryRef>();
-            if (sub.subquery && sub.subquery->node) inspect_query(*sub.subquery->node);
-        } else if (table.type == TableReferenceType::JOIN) {
-            auto &join = table.Cast<JoinRef>();
-            if (join.left) inspect_table(*join.left);
-            if (join.right) inspect_table(*join.right);
-            if (join.condition) inspect(join.condition);
         } else if (table.type == TableReferenceType::PIVOT) {
-            auto &pivot = table.Cast<PivotRef>();
-            if (pivot.source) inspect_table(*pivot.source);
-            ParsedExpressionIterator::EnumerateTableRefChildren(table, inspect);
-        } else {
-            ParsedExpressionIterator::EnumerateTableRefChildren(table, inspect);
+            for (auto &column : table.Cast<PivotRef>().pivots) {
+                for (auto &expr : column.pivot_expressions) inspect(expr);
+            }
         }
     };
     inspect_query = [&](QueryNode &node) {
         if (required) return;
-        for (auto &entry : node.cte_map.map) {
-            if (entry.second && entry.second->query_node) inspect_query(*entry.second->query_node);
+        if (node.type == QueryNodeType::CTE_NODE) {
+            auto &cte = node.Cast<CTENode>();
+            if (cte.query) inspect_query(*cte.query);
+            if (cte.child) inspect_query(*cte.child);
+            return;
         }
         ParsedExpressionIterator::EnumerateQueryNodeChildren(node, inspect, inspect_table);
     };

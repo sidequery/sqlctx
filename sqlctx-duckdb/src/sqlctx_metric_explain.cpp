@@ -8,6 +8,7 @@
 #include "duckdb/main/profiler_extension.hpp"
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 

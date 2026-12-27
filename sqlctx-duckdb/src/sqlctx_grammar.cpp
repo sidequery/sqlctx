@@ -102,7 +102,9 @@ public:
                 if ((word == "=" || word == "IN") && scope.assignment) {
                     scope.value = true;
                 } else if (word == "SET" || word == "WHERE" || word == "ALL" || word == "VISIBLE") {
-                    bool in_expression = expects_expression(previous) || continues_expression(next_word(i));
+                    // The first AT token is a clause, even in WHERE (expr) or WHERE NOT expr.
+                    bool in_expression = scope.started && (expects_expression(previous) ||
+                                                           continues_expression(next_word(i)));
                     if (!in_expression) {
                         if (word == "SET") { scope.assignment = true; scope.value = false; }
                         else if (word == "WHERE") { scope.assignment = false; scope.value = true; }
@@ -299,9 +301,10 @@ static unique_ptr<SQLStatement> TransformExplainBody(PEGTransformer &transformer
 static auto TransformPrepare(PEGTransformer &transformer, ParseResult &result) {
     auto &list = result.Cast<ListParseResult>();
     auto &types = list.Child<OptionalParseResult>(2);
+    string source;
     if (types.HasResult()) {
         auto location = types.GetResult().GetLocation();
-        string source(location.length, ' ');
+        source.assign(location.length, ' ');
         for (idx_t i = 0; i < transformer.token_iterator.Size(); ++i) {
             auto &token = transformer.token_iterator.GetToken(i);
             if (token.offset < location.offset || token.offset >= location.End() || token.type == TokenType::COMMENT) {
@@ -311,15 +314,13 @@ static auto TransformPrepare(PEGTransformer &transformer, ParseResult &result) {
                 source.replace(token.offset - location.offset, token.length, token.text);
             }
         }
-        // Validate parameter type list syntax using DuckDB's native parser.
-        Parser validator(SqlctxBuiltinParserOptions());
-        validator.ParseQuery("PREPARE __sqlctx_prepare_types " + source + " AS SELECT 1");
     }
     auto statement = make_uniq<PrepareStatement>();
     statement->name = transformer.Transform<Identifier>(list.GetChild(1));
     statement->statement = TransformPreparable(transformer, list.GetChild(list.GetChildren().size() - 1));
     statement->statement->named_param_map = transformer.named_parameter_map;
     statement->statement->has_anonymous_parameters = transformer.has_anonymous_parameters;
+    if (types.HasResult()) ApplySqlctxPrepareTypes(*statement->statement, source);
     transformer.ClearParameters();
     unique_ptr<SQLStatement> prepared = std::move(statement);
     return StatementResult(transformer, std::move(prepared));

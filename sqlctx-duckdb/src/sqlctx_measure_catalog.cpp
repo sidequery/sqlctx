@@ -39,6 +39,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include <algorithm>
+#include <memory>
 
 namespace duckdb {
 
@@ -148,7 +149,37 @@ public:
     unique_ptr<QueryNode> Copy() const override {
         auto result = make_uniq<MeasureCatalogProjection>(guarded);
         result->TakeSelect(SelectNode::Copy());
+        // The catalog AST is shared by all connections. Retype only the
+        // private copy that this binder will consume.
+        auto types = std::atomic_load(&slot_types);
+        if (types) result->RetypeSlots(*types);
         return std::move(result);
+    }
+
+    void PublishTypes(const vector<LogicalType> &types) {
+        auto previous = std::atomic_load(&slot_types);
+        if (previous && *previous == types) return;
+        std::atomic_store(&slot_types, std::make_shared<const vector<LogicalType>>(types));
+    }
+
+    void RetypeSlots(const vector<LogicalType> &types) {
+        for (idx_t i = 0; i < select_list.size() && i < types.size(); ++i) {
+            auto &item = select_list[i];
+            if (!item || item->GetExpressionClass() != ExpressionClass::CAST) continue;
+            auto alias = item->GetAlias();
+            auto &cast = item->Cast<CastExpression>();
+#if SQLCTX_NEW_EXPRESSION_API
+            auto inner = std::move(cast.ChildMutable());
+#else
+            auto inner = std::move(cast.child);
+#endif
+            if (types[i].id() != LogicalTypeId::SQLNULL) {
+                item = make_uniq<CastExpression>(types[i], std::move(inner));
+            } else {
+                item = std::move(inner);
+            }
+            item->SetAlias(std::move(alias));
+        }
     }
 
     void TakeSelect(unique_ptr<QueryNode> node) {
@@ -179,6 +210,9 @@ public:
     }
 
     shared_ptr<QueryNode> guarded;
+
+private:
+    std::shared_ptr<const vector<LogicalType>> slot_types;
 };
 
 unique_ptr<SelectNode> TypedMeasureRows(const CreateViewInfo &view, unique_ptr<SelectStatement> query,
@@ -571,23 +605,7 @@ void RefreshSqlctxNativeMeasureView(ClientContext &context, const SqlctxMeasureT
             auto &stored = info->Cast<CreateViewInfo>();
             stored.query->node = projection->guarded->Copy();
             Binder::CreateBinder(context)->BindCreateViewInfo(stored);
-            for (idx_t i = 0; i < projection->select_list.size() && i < stored.types.size(); ++i) {
-                auto &item = projection->select_list[i];
-                if (!item || item->GetExpressionClass() != ExpressionClass::CAST) continue;
-                auto alias = item->GetAlias();
-                auto &cast = item->Cast<CastExpression>();
-#if SQLCTX_NEW_EXPRESSION_API
-                auto inner = std::move(cast.ChildMutable());
-#else
-                auto inner = std::move(cast.child);
-#endif
-                if (stored.types[i].id() != LogicalTypeId::SQLNULL) {
-                    item = make_uniq<CastExpression>(stored.types[i], std::move(inner));
-                } else {
-                    item = std::move(inner);
-                }
-                item->SetAlias(std::move(alias));
-            }
+            projection->PublishTypes(stored.types);
             view.UpdateBinding(stored.types, stored.names);
         } else {
             view.BindView(context, BindViewAction::FORCE_REBIND);
@@ -639,9 +657,10 @@ void AppendSqlctxNativeMeasureViews(ClientContext &context, SqlctxCatalogSnapsho
 namespace {
 
 struct RelocateScope {
-    case_insensitive_set_t aliases;
-    // Lowercased "schema\0table" keys for unaliased BaseTableRefs whose catalog matched old_catalog.
-    case_insensitive_set_t relocated_tables;
+    idx_t depth = 0;
+    idx_t shadow_depth = 0;
+    // The nearest scope containing an unaliased table from the original catalog.
+    case_insensitive_map_t<idx_t> relocated_tables;
 };
 
 string RelocateTableKey(const string &schema, const string &table) {
@@ -655,6 +674,7 @@ public:
 
     void Query(QueryNode &node, const RelocateScope &outer) {
         auto scope = outer;
+        ++scope.depth;
         for (auto &cte : node.cte_map.map) {
 #if SQLCTX_NEW_IDENTIFIER_API
             Query(*cte.second->query_node, scope);
@@ -691,6 +711,7 @@ private:
     const string &new_catalog;
 
     void Table(TableRef &ref, RelocateScope &scope) {
+        if (StringUtil::CIEquals(SqlctxName(ref.alias), old_catalog)) scope.shadow_depth = scope.depth;
         if (ref.type == TableReferenceType::BASE_TABLE) {
             auto &table = ref.Cast<BaseTableRef>();
             string catalog, schema, name;
@@ -708,15 +729,13 @@ private:
             bool matched = StringUtil::CIEquals(catalog, old_catalog);
             if (matched) table.catalog_name = new_catalog;
 #endif
-            auto alias = ref.alias.empty() ? name : SqlctxName(ref.alias);
-            if (!alias.empty()) scope.aliases.insert(alias);
+            if (ref.alias.empty() && StringUtil::CIEquals(name, old_catalog)) scope.shadow_depth = scope.depth;
             if (matched && ref.alias.empty() && !schema.empty() && !name.empty()) {
-                scope.relocated_tables.insert(RelocateTableKey(schema, name));
+                scope.relocated_tables[RelocateTableKey(schema, name)] = scope.depth;
             }
         } else if (ref.type == TableReferenceType::SUBQUERY) {
             auto &sub = ref.Cast<SubqueryRef>();
             if (sub.subquery && sub.subquery->node) Query(*sub.subquery->node, scope);
-            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
         } else if (ref.type == TableReferenceType::JOIN) {
             auto &join = ref.Cast<JoinRef>();
             if (join.left) Table(*join.left, scope);
@@ -725,7 +744,6 @@ private:
         } else if (ref.type == TableReferenceType::PIVOT) {
             auto &pivot = ref.Cast<PivotRef>();
             if (pivot.source) Table(*pivot.source, scope);
-            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
             ParsedExpressionIterator::EnumerateTableRefChildren(ref, [&](unique_ptr<ParsedExpression> &expr) {
                 if (expr) Expression(*expr, scope);
             });
@@ -733,9 +751,7 @@ private:
             auto &fn = ref.Cast<TableFunctionRef>();
             if (fn.subquery && fn.subquery->node) Query(*fn.subquery->node, scope);
             if (fn.function) Expression(*fn.function, scope);
-            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
         } else {
-            if (!ref.alias.empty()) scope.aliases.insert(SqlctxName(ref.alias));
             ParsedExpressionIterator::EnumerateTableRefChildren(ref, [&](unique_ptr<ParsedExpression> &expr) {
                 if (expr) Expression(*expr, scope);
             });
@@ -750,13 +766,12 @@ private:
 #else
             auto &parts = column.column_names;
 #endif
-            // Only relocate catalog.schema.table.col... when parts[0] is not
-            // shadowed by a local relation alias and (parts[1], parts[2]) matches
-            // an unaliased table in scope whose catalog was relocated. This avoids
-            // corrupting 4+ part STRUCT paths (e.g. alias.a.b.c).
-            if (parts.size() >= 4 && StringUtil::CIEquals(SqlctxName(parts[0]), old_catalog) &&
-                !scope.aliases.count(old_catalog) &&
-                scope.relocated_tables.count(RelocateTableKey(SqlctxName(parts[1]), SqlctxName(parts[2])))) {
+            // DuckDB resolves the longest table qualification first. A
+            // same-scope catalog.schema.table match beats alias.struct.field,
+            // but an inner alias can shadow a table from an outer scope.
+            if (parts.size() >= 4 && StringUtil::CIEquals(SqlctxName(parts[0]), old_catalog)) {
+                auto match = scope.relocated_tables.find(RelocateTableKey(SqlctxName(parts[1]), SqlctxName(parts[2])));
+                if (match == scope.relocated_tables.end() || match->second < scope.shadow_depth) return;
                 if (new_catalog.empty()) parts.erase(parts.begin());
                 else parts[0] = SqlctxIdentifier(new_catalog);
             }

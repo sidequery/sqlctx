@@ -776,7 +776,9 @@ SqlctxStoredView StoreTableName(const string &table) {
     }
     auto &select = select_stmt.node->Cast<SelectNode>();
     if (select.select_list.size() != 1 || select.select_list[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
-        select.select_list[0]->HasAlias() || select.from_table || select.where_clause || select.having ||
+        select.select_list[0]->HasAlias() ||
+        (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) ||
+        select.where_clause || select.having ||
         select.qualify || select.sample || !select.groups.group_expressions.empty()) {
         throw InvalidInputException("yardstick_definition_table must be a catalog.schema.table name");
     }

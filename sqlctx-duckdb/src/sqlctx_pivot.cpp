@@ -343,6 +343,14 @@ private:
                 expr = make_uniq<ColumnRefExpression>(key);
             }
         }
+        if (has_export_state) {
+            // SelectNode::ToString renders GROUP BY through grouping_sets.
+            GroupingSet keys;
+            for (idx_t i = 0; i < stage->groups.group_expressions.size(); ++i) {
+                keys.insert(ProjectionIndex(i));
+            }
+            stage->groups.grouping_sets.push_back(std::move(keys));
+        }
         auto window = partitions.empty() ? " OVER ()" :
             " OVER (PARTITION BY " + StringUtil::Join(partitions, ", ") + ")";
         auto options = SqlctxContextParserOptions(*CurrentSqlctxMeasureContext());

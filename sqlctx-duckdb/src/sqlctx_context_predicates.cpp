@@ -18,6 +18,7 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/planner/bound_statement.hpp"
+#include "duckdb/planner/logical_operator.hpp"
 namespace duckdb {
 // De Morgan, distributivity, idempotence, and absorption hold for SQL's
 // three-valued AND/OR/NOT. Normalize before separating dimension predicates so
@@ -382,7 +383,7 @@ unique_ptr<ParsedExpression> LowerSqlctxVisibleJoin(const string &source_alias, 
     };
     if (select.from_table) preserve_source(*select.from_table);
     DropContextDimensions(select.where_clause, excluded, source_alias, has_join);
-    auto probe_columns = [](const TableRef &table) -> vector<Identifier> {
+    auto probe_columns = [](TableRef &table) -> vector<Identifier> {
         auto probe = make_uniq<SelectNode>();
         probe->select_list.push_back(make_uniq<StarExpression>());
         probe->from_table = table.Copy();

@@ -173,6 +173,8 @@ private:
         if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &names = expression->Cast<ColumnRefExpression>().ColumnNamesMutable();
             auto first = StringUtil::Lower(names[0].GetIdentifierName());
+            // The compiler already substitutes _inner for {model} in model dimensions.
+            if (!preserve_dimension_qualifiers && names.size() > 1 && first == "_inner") return;
             if (!bindings.count(first)) {
                 if (preserve_dimension_qualifiers) {
                     // Window recomputation projects against the original FROM,
