@@ -194,6 +194,77 @@ def _object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, obj
     return result
 
 
+def _lower_portable_runtime(graph: SemanticGraph, target: str, *, draft: bool) -> None:
+    """Lower declarative scalar SQL before an extension replaces the core projection."""
+    from sqlctx.interchange.ossie.portable import lower_ossie_sql, supports_ossie_sql_target
+    from sqlctx.sql.fragment import replace_outside_sql_protected
+
+    if not supports_ossie_sql_target(target):
+        raise ValueError(f"Unsupported OSSIE_SQL_2026 target {target!r}")
+
+    def lower(sql: str) -> str:
+        if "{{" in sql or "{%" in sql:
+            raise ValueError("OSSIE_SQL_2026 runtime expressions cannot lower dynamic SQL templates")
+        # Hide native relation placeholders while translating the scalar.
+        replacements = {}
+        for name in ("model", "from", "to"):
+            placeholder = "{" + name + "}"
+            if placeholder in sql:
+                marker = f"__sqlctx_{name}"
+                while marker in sql.lower():
+                    marker += "_"
+                sql = replace_outside_sql_protected(sql, placeholder, marker)
+                replacements[marker] = placeholder
+        lowered = lower_ossie_sql(sql, target, draft=draft)
+        for marker, placeholder in replacements.items():
+            lowered = replace_outside_sql_protected(lowered, marker, placeholder)
+        return lowered
+
+    def translate(obj: BaseModel, *keys: str) -> None:
+        for key in keys:
+            value = getattr(obj, key)
+            if value:
+                setattr(obj, key, [lower(item) for item in value] if isinstance(value, list) else lower(value))
+
+    metrics = list(graph.metrics.values())
+    for model in graph.models.values():
+        if model.sql or any(
+            rollup.sql or (rollup.refresh_key and rollup.refresh_key.sql) for rollup in model.pre_aggregations
+        ):
+            raise ValueError("OSSIE_SQL_2026 runtime expressions cannot lower native SQL queries")
+        translate(model, "invariant_filters")
+        if model.security:
+            translate(model.security, "row_filters")
+        for field in model.dimensions:
+            translate(field, "sql", "window")
+        for field in [*model.segments, *model.relationships]:
+            translate(field, "sql")
+        for rollup in model.pre_aggregations:
+            translate(rollup, "build_range_start", "build_range_end")
+        metrics.extend(model.metrics)
+    for metric in metrics:
+        if metric.sql and not (metric.agg == "count" and metric.sql.strip() == "*"):
+            translate(metric, "sql")
+        translate(
+            metric,
+            "filters",
+            "window_expression",
+            "base_event",
+            "conversion_event",
+            "steps",
+            "cohort_event",
+            "activity_event",
+            "having",
+        )
+        for inner in metric.inner_metrics or ():
+            if inner.get("sql") and inner["sql"] != "*":
+                inner["sql"] = lower(inner["sql"])
+    for explore in graph.explores.values():
+        translate(explore, "filters", "default_filters")
+    for query in graph.saved_queries.values():
+        translate(query, "filters")
+
+
 def decode_runtime_extension(semantic_model: Mapping[str, object], *, target_dialect: str) -> SemanticGraph | None:
     """Restore native state, refusing malformed, unsupported, or stale payloads."""
     key = _extension_key(semantic_model)
@@ -225,10 +296,22 @@ def decode_runtime_extension(semantic_model: Mapping[str, object], *, target_dia
     if payload.format != _READABLE_FORMATS[extension["vendor_name"]] or payload.version != _VERSION:
         raise ValueError("Unsupported sqlctx runtime extension format or version")
     dialect = payload.expression_dialect
-    if dialect not in {"ANSI_SQL", "BIGQUERY", "DATABRICKS", "SNOWFLAKE", "DUCKDB", "POSTGRES"}:
+    if dialect not in {
+        "ANSI_SQL",
+        "OSSIE_SQL_2026",
+        "BIGQUERY",
+        "DATABRICKS",
+        "SNOWFLAKE",
+        "DUCKDB",
+        "POSTGRES",
+        "CLICKHOUSE",
+        "SPARK",
+    }:
         raise ValueError(f"Unsupported runtime expression dialect {dialect!r}")
     target = target_dialect.strip().lower()
-    if dialect != "ANSI_SQL" and dialect.lower() != ("postgres" if target == "postgresql" else target):
+    if dialect not in {"ANSI_SQL", "OSSIE_SQL_2026"} and dialect.lower() != (
+        "postgres" if target == "postgresql" else target
+    ):
         raise ValueError(f"Runtime extension requires target dialect {dialect!r}, received {target_dialect!r}")
     if payload.core_sha256 != _core_hash(semantic_model):
         raise ValueError("sqlctx runtime extension is stale: the Ossie core projection was edited")
@@ -266,6 +349,10 @@ def decode_runtime_extension(semantic_model: Mapping[str, object], *, target_dia
     graph.metric_owners = owners
     graph.metadata = data["metadata"]
     graph.import_warnings = data["import_warnings"]
+    # The encoder validates its own payload against the expression label.
+    # An actual warehouse import needs the target-specific scalar lowering.
+    if dialect == "OSSIE_SQL_2026" and target != "ossie_sql_2026":
+        _lower_portable_runtime(graph, target, draft=structured)
     resolve_runtime_graph(graph)
     graph.build_adjacency()
     return graph

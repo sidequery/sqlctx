@@ -675,6 +675,20 @@ class LegacyOSIAdapter(BaseAdapter):
         if custom_extensions:
             result["custom_extensions"] = custom_extensions
 
+        # Reject models with security policies that OSI cannot preserve.
+        from sqlctx.adapters.base import reject_unsupported_export
+
+        security_problems = [
+            (
+                "security",
+                model_name,
+                f"model {model_name!r} defines security policies that OSI cannot represent",
+            )
+            for model_name, model in models.items()
+            if model.security is not None
+        ]
+        reject_unsupported_export("osi", security_problems)
+
         # Export datasets
         datasets = []
         for model in models.values():
@@ -692,18 +706,31 @@ class LegacyOSIAdapter(BaseAdapter):
         if relationships:
             result["relationships"] = relationships
 
-        # Export graph-level metrics
+        # Legacy OSI has one namespace for all metrics. Only a registration
+        # of the same model metric can share its name without losing a definition.
         metrics = []
-        for metric in graph.metrics.values():
-            metric_def = self._export_metric(metric, models)
-            if metric_def:
-                metrics.append(metric_def)
-        # Also export model-level metrics as graph-level (OSI style)
+        local_metrics: dict[str, tuple[str, Metric]] = {}
         for model in models.values():
             for metric in model.metrics:
+                if metric.name in local_metrics:
+                    raise ValueError(f"Conflicting OSI metric name {metric.name!r} across models")
+                local_metrics[metric.name] = (model.name, metric)
                 metric_def = self._export_metric(metric, models, model.name)
                 if metric_def:
                     metrics.append(metric_def)
+        for metric in graph.metrics.values():
+            owner = graph.metric_owners.get(metric.name)
+            if metric.name in local_metrics:
+                model_name, local = local_metrics[metric.name]
+                original = graph.models[model_name].get_metric(metric.name)
+                if (owner in (None, model_name) and (metric is original or metric is local)) or (
+                    owner == model_name and metric == local
+                ):
+                    continue
+                raise ValueError(f"Conflicting OSI metric name {metric.name!r} on graph and model {model_name!r}")
+            metric_def = self._export_metric(metric, models, owner)
+            if metric_def:
+                metrics.append(metric_def)
         if metrics:
             result["metrics"] = metrics
 

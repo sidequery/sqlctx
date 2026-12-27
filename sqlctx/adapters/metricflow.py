@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from sqlctx.adapters.base import BaseAdapter, filtered_measure_sql
+from sqlctx.adapters.base import BaseAdapter, filtered_measure_sql, reject_unsupported_export
 from sqlctx.core.dimension import Dimension
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
@@ -288,7 +288,7 @@ class MetricFlowAdapter(BaseAdapter):
                 measures.setdefault(measure.name, []).append((model, measure))
                 measures[f"{model.name}.{measure.name}"] = [(model, measure)]
 
-        def bind_filters(filters: list[str], owner: Model, name: str) -> list[str]:
+        def bind_filters(filters: list[str], owner: Model, name: str) -> tuple[list[str], bool]:
             from sqlglot import exp
 
             from sqlctx.sql.fragment import parse_sql_fragment
@@ -306,14 +306,15 @@ class MetricFlowAdapter(BaseAdapter):
                 )
 
             rendered = [self._render_filter(value, owner) for value in filters]
-            if not all(local_predicate(value) for value in rendered):
+            valid = all(local_predicate(value) for value in rendered)
+            if not valid:
                 record_import_note(
                     "metric_filter",
                     f"Metric '{name}' uses a filter outside the local dimension/entity subset",
                     severity="unsupported",
                     source="MetricFlow",
                 )
-            return rendered
+            return rendered, valid
 
         def local_aggregate(model: Model, measure: Metric) -> str:
             sql = measure.sql_expr
@@ -362,11 +363,54 @@ class MetricFlowAdapter(BaseAdapter):
                 metadata["metricflow_bound_expression"] = [metric.agg, metric.sql, metric.sql_is_complete]
                 graph.metric_owners[metric.name] = owner.name
                 filters.extend(base.filters or [])
-            rendered = bind_filters(filters, owner, metric.name)
+            rendered, filters_bound = bind_filters(filters, owner, metric.name)
             metadata["metricflow_source_filters"] = metric.filters
             metadata["metricflow_bound_filters"] = rendered.copy()
             metric.metadata = metadata
             metric.filters = rendered
+            if not filters_bound and graph.models:
+                unbound.add(metric.name)
+
+        # Bind cumulative metric filters against the owning model of their input
+        # measure/metric so local Dimension()/Entity() Jinja does not leak to SQL.
+        for metric in graph.metrics.values():
+            if metric.type != "cumulative":
+                continue
+            metadata = metric.metadata or {}
+            cum_input = metadata.get("metricflow_cumulative_input")
+            filters = list(metric.filters or [])
+            if isinstance(cum_input, dict) and cum_input.get("filter"):
+                filters.append(cum_input["filter"])
+            if not filters:
+                continue
+            owner = graph.models.get(graph.metric_owners.get(metric.name))
+            if owner is None and metric.sql:
+                owner = graph.models.get(graph.metric_owners.get(metric.sql))
+            if owner is None and metric.sql:
+                base_metric = graph.metrics.get(metric.sql)
+                lookup_ref = (
+                    base_metric.sql if (base_metric and not base_metric.type and base_metric.sql) else metric.sql
+                )
+                candidates = measures.get(lookup_ref, [])
+                if len(candidates) == 1:
+                    owner = candidates[0][0]
+            if owner is None:
+                record_import_note(
+                    "metric_filter",
+                    f"Cannot bind filter on cumulative metric '{metric.name}' to one model",
+                    severity="unsupported",
+                    source="MetricFlow",
+                )
+                if graph.models:
+                    unbound.add(metric.name)
+                continue
+            rendered, filters_bound = bind_filters(filters, owner, metric.name)
+            metadata["metricflow_source_filters"] = metric.filters
+            metadata["metricflow_bound_filters"] = rendered.copy()
+            metric.metadata = metadata
+            metric.filters = rendered
+            if not filters_bound and graph.models:
+                unbound.add(metric.name)
 
         # A filter on one operand must not modify the sibling or the original
         # aggregate. Bind each affected reference to a private, owned aggregate.
@@ -450,7 +494,10 @@ class MetricFlowAdapter(BaseAdapter):
                 helper = f"{metric.name}_{role}"
                 while helper in graph.metrics or helper in measures:
                     helper += "_input"
-                bound = (base.filters or []) + bind_filters(filters, owner, metric.name)
+                rendered_filters, filters_bound = bind_filters(filters, owner, metric.name)
+                if not filters_bound and graph.models:
+                    unbound.add(metric.name)
+                bound = (base.filters or []) + rendered_filters
                 graph.add_metric(
                     Metric(
                         name=helper,
@@ -499,8 +546,19 @@ class MetricFlowAdapter(BaseAdapter):
         # Publishing a partially bound calculation would return unfiltered data.
         for name in sorted(unbound):
             metric = graph.metrics.pop(name)
-            graph.metric_owners.pop(name, None)
+            owner = graph.metric_owners.pop(name, None)
             graph.metadata.setdefault("metricflow_unbound_metrics", {})[name] = self._export_metric(metric, graph)
+            if (
+                not metric.type
+                and (metric.agg or (metric.metadata or {}).get("metricflow_percentile"))
+                and not (metric.metadata or {}).get("metricflow_base_measure")
+            ):
+                # A folded metric has no legacy measure yet. Retain its owner
+                # (also for COUNT(*)) and aggregation metadata for export only.
+                graph.metadata.setdefault("metricflow_unbound_aggregates", {})[name] = {
+                    "owner": owner,
+                    "metric": metric.model_dump(mode="json", exclude_unset=True),
+                }
             for ref in (metric.metadata or {}).get("metricflow_bound_operands", {}):
                 operand = graph.metrics.get(ref)
                 if operand and (operand.metadata or {}).get("metricflow_input_helper") == name:
@@ -1312,6 +1370,17 @@ class MetricFlowAdapter(BaseAdapter):
 
         resolved_models = resolve_model_inheritance(graph.models)
         resolved_metrics = resolve_metric_inheritance(graph.metrics) if graph.metrics else {}
+        security_problems = [
+            (
+                "security",
+                model.name,
+                f"Model '{model.name}' declares security rules that MetricFlow export cannot represent",
+            )
+            for model in resolved_models.values()
+            if model.security is not None
+        ]
+        if security_problems:
+            reject_unsupported_export("metricflow", security_problems)
 
         # Export semantic models
         semantic_models = []
@@ -1322,6 +1391,24 @@ class MetricFlowAdapter(BaseAdapter):
 
         data = {"semantic_models": semantic_models}
         simple_metrics = {}
+
+        # Lower source-only folded metrics through the same legacy conversion
+        # without registering them on a live layer or publishing them for queries.
+        owners_by_name = dict(graph.metric_owners)
+        if unbound_aggregates := graph.metadata.get("metricflow_unbound_aggregates"):
+            from sqlctx.core.registry import reset_current_layer, set_current_layer
+
+            resolved_metrics = dict(resolved_metrics)
+            token = set_current_layer(None)
+            try:
+                for name, state in unbound_aggregates.items():
+                    if name in resolved_metrics:
+                        continue
+                    resolved_metrics[name] = Metric.model_validate(state["metric"])
+                    if state["owner"]:
+                        owners_by_name[name] = state["owner"]
+            finally:
+                reset_current_layer(token)
 
         # Export metrics if present
         if resolved_metrics:
@@ -1356,8 +1443,8 @@ class MetricFlowAdapter(BaseAdapter):
                         continue
                     expression = sqlglot.parse_one("1" if metric.sql_expr == "*" else metric.sql_expr)
                     owners = {column.table for column in expression.find_all(exp.Column) if column.table}
-                    if metric.name in graph.metric_owners:
-                        owners.add(graph.metric_owners[metric.name])
+                    if metric.name in owners_by_name:
+                        owners.add(owners_by_name[metric.name])
                     if len(owners) != 1 or not owners.issubset(resolved_models):
                         raise ValueError(f"Cannot determine owning model for MetricFlow metric {metric.name!r}")
                     owner = owners.pop()
@@ -1402,7 +1489,7 @@ class MetricFlowAdapter(BaseAdapter):
         for spec in (graph.metadata.get("metricflow_conversion_metrics") or {}).values():
             data.setdefault("metrics", []).append(self._export_conversion_metric(spec, simple_metrics))
         for name, source in graph.metadata.get("metricflow_unbound_metrics", {}).items():
-            if name not in graph.metrics:
+            if name not in resolved_metrics:
                 data.setdefault("metrics", []).append(deepcopy(source))
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1885,6 +1972,16 @@ class MetricFlowAdapter(BaseAdapter):
             if metadata.get("period_agg") is not None:
                 params["period_agg"] = metadata["period_agg"]
             reference = metadata.get("metricflow_cumulative_input")
+            if (
+                isinstance(reference, dict)
+                and reference.get("filter")
+                and "metricflow_bound_filters" in metadata
+                and measure.filters != metadata["metricflow_bound_filters"]
+            ):
+                # The edited population now belongs entirely on the cumulative
+                # metric. Replaying the old input predicate would apply both.
+                reference = deepcopy(reference)
+                reference.pop("filter")
             if self._ref_name(reference) != measure.sql:
                 reference = measure.sql
             if not reference:

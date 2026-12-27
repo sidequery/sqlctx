@@ -78,20 +78,27 @@ _STRING_LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
 _EQUALITY_OP = re.compile(r"(?<![<>=!])=(?![=])")
 
 
-def _reject_security_rules(value: Any, source: Path) -> None:
+def _reject_security_rules(value: Any, source: Path, *, _parent_key: str | None = None) -> None:
     """A retained policy blob would not enforce its restrictions in SQL queries."""
     if isinstance(value, dict):
         for key, child in value.items():
-            if key == "rls_rules" and child:
-                record_import_feature("row_level_security", "rejected", source=str(source))
+            if key in ("rls_rules", "column_security_rules") and child:
+                feature = "row_level_security" if key == "rls_rules" else "column_level_security"
+                record_import_feature(feature, "rejected", source=str(source))
                 raise ValueError(
-                    f"ThoughtSpot {source}: rls_rules cannot be enforced by this adapter; "
+                    f"ThoughtSpot {source}: {key} cannot be enforced by this adapter; "
                     "import rejected to avoid unrestricted queries"
                 )
-            _reject_security_rules(child, source)
+            if key == "filters" and _parent_key in ("worksheet", "model") and child:
+                record_import_feature("mandatory_filters", "rejected", source=str(source))
+                raise ValueError(
+                    f"ThoughtSpot {source}: mandatory {_parent_key} filters cannot be enforced by this adapter; "
+                    "import rejected to avoid unrestricted queries"
+                )
+            _reject_security_rules(child, source, _parent_key=key)
     elif isinstance(value, list):
         for child in value:
-            _reject_security_rules(child, source)
+            _reject_security_rules(child, source, _parent_key=_parent_key)
 
 
 def _normalize_join_keys(value: Any) -> None:
@@ -215,6 +222,14 @@ def _map_aggregation(aggregation: str | None) -> tuple[str | None, str | None]:
     return _AGGREGATION_MAP.get(agg), None
 
 
+def _quote_tml_identifier(name: str) -> str:
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return name
+    if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _convert_tml_expr(expr: str | None, table_path_lookup: dict[str, str] | None = None) -> str | None:
     if not expr:
         return expr
@@ -225,8 +240,9 @@ def _convert_tml_expr(expr: str | None, table_path_lookup: dict[str, str] | None
             table, column = token.split("::", 1)
             if table_path_lookup and table in table_path_lookup:
                 table = table_path_lookup[table]
-            return f"{table}.{column}"
-        return token.replace("::", ".")
+            quoted_table = ".".join(_quote_tml_identifier(part) for part in table.split("."))
+            return f"{quoted_table}.{_quote_tml_identifier(column)}"
+        return _quote_tml_identifier(token)
 
     return _sub_outside_strings(_TML_REF, _replace, expr)
 
@@ -1295,6 +1311,12 @@ class ThoughtSpotAdapter(BaseAdapter):
         formulas = worksheet_def.get("formulas") or []
         formula_by_id = {f.get("id"): f for f in formulas if f.get("id")}
         formula_by_name = {f.get("name"): f for f in formulas if f.get("name")}
+        formula_expr_by_name = {
+            f["name"]: f["expr"] for f in formulas if isinstance(f, dict) and f.get("name") and f.get("expr")
+        }
+        for f in formulas:
+            if isinstance(f, dict) and f.get("id") and f.get("expr"):
+                formula_expr_by_name.setdefault(f["id"], f["expr"])
 
         dimensions: list[Dimension] = []
         metrics: list[Metric] = []
@@ -1326,6 +1348,10 @@ class ThoughtSpotAdapter(BaseAdapter):
                 sql_expr = formula_by_name[formula_id].get("expr")
             elif col_name in formula_by_name:
                 sql_expr = formula_by_name[col_name].get("expr")
+
+            if sql_expr and formula_expr_by_name:
+                seen_self = frozenset(name for name in (col_name, formula_id) if name)
+                sql_expr = _inline_formula_refs(sql_expr, formula_expr_by_name, seen_self)
 
             if not sql_expr and column_id:
                 if "::" in column_id:
@@ -2141,6 +2167,14 @@ class ThoughtSpotAdapter(BaseAdapter):
         """Constructs TML columns cannot carry, as ``(feature, location, detail)``."""
         problems: list[tuple[str, str, str]] = []
         for model in models.values():
+            if model.security is not None:
+                problems.append(
+                    (
+                        "security",
+                        model.name,
+                        f"Model '{model.name}' defines security policies that ThoughtSpot TML export cannot preserve",
+                    )
+                )
             if (model.metadata or {}).get("thoughtspot", {}).get("kind") in ("model", "sql_view"):
                 # _export_model checks that the native state is still current.
                 continue

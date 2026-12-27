@@ -124,6 +124,15 @@ impl Scope {
         mut models: BTreeSet<String>,
         anchor: Option<&str>,
     ) -> Result<()> {
+        // Both structured queries and SQL SELECTs can depend on a joined
+        // Graphene role solely through a predicate on an owner dimension.
+        let mut dependencies = Population::new(graph);
+        for column in &self.filtered {
+            if let Some(owner) = self.owner(graph, column) {
+                dependencies.add_joined_inputs(owner, &column.name.name)?;
+            }
+        }
+        models.extend(dependencies.models);
         let context = models.iter().cloned().collect();
         let paths = match graph.population_paths(&context, anchor) {
             Ok(paths) => paths,

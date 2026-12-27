@@ -233,6 +233,13 @@ EXECUTION_SEMANTIC_FIXTURE_CASES = (
         "expected_scalar": 1.5,
     },
     {
+        "fixture_path": "tests/fixtures/snowflake/cortex_features.yaml",
+        "query_kind": "metric",
+        "metric_agg": "sum",
+        "field_name": "order_total",
+        "expected_scalar": 2.0,
+    },
+    {
         "fixture_path": "tests/fixtures/rill/query_log_metrics.yaml",
         "query_kind": "metric",
         "metric_agg": "min",

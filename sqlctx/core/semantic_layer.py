@@ -2388,24 +2388,14 @@ class SemanticLayer:
 
             graph = TMDLAdapter().parse(path)
         else:
-            import yaml
-
-            from sqlctx.adapters.sqlctx import SqlctxAdapter, substitute_env_vars
+            from sqlctx.adapters.sqlctx import SqlctxAdapter
 
             adapter = SqlctxAdapter()
-            graph = adapter.parse(path)
-            cls._mark_loaded_file_source(graph, source_format="sqlctx", source_file=path_obj.name)
-
-            # If connection not provided as parameter, try to read from YAML file
-            # (skip for .sql files which may have multi-document YAML frontmatter)
             if connection is None and path_obj.suffix in (".yml", ".yaml"):
-                with open(path) as f:
-                    content = f.read()
-                # Substitute environment variables
-                content = substitute_env_vars(content)
-                data = yaml.safe_load(content)
-                if data and "connection" in data:
-                    connection = data["connection"]
+                graph, connection = adapter.parse_yaml_with_connection(path_obj)
+            else:
+                graph = adapter.parse(path)
+            cls._mark_loaded_file_source(graph, source_format="sqlctx", source_file=path_obj.name)
 
         # Convert dict-style connection config to URL string
         if isinstance(connection, dict):

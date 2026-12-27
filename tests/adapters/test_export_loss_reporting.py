@@ -110,8 +110,8 @@ def test_bsl_rejects_a_where_it_cannot_translate(tmp_path):
 @pytest.mark.parametrize(
     "target,output,unwritable_filter",
     [
-        # The BSL importer reads comparisons, isin/between and null checks, not LIKE.
-        ("bsl", "out.yml", "status LIKE 'c%'"),
+        # The BSL importer does not translate arbitrary SQL functions in where=.
+        ("bsl", "out.yml", "REGEXP_MATCHES(status, '^c')"),
         # The SQL-expression formats fold filters over the metric's own rows only.
         ("snowflake", "out.yaml", "customers.region = 'EU'"),
         ("holistics", "out.aml", "customers.region = 'EU'"),

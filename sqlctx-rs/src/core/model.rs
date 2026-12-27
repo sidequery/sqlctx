@@ -1150,6 +1150,21 @@ impl Model {
         self.dimensions.iter().find(|d| d.name == name)
     }
 
+    /// Graphene fields rebound to scoped roles must be evaluated after their joins.
+    pub(crate) fn graphene_joined_dimension(&self, name: &str) -> Option<&Dimension> {
+        let fields = self
+            .metadata
+            .as_ref()?
+            .get("graphene")?
+            .get("joined_dimensions")?
+            .as_array()?;
+        if fields.iter().any(|field| field.as_str() == Some(name)) {
+            self.get_dimension(name)
+        } else {
+            None
+        }
+    }
+
     /// Relationship foreign keys can be grouped without a separate dimension declaration.
     pub fn is_foreign_key_dimension(&self, name: &str) -> bool {
         self.relationships.iter().any(|relationship| {

@@ -28,19 +28,22 @@ def _items(value):
     return value if isinstance(value, (list, tuple)) else ()
 
 
-def expression_variants(expression):
+def expression_variants(expression, *, include_nonportable=True):
+    """Enumerate authored variants, optionally limiting inspection to declared SQL languages."""
     if not isinstance(expression, Mapping):
         return
     if isinstance(expression.get("sql"), str):
         yield "OSSIE_SQL_2026", expression["sql"]
-    for variant in _items(expression.get("dialects")):
-        if not isinstance(variant, Mapping):
-            continue
-        label, text = variant.get("dialect"), variant.get("expression")
-        if label == "OSSIE_SQL_2026" and "sql" in expression:
-            continue
-        if isinstance(label, str) and isinstance(text, str):
-            yield label, text
+    keys = ("dialects", "nonportable_dialects") if include_nonportable else ("dialects",)
+    for key in keys:
+        for variant in _items(expression.get(key)):
+            if not isinstance(variant, Mapping):
+                continue
+            label, text = variant.get("dialect"), variant.get("expression")
+            if label == "OSSIE_SQL_2026" and "sql" in expression:
+                continue
+            if isinstance(label, str) and isinstance(text, str):
+                yield label.upper(), text
 
 
 def identifier_key(identifier, dialect):
@@ -158,13 +161,19 @@ def validate_latest_scope(validator, model, pointer, scope):
     def emit(message, location, code="ossie.semantic.metric.reference_invalid"):
         validator.emit(code, message, location, scope=scope)
 
+    def declared_variants(definition):
+        # In 0.3 only `sql` declares a language for semantic validation.
+        # Vendor payloads are structurally validated, then parsed and bound
+        # by lowering only when selected for the requested source or target.
+        return expression_variants(definition.get("expression"), include_nonportable=not draft)
+
     def check_portable_calls(definition, location, *, metric=False):
         if not isinstance(definition, Mapping):
             return
-        for label, text in expression_variants(definition.get("expression")):
+        for label, text in declared_variants(definition):
             if label != "OSSIE_SQL_2026":
                 if label in _DIALECTS:
-                    error = scalar_sql_expression_error(text, sqlglot_dialect=_DIALECTS[label])
+                    error = scalar_sql_expression_error(text, sqlglot_dialect=_DIALECTS[label], row_level=not metric)
                     if error:
                         emit(error, location, "ossie.semantic.expression.invalid_sql")
                 continue
@@ -189,7 +198,7 @@ def validate_latest_scope(validator, model, pointer, scope):
         check_portable_calls(metric, location, metric=True)
         if not isinstance(metric, Mapping):
             return
-        for label, text in expression_variants(metric.get("expression")):
+        for label, text in declared_variants(metric):
             if label not in _DIALECTS:
                 continue
             try:

@@ -86,6 +86,17 @@ def _strip_measure_tokens(sql: str, dialect: str = "duckdb") -> tuple[str, dict[
             if shifted:
                 if tokens[start].token_type == TokenType.DISTINCT:
                     start += 1
+                    if start < i and tokens[start].token_type == TokenType.ON:
+                        start += 1
+                        if start < i and tokens[start].token_type == TokenType.L_PAREN:
+                            paren_depth = 1
+                            start += 1
+                            while start < i and paren_depth > 0:
+                                if tokens[start].token_type == TokenType.L_PAREN:
+                                    paren_depth += 1
+                                elif tokens[start].token_type == TokenType.R_PAREN:
+                                    paren_depth -= 1
+                                start += 1
                 measures[alias_start] = (tokens[start].start, sql[tokens[start].start : tokens[i].start].strip())
 
     if not remove_indices:
@@ -109,6 +120,53 @@ def _apply_formula_edits(item: exp.Expression) -> None:
     for start, end, replacement in sorted(item.meta["yardstick_edits"], reverse=True):
         sql = sql[:start] + replacement + sql[end:]
     item.set("yardstick_formula", sql)
+
+
+def _bind_modifier_columns(
+    item: exp.Expression, dialect: str, owners: set[str], projected: dict[tuple[str, str], exp.Identifier]
+) -> None:
+    """Bind AT targets in the view's output namespace, outside nested queries."""
+    _, formula = item.meta["yardstick_source"]
+    tokens = sqlglot.tokenize(formula, read=dialect)
+    edits = item.meta["yardstick_edits"]
+    depth = 0
+    modifier_depth = query_depth = None
+    for index, token in enumerate(tokens):
+        if token.token_type == TokenType.L_PAREN:
+            depth += 1
+            if index and tokens[index - 1].text.upper() == "AT" and modifier_depth is None:
+                modifier_depth = depth
+            continue
+        if token.token_type == TokenType.R_PAREN:
+            if depth == modifier_depth:
+                modifier_depth = None
+            if depth == query_depth:
+                query_depth = None
+            depth -= 1
+            continue
+        if token.token_type in (TokenType.SELECT, TokenType.WITH) and query_depth is None:
+            query_depth = depth
+        if modifier_depth is None or query_depth is not None or index + 2 >= len(tokens):
+            continue
+        dot, field = tokens[index + 1 : index + 3]
+        if (
+            token.token_type not in (TokenType.VAR, TokenType.IDENTIFIER)
+            or token.text.lower() not in owners
+            or dot.token_type != TokenType.DOT
+            or field.token_type not in (TokenType.VAR, TokenType.IDENTIFIER)
+            or (index and tokens[index - 1].token_type == TokenType.DOT)
+            or (index + 3 < len(tokens) and tokens[index + 3].token_type in (TokenType.DOT, TokenType.L_PAREN))
+        ):
+            continue
+        # AT (ALL ...) removes a visible grouping key. An internal fact
+        # column such as __ys_input_0 would never match that grouping.
+        target = projected.get((token.text.lower(), field.text.lower()))
+        if target is None:
+            if len(owners) > 1:
+                raise ValueError(f"Yardstick AT target {token.text}.{field.text} has no visible projection")
+            target = exp.to_identifier(field.text, quoted=field.token_type == TokenType.IDENTIFIER)
+        edits.append((token.start, field.end + 1, target.sql(dialect=dialect)))
+    _apply_formula_edits(item)
 
 
 def _rename_formula(item: exp.Expression, aliases: dict[str, exp.Identifier], dialect: str) -> None:
@@ -414,6 +472,14 @@ class YardstickAdapter(BaseAdapter):
         source = select.args["from_"].this
         joins = select.args.get("joins") or []
         owners = {item.alias_or_name.lower() for item in (source, *(join.this for join in joins))}
+        projected: dict[tuple[str, str], exp.Identifier] = {}
+        for projection in select.expressions:
+            column = projection.unalias()
+            if projection.args.get("yardstick_measure") or not isinstance(column, exp.Column) or column.is_star:
+                continue
+            owner = column.table or (source.alias_or_name if not joins else "")
+            if owner:
+                projected[(owner.lower(), column.name.lower())] = projection.args.get("alias") or column.this
         bound = select.copy()
         captured: dict[exp.Column, str] = {}
         reserved = {item.name.lower() for item in select.find_all(exp.Identifier)}
@@ -448,7 +514,7 @@ class YardstickAdapter(BaseAdapter):
                     item.meta["yardstick_edits"].append((start, end, replacement.sql(dialect=self.dialect)))
                 column.replace(replacement)
             if item.args.get("yardstick_formula"):
-                _apply_formula_edits(item)
+                _bind_modifier_columns(item, self.dialect, owners, projected)
 
         if captured and sql:
             base = sqlglot.parse_one(sql, read=self.dialect)
@@ -638,7 +704,11 @@ class YardstickAdapter(BaseAdapter):
         measure_lookup = {
             measure_name.lower() for measure_name in all_measure_names if measure_name.lower() != name.lower()
         }
-        referenced_columns = {column.name.lower() for column in expression.find_all(exp.Column)}
+        referenced_columns = {
+            column.name.lower()
+            for column in expression.find_all(exp.Column)
+            if not column.table and not column.find_ancestor(exp.AggFunc, exp.Filter, exp.Subquery)
+        }
         return bool(referenced_columns & measure_lookup)
 
     def _extract_filtered_aggregation(self, expression: exp.Expression) -> tuple[str, str, list[str] | None] | None:
