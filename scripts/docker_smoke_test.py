@@ -125,22 +125,25 @@ def check_api(image: str, port: int) -> str:
         if status != 401:
             raise SmokeTestError(f"unauthenticated /models returned {status}, expected 401")
         query = {"metrics": ["orders.order_count"], "dimensions": ["customers.region"]}
+        origin = "https://cors-check.example"
         status, body, headers = http_json(
             f"{base_url}/query",
             query,
             token=API_TOKEN,
-            extra_headers={"Origin": "https://cors-check.example"},
+            extra_headers={"Origin": origin},
         )
         if status != 200 or not body or not body.get("rows"):
             raise SmokeTestError(f"/query returned {status}: {body}")
-        if headers.get("access-control-allow-origin") != "*":
+        # Credentialed middleware may echo the request's origin. It is deliberately
+        # outside the explicit allowlist so only the wildcard can authorize it.
+        if headers.get("access-control-allow-origin") not in {"*", origin}:
             raise SmokeTestError(
                 f"SQLCTX_CORS_ORIGINS='*' failed (possible glob expansion): got {headers.get('access-control-allow-origin')!r}"
             )
         total = sum(row["order_count"] for row in body["rows"])
         if total <= 0:
             raise SmokeTestError(f"/query returned no orders: {body['rows']}")
-        return f"/query orders.order_count by customers.region -> {len(body['rows'])} rows, {total} orders (CORS=* verified)"
+        return f"/query orders.order_count by customers.region -> {len(body['rows'])} rows, {total} orders (wildcard CORS verified)"
     except Exception:
         print_logs(name)
         raise
@@ -160,7 +163,7 @@ def check_noargs_api(image: str, port: int) -> str:
         "--env",
         "SQLCTX_MODE=api",
         "--env",
-        "SQLCTX_DEMO=1",
+        "SQLCTX_DB=/app/models/demo.duckdb",
         "--env",
         f"SQLCTX_API_TOKEN={API_TOKEN}",
         "--publish",
@@ -333,6 +336,16 @@ def check_postgres(image: str) -> str:
         docker("rm", "-f", name, check=False)
 
 
+def _require_clean_eof(process: subprocess.Popen, timeout: float = 30) -> None:
+    process.stdin.close()
+    try:
+        status = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise SmokeTestError("both mode did not shut down after MCP EOF") from error
+    if status != 0:
+        raise SmokeTestError(f"both mode exited with status {status} after MCP EOF")
+
+
 def check_both(image: str) -> str:
     """Verify SQLCTX_MODE=both runs MCP and PostgreSQL together and shuts down cleanly."""
     name = "sqlctx-smoke-both"
@@ -413,17 +426,17 @@ def check_both(image: str) -> str:
         pg_rows = [line for line in pg_result.stdout.splitlines() if line.strip()]
         if pg_result.returncode != 0 or not pg_rows:
             raise SmokeTestError(f"both-mode psql query failed: {pg_result.stdout}{pg_result.stderr}")
+        _require_clean_eof(process)
         return f"both mode ({server_name} + postgres -> {len(pg_rows)} rows)"
     except Exception:
         print_logs(name)
         raise
     finally:
-        process.stdin.close()
-        try:
-            process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
         docker("rm", "-f", name, check=False)
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        process.stdin.close()
 
 
 def main() -> int:

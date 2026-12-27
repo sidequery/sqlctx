@@ -77,7 +77,7 @@ EXPOSE 5433
 EXPOSE 4400
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import os, socket, urllib.request; m = os.environ.get('SQLCTX_MODE', 'serve'); urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"SQLCTX_API_PORT\", \"4400\")}/readyz', timeout=3) if m == 'api' else (socket.create_connection(('127.0.0.1', int(os.environ.get('SQLCTX_PORT', '5433'))), timeout=3).close() if m in ('serve', 'both') else None)"
+    CMD python -c "import os, socket, urllib.request; mode = os.getenv('SQLCTX_MODE') or 'serve'; port = int(open('/tmp/sqlctx-server-port').read()) if mode != 'mcp' else None; urllib.request.urlopen(f'http://127.0.0.1:{port}/readyz', timeout=3).close() if mode == 'api' else socket.create_connection(('127.0.0.1', port), timeout=3).close() if port else None"
 
 ENTRYPOINT ["/docker-entrypoint.sh"]
 # Mode is controlled by SQLCTX_MODE env var (serve, mcp, api, both)

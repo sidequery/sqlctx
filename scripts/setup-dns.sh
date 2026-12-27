@@ -64,17 +64,50 @@ IPS=(
   "185.199.111.153"
 )
 
-# Add A records for apex domain
+# Read both names before writing so a partial deployment can be retried.
+records_at() {
+  local response
+  response=$(cf_curl --get "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records" \
+    --data-urlencode "name=$1" --data-urlencode "per_page=5000")
+  printf '%s\n' "$response" | jq -ce --arg name "$1" '
+    if .success != true or (.result_info.total_pages // 1) > 1 then
+      error("Could not read all records for " + $name)
+    else
+      [.result[] | select((.name | ascii_downcase) == ($name | ascii_downcase))]
+    end'
+}
+
+apex=$(records_at "$DOMAIN")
+www=$(records_at "www.$DOMAIN")
+if jq -e 'any(.[]; .type == "CNAME")' <<< "$apex" >/dev/null; then
+  echo "Error: existing apex CNAME conflicts with GitHub Pages A records" >&2
+  exit 1
+fi
+if ! jq -e --arg target "$CNAME_TARGET" '
+  all(.[]; .type == "CNAME" and (.content | ascii_downcase | rtrimstr(".")) == ($target | ascii_downcase | rtrimstr("."))
+    and .proxied == false and .ttl == 1)' <<< "$www" >/dev/null; then
+  echo "Error: existing www records conflict with the requested CNAME" >&2
+  exit 1
+fi
+
 for IP in "${IPS[@]}"; do
+  if jq -e --arg ip "$IP" 'any(.[]; .type == "A" and .content == $ip)' <<< "$apex" >/dev/null; then
+    if ! jq -e --arg ip "$IP" 'all(.[] | select(.type == "A" and .content == $ip); .proxied == false and .ttl == 1)' <<< "$apex" >/dev/null; then
+      echo "Error: existing apex A record for $IP has conflicting TTL or proxy settings" >&2
+      exit 1
+    fi
+    continue
+  fi
   echo "Adding A record: @ -> $IP"
   payload=$(jq -nc --arg ip "$IP" '{type: "A", name: "@", content: $ip, ttl: 1, proxied: false}')
   post_record "$payload"
 done
 
-# Add CNAME for www
-echo "Adding CNAME record: www -> ${CNAME_TARGET}"
-cname_payload=$(jq -nc --arg target "$CNAME_TARGET" '{type: "CNAME", name: "www", content: $target, ttl: 1, proxied: false}')
-post_record "$cname_payload"
+if jq -e 'length == 0' <<< "$www" >/dev/null; then
+  echo "Adding CNAME record: www -> ${CNAME_TARGET}"
+  cname_payload=$(jq -nc --arg target "$CNAME_TARGET" '{type: "CNAME", name: "www", content: $target, ttl: 1, proxied: false}')
+  post_record "$cname_payload"
+fi
 
-echo "DNS records added successfully!"
+echo "DNS records configured successfully!"
 echo "Note: Set Cloudflare SSL/TLS to 'Full' in the dashboard"

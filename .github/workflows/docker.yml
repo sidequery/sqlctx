@@ -72,7 +72,7 @@ jobs:
             SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
             [[ "$SHA" == "$COMMIT" ]] || { echo "Tag $TAG no longer points to $COMMIT" >&2; exit 1; }
           else
-            TAG="$INPUT_TAG"
+            TAG="${INPUT_TAG:-}"
             if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "workflow_dispatch requires an explicit semver release tag (e.g. v0.14.0); got: $TAG" >&2
               exit 1

@@ -2480,6 +2480,14 @@ def explain_sql_command(
 app.command("explain")(explain_sql_command)
 
 
+def _record_docker_port(port: int) -> None:
+    """Let the container health check use the actual CLI/config-selected port."""
+    import os
+
+    if port_file := os.environ.get("_SQLCTX_DOCKER_PORT_FILE"):
+        Path(port_file).write_text(str(port))
+
+
 def pg_serve(
     directory: Path = typer.Argument(
         None, help="Directory containing semantic layer files (defaults to project models)"
@@ -2635,6 +2643,7 @@ def pg_serve(
 
     # Start the server
     emit_diagnostic(f"PostgreSQL server listening on {host_resolved}:{port_resolved}")
+    _record_docker_port(port_resolved)
     start_server(
         layer,
         host=host_resolved,
@@ -2854,6 +2863,7 @@ def api_serve(
 
     from sqlctx.server.common import ServerLimits
 
+    _record_docker_port(port_resolved)
     start_api_server(
         layer,
         host=host_resolved,

@@ -551,6 +551,9 @@ jobs:
 
   check-rust-changes:
     name: Check Rust/DuckDB changes
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     outputs:
       rust_changed: ${{ steps.changes.outputs.rust }}

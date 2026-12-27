@@ -4,6 +4,8 @@ umask 077
 
 # SQLCTX_MODE: "serve" (default), "mcp", "api", or "both"
 MODE="${SQLCTX_MODE:-serve}"
+# The CLI resolves --port and project config after processing entrypoint flags.
+export _SQLCTX_DOCKER_PORT_FILE=/tmp/sqlctx-server-port
 
 # Expose a secret on file descriptor 3 via an unlinked private file so no
 # plaintext credential remains in /tmp (even across exec) or in argv.

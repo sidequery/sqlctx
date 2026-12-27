@@ -17,7 +17,7 @@ from sqlctx import SemanticLayer
 from sqlctx.adapters.ossie import OssieAdapter
 from sqlctx.adapters.sqlctx import SqlctxAdapter
 from sqlctx.cli import app
-from tests.optional_dep_stubs import ensure_fake_riffq
+from tests.optional_dep_stubs import scoped_fake_riffq
 
 runner = CliRunner()
 
@@ -1011,11 +1011,11 @@ def test_validate_debug_propagates_unexpected_exception(monkeypatch: pytest.Monk
     assert isinstance(debug.exception, RuntimeError)
 
 
+@scoped_fake_riffq()
 def test_postgres_password_file_is_safe_and_deprecated_flag_is_hidden(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
-    ensure_fake_riffq()
     models = tmp_path / "models"
     _write_model(models)
     password_file = tmp_path / "pg-password"
@@ -1048,11 +1048,11 @@ def test_postgres_password_file_is_safe_and_deprecated_flag_is_hidden(
     assert "--password " not in help_result.stdout
 
 
+@scoped_fake_riffq()
 def test_deprecated_secret_flag_warns_without_printing_or_leaking_value(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
-    ensure_fake_riffq()
     models = tmp_path / "models"
     _write_model(models)
     secret = "deprecated-secret-value"

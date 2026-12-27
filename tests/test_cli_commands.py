@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 
 import sqlctx.cli as cli_module
 from sqlctx.cli import app
-from tests.optional_dep_stubs import ensure_fake_mcp, ensure_fake_riffq
+from tests.optional_dep_stubs import scoped_fake_mcp, scoped_fake_riffq
 
 runner = CliRunner()
 
@@ -524,8 +524,8 @@ def test_lsp_command_calls_main(monkeypatch):
     assert called["count"] == 1
 
 
+@scoped_fake_riffq()
 def test_serve_calls_start_server(monkeypatch, tmp_path):
-    ensure_fake_riffq()
     called = {}
     events = []
 
@@ -574,9 +574,8 @@ def test_serve_missing_extra_prints_install_hint(monkeypatch, tmp_path):
     assert "sqlctx[serve]" in result.output
 
 
+@scoped_fake_riffq()
 def test_serve_rejects_partial_auth(monkeypatch, tmp_path):
-    ensure_fake_riffq()
-
     def fake_start_server(*args, **kwargs):
         raise AssertionError("start_server should not be called with partial auth config")
 
@@ -589,8 +588,8 @@ def test_serve_rejects_partial_auth(monkeypatch, tmp_path):
     assert "both --username and --password" in result.output
 
 
+@scoped_fake_riffq()
 def test_serve_uses_loaded_config_defaults(monkeypatch, tmp_path):
-    ensure_fake_riffq()
     called = {}
     models_dir = tmp_path / "models"
     _write_min_model(models_dir)
@@ -773,8 +772,8 @@ def test_cli_source_uses_public_adapter():
     assert "._adapter" not in content, "CLI should use .adapter, not ._adapter"
 
 
+@scoped_fake_mcp()
 def test_mcp_serve_calls_initialize(monkeypatch, tmp_path):
-    ensure_fake_mcp()
     called = {}
     events = []
 
@@ -827,9 +826,33 @@ def _run_docker_entrypoint(tmp_path, *args, **env_vars):
     executable = tmp_path / "sqlctx"
     executable.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        "with open(os.environ['COMMAND_LOG'], 'a') as stream:\n"
-        "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        r"""
+import json, os, sys, time
+from pathlib import Path
+
+log = Path(os.environ["COMMAND_LOG"])
+started = log.with_name("postgres-started")
+args = sys.argv[1:]
+assert "SQLCTX_PASSWORD" not in os.environ
+assert "SQLCTX_API_TOKEN" not in os.environ
+for option, value in (("--password-file", "demo_password"), ("--auth-token-file", "secret-token")):
+    if option in args:
+        secret = Path(args[args.index(option) + 1])
+        with secret.open() as stream:
+            assert stream.read() == value + "\n"
+            info = os.fstat(stream.fileno())
+            assert info.st_mode & 0o777 == 0o600
+            assert info.st_nlink == 0
+if os.environ.get("SQLCTX_MODE") == "both" and args[:2] == ["server", "mcp"]:
+    deadline = time.monotonic() + 5
+    while not started.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+with log.open("a") as stream:
+    stream.write(json.dumps(args) + "\n")
+if args[:2] == ["server", "postgres"]:
+    started.touch()
+"""
     )
     executable.chmod(0o755)
     env = {key: value for key, value in os.environ.items() if not key.startswith("SQLCTX_")}
@@ -855,9 +878,7 @@ def test_docker_pg_modes_launch_postgres_command(mode, tmp_path):
     postgres = next(args for args in commands if args[:2] == ["server", "postgres"])
     assert _option_value(postgres, "--username") == "demo_user"
     assert "--password" not in postgres
-    password_file = Path(_option_value(postgres, "--password-file"))
-    assert password_file.read_text() == "demo_password\n"
-    assert password_file.stat().st_mode & 0o777 == 0o600
+    assert _option_value(postgres, "--password-file") in ("/dev/fd/3", "/proc/self/fd/3")
     assert _option_value(postgres, "--port") == "5433"
     assert len(commands) == (2 if mode == "both" else 1)
     if mode == "both":
@@ -874,7 +895,7 @@ def test_docker_api_mode_passes_token_as_file(tmp_path):
     )
     assert api[:4] == ["server", "api", "--host", "0.0.0.0"]
     assert "--auth-token" not in api
-    assert Path(_option_value(api, "--auth-token-file")).read_text() == "secret-token\n"
+    assert _option_value(api, "--auth-token-file") in ("/dev/fd/3", "/proc/self/fd/3")
     assert [api[i + 1] for i, arg in enumerate(api) if arg == "--cors-origin"] == [
         "https://a.example",
         "https://b.example",
@@ -882,13 +903,57 @@ def test_docker_api_mode_passes_token_as_file(tmp_path):
     assert api[-1] == "--demo"
 
 
+def test_docker_wildcard_cors_allows_origin_outside_the_list(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from sqlctx import SemanticLayer
+    from sqlctx.api_server import create_app
+
+    (api,) = _run_docker_entrypoint(tmp_path, SQLCTX_MODE="api", SQLCTX_CORS_ORIGINS=" * , https://example.com ")
+    origins = [api[i + 1] for i, arg in enumerate(api) if arg == "--cors-origin"]
+    assert origins == ["*", "https://example.com"]
+    origin = "https://cors-check.example"
+    with SemanticLayer() as layer, TestClient(create_app(layer, auth_token="test", cors_origins=origins)) as client:
+        response = client.get("/models", headers={"Origin": origin, "Authorization": "Bearer test"})
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] in {"*", origin}
+
+
+@pytest.mark.parametrize(("mode", "command"), [("api", "api"), ("serve", "postgres")])
+def test_docker_empty_argv_has_no_directory_argument(tmp_path, mode, command):
+    assert _run_docker_entrypoint(tmp_path, SQLCTX_MODE=mode) == [["server", command, "--host", "0.0.0.0"]]
+
+
+@pytest.mark.parametrize(("command", "section"), [("api", "api_server"), ("postgres", "pg_server")])
+@pytest.mark.parametrize("args", [[], ["-p", "4501"], ["--port", "4502"]])
+def test_docker_health_uses_selected_port(tmp_path, monkeypatch, command, section, args):
+    _write_min_model(tmp_path / "models")
+    config = tmp_path / "sqlctx.yaml"
+    config.write_text(f"models_dir: models\n{section}:\n  port: 4500\n")
+    port_file = tmp_path / "port"
+    monkeypatch.setenv("_SQLCTX_DOCKER_PORT_FILE", str(port_file))
+    called = []
+
+    def started(layer, *, port, **kwargs):
+        called.append(port)
+        assert port_file.read_text() == str(port)
+        layer.adapter.close()
+
+    with scoped_fake_riffq():
+        target = "sqlctx.api_server.start_api_server" if command == "api" else "sqlctx.server.server.start_server"
+        monkeypatch.setattr(target, started)
+        result = runner.invoke(app, ["--config", str(config), "server", command, *args])
+    assert result.exit_code == 0, result.output
+    assert called == [int(args[-1]) if args else 4500]
+
+
 def test_docker_mcp_mode_launches_stdio_server_with_connection(tmp_path):
     (mcp,) = _run_docker_entrypoint(tmp_path, "/app/models", SQLCTX_MODE="mcp", SQLCTX_CONNECTION="duckdb:///x")
     assert mcp == ["server", "mcp", "--connection", "duckdb:///x", "/app/models"]
 
 
+@scoped_fake_mcp()
 def test_mcp_serve_applies_static_user_attributes_and_visibility(monkeypatch, tmp_path):
-    ensure_fake_mcp()
     called = {}
 
     def fake_initialize_layer(
@@ -928,8 +993,8 @@ def test_mcp_serve_applies_static_user_attributes_and_visibility(monkeypatch, tm
     assert called["enforce_visibility"] is True
 
 
+@scoped_fake_mcp()
 def test_mcp_serve_apps_implies_http_and_uses_config(monkeypatch, tmp_path):
-    ensure_fake_mcp()
     called = {}
     models_dir = tmp_path / "models"
     _write_min_model(models_dir)
@@ -1059,6 +1124,7 @@ connection:
     assert "2,completed" in result.stdout
 
 
+@scoped_fake_mcp()
 def test_http_mcp_requires_auth_and_rejects_static_identity(tmp_path):
     _write_min_model(tmp_path)
     result = runner.invoke(app, ["server", "mcp", str(tmp_path), "--http"])
@@ -1073,9 +1139,9 @@ def test_http_mcp_requires_auth_and_rejects_static_identity(tmp_path):
 
 @pytest.mark.parametrize("trust_header", [False, True])
 @pytest.mark.parametrize("command", [["serve"], ["server", "mcp", "--http"], ["server", "mcp", "--apps"]])
+@scoped_fake_mcp()
 def test_http_entrypoints_forward_trusted_identity(monkeypatch, tmp_path, command, trust_header):
     pytest.importorskip("fastapi")
-    ensure_fake_mcp()
     _write_min_model(tmp_path)
     token_file = tmp_path / "token"
     token_file.write_text("secret")
@@ -1098,6 +1164,7 @@ def test_http_entrypoints_forward_trusted_identity(monkeypatch, tmp_path, comman
     assert called["serve_mcp"] is True
 
 
+@scoped_fake_mcp()
 def test_stdio_mcp_rejects_trusted_header_option(tmp_path):
     _write_min_model(tmp_path)
     result = runner.invoke(app, ["server", "mcp", str(tmp_path), "--trust-user-header"])

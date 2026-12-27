@@ -9,18 +9,19 @@ on:
         default: false
         type: boolean
       create_github_release:
-        description: "Create or update a GitHub release with CLI artifacts"
+        description: "Attach CLI artifacts (requires existing rust-runtime-vVERSION tag at the selected commit)"
         required: false
         default: false
         type: boolean
   push:
     tags:
-      - "sqlctx-rs-v*"
       - "rust-runtime-v*"
 
   pull_request:
     paths:
       - ".github/actions/**"
+      - "scripts/verify_release_tag.sh"
+      - "scripts/upload_release_assets.sh"
       - ".github/workflows/rust-runtime-release.yml"
       - "sqlctx-rs/tests/packaged_cli_smoke.py"
 
@@ -28,6 +29,7 @@ permissions:
   contents: read
 
 env:
+  GH_REPO: ${{ github.repository }}
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -60,46 +62,22 @@ jobs:
       - name: Check publish dry run
         run: cargo publish --locked --dry-run
 
+      - name: Verify source before publishing crate
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_crate == true }}
+        env:
+          CREATE_GITHUB_RELEASE: ${{ inputs.create_github_release }}
+        run: bash ../scripts/verify_release_tag.sh runtime
+
       - name: Publish crate
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_crate == true }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          FULL_REF: ${{ github.ref }}
-          RELEASE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
             echo "Skipping cargo publish because CARGO_REGISTRY_TOKEN is not configured."
             exit 0
           fi
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid crate version in sqlctx-rs/Cargo.toml: $VERSION" >&2
-            exit 1
-          fi
-          if [ "$REF_TYPE" = "tag" ]; then
-            if [[ "$REF_NAME" != "sqlctx-rs-v${VERSION}" && "$REF_NAME" != "rust-runtime-v${VERSION}" ]]; then
-              echo "Tag $REF_NAME does not match crate version $VERSION" >&2
-              exit 1
-            fi
-            git fetch --no-tags --depth=1 origin "refs/tags/$REF_NAME"
-            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$RELEASE_COMMIT" ]; then
-              echo "Tag $REF_NAME does not point to built commit $RELEASE_COMMIT" >&2
-              exit 1
-            fi
-          elif [ "$FULL_REF" = "refs/heads/main" ]; then
-            git fetch --no-tags --depth=1 origin main
-            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$RELEASE_COMMIT" ]; then
-              echo "Commit $RELEASE_COMMIT does not match origin/main" >&2
-              exit 1
-            fi
-          else
-            echo "Crate publish must run from main or a matching release tag (got $FULL_REF)" >&2
-            exit 1
-          fi
-
           cargo publish --locked
 
       - name: Save completed build caches
@@ -214,34 +192,11 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Resolve release tag
+      - name: Resolve and verify release tag
         id: release
         env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' sqlctx-rs/Cargo.toml | head -n 1)
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid crate version in sqlctx-rs/Cargo.toml" >&2
-            exit 1
-          fi
-          if [ "$REF_TYPE" = "tag" ]; then
-            TAG="$REF_NAME"
-          else
-            TAG="sqlctx-rs-v${VERSION}"
-          fi
-
-          if [[ ! "$TAG" =~ ^(sqlctx-rs|rust-runtime)-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag: $TAG" >&2
-            exit 1
-          fi
-          if [[ "$TAG" != "sqlctx-rs-v${VERSION}" && "$TAG" != "rust-runtime-v${VERSION}" ]]; then
-            echo "Release tag $TAG does not match crate version $VERSION" >&2
-            exit 1
-          fi
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          CREATE_GITHUB_RELEASE: ${{ inputs.create_github_release }}
+        run: bash scripts/verify_release_tag.sh runtime
 
       - name: Create or update GitHub release
         env:
@@ -263,4 +218,4 @@ jobs:
             gh release create "$TAG" --verify-tag --target "$RELEASE_COMMIT" --title "$TAG" --generate-notes || \
               gh release view "$TAG" >/dev/null 2>&1
           fi
-          gh release upload "$TAG" dist/*
+          bash scripts/upload_release_assets.sh "$TAG" dist/*

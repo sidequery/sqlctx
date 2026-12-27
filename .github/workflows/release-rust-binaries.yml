@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Git tag for the GitHub Release to attach binaries to, for example sqlctx-rs-v0.1.0.
+        description: Git tag for the GitHub Release to attach binaries to, for example rust-runtime-v0.1.0.
         required: true
         type: string
 
@@ -18,6 +18,7 @@ permissions:
   contents: read
 
 env:
+  GH_REPO: ${{ github.repository }}
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: sqlctx-rs/target
   RUST_FEATURES: mcp-server,runtime-server,runtime-lsp,workbench-tui
@@ -40,7 +41,7 @@ jobs:
             echo "tag input is required" >&2
             exit 1
           fi
-          if [[ ! "$TAG" =~ ^sqlctx-rs-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$TAG" =~ ^rust-runtime-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $TAG" >&2
             exit 1
           fi
@@ -91,7 +92,7 @@ jobs:
           RUST_VERSION: ${{ steps.rust_version.outputs.version }}
         run: |
           set -euo pipefail
-          expected_tag="sqlctx-rs-v${RUST_VERSION}"
+          expected_tag="rust-runtime-v${RUST_VERSION}"
           if [ "$RELEASE_TAG" != "$expected_tag" ]; then
             echo "Release tag '$RELEASE_TAG' does not match Rust crate version tag '$expected_tag'" >&2
             exit 1
@@ -103,6 +104,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build Rust binaries
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -211,6 +213,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: scripts/upload_release_assets.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Download built archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -228,4 +236,4 @@ jobs:
           for checksum in *.sha256; do
             sha256sum --check "$checksum"
           done
-          gh release upload "$TAG" *
+          bash ../scripts/upload_release_assets.sh "$TAG" *

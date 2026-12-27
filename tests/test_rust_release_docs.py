@@ -28,7 +28,6 @@ def test_rust_native_runtime_release_workflows_are_documented() -> None:
         ".github/workflows/sqlctx-rs-wheels.yml",
         [
             "name: sqlctx-rs Python Wheels",
-            "uvx maturin sdist --out dist",
             "MATURIN_PYPI_TOKEN",
         ],
     )
@@ -82,6 +81,16 @@ def test_rust_runtime_conversion_example_validates_a_directory() -> None:
             "sqlctx validate ./native-models --engine rust",
         ],
     )
+
+
+def test_release_sdist_uses_pinned_maturin_and_upload_directory() -> None:
+    job = yaml.safe_load((ROOT / ".github/workflows/sqlctx-rs-wheels.yml").read_text())["jobs"]["build-sdist"]
+    build = next(step for step in job["steps"] if step.get("name") == "Build source distribution")
+    upload = next(step for step in job["steps"] if step.get("name") == "Upload sdist")
+    command = shlex.split(build["run"])
+    assert command == ["uvx", "--from", "maturin==1.17.1", "maturin", "sdist", "--out", "dist"]
+    output = Path(job["defaults"]["run"]["working-directory"]) / command[-1]
+    assert output / "*.tar.gz" == Path(upload["with"]["path"])
 
 
 def test_release_wheel_smoke_installs_the_artifact_that_is_uploaded() -> None:

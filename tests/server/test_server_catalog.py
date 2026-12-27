@@ -1,9 +1,15 @@
 """Tests for server catalog registration."""
 
-from sqlctx import Dimension, Metric, Model, SemanticLayer
-from tests.optional_dep_stubs import ensure_fake_riffq
+import pytest
 
-ensure_fake_riffq()
+from sqlctx import Dimension, Metric, Model, SemanticLayer
+from tests.optional_dep_stubs import scoped_fake_riffq
+
+
+@pytest.fixture(autouse=True)
+def catalog_riffq():
+    with scoped_fake_riffq():
+        yield
 
 
 def test_map_type():

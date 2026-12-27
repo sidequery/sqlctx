@@ -11,29 +11,29 @@ from pathlib import Path
 
 import pytest
 
-from tests.optional_dep_stubs import ensure_fake_mcp
-
-ensure_fake_mcp()
-
 from sqlctx import Dimension, Metric, Model, SemanticLayer
 from sqlctx.core.pre_aggregation import PreAggregation
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_layer import PreaggregationStrictError
-from sqlctx.mcp_server import (
-    SQLCTX_MCP_INSTRUCTIONS,
-    _convert_to_json_compatible,
-    _format_join_condition,
-    catalog_resource,
-    create_chart,
-    explain_metric,
-    get_models,
-    get_semantic_graph,
-    initialize_layer,
-    run_query,
-    run_sql,
-    search_semantic_catalog,
-    validate_query,
-)
+from tests.optional_dep_stubs import scoped_fake_mcp
+
+with scoped_fake_mcp():
+    import sqlctx.mcp_server as mcp_mod
+    from sqlctx.mcp_server import (
+        SQLCTX_MCP_INSTRUCTIONS,
+        _convert_to_json_compatible,
+        _format_join_condition,
+        catalog_resource,
+        create_chart,
+        explain_metric,
+        get_models,
+        get_semantic_graph,
+        initialize_layer,
+        run_query,
+        run_sql,
+        search_semantic_catalog,
+        validate_query,
+    )
 
 
 @pytest.mark.parametrize(
@@ -52,7 +52,6 @@ def test_registered_query_tools_leave_event_loop_responsive(
 
     import httpx
 
-    import sqlctx.mcp_server as mcp_mod
     from sqlctx.api_server import create_app
     from sqlctx.server.common import ServerLimits, current_limits, request_limits
 
@@ -102,8 +101,6 @@ def test_registered_query_tools_leave_event_loop_responsive(
 
 @pytest.fixture
 def stub_chart_rendering(monkeypatch):
-    import sqlctx.mcp_server as mcp_mod
-
     def fake_make_chart(data, chart_type="auto", title=None, width=600, height=400):
         return {
             "mark": "bar" if chart_type == "auto" else chart_type,
@@ -400,9 +397,7 @@ def _unbuilt_rollup_layer(*, strict: bool = False) -> SemanticLayer:
 
 
 def test_run_query_falls_back_when_rollup_is_missing(monkeypatch):
-    import sqlctx.mcp_server as mcp_server
-
-    monkeypatch.setattr(mcp_server, "_layer", _unbuilt_rollup_layer())
+    monkeypatch.setattr(mcp_mod, "_layer", _unbuilt_rollup_layer())
 
     result = run_query(metrics=["orders.revenue"], dimensions=["orders.status"])
 
@@ -411,9 +406,7 @@ def test_run_query_falls_back_when_rollup_is_missing(monkeypatch):
 
 
 def test_run_query_strict_mode_rejects_missing_rollup(monkeypatch):
-    import sqlctx.mcp_server as mcp_server
-
-    monkeypatch.setattr(mcp_server, "_layer", _unbuilt_rollup_layer(strict=True))
+    monkeypatch.setattr(mcp_mod, "_layer", _unbuilt_rollup_layer(strict=True))
 
     with pytest.raises(PreaggregationStrictError, match="not built"):
         run_query(metrics=["orders.revenue"], dimensions=["orders.status"])
@@ -1197,8 +1190,6 @@ models:
 
 
 def test_create_chart_returns_ui_resource_when_apps_enabled(monkeypatch, demo_layer, stub_chart_rendering):
-    import sqlctx.mcp_server as mcp_mod
-
     def fake_resource(spec):
         return {"resource": spec["mark"]}
 

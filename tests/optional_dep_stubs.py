@@ -114,91 +114,54 @@ def _has_real_module(import_target: str) -> bool:
         return False
 
 
-def ensure_fake_mcp(monkeypatch=None) -> bool:
-    """Install a tiny MCP stub when the optional dependency is unavailable.
-
-    When ``monkeypatch`` is supplied, entries are installed via ``monkeypatch.setitem``
-    so ``sys.modules`` is automatically restored after the test finishes.
-    Returns ``True`` if the stub was installed, ``False`` if real ``mcp`` is present.
-    """
-    if _has_real_module("mcp.server.fastmcp"):
-        return False
-
-    modules = _build_fake_mcp_modules()
-    for name, mod in modules.items():
-        if monkeypatch is not None:
-            monkeypatch.setitem(sys.modules, name, mod)
-        else:
-            sys.modules.setdefault(name, mod)
-    return True
+_MISSING = object()
 
 
-def ensure_fake_riffq(monkeypatch=None) -> bool:
-    """Install a tiny riffq stub when the optional dependency is unavailable.
-
-    When ``monkeypatch`` is supplied, entries are installed via ``monkeypatch.setitem``
-    so ``sys.modules`` is automatically restored after the test finishes.
-    Returns ``True`` if the stub was installed, ``False`` if real ``riffq`` is present.
-    """
-    if _has_real_module("riffq"):
-        return False
-
-    modules = _build_fake_riffq_modules()
-    for name, mod in modules.items():
-        if monkeypatch is not None:
-            monkeypatch.setitem(sys.modules, name, mod)
-        else:
-            sys.modules.setdefault(name, mod)
-    return True
+@contextmanager
+def _scoped_modules(modules: dict[str, types.ModuleType], dependents: tuple[str, ...]) -> Iterator[bool]:
+    # Python imports cache submodules both in sys.modules and on their parent.
+    previous = {name: sys.modules.get(name, _MISSING) for name in (*modules, *dependents)}
+    attributes = {}
+    for name in dependents:
+        parent, _, child = name.rpartition(".")
+        package = sys.modules.get(parent)
+        attributes[parent, child] = vars(package).get(child, _MISSING) if package else _MISSING
+    sys.modules.update(modules)
+    try:
+        yield True
+    finally:
+        for name, old in previous.items():
+            if old is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+        for (parent, child), old in attributes.items():
+            package = sys.modules.get(parent)
+            if package is None:
+                continue
+            if old is _MISSING:
+                vars(package).pop(child, None)
+            else:
+                setattr(package, child, old)
 
 
 @contextmanager
 def scoped_fake_mcp() -> Iterator[bool]:
-    """Temporarily install fake ``mcp`` modules and restore ``sys.modules`` on exit."""
+    """Temporarily provide MCP for tests that do not need the real SDK."""
     if _has_real_module("mcp.server.fastmcp"):
         yield False
-        return
-
-    modules = _build_fake_mcp_modules()
-    dependent_prefixes = ("sqlctx.mcp_server",)
-    previous = {name: sys.modules.get(name) for name in modules}
-    had_dependents = {name for name in sys.modules if name in dependent_prefixes}
-    for name, mod in modules.items():
-        sys.modules[name] = mod
-    try:
-        yield True
-    finally:
-        for name, old in previous.items():
-            if old is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = old
-        for name in dependent_prefixes:
-            if name not in had_dependents:
-                sys.modules.pop(name, None)
+    else:
+        with _scoped_modules(_build_fake_mcp_modules(), ("sqlctx.mcp_server",)) as installed:
+            yield installed
 
 
 @contextmanager
 def scoped_fake_riffq() -> Iterator[bool]:
-    """Temporarily install a fake ``riffq`` module and restore ``sys.modules`` on exit."""
+    """Temporarily provide riffq for tests that do not need a wire server."""
     if _has_real_module("riffq"):
         yield False
-        return
-
-    modules = _build_fake_riffq_modules()
-    dependent_modules = ("sqlctx.server.connection", "sqlctx.server.server")
-    previous = {name: sys.modules.get(name) for name in modules}
-    had_dependents = {name for name in sys.modules if name in dependent_modules}
-    for name, mod in modules.items():
-        sys.modules[name] = mod
-    try:
-        yield True
-    finally:
-        for name, old in previous.items():
-            if old is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = old
-        for name in dependent_modules:
-            if name not in had_dependents:
-                sys.modules.pop(name, None)
+    else:
+        with _scoped_modules(
+            _build_fake_riffq_modules(), ("sqlctx.server.connection", "sqlctx.server.server")
+        ) as installed:
+            yield installed

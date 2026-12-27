@@ -4,6 +4,7 @@ import pytest
 
 from sqlctx import SemanticLayer
 from sqlctx.server import common
+from tests.optional_dep_stubs import scoped_fake_mcp
 
 
 def test_bounded_rows_and_legitimate_control(monkeypatch):
@@ -40,6 +41,7 @@ def test_concurrency_limit(monkeypatch):
 
 
 @pytest.mark.parametrize("width,height", [(0, 400), (600, -1), (2001, 400), (600, 10**9)])
+@scoped_fake_mcp()
 def test_chart_dimensions_rejected_before_execution(width, height):
     from sqlctx.mcp_server import create_chart
 

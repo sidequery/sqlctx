@@ -6,11 +6,6 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 jar=${TLA2TOOLS_JAR:-"$scratch/tla2tools.jar"}
 if [[ $jar != /* ]]; then jar="$PWD/$jar"; fi
-if [[ -z ${TLA2TOOLS_JAR:-} ]]; then
-    curl -fsSL --retry 3 -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-fi
-echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | shasum -a 256 -c -
-image=eclipse-temurin@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 cd "$formal"
 
 # Reject orphan .cfg files that have no matching .tla module.
@@ -21,16 +16,35 @@ for cfg in *.cfg; do
         echo "Orphan config without matching module: $cfg" >&2
         exit 1
     fi
+    if grep -Eq '^[[:space:]]*\\\*[[:space:]]+EXPECT(_PROPERTY)?:' < <(tail -n +2 "$cfg"); then
+        echo "Counterexample declaration must occur only on the first line of $cfg" >&2
+        exit 1
+    fi
+    # TLC reports a generic liveness failure, so a temporal control must
+    # check exactly its named property. Include multiline PROPERTY lists.
+    property=$(sed -n '1s/^\\\* EXPECT_PROPERTY: //p' "$cfg")
+    if [[ -n $property ]] && ! awk -v expected="$property" '
+        { sub(/\\\*.*/, "") }
+        $1 ~ /^(PROPERTY|PROPERTIES)$/ { reading=1; $1="" }
+        $1 ~ /^(SPECIFICATION|INIT|NEXT|INVARIANTS?|CONSTANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|CHECK_DEADLOCK|ALIAS|POSTCONDITION)$/ { reading=0 }
+        reading { for (i=1; i<=NF; i++) if ($i!="") { count++; name=$i } }
+        END { exit !(count == 1 && name == expected) }
+    ' "$cfg"; then
+        echo "Expected exactly one temporal property $property in $cfg" >&2
+        exit 1
+    fi
 done
+
+if [[ -z ${TLA2TOOLS_JAR:-} ]]; then
+    curl -fsSL --retry 3 -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+fi
+echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | shasum -a 256 -c -
+image=eclipse-temurin@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 
 check() {
     local config=$1 module=${1%%.*} expected_inv expected_prop status=0 distinct
     expected_inv=$(sed -n '1s/^\\\* EXPECT: //p' "$config")
     expected_prop=$(sed -n '1s/^\\\* EXPECT_PROPERTY: //p' "$config")
-    if [[ -n $expected_inv && -n $expected_prop ]]; then
-        echo "Conflicting counterexample declarations in $config" >&2
-        return 1
-    fi
     if [[ $config == *.*.cfg && -z $expected_inv && -z $expected_prop ]] || \
        [[ $config == "$module.cfg" && ( -n $expected_inv || -n $expected_prop ) ]]; then
         echo "Invalid counterexample declaration in $config" >&2

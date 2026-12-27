@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlctx import Dimension, Metric, Model, SemanticLayer
 from sqlctx.api_server import create_app
 from sqlctx.server import common
+from tests.optional_dep_stubs import scoped_fake_mcp
 
 
 @pytest.fixture
@@ -30,10 +31,8 @@ def configured_layer():
     layer.adapter.close()
 
 
+@scoped_fake_mcp()
 def test_http_and_mcp_preserve_configured_session(configured_layer, monkeypatch):
-    from tests.optional_dep_stubs import ensure_fake_mcp
-
-    ensure_fake_mcp()
     from sqlctx import mcp_server
 
     monkeypatch.setattr(mcp_server, "_layer", configured_layer)
