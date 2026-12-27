@@ -118,14 +118,15 @@ class Model(GovernedObject):
     def primary_key_columns(self) -> list[str]:
         """Get primary key as list of columns (normalizes single string to list).
 
-        Returns an empty list when the model has no known primary key (``primary_key is None``),
-        so keyed-join logic naturally injects no key column for such a model.
+        Returns an empty list when the model has no known primary key (``primary_key is None``
+        or blank/whitespace), so keyed-join logic naturally injects no key column for such a model.
         """
         if self.primary_key is None:
             return []
         if isinstance(self.primary_key, str):
-            return [self.primary_key]
-        return self.primary_key
+            stripped = self.primary_key.strip()
+            return [stripped] if stripped else []
+        return [col.strip() for col in self.primary_key if isinstance(col, str) and col.strip()]
 
     @property
     def has_untranslated_dax(self) -> bool:

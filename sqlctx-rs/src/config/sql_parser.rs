@@ -27,7 +27,7 @@ use nom::{
     IResult,
 };
 
-use crate::runtime::{infer_metric_aggregation, MetricAggregation};
+use crate::runtime::{infer_sql_metric_aggregation, MetricAggregation};
 use regex::Regex;
 
 use crate::core::{
@@ -578,7 +578,7 @@ fn parse_metric_expression(name: &str, expr: &str) -> HashMap<String, String> {
     let mut props = HashMap::new();
     props.insert("name".to_string(), name.to_string());
 
-    match infer_metric_aggregation(expr) {
+    match infer_sql_metric_aggregation(expr) {
         Some(MetricAggregation::Simple(agg, input)) => {
             props.insert("agg".into(), agg.into());
             if let Some(input) = input.filter(|sql| sql != "*") {
@@ -1889,7 +1889,7 @@ fn build_metric(props: &HashMap<String, String>) -> Option<Metric> {
         && metric.agg.is_none()
         && matches!(explicit_metric_type.as_deref(), None | Some("simple"))
     {
-        match metric.sql.as_deref().and_then(infer_metric_aggregation) {
+        match metric.sql.as_deref().and_then(infer_sql_metric_aggregation) {
             Some(MetricAggregation::Simple(agg, input)) => {
                 metric.agg = parse_metric_aggregation(Some(&agg.to_string()));
                 metric.sql = input;
@@ -2391,6 +2391,38 @@ mod tests {
             approximate_customers.sql,
             Some("APPROX_COUNT_DISTINCT(customer_id)".to_string())
         );
+    }
+
+    #[test]
+    fn approximate_distinct_preserves_authored_sql_and_explicit_aggregation() {
+        let model = parse_sql_model(
+            "MODEL (name orders, table orders);
+             METRIC estimated AS APPROX_DISTINCT(customer_id);
+             METRIC (name inferred, sql APPROX_COUNT_DISTINCT(customer_id));
+             METRIC (name declared, agg approx_count_distinct, sql customer_id);",
+        )
+        .unwrap();
+        let estimated = model.get_metric("estimated").unwrap();
+        assert_eq!(estimated.r#type, MetricType::Derived);
+        assert_eq!(estimated.agg, None);
+        assert_eq!(
+            estimated.sql.as_deref(),
+            Some("APPROX_DISTINCT(customer_id)")
+        );
+
+        let inferred = model.get_metric("inferred").unwrap();
+        assert_eq!(inferred.r#type, MetricType::Derived);
+        assert_eq!(inferred.agg, None);
+        assert!(!inferred.sql_is_complete);
+        assert_eq!(
+            inferred.sql.as_deref(),
+            Some("APPROX_COUNT_DISTINCT(customer_id)")
+        );
+
+        let declared = model.get_metric("declared").unwrap();
+        assert_eq!(declared.r#type, MetricType::Simple);
+        assert_eq!(declared.agg, Some(Aggregation::ApproxCountDistinct));
+        assert_eq!(declared.sql.as_deref(), Some("customer_id"));
     }
 
     #[test]

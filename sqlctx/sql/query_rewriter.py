@@ -3297,7 +3297,7 @@ class QueryRewriter:
 
             from sqlctx.core.preagg_matcher import PreAggregationMatcher
 
-            matcher = PreAggregationMatcher(model)
+            matcher = PreAggregationMatcher(model, dialect=self.dialect)
             preagg_candidates = matcher.explain_matching(
                 metrics=metric_names,
                 dimensions=dim_names,

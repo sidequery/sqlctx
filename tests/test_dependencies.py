@@ -14,7 +14,7 @@ from sqlctx.core.semantic_graph import SemanticGraph
         ("total * 2", "events", {"events.total"}),
         ("total * 2", None, {"total"}),
         ("other.total * 2", "events", {"other.total"}),
-        ("missing.total * 2", "events", {"total"}),
+        ("missing.total * 2", "events", {"missing.total"}),
     ],
 )
 def test_derived_dependency_context_precedes_global_shadow_only_for_bare_names(sql, context, expected):
@@ -94,3 +94,13 @@ def test_inline_mode_aggregate_expression_has_no_metric_dependencies():
     metric = Metric(name="most_common_value", sql="MODE(value)")
     deps = metric.get_dependencies()
     assert deps == set()
+
+
+def test_derived_inline_aggregation_uses_physical_columns_from_dotted_owner():
+    graph = SemanticGraph()
+    graph.add_model(Model(name="finance.items", table="items"))
+    graph.add_metric(Metric(name="discount", agg="sum", sql="other.amount"))
+    metric = Metric(name="savings", type="derived", sql='SUM("finance.items".discount)')
+    assert metric.get_dependencies(graph) == set()
+    mixed = Metric(name="net", type="derived", sql='discount - SUM("finance.items".discount)')
+    assert mixed.get_dependencies(graph) == {"discount"}

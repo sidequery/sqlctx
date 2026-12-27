@@ -1,5 +1,9 @@
 """Automatic dependency detection from SQL expressions."""
 
+import re
+
+_QUALIFIED_METRIC_REF_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_]*$")
+
 
 def extract_column_references(sql_expr: str) -> set[str]:
     """Extract all column references from a SQL expression.
@@ -65,32 +69,31 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
 
     # Derived metric (or untyped metric with sql expression) - parse sql to find references
     elif (metric_obj.type == "derived" or (not metric_obj.type and not metric_obj.agg)) and metric_obj.sql:
-        # Special case: if sql is a simple qualified reference (model.metric), treat it as a direct dependency
-        if (
-            "." in metric_obj.sql
-            and " " not in metric_obj.sql.strip()
-            and not any(op in metric_obj.sql for op in ["+", "-", "*", "/", "(", ")"])
-        ):
-            deps.add(metric_obj.sql)
+        # Special case: if sql is a simple qualified reference (model.metric), treat it as a
+        # direct dependency. Validate identifier shape so float literals like "0.5" or "3.14"
+        # are never misclassified as qualified metric references.
+        stripped_sql = metric_obj.sql.strip()
+        if _QUALIFIED_METRIC_REF_RE.fullmatch(stripped_sql):
+            deps.add(stripped_sql)
             return deps
 
         # Check if this is an expression metric with inline aggregations
         # (e.g., SUM(x) / SUM(y), COUNT(DISTINCT col) * 1.0).
-        # Keep these dependency-free: the aggregations are inline, not metric references.
+        # Derived expressions may mix raw inputs and genuine metric references.
         # Use the shared detector so behavior is consistent across parser call sites.
         from sqlctx.sql.aggregation_detection import sql_has_aggregate
 
-        if not metric_obj.type and sql_has_aggregate(metric_obj.sql):
-            # Expression metric with inline aggregations - no measure dependencies
+        inline = sql_has_aggregate(metric_obj.sql)
+        if inline and not metric_obj.type:
+            # Untyped inline aggregates are complete expressions.
             return deps
 
         # Use graph to resolve references if available
         if graph:
             for qualifier, ref in _extract_column_reference_parts(metric_obj.sql):
-                resolved = False
-
                 if qualifier:
                     qualified_ref = f"{qualifier}.{ref}"
+                    resolved = False
                     try:
                         model = graph.get_model(qualifier)
                         if model and model.get_metric(ref):
@@ -107,13 +110,16 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
                         except KeyError:
                             pass
 
-                    if resolved:
-                        continue
+                    # Never fall back to unrelated models or unqualified graph metrics
+                    # when the expression explicitly qualified a model/alias.
+                    if not resolved and not inline:
+                        deps.add(qualified_ref)
+                    continue
 
                 # Bare dependencies prefer the owning model, as promised by
                 # model_context. A same-named graph metric must not redirect
                 # either compilation or source-policy discovery.
-                if not qualifier and model_context:
+                if model_context:
                     try:
                         model = graph.get_model(model_context)
                         if model and model.get_metric(ref):
@@ -122,8 +128,8 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
                     except (KeyError, AttributeError):
                         pass
 
-                # Top-level names and unresolved qualified references retain
-                # their existing graph-metric fallback.
+                resolved = False
+                # Top-level graph metrics.
                 try:
                     if graph.get_metric(ref):
                         deps.add(ref)
@@ -132,17 +138,7 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
                 except KeyError:
                     pass
 
-                # Preserve contextual fallback for unresolved qualified names.
-                if not resolved and qualifier and model_context:
-                    try:
-                        model = graph.get_model(model_context)
-                        if model and model.get_metric(ref):
-                            deps.add(f"{model_context}.{ref}")
-                            resolved = True
-                    except (KeyError, AttributeError):
-                        pass
-
-                # Search all models for this measure name (fallback)
+                # Search all models for this unqualified measure name (fallback)
                 if not resolved:
                     for model_name, model in graph.models.items():
                         try:
@@ -154,18 +150,20 @@ def extract_metric_dependencies(metric_obj, graph=None, model_context=None) -> s
                             pass
 
                 # If not resolved, keep as-is (might be a metric not yet added)
-                if not resolved:
+                if not resolved and not inline:
                     deps.add(ref)
         else:
-            # Without graph, just return raw column names
-            deps.update(extract_column_references(metric_obj.sql))
+            # Without graph, preserve any explicit qualifier so callers (such as
+            # pre-aggregation matchers) can tell cross-model references apart.
+            for qualifier, ref in _extract_column_reference_parts(metric_obj.sql):
+                deps.add(f"{qualifier}.{ref}" if qualifier else ref)
 
-    # Cumulative metric - depends on its base measure (stored in expr)
+    # Cumulative metric - depends on its base metric (skip raw-column sql when agg is set)
     elif metric_obj.type == "cumulative":
-        if metric_obj.sql:
-            deps.add(metric_obj.sql)
-        elif metric_obj.base_metric:
+        if metric_obj.base_metric:
             deps.add(metric_obj.base_metric)
+        elif metric_obj.sql and not metric_obj.agg:
+            deps.add(metric_obj.sql)
 
     # Time comparison - depends on base metric
     elif metric_obj.type == "time_comparison" and metric_obj.base_metric:

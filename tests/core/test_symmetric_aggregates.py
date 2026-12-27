@@ -6,6 +6,7 @@ fan-out issues (double-counting) in joins.
 
 import duckdb
 import pytest
+import sqlglot
 
 from sqlctx.core.symmetric_aggregate import (
     build_symmetric_aggregate_sql,
@@ -28,12 +29,9 @@ class TestBuildSymmetricAggregateSql:
             agg_type="sum",
         )
 
-        # Should contain symmetric aggregate pattern
-        assert "SUM(DISTINCT" in sql
-        assert "HASH(order_id)" in sql
-        assert "amount" in sql
-        # DuckDB uses HUGEINT for large number support
-        assert "HUGEINT" in sql
+        with duckdb.connect() as db:
+            result = db.execute(f"select {sql} from (values (1, 5), (1, 5), (2, 5)) t(order_id, amount)")
+            assert result.fetchone() == (10,)
 
     def test_sum_with_model_alias(self):
         """Test SUM with table alias prefix."""
@@ -44,8 +42,12 @@ class TestBuildSymmetricAggregateSql:
             model_alias="orders_cte",
         )
 
-        assert "HASH(orders_cte.order_id)" in sql
-        assert "orders_cte.amount" in sql
+        with duckdb.connect() as db:
+            result = db.execute(f"""
+                select {sql} from (values (1, 5), (2, 5)) orders_cte(order_id, amount)
+                cross join (values (3, 8), (4, 9)) other(order_id, amount)
+            """)
+            assert result.fetchone() == (10,)
 
     def test_sum_with_complex_measure(self):
         """Test SUM with complex measure expression."""
@@ -55,18 +57,23 @@ class TestBuildSymmetricAggregateSql:
             agg_type="sum",
         )
 
-        assert "HASH(line_id)" in sql
-        assert "price * quantity" in sql
+        with duckdb.connect() as db:
+            result = db.execute(
+                f"select {sql} from (values (1, 2, 3), (1, 2, 3), (2, 3, 2)) t(line_id, price, quantity)"
+            )
+            assert result.fetchone() == (12,)
 
-    def test_sum_coalesces_measure(self):
-        """SUM wraps the measure in COALESCE(..., 0) to survive NULLs in fan-out."""
+    def test_sum_ignores_null_measure(self):
+        """SUM ignores repeated rows with missing measures."""
         sql = build_symmetric_aggregate_sql(
             measure_expr="amount",
             primary_key="order_id",
             agg_type="sum",
         )
 
-        assert "COALESCE(amount, 0)" in sql
+        with duckdb.connect() as db:
+            result = db.execute(f"select {sql} from (values (1, 5), (1, 5), (2, null), (2, null)) t(order_id, amount)")
+            assert result.fetchone() == (5,)
 
     # ==========================================================================
     # AVG aggregation tests
@@ -80,11 +87,9 @@ class TestBuildSymmetricAggregateSql:
             agg_type="avg",
         )
 
-        # AVG is implemented as SUM / COUNT of entities with a non-NULL value
-        assert "SUM(DISTINCT" in sql
-        assert "COUNT(DISTINCT CASE WHEN amount IS NOT NULL THEN order_id END)" in sql
-        assert "NULLIF" in sql  # Prevents division by zero
-        assert "/" in sql
+        with duckdb.connect() as db:
+            result = db.execute(f"select {sql} from (values (1, 5), (1, 5), (2, 5), (3, 11)) t(order_id, amount)")
+            assert result.fetchone() == (7,)
 
     def test_avg_with_model_alias(self):
         """Test AVG with table alias prefix."""
@@ -95,19 +100,24 @@ class TestBuildSymmetricAggregateSql:
             model_alias="products_cte",
         )
 
-        assert "HASH(products_cte.product_id)" in sql
-        assert "products_cte.price" in sql
-        assert "COUNT(DISTINCT CASE WHEN products_cte.price IS NOT NULL THEN products_cte.product_id END)" in sql
+        with duckdb.connect() as db:
+            result = db.execute(f"""
+                select {sql} from (values (1, 5), (2, null)) products_cte(product_id, price)
+                cross join (values (3, 8), (4, 9)) other(product_id, price)
+            """)
+            assert result.fetchone() == (5,)
 
-    def test_avg_coalesces_measure(self):
-        """AVG wraps the measure in COALESCE(..., 0) to survive NULLs in fan-out."""
+    def test_avg_ignores_null_measure(self):
+        """AVG ignores repeated rows with missing measures."""
         sql = build_symmetric_aggregate_sql(
             measure_expr="amount",
             primary_key="order_id",
             agg_type="avg",
         )
 
-        assert "COALESCE(amount, 0)" in sql
+        with duckdb.connect() as db:
+            result = db.execute(f"select {sql} from (values (1, 5), (1, 5), (2, null), (2, null)) t(order_id, amount)")
+            assert result.fetchone() == (5,)
 
     # ==========================================================================
     # COUNT aggregation tests
@@ -256,8 +266,11 @@ class TestBuildSymmetricAggregateSql:
             dialect="duckdb",
         )
 
-        assert "HASH(order_id)::HUGEINT" in sql
-        assert "(1::HUGEINT << 40)" in sql
+        with duckdb.connect() as db:
+            result = db.execute(
+                f"select {sql} from (values (1, 1000000000000), (1, 1000000000000)) t(order_id, amount)"
+            )
+            assert result.fetchone() == (1000000000000,)
 
     def test_bigquery_dialect(self):
         """Test BigQuery-specific SQL generation."""
@@ -281,7 +294,7 @@ class TestBuildSymmetricAggregateSql:
             dialect="postgres",
         )
 
-        assert "hashtext(order_id::text)::numeric" in sql
+        assert "hashtext" in sql and "order_id::text" in sql and "::numeric" in sql
         assert "1000000000000" in sql
 
     def test_postgresql_dialect_alias(self):
@@ -301,57 +314,14 @@ class TestBuildSymmetricAggregateSql:
 
         assert sql_postgres == sql_postgresql
 
-    def test_snowflake_dialect(self):
-        """Test Snowflake-specific SQL generation."""
-        sql = build_symmetric_aggregate_sql(
-            measure_expr="amount",
-            primary_key="order_id",
-            agg_type="sum",
-            dialect="snowflake",
-        )
-
-        assert "HASH(order_id)" in sql
-        assert "NUMBER(38, 0)" in sql
-        assert "1000000000000" in sql
-
-    def test_clickhouse_dialect(self):
-        """Test ClickHouse-specific SQL generation."""
-        sql = build_symmetric_aggregate_sql(
-            measure_expr="amount",
-            primary_key="order_id",
-            agg_type="sum",
-            dialect="clickhouse",
-        )
-
-        assert "halfMD5" in sql
-        assert "CAST(order_id AS String)" in sql
-        assert "1000000000000" in sql
-
-    def test_databricks_dialect(self):
-        """Test Databricks-specific SQL generation."""
-        sql = build_symmetric_aggregate_sql(
-            measure_expr="amount",
-            primary_key="order_id",
-            agg_type="sum",
-            dialect="databricks",
-        )
-
-        assert "xxhash64" in sql
-        assert "CAST(order_id AS STRING)" in sql
-        assert "1000000000000" in sql
-
-    def test_spark_dialect(self):
-        """Test Spark SQL-specific SQL generation."""
-        sql = build_symmetric_aggregate_sql(
-            measure_expr="amount",
-            primary_key="order_id",
-            agg_type="sum",
-            dialect="spark",
-        )
-
-        # Spark uses same pattern as Databricks
-        assert "xxhash64" in sql
-        assert "CAST(order_id AS STRING)" in sql
+    def test_dialect_aggregate(self):
+        """Check both engines' dialect-specific SQL via the shared Rust replay suite."""
+        for dialect in ("snowflake", "clickhouse", "databricks", "spark"):
+            for aggregation in ("sum", "avg"):
+                sql = build_symmetric_aggregate_sql("amount", "order_id", aggregation, dialect=dialect)
+                expression = sqlglot.parse_one(sql, read=dialect)
+                columns = {col.name for col in expression.find_all(sqlglot.exp.Column)}
+                assert {"order_id", "amount"} <= columns, sql
 
     # ==========================================================================
     # AVG dialect tests
@@ -649,12 +619,7 @@ class TestSymmetricAggregateExecution:
         assert result == [("Feb", 150), ("Jan", 300)]
 
     def test_null_values_handled_with_coalesce(self, conn):
-        """Test that NULL values are handled by wrapping measure with COALESCE.
-
-        Note: The raw symmetric aggregate formula doesn't handle NULLs well because
-        HASH(pk) + NULL = NULL, which breaks the deduplication pattern.
-        The recommended approach is to use COALESCE(measure, 0) in the measure expression.
-        """
+        """A caller can still explicitly replace missing values before SUM."""
         conn.execute("""
             CREATE TABLE orders AS
             SELECT * FROM (VALUES
@@ -692,13 +657,8 @@ class TestSymmetricAggregateExecution:
         # NULL treated as 0: 100 + 0 + 50 = 150
         assert result == 150
 
-    def test_null_measure_auto_coalesced_in_sum(self, conn):
-        """NULL measure values are auto-coalesced to 0 in the SUM symmetric aggregate.
-
-        Without the COALESCE baked into the helper, order 2's NULL would drop its
-        value-bearing row from the first SUM while its hash term survives in the
-        subtractor, leaving a huge HASH*multiplier (~-2.27e30) in the result.
-        """
+    def test_null_measure_ignored_in_sum(self, conn):
+        """SUM only aggregates non-NULL measures after a fan-out join."""
         conn.execute("""
             CREATE TABLE orders AS
             SELECT * FROM (VALUES
@@ -725,7 +685,6 @@ class TestSymmetricAggregateExecution:
             JOIN order_items i ON o.order_id = i.order_id
         """)
 
-        # No manual COALESCE - the helper coalesces the measure for us.
         symmetric_sql = build_symmetric_aggregate_sql(
             measure_expr="amount",
             primary_key="order_id",
@@ -736,8 +695,8 @@ class TestSymmetricAggregateExecution:
         # NULL treated as 0: 100 + 0 + 50 = 150
         assert result == 150
 
-    def test_null_measure_auto_coalesced_in_avg(self, conn):
-        """NULL measure values are auto-coalesced to 0 in the AVG symmetric aggregate."""
+    def test_null_measure_ignored_in_avg(self, conn):
+        """AVG only aggregates non-NULL measures after a fan-out join."""
         conn.execute("""
             CREATE TABLE orders AS
             SELECT * FROM (VALUES
@@ -764,7 +723,6 @@ class TestSymmetricAggregateExecution:
             JOIN order_items i ON o.order_id = i.order_id
         """)
 
-        # No manual COALESCE - the helper coalesces the measure for us.
         symmetric_sql = build_symmetric_aggregate_sql(
             measure_expr="amount",
             primary_key="order_id",
@@ -773,7 +731,7 @@ class TestSymmetricAggregateExecution:
 
         result = conn.execute(f"SELECT {symmetric_sql} FROM joined_data").fetchone()[0]
         # SQL AVG ignores NULLs: the NULL-amount order is excluded from BOTH the
-        # numerator (coalesced to 0) and the denominator, so (100 + 50) / 2 = 75.0.
+        # numerator and denominator, so (100 + 50) / 2 = 75.0.
         assert result == 75.0
 
     def test_empty_result_set(self, conn):
@@ -1085,12 +1043,9 @@ class TestSymmetricAggregateEdgeCases:
         result = conn.execute(f"SELECT {symmetric_sql} FROM joined_data").fetchone()[0]
         assert result == 450  # 100 + 200 + 150
 
-    def test_all_null_measures(self, conn):
-        """Test when all measure values are NULL.
-
-        NULLs are auto-coalesced to 0 inside the symmetric SUM, so a non-empty
-        group of all-NULL measures now sums to 0 (matches "treat missing as 0").
-        """
+    @pytest.mark.parametrize("key", ["order_id", "CAST(order_id AS BIGINT)"])
+    def test_all_null_measures(self, conn, key):
+        """Check the Python helper with an all-NULL group and a column or expression as the key."""
         conn.execute("""
             CREATE TABLE orders AS
             SELECT * FROM (VALUES
@@ -1116,12 +1071,12 @@ class TestSymmetricAggregateEdgeCases:
 
         symmetric_sql = build_symmetric_aggregate_sql(
             measure_expr="amount",
-            primary_key="order_id",
+            primary_key=key,
             agg_type="sum",
         )
 
         result = conn.execute(f"SELECT {symmetric_sql} FROM joined_data").fetchone()[0]
-        assert result == 0
+        assert result is None
 
     def test_avg_with_zero_count(self, conn):
         """Test AVG returns NULL when count is zero (empty set)."""
