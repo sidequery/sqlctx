@@ -31,12 +31,25 @@ type DataTableProps = {
 /** Column aggregate over the (filtered) rows; non-finite values are skipped. Exported for tests. */
 export function columnTotal(rows: ResultRow[], key: string, kind: TotalKind): number {
   if (kind === "count") return rows.length;
-  const values = rows.map((row) => (typeof row[key] === "number" ? (row[key] as number) : Number(row[key]))).filter(Number.isFinite);
-  if (values.length === 0) return Number.NaN;
-  if (kind === "min") return Math.min(...values);
-  if (kind === "max") return Math.max(...values);
-  const sum = values.reduce((total, value) => total + value, 0);
-  return kind === "avg" ? sum / values.length : sum;
+  let count = 0;
+  let sum = 0;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const row of rows) {
+    const raw = row[key];
+    if (raw === null || raw === undefined || typeof raw === "boolean") continue;
+    if (typeof raw === "string" && raw.trim() === "") continue;
+    const value = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(value)) continue;
+    count += 1;
+    sum += value;
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  if (count === 0) return Number.NaN;
+  if (kind === "min") return min;
+  if (kind === "max") return max;
+  return kind === "avg" ? sum / count : sum;
 }
 
 const TOTAL_LABEL: Record<TotalKind, string> = { sum: "Σ", avg: "avg", min: "min", max: "max", count: "n" };

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { SqlctxBackend } from "../data/backend";
 import type { Catalog, DashboardSpec } from "../data/types";
@@ -78,6 +79,15 @@ describe("stateForSearch", () => {
   test("round-trips through searchForState, so a navigation echo mirrors its own state", () => {
     const search = "?view=explore&model=orders&metric=orders.revenue&grain=day";
     expect(searchForState(stateForSearch(search, catalog, null, initial))).toBe(search);
+  });
+
+  test("strips unknown and malicious URL filter keys not present in the catalog", () => {
+    const raw = encodeURIComponent(
+      '{"orders.region":["US"],"orders.nonexistent":["x"],"1=1) OR (1=1":["y"],"__proto__":["z"]}',
+    );
+    const state = stateForSearch(`?view=explore&filters=${raw}`, catalog, null, initial);
+    expect(Object.keys(state.filters)).toEqual(["orders.region"]);
+    expect(state.filters["orders.region"]).toEqual({ mode: "include", values: ["US"] });
   });
 });
 
@@ -191,4 +201,34 @@ describe("rolling date selection", () => {
     expect(tab.dateRange).toBeUndefined();
     expect(tab.datePreset).toBeUndefined();
   });
+});
+
+test("a coalesced host echo retires intermediate searches before real navigation", () => {
+  const emitted: string[] = [];
+  let context!: ReturnType<typeof useExplorer>;
+  function Capture() {
+    context = useExplorer();
+    return null;
+  }
+  const provider = (search: string) => (
+    <ExplorerProvider catalog={catalog} backend={backend} initialSearch={search} onSearchChange={(next) => emitted.push(next)}>
+      <Capture />
+    </ExplorerProvider>
+  );
+  let tree!: ReactTestRenderer;
+  try {
+    act(() => { tree = create(provider("?view=home")); });
+    for (const view of ["explore", "pivot", "explore"] as const) {
+      act(() => context.dispatch({ type: "setView", view }));
+    }
+    const [first, intermediate, last] = emitted.slice(-3);
+    expect(last).toBe(first);
+    expect(intermediate).toContain("view=pivot");
+    act(() => tree.update(provider(last)));
+    expect(context.state.view).toBe("explore");
+    act(() => tree.update(provider(intermediate)));
+    expect(context.state.view).toBe("pivot");
+  } finally {
+    act(() => tree?.unmount());
+  }
 });

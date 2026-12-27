@@ -44,14 +44,23 @@ export function catalogDimTypes(catalog: Pick<Catalog, "models">): DimTypes {
   return dimTypes(catalog.models.flatMap((model) => model.dimensions));
 }
 
+const FIELD_REF_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+const STRICT_DECIMAL_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/** True when a semantic field reference uses safe dotted SQL identifiers (never SQL expressions). */
+export function isValidFieldRef(ref: string): boolean {
+  return FIELD_REF_RE.test(ref);
+}
+
 /** Render a single filter value as a SQL literal, honoring the dimension's type so numeric and
  *  boolean dimensions aren't quoted (which type-strict backends reject). */
 function filterLiteral(value: string, type?: string, dialect?: string): string {
-  if ((type === "numeric" || type === "number") && value.trim() !== "" && Number.isFinite(Number(value))) {
-    return value;
+  const trimmed = value.trim();
+  if ((type === "numeric" || type === "number") && STRICT_DECIMAL_RE.test(trimmed) && Number.isFinite(Number(trimmed))) {
+    return trimmed;
   }
   if (type === "boolean") {
-    const lower = value.toLowerCase();
+    const lower = trimmed.toLowerCase();
     if (lower === "true" || lower === "false") return lower;
   }
   return sqlLiteral(value, dialect);
@@ -68,9 +77,13 @@ export function likeEscape(pattern: string): string {
 
 /** Shared substring predicate for the filter editor search and Contains mode. */
 export function containsExpr(dimRef: FieldRef, text: string, dialect?: string): string {
+  if (!isValidFieldRef(dimRef)) {
+    throw new Error(`Invalid dimension reference: ${dimRef}`);
+  }
   const pattern = sqlLiteral(`%${likeEscape(text)}%`, dialect);
-  // ClickHouse uses backslash escaping implicitly; its SQL literals also consume backslashes.
-  const escape = dialect === "clickhouse" ? "" : " ESCAPE '\\'";
+  // ClickHouse uses backslash escaping implicitly and rejects ESCAPE clauses; other dialects
+  // receive a dialect-escaped backslash literal ('\' for standard SQL, '\\' for backslash dialects).
+  const escape = dialect?.toLowerCase() === "clickhouse" ? "" : ` ESCAPE ${sqlLiteral("\\", dialect)}`;
   // Cast so numeric and boolean dimensions can be searched too.
   return `CAST(${dimRef} AS VARCHAR) ILIKE ${pattern}${escape}`;
 }
@@ -120,12 +133,14 @@ function membershipExpr(dimRef: FieldRef, filter: DimFilter, type?: string, dial
  */
 export function filterExprs(
   filters: FilterState,
-  opts: { types?: DimTypes; dialect?: string; excludeDim?: FieldRef } = {},
+  opts: { types?: DimTypes; dialect?: string; excludeDim?: FieldRef; allowedDims?: ReadonlySet<FieldRef> } = {},
 ): string[] {
   const out: string[] = [];
   for (const [dimRef, filter] of Object.entries(filters)) {
     if (dimRef === opts.excludeDim || isEmptyFilter(filter)) continue;
-    const type = opts.types?.[dimRef];
+    if (!isValidFieldRef(dimRef)) continue;
+    if (opts.allowedDims && !opts.allowedDims.has(dimRef)) continue;
+    const type = opts.types && Object.hasOwn(opts.types, dimRef) ? opts.types[dimRef] : undefined;
     if (filter.mode === "contains") {
       out.push(containsExpr(dimRef, filter.pattern ?? "", opts.dialect));
       continue;

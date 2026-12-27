@@ -18,8 +18,8 @@ export interface SqlctxPluginOptions {
   includeYaml?: boolean;
   /** Optional sqlx-style query-type codegen. */
   sql?: SqlctxSqlOptions;
-  /** Override the path to the wasm binary the plugin reads. */
-  wasmUrl?: string | URL;
+  /** Override the path or bytes for the wasm binary the plugin reads. */
+  wasmUrl?: string | URL | Uint8Array | ArrayBuffer;
 }
 
 export function sqlctx(options: SqlctxPluginOptions): Plugin;

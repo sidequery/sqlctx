@@ -1,4 +1,4 @@
-import { isEmptyFilter, type DimFilter, type FilterMode, type FilterState } from "../lib/queries";
+import { isEmptyFilter, isValidFieldRef, type DimFilter, type FilterMode, type FilterState } from "../lib/queries";
 import { ALL_GRAINS, DATE_PRESETS, presetRange, type DateRange } from "../lib/time";
 import type { ComparisonMode, ContextColumn, ExplorerState, ViewKind } from "./explorerState";
 
@@ -50,7 +50,10 @@ const FILTER_MODES = new Set<FilterMode>(["include", "exclude", "contains"]);
 // Backward-compatible: a bare string array (the pre-mode format) deserializes as an include filter,
 // so old shared links keep working. The new format is a { mode, values, pattern? } object.
 function coerceDimFilter(value: unknown): DimFilter | null {
-  if (isStringArray(value)) return { mode: "include", values: value };
+  if (isStringArray(value)) {
+    const filter: DimFilter = { mode: "include", values: value };
+    return isEmptyFilter(filter) ? null : filter;
+  }
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const obj = value as Record<string, unknown>;
   if (!FILTER_MODES.has(obj.mode as FilterMode)) return null;
@@ -62,12 +65,16 @@ function coerceDimFilter(value: unknown): DimFilter | null {
   return isEmptyFilter(filter) ? null : filter;
 }
 
+const FORBIDDEN_FILTER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 // Reject hand-edited/malformed URLs (e.g. {"orders.status":42}) so the dashboard hydrates with a
 // valid filter map instead of crashing downstream. Any unusable entry drops that dimension.
-function parseFilterState(value: unknown): FilterState | null {
+function parseFilterState(value: unknown, allowedDims?: ReadonlySet<string>): FilterState | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const out: FilterState = {};
+  const out: FilterState = Object.create(null);
   for (const [dim, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_FILTER_KEYS.has(dim) || !isValidFieldRef(dim)) continue;
+    if (allowedDims && !allowedDims.has(dim)) continue;
     const filter = coerceDimFilter(raw);
     if (filter) out[dim] = filter;
   }
@@ -77,7 +84,7 @@ function parseFilterState(value: unknown): FilterState | null {
 /** Serialize a filter map. Include-only filters (the common case, and every leaderboard click)
  *  collapse to a bare value array so links stay short and identical to the pre-mode format. */
 function serializeFilters(filters: FilterState): Record<string, string[] | DimFilter> {
-  const out: Record<string, string[] | DimFilter> = {};
+  const out: Record<string, string[] | DimFilter> = Object.create(null);
   for (const [dim, filter] of Object.entries(filters)) {
     out[dim] = filter.mode === "include" ? filter.values : filter;
   }
@@ -114,7 +121,7 @@ export function encodeState(state: ExplorerState): string {
 }
 
 /** Decode URL params onto a catalog-derived base state. Unknown/missing params fall back. */
-export function decodeState(search: string, base: ExplorerState): ExplorerState {
+export function decodeState(search: string, base: ExplorerState, allowedDims?: ReadonlySet<string>): ExplorerState {
   const params = new URLSearchParams(search);
   const next: ExplorerState = { ...base };
 
@@ -161,14 +168,18 @@ export function decodeState(search: string, base: ExplorerState): ExplorerState 
     next.comparisonRange = { from: cfrom, to: cto } satisfies DateRange;
   }
 
-  const filters = parseFilterState(parseJson(params.get("filters")));
+  const filters = parseFilterState(parseJson(params.get("filters")), allowedDims);
   if (filters) next.filters = filters;
   const jdims = parseJson(params.get("jdims"));
-  if (isStringArray(jdims)) next.joinedDims = [...new Set(jdims)];
+  if (isStringArray(jdims)) {
+    next.joinedDims = [...new Set(jdims.filter((dim) => isValidFieldRef(dim) && (!allowedDims || allowedDims.has(dim))))];
+  }
   const pdims = parseJson(params.get("pdims"));
-  if (isStringArray(pdims)) next.pivotDims = pdims;
+  if (isStringArray(pdims)) {
+    next.pivotDims = pdims.filter((dim) => isValidFieldRef(dim) && (!allowedDims || allowedDims.has(dim)));
+  }
   const pmetrics = parseJson(params.get("pmetrics"));
-  if (isStringArray(pmetrics)) next.pivotMetrics = pmetrics;
+  if (isStringArray(pmetrics)) next.pivotMetrics = pmetrics.filter(isValidFieldRef);
 
   return next;
 }

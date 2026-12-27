@@ -55,9 +55,13 @@ const TOKEN_PROPERTIES: Record<keyof ThemeTokens, `--${string}`> = {
 const KEY = "sqlctx-theme";
 
 export function getTheme(): Theme {
-  const stored = localStorage.getItem(KEY);
-  if (stored === "light" || stored === "dark") return stored;
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  try {
+    const stored = typeof localStorage !== "undefined" ? localStorage.getItem(KEY) : null;
+    if (stored === "light" || stored === "dark") return stored;
+  } catch {
+    // Sandboxed iframes or privacy modes may throw SecurityError on localStorage access.
+  }
+  return typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
 export function applyTheme(theme: Theme): void {
@@ -70,8 +74,14 @@ export function initTheme(): void {
 }
 
 export function toggleTheme(): Theme {
-  const next: Theme = getTheme() === "dark" ? "light" : "dark";
-  localStorage.setItem(KEY, next);
+  // The applied theme is authoritative when persistence is unavailable.
+  const current = document.documentElement.dataset.theme ?? getTheme();
+  const next: Theme = current === "dark" ? "light" : "dark";
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(KEY, next);
+  } catch {
+    // Ignore storage failures when persistence is unavailable.
+  }
   applyTheme(next);
   return next;
 }

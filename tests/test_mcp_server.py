@@ -59,43 +59,45 @@ def test_registered_query_tools_leave_event_loop_responsive(
     if not hasattr(mcp_mod.mcp, "call_tool"):
         pytest.skip("Real MCP SDK required for tool dispatch coverage")
 
-    entered = threading.Event()
-    release = threading.Event()
     limits = ServerLimits(max_rows=20)
     identity = {"tenant": "test"}
     original_execute = mcp_mod.execute_bounded
     caller_thread = threading.get_ident()
 
-    def blocked_execute(layer, sql):
-        assert threading.get_ident() != caller_thread
-        assert mcp_mod.get_layer() is demo_layer
-        assert mcp_mod.get_user_attributes() == identity
-        assert current_limits() is limits
-        entered.set()
-        assert release.wait(2), "Query blocked the event loop"
-        return original_execute(layer, sql)
-
-    monkeypatch.setattr(mcp_mod, "execute_bounded", blocked_execute)
-
     async def run():
-        context_token = mcp_mod._request_context.set((demo_layer, identity))
-        limits_token = request_limits.set(limits)
-        try:
-            task = asyncio.create_task(mcp_mod.mcp.call_tool(tool_name, arguments))
+        loop = asyncio.get_running_loop()
+        responses = []
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(demo_layer)), base_url="http://test"
+        ) as client:
+
+            def blocked_execute(layer, sql):
+                assert threading.get_ident() != caller_thread
+                assert mcp_mod.get_layer() is demo_layer
+                assert mcp_mod.get_user_attributes() == identity
+                assert current_limits() is limits
+                # Start the probe only once the real tool reaches execution. Worker
+                # scheduling and SQL rewriting are outside the responsiveness check.
+                probe = asyncio.run_coroutine_threadsafe(client.get("/readyz"), loop)
+                try:
+                    # Bound the wait from the worker even if the loop stops servicing timers.
+                    responses.append(probe.result(timeout=0.5))
+                except TimeoutError as exc:
+                    probe.cancel()
+                    raise AssertionError("Query blocked the event loop") from exc
+                return original_execute(layer, sql)
+
+            monkeypatch.setattr(mcp_mod, "execute_bounded", blocked_execute)
+            context_token = mcp_mod._request_context.set((demo_layer, identity))
+            limits_token = request_limits.set(limits)
             try:
-                assert await asyncio.to_thread(entered.wait, 1), "Tool did not reach query execution"
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=create_app(demo_layer)), base_url="http://test"
-                ) as client:
-                    response = await asyncio.wait_for(client.get("/readyz"), timeout=0.5)
-                    assert response.status_code == 200
+                result = await mcp_mod.mcp.call_tool(tool_name, arguments)
+                assert responses, "Tool did not reach query execution"
+                assert all(response.status_code == 200 for response in responses)
+                assert json.loads(result[0].text)["row_count"] > 0
             finally:
-                release.set()
-                result = await task
-            assert json.loads(result[0].text)["row_count"] > 0
-        finally:
-            request_limits.reset(limits_token)
-            mcp_mod._request_context.reset(context_token)
+                request_limits.reset(limits_token)
+                mcp_mod._request_context.reset(context_token)
 
     asyncio.run(run())
 

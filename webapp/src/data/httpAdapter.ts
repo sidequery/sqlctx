@@ -147,7 +147,11 @@ export class HttpBackend implements SqlctxBackend {
   private async getJson<T>(path: string, signal: AbortSignal, init?: RequestInit): Promise<T> {
     try {
       const res = await this.request(path, signal, init);
-      if (!res.ok) throw new Error(await this.errorText(res, path));
+      if (!res.ok) {
+        const error = new Error(await this.errorText(res, path)) as Error & { status?: number };
+        error.status = res.status;
+        throw error;
+      }
       const data = await res.json();
       checkActive(signal);
       return data as T;
@@ -180,17 +184,20 @@ export class HttpBackend implements SqlctxBackend {
   async getCatalog(): Promise<Catalog> {
     const { signal } = this.session;
     // Prefer the rich /describe payload; gracefully fall back to /graph (names only) so the UI
-    // still works against a backend that hasn't exposed /describe yet.
+    // still works against a backend that hasn't exposed /describe yet. Never mask a 401 by
+    // firing a redundant unauthorized /graph call.
     try {
       const catalog = buildCatalogFromDescribe(await this.getJson("/describe", signal));
       try {
         return withJoinablePairs(catalog, await this.getJson<unknown>("/graph", signal));
-      } catch {
+      } catch (error) {
         checkActive(signal);
+        if ((error as { status?: number })?.status === 401) throw error;
         return catalog;
       }
-    } catch {
+    } catch (error) {
       checkActive(signal);
+      if ((error as { status?: number })?.status === 401) throw error;
       // fall through to /graph in the same session
     }
     const graph = await this.getJson<unknown>("/graph", signal);
@@ -287,6 +294,15 @@ export class HttpBackend implements SqlctxBackend {
     }
   }
 
+  private async verifyBearerToken(token: string): Promise<void> {
+    const headers = { Authorization: `Bearer ${token}` };
+    let res = await fetch(this.url("/describe"), { headers, credentials: "include" });
+    if (res.status === 404) {
+      res = await fetch(this.url("/graph"), { headers, credentials: "include" });
+    }
+    if (!res.ok) throw new Error(await this.errorText(res, "/auth/session"));
+  }
+
   private async exchangeToken(token: string): Promise<void> {
     const crossOrigin = this.isCrossOrigin();
     const res = await fetch(this.url("/auth/session"), {
@@ -299,7 +315,9 @@ export class HttpBackend implements SqlctxBackend {
     });
     if (res.status === 404 || (res.ok && !res.headers.get("content-type")?.includes("application/json"))) {
       // Backends without the exchange endpoint keep the bearer only in this
-      // adapter instance until the page is reloaded.
+      // adapter instance until the page is reloaded — verify it before accepting
+      // so an invalid token fails immediately instead of triggering a reset loop.
+      await this.verifyBearerToken(token);
       this.sessionToken = undefined;
       this.token = token;
       return;

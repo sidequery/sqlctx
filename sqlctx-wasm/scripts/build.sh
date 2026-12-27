@@ -23,9 +23,12 @@ if [[ "$PROFILE" == "release" ]]; then
   # Size-optimized profile (see [profile.wasm-release] in the workspace Cargo.toml).
   CARGO_PROFILE_ARGS=(--profile wasm-release)
   WASM_PATH="$TARGET_DIR/wasm32-unknown-unknown/wasm-release/sqlctx.wasm"
-else
+elif [[ "$PROFILE" == "debug" ]]; then
   CARGO_PROFILE_ARGS=()
   WASM_PATH="$TARGET_DIR/wasm32-unknown-unknown/debug/sqlctx.wasm"
+else
+  echo "Invalid SQLCTX_WASM_PROFILE: '$PROFILE' (expected 'release' or 'debug')" >&2
+  exit 1
 fi
 
 cargo rustc \

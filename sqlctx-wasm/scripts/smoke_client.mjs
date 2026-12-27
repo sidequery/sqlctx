@@ -19,9 +19,19 @@ const schema = {
     orders: {
       dimensions: {
         status: { kind: "categorical", ts: "string" },
+        field__name: { kind: "categorical", ts: "string" },
+        ordered__at: { kind: "time", ts: "string", grains: ["month"] },
         created_at: { kind: "time", ts: "string", grains: ["day", "month"] },
       },
-      metrics: { revenue: { agg: "sum", ts: "number" }, order_count: { agg: "count", ts: "number" } },
+      metrics: {
+        revenue: { agg: "sum", ts: "number" },
+        order_count: { agg: "count", ts: "number" },
+        sum__num: { agg: "sum", ts: "number" },
+      },
+    },
+    returns: {
+      dimensions: { status: { kind: "categorical", ts: "string" } },
+      metrics: {},
     },
   },
   topMetrics: ["finance.revenue_per_order"],
@@ -149,6 +159,37 @@ assert(
   `serve.run uses a real model field to infer FROM, got: ${seenWithSchema[0]}`,
 );
 
+await serveWithSchema.run({
+  dimensions: ["orders.status", "orders.field__name", "orders.ordered__at__month"],
+  metrics: ["orders.sum__num"],
+  order_by: ["sum__num desc nulls last", "orders.status ASC"],
+});
+assert(
+  seenWithSchema.at(-1) === "SELECT orders.status, orders.field__name, orders.ordered__at__month, orders.sum__num FROM orders ORDER BY orders.sum__num DESC NULLS LAST, orders.status ASC",
+  "resolve exact double-underscore fields, final time grains and projected aliases",
+);
+await serveWithSchema.run({ metrics: ["orders.revenue"], order_by: ["revenue DESC"] });
+assert(seenWithSchema.at(-1).endsWith("ORDER BY orders.revenue DESC"), "bare projected metric order");
+
+for (const dialect of [undefined, "postgres", "duckdb", "snowflake"]) {
+  const transport = createServeTransport({ dialect, query: async (sql) => { seen.push(sql); return []; } });
+  const contains = dialect === "snowflake"
+    ? String.raw`CAST(orders.status AS VARCHAR) ILIKE '%50\\%%' ESCAPE '\\'`
+    : String.raw`CAST(orders.status AS VARCHAR) ILIKE '%50\%%' ESCAPE '\'`;
+  await transport.run({ metrics: ["orders.revenue"], filters: [contains] });
+  assert(seen.at(-1).endsWith(`WHERE (${contains})`), `Contains filter preserved for ${dialect}`);
+}
+for (const prefix of ["e", "E"]) {
+  const literal = String.raw`${prefix}'O\'Reilly {{ignored}}'`;
+  const sql = `SELECT orders.revenue FROM orders WHERE orders.status = ${literal} AND orders.region = {{region}}`;
+  await serve.runSql(sql, { region: "UK" });
+  assert(seen.at(-1) === sql.replace("{{region}}", "'UK'"), "escape string preserves literal braces and later parameters");
+}
+assert(
+  interpolateParams("period = {{periods}}", { periods: "2" }, { periods: "unquoted" }) === "period = 2",
+  "numeric LookML unquoted values remain numeric",
+);
+
 await serve.runSql("SELECT orders.revenue FROM orders WHERE orders.created_at >= {{ start }}", { start: "2024-01-01" });
 assert(/>= '2024-01-01'/.test(seen.at(-1)), `serve.runSql interpolates params, got: ${seen.at(-1)}`);
 
@@ -156,5 +197,76 @@ assert(interpolateParams("a = {{ n }}", { n: 3 }) === "a = 3", "numbers interpol
 assert(interpolateParams("a = {{ b }}", { b: true }) === "a = TRUE", "booleans interpolate as TRUE/FALSE");
 assert(interpolateParams("a = {{ s }}", { s: "x'y" }) === "a = 'x''y'", "strings are escaped");
 assert(interpolateParams("a = {{ ident }}", { ident: "orders.status" }, { ident: "unquoted" }) === "a = orders.status", "unquoted params interpolate raw identifiers");
+
+// params.js security & type regressions
+assert(
+  interpolateParams("a = {{ s }}", { s: "a\\' OR 1=1" }, {}, { dialect: "snowflake" }) === "a = 'a\\\\'' OR 1=1'",
+  "backslash-escaping dialects escape backslashes",
+);
+assert(
+  interpolateParams("a = '{{ s }}' AND b = {{ s }}", { s: "x" }) === "a = '{{ s }}' AND b = 'x'",
+  "placeholders inside SQL string literals are not substituted",
+);
+assert(
+  interpolateParams("/* {{ s }} */ -- {{ s }}\nSELECT {{ s }}", { s: "x" }) === "/* {{ s }} */ -- {{ s }}\nSELECT 'x'",
+  "placeholders inside SQL comments are not substituted",
+);
+assert(
+  interpolateParams("a = {{ n }}", { n: 9007199254740993n }) === "a = 9007199254740993",
+  "BigInt formats as exact numeric literal",
+);
+assert(
+  interpolateParams("a = {{ d }}", { d: new Date("2025-02-03T04:05:06.000Z") }, { d: "date" }) === "a = '2025-02-03T04:05:06.000Z'",
+  "Date formats as ISO-8601 literal",
+);
+assert(
+  interpolateParams("a = {{ u }}", { u: null }, { u: "unquoted" }) === "a = NULL",
+  "null checked before unquoted",
+);
+for (const [label, fn] of [
+  ["prototype lookup in params", () => interpolateParams("a = {{ toString }}", {})],
+  ["NUL byte in string", () => interpolateParams("a = {{ s }}", { s: "abc\0def" })],
+  ["NaN number", () => interpolateParams("a = {{ n }}", { n: Number.NaN })],
+  ["Infinity number", () => interpolateParams("a = {{ n }}", { n: Number.POSITIVE_INFINITY })],
+  ["unquoted SQL keyword", () => interpolateParams("a = {{ u }}", { u: "SELECT" }, { u: "unquoted" })],
+  ["unquoted malformed number", () => interpolateParams("a = {{ u }}", { u: "2.3.4" }, { u: "unquoted" })],
+  ["unquoted non-finite number", () => interpolateParams("a = {{ u }}", { u: "1e500" }, { u: "unquoted" })],
+  ["unquoted double dot", () => interpolateParams("a = {{ u }}", { u: "a..b" }, { u: "unquoted" })],
+  ["paramType mismatch number", () => interpolateParams("a = {{ n }}", { n: "1 OR 1=1" }, { n: "number" })],
+  ["paramType mismatch yesno", () => interpolateParams("a = {{ b }}", { b: "maybe" }, { b: "yesno" })],
+]) {
+  let threw = false;
+  try {
+    fn();
+  } catch {
+    threw = true;
+  }
+  assert(threw, `interpolateParams must reject ${label}`);
+}
+
+// serve.js SQLi & validation regressions
+for (const [label, run] of [
+  ["malicious ref", () => serve.run({ metrics: ["orders.revenue; DROP TABLE orders"] })],
+  ["prototype ref against schema", () => serveWithSchema.run({ metrics: ["orders.toString"] })],
+  ["malicious order_by", () => serve.run({ metrics: ["orders.revenue"], order_by: ["orders.revenue DESC; DROP TABLE orders"] })],
+  ["ambiguous order", () => serveWithSchema.run({ dimensions: ["orders.status", "returns.status"], order_by: ["status"] })],
+  ["unselected bare order", () => serveWithSchema.run({ metrics: ["orders.revenue"], order_by: ["status"] })],
+  ["unavailable grain", () => serveWithSchema.run({ dimensions: ["orders.ordered__at__year"] })],
+  ["negative limit", () => serve.run({ metrics: ["orders.revenue"], limit: -1 })],
+  ["float limit", () => serve.run({ metrics: ["orders.revenue"], limit: 1.5 })],
+  ["string limit", () => serve.run({ metrics: ["orders.revenue"], limit: "5" })],
+  ["NaN limit", () => serve.run({ metrics: ["orders.revenue"], limit: Number.NaN })],
+  ["filter breakout", () => serve.run({ metrics: ["orders.revenue"], filters: ["1=1) UNION SELECT * FROM secret --"] })],
+  ["filter backslash differential", () => serve.run({ metrics: ["orders.revenue"], filters: ["orders.status = 'a\\' ) UNION SELECT 1 --'"] })],
+  ["missing params in runSql with placeholder", () => serve.runSql("SELECT orders.revenue FROM orders WHERE orders.status = {{ status }}")],
+]) {
+  let threw = false;
+  try {
+    await run();
+  } catch {
+    threw = true;
+  }
+  assert(threw, `serve transport must reject ${label}`);
+}
 
 console.log("SMOKE_CLIENT_OK");

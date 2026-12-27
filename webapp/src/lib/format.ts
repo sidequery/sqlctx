@@ -75,9 +75,28 @@ export function formatDelta(current: number, previous: number | null | undefined
   return { label: `${pct}%`, tone };
 }
 
+const BACKSLASH_ESCAPING_DIALECTS = new Set([
+  "clickhouse",
+  "bigquery",
+  "snowflake",
+  "spark",
+  "databricks",
+  "mysql",
+  "mariadb",
+  "hive",
+  "doris",
+  "starrocks",
+  "singlestore",
+]);
+
+/** True when a SQL dialect interprets backslashes as escape characters inside single-quoted literals. */
+export function usesBackslashEscape(dialect?: string): boolean {
+  return typeof dialect === "string" && BACKSLASH_ESCAPING_DIALECTS.has(dialect.toLowerCase());
+}
+
 /** Single-quote escape for SQL string literals used in filter expressions. */
 export function sqlLiteral(value: string, dialect?: string): string {
-  if (dialect === "clickhouse") value = value.replaceAll("\\", "\\\\");
+  if (usesBackslashEscape(dialect)) value = value.replaceAll("\\", "\\\\");
   return `'${value.replaceAll("'", "''")}'`;
 }
 

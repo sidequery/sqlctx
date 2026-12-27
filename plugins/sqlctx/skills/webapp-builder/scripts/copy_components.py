@@ -54,16 +54,25 @@ def _list_components() -> None:
 
 
 def copy_components(args: argparse.Namespace) -> list[Path]:
+    if args.target.is_symlink():
+        raise ValueError(f"Refusing to write into symlink directory: {args.target}")
     target = args.target.resolve()
     files = _files_for(args.kind, args.components)
     copied: list[Path] = []
 
     for source in files:
+        if source.is_symlink():
+            raise ValueError(f"Refusing to copy symlink source: {source}")
         destination = target / source.name
-        if destination.exists() and not args.force:
+        if destination.is_symlink():
+            if not args.force:
+                raise FileExistsError(f"{destination} is a symlink. Use --force to replace it safely.")
+        elif destination.exists() and not args.force:
             raise FileExistsError(f"{destination} already exists. Use --force to overwrite.")
         if not args.dry_run:
             destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_symlink():
+                destination.unlink()
             shutil.copyfile(source, destination)
         copied.append(destination)
 
@@ -77,7 +86,7 @@ def check_components(args: argparse.Namespace) -> list[Path]:
 
     for source in _files_for(args.kind, args.components):
         destination = target / source.name
-        if not destination.exists() or destination.read_bytes() != source.read_bytes():
+        if destination.is_symlink() or not destination.exists() or destination.read_bytes() != source.read_bytes():
             mismatched.append(destination)
 
     return mismatched

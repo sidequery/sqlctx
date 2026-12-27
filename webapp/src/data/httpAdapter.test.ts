@@ -95,4 +95,48 @@ describe("HttpBackend.getDashboard", () => {
       brush: { fields: ["orders.created_at"], channel: "x" },
     });
   });
+
+  test("handles explicit null brush and select interactions without discarding dashboard", async () => {
+    const dashboard = {
+      title: "Revenue",
+      tabs: [{
+        id: "overview",
+        charts: [{
+          id: "revenue",
+          query: { metrics: ["orders.revenue"] },
+          interactions: { brush: null, select: null },
+        }],
+      }],
+    };
+    globalThis.fetch = mock(async () => Response.json(dashboard)) as typeof fetch;
+
+    const normalized = await new HttpBackend().getDashboard();
+    expect(normalized).not.toBeNull();
+    expect(normalized?.tabs[0].charts[0].interactions).toEqual({ brush: null, select: null });
+  });
+
+  test("does not fall through to /graph when /describe returns 401", async () => {
+    const paths: string[] = [];
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      paths.push(String(input));
+      return new Response("Unauthorized", { status: 401 });
+    }) as typeof fetch;
+
+    await expect(new HttpBackend().getCatalog()).rejects.toThrow("/describe failed (401)");
+    expect(paths).toEqual(["/describe"]);
+  });
+
+  test("verifies fallback bearer token when /auth/session returns 404", async () => {
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/auth/session")) return new Response("Not found", { status: 404 });
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (auth === "Bearer valid-token") return Response.json({ models: [] });
+      return new Response("Unauthorized", { status: 401 });
+    }) as typeof fetch;
+
+    const backend = new HttpBackend();
+    await expect(backend.createBrowserSession("bad-token")).rejects.toThrow("401");
+    await expect(backend.createBrowserSession("valid-token")).resolves.toBeUndefined();
+  });
 });

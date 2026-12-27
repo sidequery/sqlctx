@@ -3,6 +3,7 @@
 // The package generates SQL from a semantic layer; it does not execute queries.
 // Pair the compiled SQL with a browser query engine such as DuckDB-WASM.
 
+import { mapSqlTokens } from "./adapters/sqlQuotes.js";
 import initWasm, {
   wasm_compile_with_yaml_query,
   wasm_generate_catalog_metadata_with_yaml,
@@ -30,7 +31,12 @@ function toQueryYaml(query) {
  */
 export function initSqlctx(options = {}) {
   if (!initialized) {
-    initialized = initWasm({ module_or_path: options.wasmUrl ?? defaultWasmUrl() });
+    initialized = Promise.resolve()
+      .then(() => initWasm({ module_or_path: options.wasmUrl ?? defaultWasmUrl() }))
+      .catch((error) => {
+        initialized = undefined;
+        throw error;
+      });
   }
   return initialized;
 }
@@ -51,7 +57,8 @@ export async function createSqlctxRuntime(options = {}) {
       return JSON.parse(wasm_validate_query_with_yaml(models, toQueryYaml(query)));
     },
     rewrite(models, sql) {
-      return wasm_rewrite_with_yaml(models, sql);
+      const source = /\b[eE]'/.test(sql) ? mapSqlTokens(sql, { forWasm: true }) : sql;
+      return wasm_rewrite_with_yaml(models, source);
     },
     resultSchema(models, query) {
       return JSON.parse(wasm_result_schema_with_yaml_query(models, toQueryYaml(query)));

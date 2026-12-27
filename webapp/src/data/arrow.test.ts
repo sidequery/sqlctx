@@ -70,3 +70,32 @@ test.each([0, 2, 4, -2])("applies decimal scale %s to positive, negative, zero a
   expect(decodeArrow(tableToIPC(table, "stream")).rows.map((row) => row.amount))
     .toEqual([Number(`1234e${-scale}`), Number(`-1234e${-scale}`), 0, null]);
 });
+
+test("preserves large >53-bit decimals as exact strings", () => {
+  // 12345678901234567890 (0xab54a98ceb1f0ad2) = low: 0xeb1f0ad2, high: 0xab54a98c
+  const table = new Table({
+    bigdec: makeVector(makeData({
+      type: new Decimal(2, 38, 128),
+      length: 1,
+      nullCount: 0,
+      data: new Uint32Array([0xeb1f0ad2, 0xab54a98c, 0, 0]),
+    })),
+  });
+  expect(decodeArrow(tableToIPC(table, "stream")).rows[0].bigdec).toBe("123456789012345678.90");
+});
+
+test("handles extended year dates, out-of-range sentinel dates, dictionary dates, and __proto__/toString column names safely", () => {
+  const extendedMs = Date.UTC(10000, 0, 2);
+  const cols: Record<string, ReturnType<typeof vectorFromArray>> = Object.create(null);
+  cols.ext = vectorFromArray([extendedMs], new DateMillisecond());
+  cols.sentinel = vectorFromArray([Number.MAX_SAFE_INTEGER], new DateMillisecond());
+  cols["__proto__"] = vectorFromArray(["safe"]);
+  cols.toString = vectorFromArray(["value"]);
+  const table = new Table(cols);
+  const { rows } = decodeArrow(tableToIPC(table, "stream"));
+  expect(rows[0].ext).toBe("+010000-01-02");
+  expect(typeof rows[0].sentinel).toBe("string");
+  expect(Object.getPrototypeOf(rows[0])).toBeNull();
+  expect(rows[0]["__proto__"]).toBe("safe");
+  expect(rows[0]["toString"]).toBe("value");
+});

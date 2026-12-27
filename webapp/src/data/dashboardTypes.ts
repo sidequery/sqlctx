@@ -80,8 +80,8 @@ export function normalizeDashboardDocument(document: DashboardDocument): Dashboa
           },
           interactions: chart.interactions ? {
             ...chart.interactions,
-            brush: typeof brush === "object" ? { ...brush, fields: listValue<FieldRef>(brush.fields) } : brush,
-            select: typeof select === "object" ? { ...select, fields: listValue<FieldRef>(select.fields) } : select,
+            brush: typeof brush === "object" && brush !== null ? { ...brush, fields: listValue<FieldRef>(brush.fields) } : brush,
+            select: typeof select === "object" && select !== null ? { ...select, fields: listValue<FieldRef>(select.fields) } : select,
           } : undefined,
         };
       }),

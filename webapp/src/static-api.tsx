@@ -40,6 +40,13 @@ function mount(container: Element, node: ReactNode) {
   flushSync(() => root!.render(node));
 }
 
+export function unmountContainer(container: Element) {
+  const root = roots.get(container);
+  if (!root) return;
+  roots.delete(container);
+  root.unmount();
+}
+
 function rowsOf(query: Query) {
   return query.result?.sample_rows ?? query.result?.rows ?? [];
 }

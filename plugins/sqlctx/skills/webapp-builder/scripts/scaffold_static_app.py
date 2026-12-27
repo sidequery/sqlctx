@@ -93,12 +93,29 @@ def _browser_safe_spec(spec: dict[str, Any], candidate: dict[str, Any]) -> dict[
     }
 
 
+def _reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write through symlink: {path}")
+
+
+def _write_text_safe(path: Path, content: str) -> None:
+    _reject_symlink(path)
+    path.write_text(content, encoding="utf-8")
+
+
+def _copy_file_safe(source: Path, destination: Path) -> None:
+    _reject_symlink(source)
+    _reject_symlink(destination)
+    shutil.copyfile(source, destination)
+
+
 def _write_app_spec(path: Path, spec: dict[str, Any], candidate: dict[str, Any]) -> None:
-    path.write_text(json.dumps(_browser_safe_spec(spec, candidate), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_text_safe(path, json.dumps(_browser_safe_spec(spec, candidate), indent=2, sort_keys=True) + "\n")
 
 
 def _write_index(path: Path, title: str, model_name: str) -> None:
-    path.write_text(
+    _write_text_safe(
+        path,
         _render_template(
             "index.html",
             {
@@ -106,12 +123,11 @@ def _write_index(path: Path, title: str, model_name: str) -> None:
                 "TITLE": html.escape(title, quote=True),
             },
         ),
-        encoding="utf-8",
     )
 
 
 def _write_app(path: Path) -> None:
-    path.write_text(_render_template("app.js", {}), encoding="utf-8")
+    _write_text_safe(path, _render_template("app.js", {}))
 
 
 def scaffold(args: argparse.Namespace) -> None:
@@ -121,15 +137,17 @@ def scaffold(args: argparse.Namespace) -> None:
     _require_query(candidate, "metric_totals")
     _require_query(candidate, "dimension_leaderboard")
 
+    _reject_symlink(args.output)
     output_dir = args.output.resolve()
     data_dir = output_dir / "data"
+    _reject_symlink(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
 
     _write_app_spec(data_dir / "app-spec.json", spec, candidate)
     _write_index(output_dir / "index.html", args.title or f"{candidate['model']} Dashboard", candidate["model"])
     distribution_root = STATIC_COMPONENT_ROOT.parent.parent / "ui-dist"
-    shutil.copyfile(distribution_root / "sqlctx-ui.css", output_dir / "styles.css")
-    shutil.copyfile(distribution_root / "sqlctx-ui-static.js", output_dir / "sqlctx-ui-static.js")
+    _copy_file_safe(distribution_root / "sqlctx-ui.css", output_dir / "styles.css")
+    _copy_file_safe(distribution_root / "sqlctx-ui-static.js", output_dir / "sqlctx-ui-static.js")
     _write_app(output_dir / "app.js")
 
 

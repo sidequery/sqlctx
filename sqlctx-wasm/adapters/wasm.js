@@ -18,8 +18,9 @@ export { interpolateParams };
  * @param {string} opts.models  sqlctx YAML model definitions (the generated SCHEMA_YAML).
  * @param {(sql: string) => Promise<Record<string, unknown>[]>} opts.execute  Runs SQL, returns rows.
  * @param {string|URL} [opts.wasmUrl]  Override the wasm binary location.
+ * @param {string} [opts.dialect]  Optional target SQL dialect for string literal escaping in `runSql`.
  */
-export async function createWasmTransport({ models, execute, wasmUrl } = {}) {
+export async function createWasmTransport({ models, execute, wasmUrl, dialect } = {}) {
   if (typeof models !== "string") throw new Error("createWasmTransport requires { models } as a YAML string");
   if (typeof execute !== "function") throw new Error("createWasmTransport requires { execute } as a SQL runner");
   const runtime = await createSqlctxRuntime(wasmUrl ? { wasmUrl } : {});
@@ -29,7 +30,7 @@ export async function createWasmTransport({ models, execute, wasmUrl } = {}) {
       return execute(runtime.compile(models, query));
     },
     async runSql(sql, params, paramTypes) {
-      const text = params ? interpolateParams(sql, params, paramTypes) : sql;
+      const text = params != null || sql.includes("{{") ? interpolateParams(sql, params, paramTypes, { dialect }) : sql;
       return execute(runtime.rewrite(models, text));
     },
   };

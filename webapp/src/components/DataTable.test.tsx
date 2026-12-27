@@ -25,6 +25,29 @@ describe("columnTotal", () => {
   test("returns NaN when no value is numeric", () => {
     expect(Number.isNaN(columnTotal(ROWS, "name", "sum"))).toBe(true);
   });
+
+  test("ignores null, undefined, empty strings, and booleans", () => {
+    const mixed = [
+      { v: 10 },
+      { v: null },
+      { v: undefined },
+      { v: "" },
+      { v: "   " },
+      { v: false },
+      { v: true },
+      { v: 20 },
+    ];
+    expect(columnTotal(mixed, "v", "sum")).toBe(30);
+    expect(columnTotal(mixed, "v", "avg")).toBe(15);
+    expect(columnTotal(mixed, "v", "min")).toBe(10);
+    expect(columnTotal(mixed, "v", "max")).toBe(20);
+  });
+
+  test("handles large tables without overflowing the call stack", () => {
+    const big = Array.from({ length: 200_000 }, (_, i) => ({ v: i + 1 }));
+    expect(columnTotal(big, "v", "min")).toBe(1);
+    expect(columnTotal(big, "v", "max")).toBe(200_000);
+  });
 });
 
 describe("DataTable", () => {
