@@ -200,12 +200,12 @@ pub(crate) fn check(sql: &str, dialect: DialectType) -> Result<()> {
                     }
                 }
             }
-            TokenType::End if !prev_is_dot => {
-                if delimiters.last().map(|(kind, _)| *kind) == Some(DelimiterKind::Case) {
-                    if let Some((_, prev_ops)) = delimiters.pop() {
-                        parent_operators_sum -= prev_ops;
-                        operators = prev_ops;
-                    }
+            TokenType::End
+                if !prev_is_dot && matches!(delimiters.last(), Some((DelimiterKind::Case, _))) =>
+            {
+                if let Some((_, prev_ops)) = delimiters.pop() {
+                    parent_operators_sum -= prev_ops;
+                    operators = prev_ops;
                 }
             }
             _ => {}
