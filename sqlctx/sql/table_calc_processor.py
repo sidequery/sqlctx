@@ -4,10 +4,10 @@ Table calculations are applied to query results after they're fetched from the d
 """
 
 import ast
-from decimal import Decimal
 import math
 import operator
 import re
+from decimal import Decimal
 
 from sqlctx.core.table_calculation import TableCalculation
 

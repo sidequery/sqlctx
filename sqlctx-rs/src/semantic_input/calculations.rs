@@ -423,7 +423,7 @@ pub(super) fn wrap(
             "rank" => {
                 let position = quote(&format!("{prefix}position"));
                 let boundary = quote(&format!("{prefix}boundary"));
-                let rank_order = format!("ORDER BY {value} DESC, {ordinal}");
+                let rank_order = format!("ORDER BY {field} DESC NULLS LAST, {ordinal}");
                 let rank_cte = format!("{prefix}rank{index}");
                 ctes.push(format!("{rank_cte} AS (SELECT *, ROW_NUMBER() OVER ({rank_order}) AS {position}, CASE WHEN {field} IS DISTINCT FROM LAG({field}) OVER ({rank_order}) THEN 1 ELSE 0 END AS {boundary} FROM {previous})"));
                 previous = rank_cte;

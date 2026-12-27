@@ -89,7 +89,8 @@ def render_sql(
     from sqlglot import exp
 
     target = sqlglot.Dialect.get_or_raise(dialect)
-    if target.generator_class.NULL_ORDERING_SUPPORTED is not True:
+    # Compiled SQLGlot exposes the class attribute as a descriptor.
+    if target.generator().NULL_ORDERING_SUPPORTED is not True:
         return expression.sql(dialect=dialect, **options)
 
     if not pin_non_window_order and not any(True for _ in expression.find_all(exp.Window)):

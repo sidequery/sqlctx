@@ -16,7 +16,6 @@ from sqlglot import exp
 from sqlglot.tokens import TokenType
 
 from sqlctx.sql.aggregation_detection import _ANONYMOUS_AGGREGATE_FUNCTIONS
-from sqlctx.sql.fragment import mask_sql_literals_comments_and_quoted_identifiers
 
 _PROTECTED_PREFIX = "__sqlctx_lookml_fragment_"
 
@@ -271,8 +270,7 @@ def _tsql_bracket_identifier_end(sql: str, start: int) -> int | None:
             if not inner or inner.strip().isdigit():
                 return None
             if any(
-                marker in inner
-                for marker in ("${", "{{", "{%", "{model}", "'", "\n", ";", "--", "/*", ",", "[", "(")
+                marker in inner for marker in ("${", "{{", "{%", "{model}", "'", "\n", ";", "--", "/*", ",", "[", "(")
             ):
                 return None
             return i + 1
@@ -959,8 +957,10 @@ def fold_lookml_aggregate_filters(sql: str, filters: list[str], *, force: bool =
     """
     parsed = parse_lookml_expression(sql)
     parsed_filters = [parse_lookml_expression(filter_sql) for filter_sql in filters]
-    if parsed is None or not _tree_fold_is_safe(parsed.tree) or any(
-        not _predicate_fragment_is_safe(filter_sql, item) for filter_sql, item in zip(filters, parsed_filters)
+    if (
+        parsed is None
+        or not _tree_fold_is_safe(parsed.tree)
+        or any(not _predicate_fragment_is_safe(filter_sql, item) for filter_sql, item in zip(filters, parsed_filters))
     ):
         return None
     forbidden_markers = "\n".join((parsed.protected.text, *filters))

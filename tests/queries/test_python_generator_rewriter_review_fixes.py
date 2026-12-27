@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, date, datetime
 
 import pytest
 import sqlglot
-from sqlglot import exp
 
 from sqlctx import Dimension, Metric, Model, Relationship, SecurityError, SecurityPolicy, SemanticLayer
 from sqlctx.core.relative_date import RelativeDateRange
+from sqlctx.core.segment import Segment
+from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.core.table_calculation import TableCalculation
 from sqlctx.core.time_intelligence import TimeComparison, TrailingPeriod, generate_time_comparison_sql
 from sqlctx.sql.aggregation_detection import expression_has_aggregate
@@ -284,6 +285,106 @@ def test_semi_additive_default_month_granularity_and_with_totals():
     assert len(totals) == 1
     assert totals[0][1] == 300.0
 
+    layer.graph.add_table_calculation(TableCalculation(name="position", type="rank", field="balance"))
+    ranked = layer.query(
+        metrics=["balances.balance"],
+        dimensions=["balances.snapshot_date"],
+        with_totals=True,
+        order_by=["balances.snapshot_date ASC NULLS LAST"],
+        table_calculations=["position"],
+    ).fetchall()
+    assert ranked == [
+        (date(2024, 1, 1), 200, 0, 3),
+        (date(2024, 2, 1), 300, 0, 1),
+        (None, 300, 1, 1),
+    ]
+
+
+@pytest.mark.parametrize("groupings", [None, ["account"]])
+def test_raw_snapshot_detail_survives_totals(groupings):
+    layer = SemanticLayer(engine="python", fallback=False)
+    layer.add_model(
+        Model(
+            name="history",
+            table="history",
+            primary_key="id",
+            dimensions=[
+                Dimension(name="snapshot", type="categorical"),
+                Dimension(name="account", type="categorical"),
+            ],
+            metrics=[
+                Metric(
+                    name="balance",
+                    agg="sum",
+                    sql="amount",
+                    non_additive_dimension="snapshot",
+                    non_additive_window_groupings=groupings,
+                )
+            ],
+        )
+    )
+    layer.adapter.execute(
+        "create table history(id int, account int, snapshot date, amount int); "
+        "insert into history values (1, 1, '2024-01-01', 10), (2, 1, '2024-01-02', 20), (3, 2, '2024-01-01', 5)"
+    )
+    rows = layer.query(
+        metrics=["history.balance"],
+        dimensions=["history.snapshot"],
+        with_totals=True,
+        order_by=["history.snapshot ASC NULLS LAST"],
+    ).fetchall()
+    assert rows == [(date(2024, 1, 1), 15, 0), (date(2024, 1, 2), 20, 0), (None, 25 if groupings else 20, 1)]
+
+    query = dict(metrics=["history.balance"], dimensions=["history.account"], dialect="tsql")
+    zero = layer.compile(**query, limit=0, offset=3)
+    parsed = sqlglot.parse_one(zero, read="tsql")
+    assert parsed.args["limit"].expression.this == "0"
+    assert parsed.args.get("offset") is None
+    assert "TOP" in zero and "FETCH" not in zero
+    positive = layer.compile(**query, limit=2, offset=3)
+    assert "OFFSET 3 ROWS FETCH NEXT 2 ROWS ONLY" in positive
+
+
+def test_nullable_join_filter_time_fields_do_not_change_grouping_or_precision():
+    layer = _orders_customers_layer()
+    customers = layer.graph.get_model("customers")
+    customers.dimensions.append(Dimension(name="signed_up", type="time", granularity="day", sql="created"))
+    layer.adapter.execute("alter table customers add column created timestamp")
+    layer.adapter.execute("update customers set created = timestamp '2024-01-10 15:00:00' where id = 1")
+    assert layer.query(metrics=["orders.revenue"], filters=["customers.signed_up__month is null"]).fetchall() == [
+        (270,)
+    ]
+    cutoff = "coalesce(customers.signed_up, timestamp '2000-01-01') >= timestamp '2024-01-10 12:00:00'"
+    assert layer.query(metrics=["orders.revenue"], filters=[cutoff]).fetchall() == [(150,)]
+    assert layer.query(metrics=["orders.revenue"], dimensions=["customers.signed_up"], filters=[cutoff]).fetchall() == [
+        (date(2024, 1, 10), 150)
+    ]
+
+
+def test_raw_timestamp_axis_localizes_before_mtd_partition():
+    graph = SemanticGraph()
+    graph.add_model(
+        Model(
+            name="sales",
+            table="sales",
+            primary_key="id",
+            dimensions=[Dimension(name="ts", type="time")],
+            metrics=[
+                Metric(name="revenue", agg="sum", sql="amount"),
+                Metric(name="mtd", type="cumulative", sql="sales.revenue", grain_to_date="month"),
+            ],
+        )
+    )
+    layer = SemanticLayer(engine="python", fallback=False)
+    layer.adapter.execute(
+        "create table sales(id int, ts timestamp, amount int); "
+        "insert into sales values (1,'2024-01-31 23:00:00',100), (2,'2024-02-01 02:00:00',50), (3,'2024-02-01 08:00:00',25)"
+    )
+    generator = SQLGenerator(graph, timezone="America/New_York")
+    for field in ["sales.ts", "sales.ts__hour"]:
+        sql = generator.generate(metrics=["sales.mtd"], dimensions=[field], order_by=[field])
+        assert [row[2] for row in layer.adapter.execute(sql).fetchall()] == [100, 150, 25]
+
 
 def test_cumulative_grain_to_date_no_double_timezone_localization():
     layer = SemanticLayer(engine="python", fallback=False)
@@ -351,7 +452,9 @@ def test_relative_date_ast_preserves_compound_or_and_non_time_columns():
 
 def test_postgres_safe_divide_and_prior_period_quarter():
     layer = _orders_customers_layer()
-    layer.add_metric(Metric(name="rev_per_order", type="ratio", numerator="orders.revenue", denominator="orders.order_count"))
+    layer.add_metric(
+        Metric(name="rev_per_order", type="ratio", numerator="orders.revenue", denominator="orders.order_count")
+    )
     sql_pg = layer.compile(metrics=["rev_per_order"], dialect="postgres")
     assert "DOUBLE PRECISION" in sql_pg
     sql_tsql = layer.compile(metrics=["rev_per_order"], dialect="tsql")
@@ -364,16 +467,16 @@ def test_postgres_safe_divide_and_prior_period_quarter():
     assert TrailingPeriod(amount=2, unit="quarter").get_sql_interval() == "INTERVAL '6 month'"
 
 
-def test_multistep_conversion_enforces_window_and_resolves_step_dimensions():
+def test_multistep_conversion_rejects_window_and_resolves_step_dimensions():
     layer = SemanticLayer(engine="python", fallback=False)
-    funnel = Metric.model_construct(
+    definition = dict(
         name="funnel",
         type="conversion",
         entity="user_id",
         steps=["ev_name = 'signup'", "ev_name = 'purchase'"],
-        conversion_window="2 days",
-        filters=None,
     )
+    with pytest.raises(ValueError, match="cannot specify both 'steps' and 'conversion_window'"):
+        Metric(**definition, conversion_window="2 days")
     events_model = Model(
         name="events",
         table="events",
@@ -384,9 +487,8 @@ def test_multistep_conversion_enforces_window_and_resolves_step_dimensions():
             Dimension(name="ev_name", type="categorical", sql="raw_event_type"),
             Dimension(name="ts", type="time", granularity="day", sql="ts"),
         ],
-        metrics=[],
+        metrics=[Metric(**definition)],
     )
-    events_model.metrics.append(funnel)
     layer.add_model(events_model)
     layer.adapter.execute(
         """
@@ -399,8 +501,8 @@ def test_multistep_conversion_enforces_window_and_resolves_step_dimensions():
         """
     )
     rows = layer.query(metrics=["events.funnel"]).fetchall()
-    # User 1 converts within 2 days; user 2 converts after 9 days (outside window)
-    assert rows == [(2, 2, 1, 1)]
+    # Both users completed the steps in chronological order.
+    assert rows == [(2, 2, 2, 2)]
 
 
 def test_model_name_with_cte_substring_not_corrupted():
@@ -442,7 +544,7 @@ def test_render_sql_skips_unsupported_null_ordering_and_nested_subquery_order():
 
 
 def test_frozen_time_preserves_ctes_aliases_struct_keys_and_handles_overflow():
-    now = datetime(2026, 5, 10, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
     cte_sql = "WITH current_date AS (SELECT 1 AS x) SELECT * FROM current_date"
     assert "CAST(" not in freeze_current_time(cte_sql, "duckdb", now=now)
 
@@ -503,9 +605,7 @@ def test_rewriter_cross_grain_metric_filter_rollup_not_unsoundly_pushed():
 def test_rewriter_semantic_islands_union_expression_cte_and_nested_subquery():
     layer = _orders_customers_layer()
     # Metric-first UNION ALL
-    rows_union = layer.sql(
-        "SELECT revenue, region FROM orders UNION ALL SELECT revenue, region FROM orders"
-    ).fetchall()
+    rows_union = layer.sql("SELECT revenue, region FROM orders UNION ALL SELECT revenue, region FROM orders").fetchall()
     assert len(rows_union) == 4
 
     # Expression query inside CTE island
@@ -622,9 +722,9 @@ def test_table_calc_rank_nulls_last_and_formula_safety():
     assert [row[2] for row in ranked] == [1, 2, 5, 2, 4]
 
     # Huge exponent rejected (does not hang/DoS)
-    calced, _ = TableCalculationProcessor([TableCalculation(name="p", type="formula", expression="${a} ** 999999")]).process(
-        [(2,)], ["a"]
-    )
+    calced, _ = TableCalculationProcessor(
+        [TableCalculation(name="p", type="formula", expression="${a} ** 999999")]
+    ).process([(2,)], ["a"])
     assert calced[0][1] is None
 
 
@@ -712,3 +812,74 @@ def test_ossie_clickhouse_wide_and_discovery_and_relational_guards():
             layer.graph,
             dialect="duckdb",
         )
+
+
+def test_relative_dates_respect_nested_text_and_outer_typed_expressions():
+    layer = _orders_customers_layer()
+    layer.clock = lambda: datetime(2024, 2, 10, 12, tzinfo=UTC)
+    layer.adapter.execute(
+        "create table labels(id int, label varchar); insert into labels values (1, 'today'), (3,'other')"
+    )
+    layer.graph.get_model("orders").segments.append(
+        Segment(name="todays_labels", sql="id in (select id from labels where label = 'today')")
+    )
+    for expr in (
+        "cast(orders.order_date as date)",
+        "cast(orders.order_date as timestamp)",
+        "date_trunc('day', orders.order_date)",
+    ):
+        rows = layer.query(
+            metrics=["orders.revenue"],
+            segments=["orders.todays_labels"],
+            filters=[f"{expr} = 'last month'"],
+        ).fetchall()
+        assert rows == [(50,)]
+    layer.adapter.execute("update orders set status = 'today' where id = 4")
+    assert layer.query(metrics=["orders.revenue"], filters=["cast(orders.status as varchar) = 'today'"]).fetchall() == [
+        (200,)
+    ]
+
+
+def test_aliased_cte_distinct_on_keeps_outer_choice():
+    layer = _orders_customers_layer()
+    sql = (
+        "with f as (select region, status from orders) "
+        "select distinct on (q.region) q.region, q.status from f q order by q.region, q.status"
+    )
+    assert layer.sql(sql).fetchall() == [("EU", "paid"), ("US", "paid")]
+
+
+def test_model_reference_case_matches_cte_capture_and_dialect_quoting():
+    layer = _orders_customers_layer()
+    layer.adapter.execute("alter table orders rename to raw_orders")
+    layer.graph.get_model("orders").table = "raw_orders"
+    for name in ["orders", "ORDERS"]:
+        sql = f"with raw_orders as (select 1 as amount) select revenue from {name}"
+        assert layer.sql(sql).fetchall() == [(420,)]
+    rewriter = QueryRewriter(layer.graph, dialect="postgres", use_rust_rewriter=False)
+    physical = 'select id from "Orders"'
+    assert rewriter.rewrite(physical) == physical
+    assert "SUM(" in rewriter.rewrite("select revenue from ORDERS").upper()
+
+
+def test_explain_clause_subqueries_matches_execution():
+    layer = _orders_customers_layer()
+    layer.adapter.execute("create table targets (r double); insert into targets values (420), (999)")
+    rewriter = QueryRewriter(layer.graph, use_rust_rewriter=False)
+    for predicate, expected in [
+        ("r in (select revenue from orders)", [(420,)]),
+        ("exists (select revenue from orders)", [(420,), (999,)]),
+    ]:
+        sql = f"select r from targets where {predicate} order by r"
+        plan = rewriter.explain(sql)
+        assert plan.rewritten_sql == rewriter.rewrite(sql)
+        assert len(plan.semantic_islands) == 1
+        assert layer.adapter.execute(plan.rewritten_sql).fetchall() == expected
+
+
+def test_filtered_window_on_semantic_metric_preserves_aggregate_head():
+    layer = _orders_customers_layer()
+    rows = layer.sql(
+        "select region, sum(revenue) filter (where region = 'US') over () as us_total from orders order by region"
+    ).fetchall()
+    assert rows == [("EU", 320), ("US", 320)]

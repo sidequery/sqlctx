@@ -159,6 +159,7 @@ def test_helper_names_do_not_shadow_physical_tables(layer):
     layer.graph.models["samples"].table = "__SQLCTX_CALC_base"
     actual = layer.query(**query).fetchall()
     assert_rows(actual, expected)
+    assert_rows(actual, DATA["expected"])
 
 
 def test_python_wrapper_has_no_hidden_columns_or_numeric_identifier_injection():

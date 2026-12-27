@@ -154,9 +154,7 @@ def compile_ossie_discovery(sql: str, graph, dialect: str = "duckdb") -> str | N
             continue
         names = _COLUMNS if kind == "columns" else _TABLES
         current_catalog = (
-            exp.Anonymous(this="currentDatabase", expressions=[])
-            if dialect == "clickhouse"
-            else exp.CurrentCatalog()
+            exp.Anonymous(this="currentDatabase", expressions=[]) if dialect == "clickhouse" else exp.CurrentCatalog()
         )
         rows = []
         for catalog, scope, relation, columns, _ in relations:

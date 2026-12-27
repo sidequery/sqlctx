@@ -86,7 +86,9 @@ def _is_measure_name_token(token: Token) -> bool:
         return True
     if token.token_type in _NON_MEASURE_NAME_TOKENS:
         return False
-    return bool(token.text) and (token.text[0].isalpha() or token.text[0] == "_") and token.text.replace("_", "").isalnum()
+    return (
+        bool(token.text) and (token.text[0].isalpha() or token.text[0] == "_") and token.text.replace("_", "").isalnum()
+    )
 
 
 def extract_inline_declarations(sql: str, dialect: str) -> tuple[str, dict[str, str]]:

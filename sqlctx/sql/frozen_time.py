@@ -156,6 +156,44 @@ def _ast_current_time_summary(query: exp.Query) -> tuple[dict[str, int], set[str
     return counts, shadowed_bare
 
 
+def _unbound_bare_calls(sql: str, tokens: list[Token], dialect: str, names: set[str]) -> set[int]:
+    """Locate bare calls when an input alias may also name a date or timestamp.
+
+    SQLGlot parses bare keywords as functions without token spans. In this
+    ambiguous case only, parse those tokens as identifiers to recover both
+    their original offsets and the relations visible at each reference.
+    """
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
+    marked = [
+        Token(TokenType.IDENTIFIER, token.text, token.line, token.col, token.start, token.end)
+        if token.token_type in _CALL_NAME_TYPES
+        and token.text.lower() in names
+        and (index + 1 == len(tokens) or tokens[index + 1].token_type != TokenType.L_PAREN)
+        else token
+        for index, token in enumerate(tokens)
+    ]
+    calls = set()
+    try:
+        query = Dialect.get_or_raise(dialect).parser().parse(marked, sql)[0]
+        if query is None:
+            return set()
+        for scope in traverse_scope(query):
+            visible = set()
+            for relation, source in scope.selected_sources.values():
+                columns = relation.alias_column_names
+                if not columns and isinstance(source, Scope):
+                    columns = source.outer_columns or source.expression.named_selects
+                visible.update(name.lower() for name in columns)
+            for column in scope.find_all(exp.Column):
+                if not column.table and column.name.lower() in names - visible:
+                    calls.add(column.this.meta.get("start"))
+    except SqlglotError:
+        # If binding fails, preserve ambiguous bare references.
+        return set()
+    return calls
+
+
 def freeze_current_time(
     sql: str,
     dialect: str,
@@ -201,6 +239,7 @@ def freeze_current_time(
     if ast_counts["date"] == 0 and ast_counts["timestamptz"] == 0:
         return sql
 
+    unbound = _unbound_bare_calls(sql, tokens, dialect, shadowed_bare) if shadowed_bare else set()
     if now is None:
         now = datetime.now(UTC)
     elif now.tzinfo is None:
@@ -210,7 +249,12 @@ def freeze_current_time(
     replacements: list[tuple[int, int, str]] = []
     index = 0
     while index < len(tokens):
-        call = _match_call(tokens, index, ast_counts=ast_counts, shadowed_bare=shadowed_bare)
+        call = _match_call(
+            tokens,
+            index,
+            ast_counts=ast_counts,
+            shadowed_bare=None if tokens[index].start in unbound else shadowed_bare,
+        )
         if call is None:
             index += 1
             continue

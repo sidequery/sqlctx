@@ -652,19 +652,22 @@ class QueryRewriter:
         self._raise_on_user_cte_name_collision(parsed)
 
         # Check if this is a CTE-based query or has subqueries
-        has_ctes = parsed.args.get("with_") is not None
-        has_subquery_in_from = self._has_subquery_in_from(parsed)
-        has_subquery_in_joins = any(isinstance(join.this, exp.Subquery) for join in (parsed.args.get("joins") or []))
-        has_clause_subquery = bool(
-            self._current_select_clause_subqueries(parsed) or self._current_select_clause_exists(parsed)
-        )
-
-        if has_ctes or has_subquery_in_from or has_subquery_in_joins or has_clause_subquery:
+        if self._has_nested_query(parsed):
             # Handle CTEs and subqueries
             return cache_result(self._rewrite_with_ctes_or_subqueries(parsed))
 
         # Otherwise, treat as simple semantic layer query
         return cache_result(self._rewrite_simple_query(parsed))
+
+    def _has_nested_query(self, select: exp.Select) -> bool:
+        """Use the same recursive rewrite path when planning and explaining a SELECT."""
+        return bool(
+            select.args.get("with_")
+            or self._has_subquery_in_from(select)
+            or any(isinstance(join.this, exp.Subquery) for join in select.args.get("joins") or [])
+            or self._current_select_clause_subqueries(select)
+            or self._current_select_clause_exists(select)
+        )
 
     def _bind_ctes(self, parsed: exp.Expression, calls: Sequence[_YardstickAggregateCall] = ()) -> exp.Expression:
         """Resolve CTE names before any table is treated as a semantic model."""
@@ -679,7 +682,7 @@ class QueryRewriter:
         mark_cte_references(parsed)
         renames = rename_captured_ctes(
             parsed,
-            is_model=lambda table: table.name in self.graph.models or table.name == "metrics",
+            is_model=self._table_is_semantic_model,
             source_names=self._model_source_names,
         )
         parsed.meta["sqlctx_cte_renames"] = renames
@@ -702,17 +705,19 @@ class QueryRewriter:
                     continue
         return names
 
-    def _resolve_model_name(self, table_name: str) -> str | None:
-        """Resolve a SQL table name to a canonical semantic model name (case-insensitively)."""
-        if not table_name:
+    def _resolve_model_name(self, identifier: exp.Identifier) -> str | None:
+        """Resolve a table using the dialect's rules for quoted and unquoted names."""
+        if not isinstance(identifier, exp.Identifier):
             return None
-        if table_name in self.graph.models:
-            return table_name
-        lowered = table_name.lower()
-        if lowered == "metrics":
+        name = identifier.name
+        if name in self.graph.models:
+            return name
+        dialect = sqlglot.Dialect.get_or_raise(self.dialect)
+        normalized = dialect.normalize_identifier(identifier.copy()).name
+        if normalized == dialect.normalize_identifier(exp.to_identifier("metrics")).name:
             return "metrics"
         for model_name in self.graph.models:
-            if model_name.lower() == lowered:
+            if dialect.normalize_identifier(exp.to_identifier(model_name, quoted=False)).name == normalized:
                 return model_name
         return None
 
@@ -723,7 +728,7 @@ class QueryRewriter:
         def add_table(table_expr: exp.Expression | None) -> None:
             if not isinstance(table_expr, exp.Table) or is_cte_reference(table_expr):
                 return
-            model_name = self._resolve_model_name(table_expr.name)
+            model_name = self._resolve_model_name(table_expr.this)
             if model_name is not None:
                 aliases[table_expr.alias_or_name] = model_name
                 aliases[table_expr.name] = model_name
@@ -896,11 +901,7 @@ class QueryRewriter:
         self._expand_semantic_stars(parsed)
         self._raise_on_user_cte_name_collision(parsed)
 
-        has_ctes = parsed.args.get("with_") is not None
-        has_subquery_in_from = self._has_subquery_in_from(parsed)
-        has_subquery_in_joins = any(isinstance(join.this, exp.Subquery) for join in (parsed.args.get("joins") or []))
-
-        if has_ctes or has_subquery_in_from or has_subquery_in_joins:
+        if self._has_nested_query(parsed):
             return self._explain_ctes_or_subqueries(sql, parsed)
 
         explicit_join_filters = []
@@ -1545,7 +1546,11 @@ class QueryRewriter:
         rejected_rules: dict[str, str],
     ) -> _WrappedOptimization | None:
         rule_name = "dimension_distinct_wrapper"
-        if not parsed.args.get("distinct"):
+        distinct = parsed.args.get("distinct")
+        if not distinct:
+            return None
+        if distinct.args.get("on") is not None:
+            rejected_rules[rule_name] = "DISTINCT ON selects one row per key and must keep its outer ordering"
             return None
         if plan.metrics:
             rejected_rules[rule_name] = "inner semantic query projects metrics"
@@ -1878,7 +1883,9 @@ class QueryRewriter:
             rejected_rules,
         )
         if outer_order_by is None:
-            rejected_rules[rule_name] = rejected_rules.get("safe_order_pushdown", "outer QUALIFY order is not supported")
+            rejected_rules[rule_name] = rejected_rules.get(
+                "safe_order_pushdown", "outer QUALIFY order is not supported"
+            )
             return None
         if outer_order_by and outer_order_by != order_by:
             rejected_rules[rule_name] = "outer ORDER BY differs from QUALIFY row_number order"
@@ -2815,7 +2822,10 @@ class QueryRewriter:
         if not order_clause:
             return []
 
-        if self._extract_limit(source.inner_select) is not None or self._extract_offset(source.inner_select) is not None:
+        if (
+            self._extract_limit(source.inner_select) is not None
+            or self._extract_offset(source.inner_select) is not None
+        ):
             rejected_rules["safe_order_pushdown"] = "inner semantic query already has LIMIT or OFFSET"
             return None
 
@@ -5854,7 +5864,6 @@ class QueryRewriter:
         context_dimensions: list[dict[str, str]] = []
         model = self.graph.get_model(model_name)
         seen_signatures: set[tuple[str, str]] = set()
-        wildcard_source = single_model_scope and self.dialect == "duckdb" and self._yardstick_view_has_wildcard(model)
 
         for raw_group_expr in group_expressions:
             expanded_group_expressions = self._expand_group_expression_for_yardstick_context(raw_group_expr)
@@ -6295,7 +6304,9 @@ class QueryRewriter:
                     )
                     if replacement:
                         expr = replacement[0]
-                        return exp.Paren(this=expr) if not isinstance(expr, (exp.Column, exp.Paren, exp.Literal)) else expr
+                        return (
+                            exp.Paren(this=expr) if not isinstance(expr, (exp.Column, exp.Paren, exp.Literal)) else expr
+                        )
                     if outer_target is not None:
                         if node.table == model_name:
                             node.set("table", exp.to_identifier(model_alias))
@@ -6305,7 +6316,10 @@ class QueryRewriter:
                             elif joined_visibility is not None:
                                 owner = joined_visibility._owner(node)
                                 if owner:
-                                    node.set("table", exp.to_identifier(model_alias if owner == model_alias.lower() else owner))
+                                    node.set(
+                                        "table",
+                                        exp.to_identifier(model_alias if owner == model_alias.lower() else owner),
+                                    )
                                 elif (
                                     signature_for_source(node) == outer_target
                                     or node.name.lower() in joined_visibility.merged_keys
@@ -7255,7 +7269,9 @@ class QueryRewriter:
                             f"CTE name '{gen_cte.alias}' conflicts with an internally "
                             f"generated name. Please choose a different CTE name."
                         )
-                gen_with.set("expressions", [cte.copy() for cte in original_with.expressions] + list(gen_with.expressions))
+                gen_with.set(
+                    "expressions", [cte.copy() for cte in original_with.expressions] + list(gen_with.expressions)
+                )
                 if original_with.args.get("recursive"):
                     gen_with.set("recursive", True)
             else:
@@ -7317,7 +7333,7 @@ class QueryRewriter:
                 if (
                     column.table
                     and column.table.lower() not in local_lower
-                    and self._resolve_model_name(column.table) is None
+                    and self._resolve_model_name(column.args["table"]) is None
                 ):
                     return True
         return False
@@ -7349,7 +7365,7 @@ class QueryRewriter:
     def _table_is_semantic_model(self, table_expr: exp.Expression | None) -> bool:
         if not isinstance(table_expr, exp.Table) or is_cte_reference(table_expr):
             return False
-        resolved = self._resolve_model_name(table_expr.name)
+        resolved = self._resolve_model_name(table_expr.this)
         if resolved is None:
             return False
         if resolved == "metrics":
@@ -7427,12 +7443,11 @@ class QueryRewriter:
         if not from_clause or not isinstance(from_clause.this, exp.Table):
             raise ValueError("Explicit JOIN syntax is only supported from a semantic model table")
 
-        base_model = self._resolve_model_name(from_clause.this.name)
+        base_model = self._resolve_model_name(from_clause.this.this)
         if base_model is None or base_model not in self.graph.models:
             if any(self._table_is_semantic_model(join.this) for join in (select.args.get("joins") or [])):
                 raise ValueError(
-                    "Explicit JOINs involving semantic models require a semantic model in FROM "
-                    "or a semantic subquery."
+                    "Explicit JOINs involving semantic models require a semantic model in FROM or a semantic subquery."
                 )
             return []
 
@@ -7451,7 +7466,7 @@ class QueryRewriter:
                     "Use a semantic subquery first when joining arbitrary SQL."
                 )
 
-            joined_model = self._resolve_model_name(join.this.name)
+            joined_model = self._resolve_model_name(join.this.this)
             if joined_model is None or joined_model not in self.graph.models or is_cte_reference(join.this):
                 raise ValueError(
                     "Explicit JOINs from semantic models only support modeled semantic tables. "
@@ -7469,7 +7484,9 @@ class QueryRewriter:
             on_expr = join.args.get("on")
             using_cols = join.args.get("using")
             if using_cols:
-                using_pairs = {(col.name, col.name) for col in using_cols if isinstance(col, (exp.Column, exp.Identifier))}
+                using_pairs = {
+                    (col.name, col.name) for col in using_cols if isinstance(col, (exp.Column, exp.Identifier))
+                }
                 matched_using = any(
                     using_pairs == self._direct_relationship_key_pairs(other_model, joined_model)
                     for other_model in set(known_aliases.values())
@@ -7479,7 +7496,9 @@ class QueryRewriter:
                         f"Explicit JOIN ... USING from semantic model '{base_model}' to '{joined_model}' "
                         "does not match a declared relationship"
                     )
-            elif on_expr and not self._join_on_matches_relationship(on_expr, joined_model, source_aliases, known_aliases):
+            elif on_expr and not self._join_on_matches_relationship(
+                on_expr, joined_model, source_aliases, known_aliases
+            ):
                 raise ValueError(
                     f"Explicit JOIN from semantic model '{base_model}' to '{joined_model}' does not match a declared relationship"
                 )
@@ -7660,9 +7679,7 @@ class QueryRewriter:
                 if isinstance(item, exp.Alias)
                 and not (isinstance(item.this, exp.Column) and not item.this.table and item.this.name == item.alias)
             }
-            if having.find(exp.AggFunc) or any(
-                not column.table and column.name in aliases for column in having_cols
-            ):
+            if having.find(exp.AggFunc) or any(not column.table and column.name in aliases for column in having_cols):
                 return True
         for projection in select.expressions:
             node = projection.this if isinstance(projection, exp.Alias) else projection
@@ -7895,21 +7912,14 @@ class QueryRewriter:
                     # result, so their function head (e.g. SUM(...) OVER (...))
                     # must NOT be rewritten into an ad-hoc inner aggregate.
                     win = node.copy()
-                    win_this = win.this
-                    if win_this is not None:
-                        for arg_key, arg_val in list(win_this.args.items()):
-                            if isinstance(arg_val, exp.Expression):
-                                win_this.set(arg_key, transform_for_outer(arg_val, ordering=ordering, having=having))
-                            elif isinstance(arg_val, list):
-                                win_this.set(
-                                    arg_key,
-                                    [
-                                        transform_for_outer(v, ordering=ordering, having=having)
-                                        if isinstance(v, exp.Expression)
-                                        else v
-                                        for v in arg_val
-                                    ],
-                                )
+                    head = win.this
+                    # FILTER decorates the window aggregate. Its predicate reads
+                    # grouped values just like the function arguments.
+                    if isinstance(head, exp.Filter):
+                        head.set("expression", transform_for_outer(head.expression, ordering=ordering, having=having))
+                        head = head.this
+                    for child in list(head.iter_expressions()):
+                        child.replace(transform_for_outer(child, ordering=ordering, having=having))
                     for arg_key in ("partition_by", "order"):
                         arg_val = win.args.get(arg_key)
                         if isinstance(arg_val, exp.Expression):
@@ -8333,7 +8343,7 @@ class QueryRewriter:
         table_expr = from_clause.this
         if isinstance(table_expr, exp.Table):
             table_name = table_expr.name
-            resolved = self._resolve_model_name(table_name)
+            resolved = self._resolve_model_name(table_expr.this)
             return resolved if resolved is not None else table_name
 
         return None

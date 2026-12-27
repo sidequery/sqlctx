@@ -573,6 +573,13 @@ class SQLGenerator:
                         break
         return metric
 
+    def _groups_by_raw_snapshot(self, owner: str, field: str, parsed_dims) -> bool:
+        """A raw snapshot key already selects exactly one snapshot per detail row."""
+        if (f"{owner}.{field}", None) not in (parsed_dims or ()):
+            return False
+        dimension = self.graph.get_model(owner).get_dimension(field)
+        return not (dimension and dimension.type == "time" and dimension.granularity)
+
     def _plan_semi_additive(
         self,
         metrics: list[str],
@@ -684,18 +691,9 @@ class SQLGenerator:
             # still spans many snapshots per bucket, so it keeps the marker (partitioned
             # by the truncated bucket) -- otherwise a month-end-balance-style query silently
             # sums every daily snapshot in the month. Only the raw-grain case is additive.
-            grouped_by_non_additive_raw = False
-            for dim_ref, gran in parsed_dims or []:
-                if "." not in dim_ref:
-                    continue
-                dim_model, dim_name = dim_ref.split(".", 1)
-                if dim_model == owning_model and dim_name == metric.non_additive_dimension and gran is None:
-                    owner_model = self.graph.get_model(owning_model)
-                    dim_obj = owner_model.get_dimension(dim_name) if owner_model else None
-                    if dim_obj is None or dim_obj.type != "time" or not dim_obj.granularity:
-                        grouped_by_non_additive_raw = True
-                    break
-            if grouped_by_non_additive_raw and not with_totals:
+            if not with_totals and self._groups_by_raw_snapshot(
+                owning_model, metric.non_additive_dimension, parsed_dims
+            ):
                 continue
 
             window = getattr(metric, "non_additive_window", "max") or "max"
@@ -784,24 +782,28 @@ class SQLGenerator:
             if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
                 raise QueryValidationError(f"offset must be a non-negative integer, got {offset!r}")
 
-    def _pagination_clause(self, limit: int | None, offset: int | None, *, has_order_by: bool = False) -> str:
-        """Render validated LIMIT/OFFSET clauses in target dialect syntax."""
+    def _paginate_sql(self, sql: str, limit: int | None, offset: int | None, *, has_order_by: bool = False) -> str:
+        """Apply pagination to a complete SELECT, including T-SQL's prefix TOP form."""
         self._validate_pagination(limit, offset)
         if limit is None and offset is None:
-            return ""
+            return sql
         if self.dialect == "tsql":
+            if limit == 0:
+                # FETCH requires at least one row. TOP 0 preserves the result
+                # schema and makes any requested OFFSET irrelevant.
+                return _parse_fragment(sql, self.dialect).limit(0).sql(dialect=self.dialect)
             prefix = "" if has_order_by else "\nORDER BY (SELECT NULL)"
             offset_val = offset if offset is not None else 0
             clause = f"{prefix}\nOFFSET {offset_val} ROWS"
             if limit is not None:
                 clause += f" FETCH NEXT {limit} ROWS ONLY"
-            return clause
+            return sql + clause
         clause = ""
         if limit is not None:
             clause += f"\nLIMIT {limit}"
         if offset is not None:
             clause += f"\nOFFSET {offset}"
-        return clause
+        return sql + clause
 
     def _physical_table(self, table: str) -> str:
         """Quote bare imported names while preserving SQL table expressions."""
@@ -1132,6 +1134,12 @@ class SQLGenerator:
         """Resolve a pushed semantic filter against the model's raw source."""
         model_name = model.name
         source_alias = "t" if model.sql else None
+        resolved_filter = replace_outside_sql_protected(filter_sql, "{model}", self._quote_identifier(model_name))
+        try:
+            parsed = _parse_fragment(resolved_filter, self.dialect)
+        except SqlglotError:
+            return resolved_filter
+
         # For correlated references inside subqueries when selecting from a physical table,
         # keep the physical table alias instead of stripping to an unqualified column
         # (which would silently rebind to the inner subquery's FROM table).
@@ -1143,11 +1151,6 @@ class SQLGenerator:
                     correlated_alias = parsed_tbl.alias or parsed_tbl.name
             except SqlglotError:
                 correlated_alias = None
-        resolved_filter = replace_outside_sql_protected(filter_sql, "{model}", self._quote_identifier(model_name))
-        try:
-            parsed = _parse_fragment(resolved_filter, self.dialect)
-        except SqlglotError:
-            return resolved_filter
 
         def _is_in_nested_query(node: exp.Expression) -> bool:
             parent = node.parent
@@ -1791,6 +1794,8 @@ class SQLGenerator:
             )
 
         self._validate_pagination(limit, offset)
+        if self.dialect == "tsql" and limit == 0:
+            offset = None  # SQLGlot emits TOP 0 only without OFFSET.
         metrics = metrics or []
         for reference in metrics:
             metric = self.graph.metrics.get(reference)
@@ -1902,6 +1907,11 @@ class SQLGenerator:
         from sqlctx.core.relative_date import RelativeDateRange
 
         def _is_time_column_expr(node: exp.Expression) -> bool:
+            node = node.unnest()
+            if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc, exp.DatetimeTrunc)):
+                return True
+            if isinstance(node, exp.Cast):
+                return node.to.this in exp.DataType.TEMPORAL_TYPES - {exp.DataType.Type.TIME, exp.DataType.Type.TIMETZ}
             if not isinstance(node, exp.Column):
                 return False
             col_name = node.name
@@ -1933,7 +1943,7 @@ class SQLGenerator:
             # If it is an undeclared/raw column (e.g. standalone filter test), allow rewrite.
             return not matched_any
 
-        _REL_OP_MAP = {
+        relative_operators = {
             exp.EQ: "=",
             exp.NEQ: "<>",
             exp.GT: ">",
@@ -1943,7 +1953,10 @@ class SQLGenerator:
         }
 
         def _rewrite_relative_date_node(node: exp.Expression) -> exp.Expression:
-            op = _REL_OP_MAP.get(type(node))
+            if isinstance(node, exp.Query):
+                # A replacement copy prunes SQLGlot's traversal of this scope.
+                return node.copy()
+            op = relative_operators.get(type(node))
             if op is None:
                 return node
             lhs, rhs = node.this, node.expression
@@ -2110,9 +2123,7 @@ class SQLGenerator:
         # Plan semi-additive handling. A non-empty plan forces the live CTE path;
         # pre-aggregation routing is skipped because rollups do not encode snapshots.
         semi_additive_plan = (
-            self._plan_semi_additive(
-                planned_metrics, model_names[0], model_names, parsed_dims, with_totals=with_totals
-            )
+            self._plan_semi_additive(planned_metrics, model_names[0], model_names, parsed_dims, with_totals=with_totals)
             if model_names and not ungrouped
             else {}
         )
@@ -2253,24 +2264,37 @@ class SQLGenerator:
         for model_name, column_names in custom_join_cols_by_model.items():
             metric_filter_cols_by_model.setdefault(model_name, set()).update(column_names)
 
-        # Ensure dimensions referenced in outer-query filters (e.g. window dims)
-        # are included in the relevant CTE SELECT lists.
+        # Keep filter-only time grains out of the query's grouping. A bare
+        # timestamp predicate reads the raw value, even when SELECT buckets it.
+        cte_dimensions = list(parsed_dims)
+        raw_filter_dimensions: dict[str, set[str]] = {}
         for filter_expr in main_query_filters:
             try:
                 parsed = _parse_fragment(filter_expr, self.dialect)
-                for column in parsed.find_all(exp.Column):
-                    if column.table:
-                        model_name = column.table.removesuffix("_cte")
-                        if model_name in all_models:
-                            if model_name not in metric_filter_cols_by_model:
-                                metric_filter_cols_by_model[model_name] = set()
-                            metric_filter_cols_by_model[model_name].add(column.name)
             except SqlglotError:
-                logging.debug(
-                    "Failed to parse outer filter for column extraction: %s",
-                    filter_expr,
-                    exc_info=True,
-                )
+                logging.debug("Failed to parse outer filter for column extraction: %s", filter_expr, exc_info=True)
+                continue
+            for column in parsed.find_all(exp.Column):
+                if not column.table or _column_is_bound_in_select(column, self.dialect):
+                    continue
+                model_name = column.table.removesuffix("_cte")
+                if model_name not in all_models:
+                    continue
+                model = self.graph.get_model(model_name)
+                dim = model.get_dimension(column.name)
+                if dim and dim.type == "time" and dim.granularity and not dim.window:
+                    raw_filter_dimensions.setdefault(model_name, set()).add(dim.name)
+                    continue
+                if dim is None and "__" in column.name and not model.get_metric(column.name):
+                    base, grain = column.name.rsplit("__", 1)
+                    base_dim = model.get_dimension(base)
+                    if base_dim and base_dim.type == "time":
+                        base_dim.with_granularity(grain)  # validate before rendering the requested grain
+                        ref = (f"{model_name}.{base}", grain)
+                        if ref not in cte_dimensions:
+                            cte_dimensions.append(ref)
+                        continue
+                metric_filter_cols_by_model.setdefault(model_name, set()).add(column.name)
 
         # Build CTEs for all models with pushed-down filters
         cte_sqls = []
@@ -2279,12 +2303,13 @@ class SQLGenerator:
             metric_filter_cols = metric_filter_cols_by_model.get(model_name)
             cte_sql = self._build_model_cte(
                 model_name,
-                parsed_dims,
+                cte_dimensions,
                 planned_metrics,
                 model_filters if model_filters else None,
                 order_by=order_by,
                 all_models=all_models,
                 metric_filter_columns=metric_filter_cols,
+                raw_filter_dimensions=raw_filter_dimensions.get(model_name),
                 ungrouped=ungrouped,
                 semi_additive=semi_additive_plan.get(model_name),
             )
@@ -3220,6 +3245,7 @@ class SQLGenerator:
         metric_filter_columns: set[str] | None = None,
         ungrouped: bool = False,
         semi_additive: dict[str, tuple[str, str, tuple[str, ...] | None]] | None = None,
+        raw_filter_dimensions: set[str] | None = None,
     ) -> str:
         """Build CTE SQL for a model with optional filter pushdown.
 
@@ -3231,6 +3257,7 @@ class SQLGenerator:
             order_by: Order by fields (for determining needed dimensions)
             all_models: All models in query (for determining if joins needed)
             metric_filter_columns: Columns needed for metric-level filters
+            raw_filter_dimensions: Time fields needed before their default truncation
             ungrouped: Whether the query is returning raw ungrouped rows
             semi_additive: Per-measure snapshot plans owned by this model. Their
                 time/grouping dimensions are projected for the nested snapshot stage.
@@ -3443,6 +3470,16 @@ class SQLGenerator:
                 dim_sql = replace_model_placeholder(dim_sql)
                 select_cols.append(f"{dim_sql} AS {self._quote_alias(dimension.name)}")
                 columns_added.add(dimension.name)
+
+        for field in sorted(raw_filter_dimensions or ()):
+            # Reuse the unbucketed key if a join already requires this field.
+            alias = self._key_projection_name(model_name, field)
+            if alias not in columns_added:
+                dimension = model.get_dimension(field)
+                self._ensure_sql_dimension(model_name, dimension)
+                raw_sql = replace_model_placeholder(self._dimension_base_expr(dimension))
+                select_cols.append(f"{raw_sql} AS {self._quote_alias(alias)}")
+                columns_added.add(alias)
 
         # Project raw un-truncated snapshot keys for semi-additive time dimensions
         # whose default granularity truncates their regular projection.
@@ -4466,7 +4503,7 @@ class SQLGenerator:
             final_query += "\n" + exp.Order(expressions=order_clauses).sql(dialect=self.dialect)
 
         # Add LIMIT and OFFSET
-        final_query += self._pagination_clause(limit, offset, has_order_by=bool(order_by))
+        final_query = self._paginate_sql(final_query, limit, offset, has_order_by=bool(order_by))
 
         # Combine CTEs and main query
         cte_str = "WITH " + ",\n".join(preagg_ctes)
@@ -4580,11 +4617,16 @@ class SQLGenerator:
                 if len(parts) != 2:
                     return None
                 model_name, field_name = (part.name for part in parts)
+                if model_name not in models:
+                    model_name = model_name.removesuffix("_cte")
                 model_obj = models.get(model_name)
                 if model_obj is None:
                     return None
                 if model_obj.get_metric(field_name):
                     return self._cte_ref(model_name, f"{field_name}_raw")
+                dimension = model_obj.get_dimension(field_name)
+                if dimension and dimension.type == "time" and not dimension.window:
+                    return self._key_cte_ref(model_name, field_name)
                 return self._cte_ref(model_name, field_name)
 
             parsed_filter = rewrite_sql_column_spans(filter_expr, replace_field, dialect=self.dialect)
@@ -5105,9 +5147,7 @@ class SQLGenerator:
                 dim_obj = metric_model.get_dimension(field_name)
                 if dim_obj is not None and dim_obj.type == "time" and dim_obj.granularity:
                     cte_field = f"__sqlctx_snapshot_raw_{field_name}"
-            inner_selects.append(
-                f"{self._cte_ref(metric_model_name, cte_field)} AS {self._quote_alias(internal_name)}"
-            )
+            inner_selects.append(f"{self._cte_ref(metric_model_name, cte_field)} AS {self._quote_alias(internal_name)}")
 
         inner_query = select(*inner_selects).from_(self._quote_identifier(self._cte_name(base_model_name)))
         inner_query = self._add_join_paths_to_query(inner_query, base_model_name, other_models, models_with_filters)
@@ -5129,6 +5169,14 @@ class SQLGenerator:
                 internal_name = metric_internal_names[metric_name]
                 raw_ref = f"{rows_table}.{self._quote_identifier(internal_name)}"
                 snapshot = model_plan.get(metric.name)
+                # Raw details are already at one snapshot, including NULL keys.
+                # The total branch must independently select the first/last snapshot.
+                if (
+                    snapshot
+                    and include_dim_partitions
+                    and self._groups_by_raw_snapshot(metric_model_name, snapshot[0], parsed_dims)
+                ):
+                    snapshot = None
                 if snapshot is not None:
                     non_additive_dim, window, groupings = snapshot
                     time_ref = f"{rows_table}.{self._quote_identifier(snapshot_fields[non_additive_dim])}"
@@ -5139,24 +5187,12 @@ class SQLGenerator:
                         if ref not in partitions:
                             partitions.append(ref)
 
-                    if groupings:
-                        for grouping in groupings:
-                            add_partition(snapshot_fields[grouping])
-                        if include_dim_partitions:
-                            for idx, (dim_ref, gran) in enumerate(parsed_dims):
-                                if dim_ref == f"{metric_model_name}.{non_additive_dim}":
-                                    dim_obj = metric_model.get_dimension(non_additive_dim) if metric_model else None
-                                    if gran is not None or (
-                                        dim_obj is not None and dim_obj.type == "time" and dim_obj.granularity
-                                    ):
-                                        add_partition(dim_internal_names[idx])
-                    elif include_dim_partitions:
-                        for idx, (dim_ref, gran) in enumerate(parsed_dims):
-                            if dim_ref == f"{metric_model_name}.{non_additive_dim}" and gran is None:
-                                dim_obj = metric_model.get_dimension(non_additive_dim) if metric_model else None
-                                if dim_obj is None or dim_obj.type != "time" or not dim_obj.granularity:
-                                    continue
-                            add_partition(dim_internal_names[idx])
+                    for grouping in groupings or ():
+                        add_partition(snapshot_fields[grouping])
+                    if include_dim_partitions:
+                        for idx, (dim_ref, _) in enumerate(parsed_dims):
+                            if not groupings or dim_ref == f"{metric_model_name}.{non_additive_dim}":
+                                add_partition(dim_internal_names[idx])
 
                     aggregate = "MAX" if window == "max" else "MIN"
                     partition_sql = f"PARTITION BY {', '.join(partitions)}" if partitions else ""
@@ -5213,6 +5249,7 @@ class SQLGenerator:
 
         outer_selects: list[str] = []
         total_selects: list[str] = []
+        result_columns: list[str] = []
         output_aliases: dict[str, str] = {}
         for idx, (dim_ref, gran) in enumerate(parsed_dims):
             _model_name, dim_name = dim_ref.split(".", 1)
@@ -5222,6 +5259,7 @@ class SQLGenerator:
             source = f"{snapshot_table}.{self._quote_identifier(dim_internal_names[idx])}"
             outer_selects.append(f"{source} AS {self._quote_alias(alias)}")
             total_selects.append(f"NULL AS {self._quote_alias(alias)}")
+            result_columns.append(self._quote_alias(alias))
             output_aliases[full_ref] = alias
             output_aliases[dim_ref] = alias
             output_aliases[default_alias] = alias
@@ -5235,6 +5273,7 @@ class SQLGenerator:
             alias = aliases.get(metric_ref, metric.name)
             outer_selects.append(f"{value} AS {self._quote_alias(alias)}")
             total_selects.append(f"{value} AS {self._quote_alias(alias)}")
+            result_columns.append(self._quote_alias(alias))
             output_aliases[metric_ref] = alias
             output_aliases[metric.name] = alias
             metric_expressions.setdefault(metric.name, value)
@@ -5265,7 +5304,8 @@ class SQLGenerator:
             )
             sql = f"{detail_sql}\nUNION ALL\n{total_sql}"
             if order_by or limit is not None or offset is not None:
-                sql = f"SELECT * FROM (\n{sql}\n) AS {self._quote_alias('__sqlctx_totals')}"
+                columns = ", ".join([*result_columns, "_is_total"])
+                sql = f"SELECT {columns} FROM (\n{sql}\n) AS {self._quote_alias('__sqlctx_totals')}"
         else:
             sql = (
                 "SELECT\n  "
@@ -5288,7 +5328,7 @@ class SQLGenerator:
                 alias = output_aliases.get(field_ref, field_ref.split(".", 1)[-1])
                 order_exprs.append(f"{self._quote_alias(alias)}{direction}")
             sql += f"\nORDER BY {', '.join(order_exprs)}"
-        sql += self._pagination_clause(limit, offset, has_order_by=bool(order_by))
+        sql = self._paginate_sql(sql, limit, offset, has_order_by=bool(order_by))
         return sql
 
     def _build_main_select(
@@ -6667,7 +6707,6 @@ class SQLGenerator:
 
         # Order/limit/offset
         order_clause = self._specialized_order_clause(order_by, output_names)
-        pagination_clause = self._pagination_clause(limit, offset, has_order_by=bool(order_clause))
 
         sql = f"""SELECT
   {outer_select}
@@ -6678,9 +6717,9 @@ FROM (
   WHERE {where_clause}
   GROUP BY {inner_group}
 ) cohort_sub
-WHERE {having_clause}{group_by}{order_clause}{pagination_clause}"""
+WHERE {having_clause}{group_by}{order_clause}"""
 
-        return sql.strip()
+        return self._paginate_sql(sql.strip(), limit, offset, has_order_by=bool(order_clause))
 
     def _generate_retention_query(
         self,
@@ -6824,7 +6863,9 @@ WHERE {having_clause}{group_by}{order_clause}{pagination_clause}"""
 
         # Build granularity-specific date truncation and date diff (dialect-aware)
         if granularity == "day":
-            trunc_expr = f"CAST({self._date_trunc('day', ts_sql)} AS DATE)" if self.timezone else f"CAST({ts_sql} AS DATE)"
+            trunc_expr = (
+                f"CAST({self._date_trunc('day', ts_sql)} AS DATE)" if self.timezone else f"CAST({ts_sql} AS DATE)"
+            )
             diff_expr = self._date_diff("a.active_date", "c.cohort_date", "day")
             periods_label = "days_since"
         elif granularity == "week":
@@ -6881,8 +6922,6 @@ WHERE {having_clause}{group_by}{order_clause}{pagination_clause}"""
             or "\nORDER BY r.cohort_date, r.periods_since"
         )
 
-        pagination_clause = self._pagination_clause(limit, offset, has_order_by=True)
-
         # Use entity_sql for raw-table references, quoted entity_alias for CTE column names
         quoted_entity_alias = self._quote_identifier(entity_alias)
         entity_select = (
@@ -6921,9 +6960,9 @@ SELECT
   c.cohort_size,
   ROUND(r.active_users * 100.0 / c.cohort_size, 1) AS retention_pct
 FROM retention r
-JOIN cohort_sizes c USING (cohort_date){order_clause}{pagination_clause}"""
+JOIN cohort_sizes c USING (cohort_date){order_clause}"""
 
-        return sql.strip()
+        return self._paginate_sql(sql.strip(), limit, offset, has_order_by=bool(order_clause))
 
     def _conversion_groups(
         self, model, dimensions: list[str], fixed_outputs: list[str], source_expression: Callable[[str], str]
@@ -7133,7 +7172,6 @@ JOIN cohort_sizes c USING (cohort_date){order_clause}{pagination_clause}"""
             group_by = "\nGROUP BY\n  " + ",\n  ".join(str(i + 1) for i in range(len(dim_aliases)))
 
         order_clause = self._specialized_order_clause(order_by, [*dim_aliases, metric.name])
-        pagination_clause = self._pagination_clause(limit, offset, has_order_by=bool(order_clause))
         rate_expr = self._safe_divide_sql("COUNT(DISTINCT conversions.entity)", "COUNT(DISTINCT base_events.entity)")
         sql = f"""
 WITH base_events AS (
@@ -7161,10 +7199,10 @@ conversions AS (
 SELECT
 {dim_select}  {rate_expr} AS {self._quote_alias(metric.name)}
 FROM base_events
-LEFT JOIN conversions ON {join_condition}{group_by}{order_clause}{pagination_clause}
+LEFT JOIN conversions ON {join_condition}{group_by}{order_clause}
 """
 
-        return sql.strip()
+        return self._paginate_sql(sql.strip(), limit, offset, has_order_by=bool(order_clause))
 
     def _generate_multistep_conversion_query(
         self,
@@ -7205,19 +7243,8 @@ LEFT JOIN conversions ON {join_condition}{group_by}{order_clause}{pagination_cla
         if not _re.match(r"^[a-zA-Z_][a-zA-Z0-9_.]*$", metric.entity):
             raise ValueError(f"Invalid entity identifier: {metric.entity}")
 
-        # Parse and validate optional conversion_window
-        window_interval_sql: str | None = None
         if metric.conversion_window:
-            parsed_window = self._parse_period_interval(metric.conversion_window)
-            if parsed_window is None:
-                window_parts = metric.conversion_window.split()
-                w_num = window_parts[0] if window_parts else ""
-                w_unit = window_parts[1] if len(window_parts) > 1 else "days"
-                if not _re.match(r"^\d+$", w_num) or not _re.match(r"^[a-zA-Z]+$", w_unit):
-                    raise ValueError(f"Invalid conversion_window: {metric.conversion_window}")
-                window_interval_sql = self._build_interval(w_num, w_unit)
-            else:
-                window_interval_sql = self._build_interval(str(parsed_window[0]), parsed_window[1])
+            raise ValueError("conversion metric cannot specify both 'steps' and 'conversion_window'")
 
         # Find the model that owns this metric
         model = None
@@ -7346,32 +7373,22 @@ LEFT JOIN conversions ON {join_condition}{group_by}{order_clause}{pagination_cla
                 norm_step = later_step_sql(resolved_step)
 
                 # Step N: join source to step N-1, only consider events at or after prior step
-                # and within conversion_window from step_1_ts when configured.
                 prev = f"step_{i - 1}"
                 select_parts = [f"{entity_sql_s} AS entity", f"MIN({ts_sql_s}) AS step_{i}_ts"]
-                if window_interval_sql is not None:
-                    select_parts.append(f"{prev}.step_1_ts")
                 for _, internal, _ in groups:
                     select_parts.append(f"{prev}.{internal}")
                 select_str = ",\n    ".join(select_parts)
                 group_parts = [entity_sql_s]
-                if window_interval_sql is not None:
-                    group_parts.append(f"{prev}.step_1_ts")
                 for _, internal, _ in groups:
                     group_parts.append(f"{prev}.{internal}")
                 group_str = ",\n    ".join(group_parts)
-                window_join_cond = (
-                    f"\n    AND ({ts_sql_s}) <= {prev}.step_1_ts + {window_interval_sql}"
-                    if window_interval_sql is not None
-                    else ""
-                )
                 cte_parts.append(
                     f"step_{i} AS (\n"
                     f"  SELECT\n"
                     f"    {select_str}\n"
                     f"  FROM {from_clause_s}\n"
                     f"  JOIN {prev} ON {entity_sql_s} = {prev}.entity\n"
-                    f"    AND ({ts_sql_s}) >= {prev}.step_{i - 1}_ts{window_join_cond}\n"
+                    f"    AND ({ts_sql_s}) >= {prev}.step_{i - 1}_ts\n"
                     f"  WHERE ({norm_step}){filter_clause_s}\n"
                     f"  GROUP BY\n"
                     f"    {group_str}\n"
@@ -7414,15 +7431,14 @@ LEFT JOIN conversions ON {join_condition}{group_by}{order_clause}{pagination_cla
         # Assemble full query
         cte_str = ",\n".join(cte_parts)
         join_section = f"\n{join_str}" if join_parts else ""
-        pagination_clause = self._pagination_clause(limit, offset, has_order_by=bool(order_clause))
         sql = f"""
 WITH {cte_str}
 SELECT
   {final_select}
-FROM step_1{join_section}{final_group_by}{order_clause}{pagination_clause}
+FROM step_1{join_section}{final_group_by}{order_clause}
 """
 
-        return sql.strip()
+        return self._paginate_sql(sql.strip(), limit, offset, has_order_by=bool(order_clause))
 
     def _generate_with_window_functions(
         self,
@@ -8237,6 +8253,7 @@ FROM step_1{join_section}{final_group_by}{order_clause}{pagination_clause}
             # The primary temporal dimension supplies the progression axis.
             # Sorting periods by a metric changes their order, not their cohort.
             time_dimensions = []
+            bucketed_axes = set()
             for dim_ref, gran in parsed_dims:
                 dim_name = dim_ref.split(".")[1] if "." in dim_ref else dim_ref
                 model_name = dim_ref.split(".")[0] if "." in dim_ref else None
@@ -8245,7 +8262,10 @@ FROM step_1{join_section}{final_group_by}{order_clause}{pagination_clause}
                     if model:
                         dim = model.get_dimension(dim_name)
                         if dim and dim.type == "time":
-                            time_dimensions.append(f"base.{sql_identifier(dimension_aliases[dim_ref, gran])}")
+                            axis = f"base.{sql_identifier(dimension_aliases[dim_ref, gran])}"
+                            time_dimensions.append(axis)
+                            if gran or dim.granularity:
+                                bucketed_axes.add(axis)
             time_dim = time_dimensions[0] if time_dimensions else None
             progression_dim = time_dim
 
@@ -8340,11 +8360,10 @@ FROM step_1{join_section}{final_group_by}{order_clause}{pagination_clause}
                 window_value = f"{agg_func}({base_col}) OVER ({partition_clause}ORDER BY {time_dim} {frame})"
             elif metric.grain_to_date:
                 # Grain-to-date: MTD, QTD, YTD
-                # Partition by the grain period and order within it.
-                # time_dim is already localized in the inner CTE, so localize=False
-                # avoids shifting dates backwards a second time.
-                grain = metric.grain_to_date
-                partition = ", ".join([*partition_cols, self._date_trunc(grain, time_dim, localize=False)])
+                # Bucketed axes were localized in the inner CTE. Raw axes
+                # still need the query timezone for the calendar boundary.
+                period = self._date_trunc(metric.grain_to_date, time_dim, localize=time_dim not in bucketed_axes)
+                partition = ", ".join([*partition_cols, period])
 
                 window_value = f"{agg_func}({base_col}) OVER (PARTITION BY {partition} ORDER BY {time_dim} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
             elif metric.window:
@@ -8678,7 +8697,7 @@ FROM step_1{join_section}{final_group_by}{order_clause}{pagination_clause}
             outer_query += self._specialized_order_clause(resolved_order, output_names)
 
         # Add LIMIT and OFFSET if specified
-        outer_query += self._pagination_clause(limit, offset, has_order_by=bool(order_by))
+        outer_query = self._paginate_sql(outer_query, limit, offset, has_order_by=bool(order_by))
 
         return outer_query + metadata
 
@@ -9075,8 +9094,6 @@ FROM step_1{join_section}{final_group_by}{order_clause}{pagination_clause}
                 )
             order_by_clause = "\n" + exp.Order(expressions=order_clauses).sql(dialect=self.dialect)
 
-        limit_clause = self._pagination_clause(limit, offset, has_order_by=bool(order_by_clause))
-
         select_exprs_str = ",\n  ".join(select_exprs)
         remote_source = self._model_source_as(remote_model, remote_alias)
         remote_keys = [
@@ -9086,7 +9103,7 @@ FROM step_1{join_section}{final_group_by}{order_clause}{pagination_clause}
         remote_columns = ",\n    ".join([*remote_keys, *remote_projections])
         # Same population as raw planning: every stored fact group is kept and
         # an unmatched join key lands in a NULL dimension group.
-        return f"""SELECT
+        query = f"""SELECT
   {select_exprs_str}
 FROM {preagg_table} AS {quoted_rollup_alias}
 LEFT JOIN (
@@ -9094,7 +9111,8 @@ LEFT JOIN (
     {remote_columns}
   FROM {remote_source}
 ) AS {quoted_remote_alias}
-  ON {" AND ".join(join_conditions)}{group_by_clause}{order_by_clause}{limit_clause}"""
+  ON {" AND ".join(join_conditions)}{group_by_clause}{order_by_clause}"""
+        return self._paginate_sql(query, limit, offset, has_order_by=bool(order_by_clause))
 
     def _qualify_model_expression(self, expression_sql: str, model_name: str, alias: str) -> str:
         expression_sql = expression_sql.replace("{model}", alias)
@@ -9398,9 +9416,7 @@ LEFT JOIN (
             # >= build_range_end rows. Excluding the whole boundary bucket from the
             # batch leg and re-aggregating it from source in the fresh leg keeps the
             # two legs disjoint.
-            boundary = self._date_trunc(
-                preagg.granularity, f"CAST(({build_range_end}) AS TIMESTAMP)", localize=False
-            )
+            boundary = self._date_trunc(preagg.granularity, f"CAST(({build_range_end}) AS TIMESTAMP)", localize=False)
             batch_leg = f"SELECT * FROM {preagg_table} WHERE {time_col} < {boundary}"
             # Rebuild the NULL timestamp group from source. It cannot pass
             # the batch comparison and may have gained rows since refresh.
@@ -9476,16 +9492,13 @@ LEFT JOIN (
                 )
             order_by_clause = "\n" + exp.Order(expressions=order_clauses).sql(dialect=self.dialect)
 
-        # Build LIMIT/OFFSET clause
-        limit_clause = self._pagination_clause(limit, offset, has_order_by=bool(order_by_clause))
-
         # Combine into final query
         select_exprs_str = ",\n  ".join(select_exprs)
         query = f"""SELECT
   {select_exprs_str}
-FROM {from_clause}{where_clause}{group_by_clause}{having_clause}{order_by_clause}{limit_clause}"""
+FROM {from_clause}{where_clause}{group_by_clause}{having_clause}{order_by_clause}"""
 
-        return query
+        return self._paginate_sql(query, limit, offset, has_order_by=bool(order_by_clause))
 
     def _generate_instrumentation_comment(
         self, models: list[str], metrics: list[str], dimensions: list[str], used_preagg: bool = False

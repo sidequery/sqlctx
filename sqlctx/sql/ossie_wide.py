@@ -718,11 +718,7 @@ def compile_ossie_wide_extended(
         if order_clause is None or len(order_clause.expressions) != 1:
             _fail("E_INVALID_QUERY", "Malformed order_by extension")
         parsed = order_clause.expressions[0]
-        if any(
-            value is not None
-            for key, value in parsed.args.items()
-            if key not in {"this", "desc", "nulls_first"}
-        ):
+        if any(value is not None for key, value in parsed.args.items() if key not in {"this", "desc", "nulls_first"}):
             _fail("E_INVALID_QUERY", "Malformed order_by extension")
         reference = parsed.this
         if not isinstance(reference, exp.Column):

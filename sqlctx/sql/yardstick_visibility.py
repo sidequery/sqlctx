@@ -92,6 +92,7 @@ def normalize_join_scope(select: exp.Select, calls: dict, placeholders: set[str]
                 table.set("alias", exp.TableAlias(this=exp.to_identifier(reserved)))
     if not replacements:
         return
+
     def _is_shadowed_in_subquery(node: exp.Column, qualifier_lower: str) -> bool:
         scope = node.find_ancestor(exp.Select)
         while scope is not None and scope is not select:
