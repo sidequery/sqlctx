@@ -10,7 +10,6 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 
 def _ref(model_name: str, field_name: str) -> str:
@@ -102,7 +101,9 @@ def _execute_sample(layer: Any, sql: str, *, sample_rows: int) -> dict[str, Any]
             rows.append(row)
     finally:
         close = getattr(result, "close", None)
-        if callable(close):
+        # DuckDB and MotherDuck return the connection itself from execute().
+        # Only independent cursors/results belong to this individual sample.
+        if callable(close) and result is not getattr(layer.adapter, "raw_connection", None):
             close()
     return {
         "columns": columns,
@@ -318,8 +319,9 @@ def inspect_layer(args: argparse.Namespace) -> dict[str, Any]:
 
     connection = args.connection
     if args.db:
-        resolved_db = str(Path(args.db).resolve())
-        connection = f"duckdb:///{quote(resolved_db, safe='/:')}"
+        from sqlctx.db.duckdb import DuckDBAdapter
+
+        connection = DuckDBAdapter(path=str(Path(args.db).resolve()))
 
     layer = SemanticLayer(connection=connection) if connection else SemanticLayer()
     try:
@@ -337,7 +339,9 @@ def inspect_layer(args: argparse.Namespace) -> dict[str, Any]:
         execute = bool(args.execute or args.require_execute)
         if args.execute and not connection:
             execute = False
-            warnings.append("--execute was requested without --db or --connection, so sample query execution was skipped.")
+            warnings.append(
+                "--execute was requested without --db or --connection, so sample query execution was skipped."
+            )
         if args.require_execute and not connection:
             execute = False
             warnings.append(
@@ -355,7 +359,9 @@ def inspect_layer(args: argparse.Namespace) -> dict[str, Any]:
                     "default_grain": getattr(model, "default_grain", None),
                     "dimensions": [_field_summary(dim, model_name=model_name) for dim in dimensions],
                     "metrics": [_field_summary(metric, model_name=model_name) for metric in metrics],
-                    "relationships": [_relationship_summary(rel) for rel in (getattr(model, "relationships", None) or [])],
+                    "relationships": [
+                        _relationship_summary(rel) for rel in (getattr(model, "relationships", None) or [])
+                    ],
                 }
             )
             candidates.append(
@@ -374,7 +380,9 @@ def inspect_layer(args: argparse.Namespace) -> dict[str, Any]:
 
         graph_metrics = []
         for metric_name, metric in sorted(layer.graph.metrics.items()):
-            graph_metrics.append(_field_summary(metric, model_name="metrics") | {"name": metric_name, "ref": metric_name})
+            graph_metrics.append(
+                _field_summary(metric, model_name="metrics") | {"name": metric_name, "ref": metric_name}
+            )
 
         return {
             "models_path": str(args.models.resolve()),

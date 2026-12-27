@@ -19,9 +19,19 @@ const schema = {
     orders: {
       dimensions: {
         status: { kind: "categorical", ts: "string" },
+        field__name: { kind: "categorical", ts: "string" },
+        ordered__at: { kind: "time", ts: "string", grains: ["month"] },
         created_at: { kind: "time", ts: "string", grains: ["day", "month"] },
       },
-      metrics: { revenue: { agg: "sum", ts: "number" }, order_count: { agg: "count", ts: "number" } },
+      metrics: {
+        revenue: { agg: "sum", ts: "number" },
+        order_count: { agg: "count", ts: "number" },
+        sum__num: { agg: "sum", ts: "number" },
+      },
+    },
+    returns: {
+      dimensions: { status: { kind: "categorical", ts: "string" } },
+      metrics: {},
     },
   },
   topMetrics: ["finance.revenue_per_order"],
@@ -149,6 +159,37 @@ assert(
   `serve.run uses a real model field to infer FROM, got: ${seenWithSchema[0]}`,
 );
 
+await serveWithSchema.run({
+  dimensions: ["orders.status", "orders.field__name", "orders.ordered__at__month"],
+  metrics: ["orders.sum__num"],
+  order_by: ["sum__num desc nulls last", "orders.status ASC"],
+});
+assert(
+  seenWithSchema.at(-1) === "SELECT orders.status, orders.field__name, orders.ordered__at__month, orders.sum__num FROM orders ORDER BY orders.sum__num DESC NULLS LAST, orders.status ASC",
+  "resolve exact double-underscore fields, final time grains and projected aliases",
+);
+await serveWithSchema.run({ metrics: ["orders.revenue"], order_by: ["revenue DESC"] });
+assert(seenWithSchema.at(-1).endsWith("ORDER BY orders.revenue DESC"), "bare projected metric order");
+
+for (const dialect of [undefined, "postgres", "duckdb", "snowflake"]) {
+  const transport = createServeTransport({ dialect, query: async (sql) => { seen.push(sql); return []; } });
+  const contains = dialect === "snowflake"
+    ? String.raw`CAST(orders.status AS VARCHAR) ILIKE '%50\\%%' ESCAPE '\\'`
+    : String.raw`CAST(orders.status AS VARCHAR) ILIKE '%50\%%' ESCAPE '\'`;
+  await transport.run({ metrics: ["orders.revenue"], filters: [contains] });
+  assert(seen.at(-1).endsWith(`WHERE (${contains})`), `Contains filter preserved for ${dialect}`);
+}
+for (const prefix of ["e", "E"]) {
+  const literal = String.raw`${prefix}'O\'Reilly {{ignored}}'`;
+  const sql = `SELECT orders.revenue FROM orders WHERE orders.status = ${literal} AND orders.region = {{region}}`;
+  await serve.runSql(sql, { region: "UK" });
+  assert(seen.at(-1) === sql.replace("{{region}}", "'UK'"), "escape string preserves literal braces and later parameters");
+}
+assert(
+  interpolateParams("period = {{periods}}", { periods: "2" }, { periods: "unquoted" }) === "period = 2",
+  "numeric LookML unquoted values remain numeric",
+);
+
 await serve.runSql("SELECT orders.revenue FROM orders WHERE orders.created_at >= {{ start }}", { start: "2024-01-01" });
 assert(/>= '2024-01-01'/.test(seen.at(-1)), `serve.runSql interpolates params, got: ${seen.at(-1)}`);
 
@@ -188,6 +229,8 @@ for (const [label, fn] of [
   ["NaN number", () => interpolateParams("a = {{ n }}", { n: Number.NaN })],
   ["Infinity number", () => interpolateParams("a = {{ n }}", { n: Number.POSITIVE_INFINITY })],
   ["unquoted SQL keyword", () => interpolateParams("a = {{ u }}", { u: "SELECT" }, { u: "unquoted" })],
+  ["unquoted malformed number", () => interpolateParams("a = {{ u }}", { u: "2.3.4" }, { u: "unquoted" })],
+  ["unquoted non-finite number", () => interpolateParams("a = {{ u }}", { u: "1e500" }, { u: "unquoted" })],
   ["unquoted double dot", () => interpolateParams("a = {{ u }}", { u: "a..b" }, { u: "unquoted" })],
   ["paramType mismatch number", () => interpolateParams("a = {{ n }}", { n: "1 OR 1=1" }, { n: "number" })],
   ["paramType mismatch yesno", () => interpolateParams("a = {{ b }}", { b: "maybe" }, { b: "yesno" })],
@@ -206,6 +249,9 @@ for (const [label, run] of [
   ["malicious ref", () => serve.run({ metrics: ["orders.revenue; DROP TABLE orders"] })],
   ["prototype ref against schema", () => serveWithSchema.run({ metrics: ["orders.toString"] })],
   ["malicious order_by", () => serve.run({ metrics: ["orders.revenue"], order_by: ["orders.revenue DESC; DROP TABLE orders"] })],
+  ["ambiguous order", () => serveWithSchema.run({ dimensions: ["orders.status", "returns.status"], order_by: ["status"] })],
+  ["unselected bare order", () => serveWithSchema.run({ metrics: ["orders.revenue"], order_by: ["status"] })],
+  ["unavailable grain", () => serveWithSchema.run({ dimensions: ["orders.ordered__at__year"] })],
   ["negative limit", () => serve.run({ metrics: ["orders.revenue"], limit: -1 })],
   ["float limit", () => serve.run({ metrics: ["orders.revenue"], limit: 1.5 })],
   ["string limit", () => serve.run({ metrics: ["orders.revenue"], limit: "5" })],

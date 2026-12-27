@@ -92,13 +92,18 @@ export function ExplorerProvider({
     if (initialSearch === undefined || initialSearch === appliedSearchRef.current) return;
     appliedSearchRef.current = initialSearch;
     const incoming = withoutQuestionMark(initialSearch);
+    // A router may coalesce B -> C -> B into just the final B. Acknowledging
+    // the current search also retires all earlier emits, including C.
+    if (incoming === withoutQuestionMark(searchForState(state))) {
+      emittedSearchesRef.current = [];
+      return;
+    }
     const emittedIndex = emittedSearchesRef.current.indexOf(incoming);
     if (emittedIndex !== -1) {
       emittedSearchesRef.current.splice(0, emittedIndex + 1);
       return;
     }
     emittedSearchesRef.current = [];
-    if (incoming === withoutQuestionMark(searchForState(state))) return;
     dispatch({ type: "hydrate", state: stateForSearch(initialSearch, catalog, dashboard, initial) });
   }, [initialSearch, state, catalog, dashboard, initial]);
 

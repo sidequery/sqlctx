@@ -74,7 +74,9 @@ export function initTheme(): void {
 }
 
 export function toggleTheme(): Theme {
-  const next: Theme = getTheme() === "dark" ? "light" : "dark";
+  // The applied theme is authoritative when persistence is unavailable.
+  const current = document.documentElement.dataset.theme ?? getTheme();
+  const next: Theme = current === "dark" ? "light" : "dark";
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(KEY, next);
   } catch {

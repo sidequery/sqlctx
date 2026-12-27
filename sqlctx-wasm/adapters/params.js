@@ -1,18 +1,6 @@
 // Shared SQL parameter interpolation for the wasm and serve transports.
 
-const BACKSLASH_ESCAPING_DIALECTS = new Set([
-  "clickhouse",
-  "bigquery",
-  "snowflake",
-  "spark",
-  "databricks",
-  "mysql",
-  "mariadb",
-  "hive",
-  "doris",
-  "starrocks",
-  "singlestore",
-]);
+import { mapSqlTokens, usesBackslashEscape } from "./sqlQuotes.js";
 
 const UNQUOTED_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 const STRICT_NUMBER_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -90,10 +78,6 @@ const SQL_KEYWORDS = new Set([
   "WITH",
 ]);
 
-function usesBackslashEscape(dialect) {
-  return typeof dialect === "string" && BACKSLASH_ESCAPING_DIALECTS.has(dialect.toLowerCase());
-}
-
 function escapeSqlString(text, dialect) {
   if (text.includes("\0")) {
     throw new Error("SQL string parameter must not contain NUL bytes");
@@ -108,6 +92,8 @@ function unquotedLiteral(value) {
   if (typeof value !== "string") {
     throw new Error(`Unquoted SQL param must be a string identifier, got ${typeof value}`);
   }
+  // LookML unquoted choices can be numeric strings (e.g. a period count).
+  if (STRICT_NUMBER_RE.test(value)) return formatNumberLiteral(value);
   if (!UNQUOTED_IDENTIFIER_RE.test(value)) {
     throw new Error(`Unquoted SQL param must be a valid SQL identifier: ${value}`);
   }
@@ -191,14 +177,6 @@ function sqlLiteral(value, type, dialect) {
   throw new Error(`Unsupported SQL param value type: ${typeof value}`);
 }
 
-function matchDollarQuoteTag(sql, index) {
-  if (sql[index] !== "$") return null;
-  const end = sql.indexOf("$", index + 1);
-  if (end === -1) return null;
-  const tag = sql.slice(index, end + 1);
-  return /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$$/.test(tag) ? tag : null;
-}
-
 /**
  * Substitute unquoted `{{ name }}` placeholders with escaped SQL literals while
  * leaving SQL string literals, quoted identifiers, and comments untouched.
@@ -207,123 +185,17 @@ function matchDollarQuoteTag(sql, index) {
  */
 export function interpolateParams(sql, params, paramTypes = {}, options = {}) {
   const dialect = options?.dialect;
-  const backslashEscape = usesBackslashEscape(dialect);
-  let out = "";
-  let i = 0;
-
-  while (i < sql.length) {
-    const ch = sql[i];
-    const next = sql[i + 1];
-
-    // Single-quoted string literal
-    if (ch === "'") {
-      let j = i + 1;
-      while (j < sql.length) {
-        if (backslashEscape && sql[j] === "\\" && j + 1 < sql.length) {
-          j += 2;
-          continue;
-        }
-        if (sql[j] === "'") {
-          if (sql[j + 1] === "'") {
-            j += 2;
-            continue;
-          }
-          j += 1;
-          break;
-        }
-        j += 1;
+  return mapSqlTokens(sql, {
+    backslashEscape: usesBackslashEscape(dialect),
+    formatParam(name) {
+      if (!params || typeof params !== "object" || !Object.hasOwn(params, name)) {
+        throw new Error(`Missing SQL param: ${name}`);
       }
-      out += sql.slice(i, j);
-      i = j;
-      continue;
-    }
-
-    // Double-quoted or backtick-quoted identifier
-    if (ch === '"' || ch === "`") {
-      const quote = ch;
-      let j = i + 1;
-      while (j < sql.length) {
-        if (backslashEscape && sql[j] === "\\" && j + 1 < sql.length) {
-          j += 2;
-          continue;
-        }
-        if (sql[j] === quote) {
-          if (sql[j + 1] === quote) {
-            j += 2;
-            continue;
-          }
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      out += sql.slice(i, j);
-      i = j;
-      continue;
-    }
-
-    // Dollar-quoted string literal (Postgres / DuckDB)
-    if (ch === "$") {
-      const tag = matchDollarQuoteTag(sql, i);
-      if (tag) {
-        const close = sql.indexOf(tag, i + tag.length);
-        const end = close === -1 ? sql.length : close + tag.length;
-        out += sql.slice(i, end);
-        i = end;
-        continue;
-      }
-    }
-
-    // Line comment
-    if (ch === "-" && next === "-") {
-      const newline = sql.indexOf("\n", i + 2);
-      const end = newline === -1 ? sql.length : newline + 1;
-      out += sql.slice(i, end);
-      i = end;
-      continue;
-    }
-
-    // Block comment (supports nesting)
-    if (ch === "/" && next === "*") {
-      let j = i + 2;
-      let depth = 1;
-      while (j < sql.length && depth > 0) {
-        if (sql[j] === "/" && sql[j + 1] === "*") {
-          depth += 1;
-          j += 2;
-        } else if (sql[j] === "*" && sql[j + 1] === "/") {
-          depth -= 1;
-          j += 2;
-        } else {
-          j += 1;
-        }
-      }
-      out += sql.slice(i, j);
-      i = j;
-      continue;
-    }
-
-    // Unquoted {{ name }} placeholder
-    if (ch === "{" && next === "{") {
-      const match = /^\{\{\s*(\w+)\s*\}\}/.exec(sql.slice(i));
-      if (match) {
-        const name = match[1];
-        if (!params || typeof params !== "object" || !Object.hasOwn(params, name)) {
-          throw new Error(`Missing SQL param: ${name}`);
-        }
-        const declaredType =
-          paramTypes && typeof paramTypes === "object" && Object.hasOwn(paramTypes, name)
-            ? paramTypes[name]
-            : undefined;
-        out += sqlLiteral(params[name], declaredType, dialect);
-        i += match[0].length;
-        continue;
-      }
-    }
-
-    out += ch;
-    i += 1;
-  }
-
-  return out;
+      const declaredType =
+        paramTypes && typeof paramTypes === "object" && Object.hasOwn(paramTypes, name)
+          ? paramTypes[name]
+          : undefined;
+      return sqlLiteral(params[name], declaredType, dialect);
+    },
+  });
 }

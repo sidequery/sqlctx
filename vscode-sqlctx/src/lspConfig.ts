@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 export const SQLCTX_SQL_FILE_GLOB = '**/*.sqlctx.sql';
@@ -10,6 +11,7 @@ export const SQLCTX_INSTALL_COMMAND = 'uv pip install "sqlctx[lsp]==0.14.0"';
 export type ServerCommand = {
   command: string;
   args: string[];
+  options?: { cwd: string };
 };
 
 export type StartupFailure = {
@@ -28,10 +30,11 @@ export type UserServerCommandSetting = {
   globalRemoteValue?: string;
 };
 
-export function buildServerCommand(command: string): ServerCommand {
+export function buildServerCommand(command: string, platform: NodeJS.Platform = process.platform): ServerCommand {
   return {
     command,
     args: ['lsp'],
+    ...(platform === 'win32' ? { options: { cwd: os.homedir() } } : {}),
   };
 }
 

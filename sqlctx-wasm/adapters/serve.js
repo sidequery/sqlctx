@@ -15,6 +15,7 @@
 // wasm transport for createClient.
 
 import { interpolateParams } from "./params.js";
+import { skipSqlQuoted, usesBackslashEscape } from "./sqlQuotes.js";
 
 export { interpolateParams };
 
@@ -64,16 +65,17 @@ function isKnownModelField(ref, schema, kind) {
   const model = schema.models[modelName];
   const rawField = ref.slice(dot + 1);
   if (rawField.includes(".")) return false;
-  const sep = rawField.indexOf("__");
-  const fieldName = sep === -1 ? rawField : rawField.slice(0, sep);
-  const grain = sep === -1 ? null : rawField.slice(sep + 2);
-  if (kind !== "dimension" && grain === null && hasOwn(model.metrics, fieldName)) return true;
-  if (kind !== "metric" && hasOwn(model.dimensions, fieldName)) {
-    if (grain === null) return true;
-    const dim = model.dimensions[fieldName];
-    return Array.isArray(dim?.grains) ? dim.grains.includes(grain) : IDENTIFIER_RE.test(grain);
-  }
-  return false;
+  // A double underscore may be part of an imported field's actual name.
+  if (kind !== "dimension" && hasOwn(model.metrics, rawField)) return true;
+  if (kind === "metric") return false;
+  if (hasOwn(model.dimensions, rawField)) return true;
+  const sep = rawField.lastIndexOf("__");
+  if (sep <= 0) return false;
+  const fieldName = rawField.slice(0, sep);
+  if (!hasOwn(model.dimensions, fieldName)) return false;
+  const dim = model.dimensions[fieldName];
+  const grain = rawField.slice(sep + 2);
+  return Array.isArray(dim?.grains) ? dim.grains.includes(grain) : dim?.kind === "time" && IDENTIFIER_RE.test(grain);
 }
 
 function isModelQualifiedRef(ref, schema) {
@@ -94,7 +96,7 @@ function validateRef(ref, schema, kind) {
   throw new Error(`Unknown semantic ${kind} reference: ${ref}`);
 }
 
-function validateOrderByItem(item, schema) {
+function validateOrderByItem(item, schema, refs) {
   if (typeof item !== "string") {
     throw new Error(`Invalid order_by entry: ${String(item)}`);
   }
@@ -102,18 +104,20 @@ function validateOrderByItem(item, schema) {
   if (!match) {
     throw new Error(`Invalid order_by expression: ${item}`);
   }
-  const ref = validateRef(match[1], schema, "any");
+  let ref = match[1];
+  if (schema && !ref.includes(".")) {
+    // A bare ORDER BY can refer to a selected output. Dotted top-level
+    // metrics keep their full output names, just as in the typed client.
+    const selected = refs.filter((field) =>
+      field === ref || (!schema.topMetrics?.includes(field) && field.endsWith("." + ref)),
+    );
+    if (selected.length > 1) throw new Error(`Ambiguous order_by reference: ${ref}`);
+    if (selected.length === 1) ref = selected[0];
+  }
+  validateRef(ref, schema, "any");
   const direction = match[2] ? ` ${match[2].toUpperCase()}` : "";
   const nulls = match[3] ? ` NULLS ${match[3].toUpperCase()}` : "";
   return `${ref}${direction}${nulls}`;
-}
-
-function matchDollarQuoteTag(sql, index) {
-  if (sql[index] !== "$") return null;
-  const end = sql.indexOf("$", index + 1);
-  if (end === -1) return null;
-  const tag = sql.slice(index, end + 1);
-  return /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$$/.test(tag) ? tag : null;
 }
 
 function validateFilterPass(filter, backslashEscape) {
@@ -123,43 +127,10 @@ function validateFilterPass(filter, backslashEscape) {
     const ch = filter[i];
     const next = filter[i + 1];
 
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      let j = i + 1;
-      let closed = false;
-      while (j < filter.length) {
-        if (backslashEscape && filter[j] === "\\" && j + 1 < filter.length) {
-          j += 2;
-          continue;
-        }
-        if (filter[j] === quote) {
-          if (filter[j + 1] === quote) {
-            j += 2;
-            continue;
-          }
-          j += 1;
-          closed = true;
-          break;
-        }
-        j += 1;
-      }
-      if (!closed) {
-        throw new Error(`Unterminated string or identifier in filter: ${filter}`);
-      }
-      i = j;
+    const quotedEnd = skipSqlQuoted(filter, i, backslashEscape);
+    if (quotedEnd !== -1) {
+      i = quotedEnd;
       continue;
-    }
-
-    if (ch === "$") {
-      const tag = matchDollarQuoteTag(filter, i);
-      if (tag) {
-        const close = filter.indexOf(tag, i + tag.length);
-        if (close === -1) {
-          throw new Error(`Unterminated dollar-quoted string in filter: ${filter}`);
-        }
-        i = close + tag.length;
-        continue;
-      }
     }
 
     if ((ch === "-" && next === "-") || (ch === "/" && next === "*") || (ch === "*" && next === "/")) {
@@ -201,22 +172,21 @@ function validateFilterPass(filter, backslashEscape) {
 /**
  * Validate a boolean filter predicate before wrapping it in `WHERE (...)`.
  * Rejects unbalanced parentheses, statement terminators, SQL comments,
- * unterminated literals, NUL bytes, and subquery/DDL/DML keywords under both
- * standard-SQL and backslash-escaping lexing rules.
+ * unterminated literals, NUL bytes, and subquery/DDL/DML keywords using the
+ * same input dialect as parameter interpolation.
  */
-function validateFilterExpression(filter) {
+function validateFilterExpression(filter, dialect) {
   if (typeof filter !== "string" || !filter.trim()) {
     throw new Error("Filter expression must be a non-empty string");
   }
   if (filter.includes("\0")) {
     throw new Error("Filter expression must not contain NUL bytes");
   }
-  validateFilterPass(filter, false);
-  validateFilterPass(filter, true);
+  validateFilterPass(filter, usesBackslashEscape(dialect));
   return filter;
 }
 
-function buildSemanticSql(query, schema) {
+function buildSemanticSql(query, schema, dialect) {
   // `skip_default_time_dimensions` is a structured-compile flag with no semantic-SQL
   // equivalent, so it is ignored here (see the best-effort note at the top of the file).
   // `ungrouped` DOES change row cardinality (raw rows vs grouped aggregate) and cannot be
@@ -242,11 +212,11 @@ function buildSemanticSql(query, schema) {
   }
   let sql = `SELECT ${refs.join(", ")} FROM ${fromModel}`;
   if (query.filters && query.filters.length) {
-    const validatedFilters = query.filters.map((filter) => `(${validateFilterExpression(filter)})`);
+    const validatedFilters = query.filters.map((filter) => `(${validateFilterExpression(filter, dialect)})`);
     sql += ` WHERE ${validatedFilters.join(" AND ")}`;
   }
   if (query.order_by && query.order_by.length) {
-    const validatedOrder = query.order_by.map((item) => validateOrderByItem(item, schema));
+    const validatedOrder = query.order_by.map((item) => validateOrderByItem(item, schema, refs));
     sql += ` ORDER BY ${validatedOrder.join(", ")}`;
   }
   if (query.limit != null) {
@@ -263,7 +233,7 @@ function buildSemanticSql(query, schema) {
  * @param {(sql: string) => Promise<Record<string, unknown>[]>} opts.query  Sends SQL to the server, returns rows.
  * @param {object} [opts.schema] Generated typed-client schema. When provided,
  * top-level dotted metric names are not mistaken for model-qualified fields.
- * @param {string} [opts.dialect] Optional target SQL dialect for string literal escaping in `runSql`.
+ * @param {string} [opts.dialect] Input SQL dialect for filter validation and parameter quoting (default standard SQL).
  */
 export function createServeTransport({ query, schema, dialect } = {}) {
   if (typeof query !== "function") {
@@ -271,7 +241,7 @@ export function createServeTransport({ query, schema, dialect } = {}) {
   }
   return {
     async run(structuredQuery) {
-      return query(buildSemanticSql(structuredQuery, schema));
+      return query(buildSemanticSql(structuredQuery, schema, dialect));
     },
     async runSql(sql, params, paramTypes) {
       const text = params != null || sql.includes("{{") ? interpolateParams(sql, params, paramTypes, { dialect }) : sql;

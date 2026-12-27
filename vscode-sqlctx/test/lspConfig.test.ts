@@ -1,3 +1,4 @@
+import * as os from 'node:os';
 import { describe, expect, test } from 'bun:test';
 import {
   SQLCTX_PYTHON_FILE_GLOBS,
@@ -48,9 +49,17 @@ describe('lspConfig', () => {
   });
 
   test('buildServerCommand uses sqlctx lsp args', () => {
-    expect(buildServerCommand('sqlctx')).toEqual({
+    expect(buildServerCommand('sqlctx', 'linux')).toEqual({
       command: 'sqlctx',
       args: ['lsp'],
+    });
+  });
+
+  test('buildServerCommand starts Windows servers in the user home directory', () => {
+    expect(buildServerCommand('sqlctx.exe', 'win32')).toEqual({
+      command: 'sqlctx.exe',
+      args: ['lsp'],
+      options: { cwd: os.homedir() },
     });
   });
 

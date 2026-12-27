@@ -119,6 +119,49 @@ def test_public_spec_allowlists_selected_data_and_excludes_inspection_metadata()
     assert public["app_candidates"][0]["queries"]["metric_totals"]["result"]["sample_rows"] == [{"count": 1}]
 
 
+def test_inspector_executes_every_sample_on_the_requested_duckdb_file(tmp_path: Path) -> None:
+    import duckdb
+
+    module = _load_script_module("inspect_layer.py", "webapp_inspector_duckdb")
+    db = tmp_path / "Sales données.duckdb"
+    with duckdb.connect(str(db)) as connection:
+        connection.execute("create table orders as select 1 as id, 'US' as region, 42 as amount")
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "orders.yml").write_text(
+        """models:
+  - name: orders
+    table: orders
+    primary_key: id
+    dimensions:
+      - {name: region, type: categorical, sql: region}
+    metrics:
+      - {name: revenue, agg: sum, sql: amount}
+""",
+        encoding="utf-8",
+    )
+
+    payload = module.inspect_layer(
+        SimpleNamespace(
+            connection=None,
+            db=db,
+            models=models,
+            execute=True,
+            require_execute=True,
+            max_metrics=2,
+            max_dimensions=2,
+            sample_rows=5,
+            leaderboard_dimension=None,
+        )
+    )
+
+    queries = payload["app_candidates"][0]["queries"]
+    assert queries["metric_totals"]["result"]["sample_rows"] == [{"revenue": 42}]
+    assert queries["dimension_leaderboard"]["result"]["sample_rows"] == [{"region": "US", "revenue": 42}]
+    assert queries["preview_rows"]["result"]["sample_rows"] == [{"region": "US"}]
+    assert list(tmp_path.glob("*.duckdb")) == [db]
+
+
 def test_execute_sample_uses_adapter_fetchone_without_fetchmany() -> None:
     module = _load_script_module("inspect_layer.py", "sqlctx_webapp_builder_inspect_layer")
     layer = SimpleNamespace(adapter=_Adapter())

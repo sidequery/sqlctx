@@ -1,4 +1,3 @@
-import * as os from 'node:os';
 import * as vscode from 'vscode';
 import {
   LanguageClient,
@@ -58,18 +57,10 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     }
   }
 
-  const baseCommand = buildServerCommand(resolvedCommand);
-  const serverOptions: ServerOptions =
-    process.platform === 'win32'
-      ? {
-          ...baseCommand,
-          transport: TransportKind.stdio,
-          options: { cwd: os.homedir() },
-        }
-      : {
-          ...baseCommand,
-          transport: TransportKind.stdio,
-        };
+  const serverOptions: ServerOptions = {
+    ...buildServerCommand(resolvedCommand),
+    transport: TransportKind.stdio,
+  };
 
   const clientOptions: LanguageClientOptions = {
     documentSelector: buildDocumentSelector(pythonEnabled),

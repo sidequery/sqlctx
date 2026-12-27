@@ -1,3 +1,4 @@
+import * as os from 'node:os';
 import { expect, mock, test } from 'bun:test';
 
 let trustListener: (() => void) | undefined;
@@ -60,7 +61,12 @@ test('activation refuses untrusted workspaces, registers trust listener, and cle
   // Subsequent activation succeeds once startup works
   shouldFailStart = false;
   await activate(context as never);
-  expect(construct.mock.calls.at(-1)?.[2]).toEqual({ command: '/opt/user/sqlctx', args: ['lsp'], transport: 0 });
+  expect(construct.mock.calls.at(-1)?.[2]).toEqual({
+    command: '/opt/user/sqlctx',
+    args: ['lsp'],
+    transport: 0,
+    ...(process.platform === 'win32' ? { options: { cwd: os.homedir() } } : {}),
+  });
   expect(start).toHaveBeenCalledTimes(2);
   await deactivate();
   expect(stop).toHaveBeenCalledTimes(1);

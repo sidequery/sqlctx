@@ -318,10 +318,7 @@ mod tests {
 
     #[test]
     fn dot_chains_and_size_caps_are_enforced() {
-        let dot_chain = format!(
-            "SELECT a{}",
-            ".b".repeat(MAX_OPERATORS + 1)
-        );
+        let dot_chain = format!("SELECT a{}", ".b".repeat(MAX_OPERATORS + 1));
         assert!(check(&dot_chain, DialectType::DuckDB).is_err());
 
         let oversized = format!("SELECT '{}'", "a".repeat(MAX_SQL_BYTES));

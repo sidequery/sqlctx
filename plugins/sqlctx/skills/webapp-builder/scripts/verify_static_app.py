@@ -168,22 +168,22 @@ def verify(args: argparse.Namespace) -> dict[str, Any]:
     checks["has_filter_pills_selector"] = 'data-testid="filter-pills"' in index_source
     checks["has_reset_control"] = 'data-action="reset"' in index_source
     checks["has_preview_selector"] = 'data-testid="data-preview"' in index_source
-    checks["wires_interactive_leaderboard"] = "interactive: true" in app_js_source and "onSelect: setFilter" in app_js_source
+    checks["wires_interactive_leaderboard"] = (
+        "interactive: true" in app_js_source and "onSelect: setFilter" in app_js_source
+    )
     checks["wires_interactive_metric_cards"] = "onSelect: ({ metric })" in app_js_source
-    checks["has_metric_data_binding"] = (
-        ("dataset.metric" in authored_source or "data-metric" in authored_source)
-        or ("renderMetricCards" in app_js_source and "data-metric" in component_js_source)
+    checks["has_metric_data_binding"] = ("dataset.metric" in authored_source or "data-metric" in authored_source) or (
+        "renderMetricCards" in app_js_source and "data-metric" in component_js_source
     )
     checks["has_dimension_data_binding"] = (
-        ("dataset.dimension" in authored_source or "data-dimension" in authored_source)
-        or ("renderLeaderboard" in app_js_source and "data-dimension" in component_js_source)
-    )
+        "dataset.dimension" in authored_source or "data-dimension" in authored_source
+    ) or ("renderLeaderboard" in app_js_source and "data-dimension" in component_js_source)
     checks["avoids_inner_html"] = (
-        _UNSAFE_JS_SINK_RE.search(authored_source) is None
-        and _INLINE_HTML_HANDLER_RE.search(index_source) is None
+        _UNSAFE_JS_SINK_RE.search(authored_source) is None and _INLINE_HTML_HANDLER_RE.search(index_source) is None
     )
     checks["sparkline_bounded_if_present"] = ".sdm-sparkline" not in authored_source or (
-        "overflow: hidden" in styles_source and ('setAttribute("viewBox"' in combined_source or "viewBox" in combined_source)
+        "overflow: hidden" in styles_source
+        and ('setAttribute("viewBox"' in combined_source or "viewBox" in combined_source)
     )
     checks["no_persistent_state_gallery"] = not all(
         text in authored_source

@@ -4,6 +4,7 @@
 // generator can feed the shared `sqlctx-wasm/client` runtime.
 
 import { createSqlctxRuntime } from "./index.js";
+import { mapSqlTokens, skipSqlQuoted } from "./adapters/sqlQuotes.js";
 
 const TIME_GRANULARITIES = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
 
@@ -338,41 +339,6 @@ function indexGraph(graph) {
   return { metrics, dimensions, models, paramType };
 }
 
-function matchDollarQuoteTag(sql, index) {
-  if (sql[index] !== "$") return null;
-  const end = sql.indexOf("$", index + 1);
-  if (end === -1) return null;
-  const tag = sql.slice(index, end + 1);
-  return /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$$/.test(tag) ? tag : null;
-}
-
-// Advance past a quoted SQL literal/identifier starting at `index`. Returns end index or -1.
-function skipSqlQuoted(sql, index) {
-  const ch = sql[index];
-  if (ch === "'" || ch === '"' || ch === "`") {
-    let j = index + 1;
-    while (j < sql.length) {
-      if (sql[j] === ch) {
-        if (sql[j + 1] === ch) {
-          j += 2;
-          continue;
-        }
-        return j + 1;
-      }
-      j += 1;
-    }
-    return sql.length;
-  }
-  if (ch === "$") {
-    const tag = matchDollarQuoteTag(sql, index);
-    if (tag) {
-      const close = sql.indexOf(tag, index + tag.length);
-      return close === -1 ? sql.length : close + tag.length;
-    }
-  }
-  return -1;
-}
-
 function stripComments(sql) {
   let out = "";
   let i = 0;
@@ -527,14 +493,16 @@ function splitProjections(list) {
     if (ch === "(") depth += 1;
     else if (ch === ")") depth -= 1;
     if (ch === "," && depth === 0) {
-      parts.push(current);
+      if (!current.trim()) throw new Error("Empty SELECT projection before comma");
+      parts.push(current.trim());
       current = "";
     } else {
       current += ch;
     }
   }
-  if (current.trim()) parts.push(current);
-  return parts.map((part) => part.trim()).filter(Boolean);
+  if (current.trim()) parts.push(current.trim());
+  if (!parts.length) throw new Error("Empty SELECT projection list");
+  return parts;
 }
 
 const FROM_KEYWORDS = /^(on|where|group|order|limit|having|join|left|right|inner|outer|full|cross|using|as)$/i;
@@ -619,73 +587,18 @@ function parseProjections(sql, index) {
 
 // Extract unique `{{ param }}` names outside SQL string literals and comments.
 function extractParamNames(sql) {
-  const names = [];
-  let i = 0;
-  while (i < sql.length) {
-    const quotedEnd = skipSqlQuoted(sql, i);
-    if (quotedEnd !== -1) {
-      i = quotedEnd;
-      continue;
-    }
-    if (sql[i] === "-" && sql[i + 1] === "-") {
-      const newline = sql.indexOf("\n", i + 2);
-      i = newline === -1 ? sql.length : newline + 1;
-      continue;
-    }
-    if (sql[i] === "/" && sql[i + 1] === "*") {
-      const end = sql.indexOf("*/", i + 2);
-      i = end === -1 ? sql.length : end + 2;
-      continue;
-    }
-    if (sql[i] === "{" && sql[i + 1] === "{") {
-      const match = /^\{\{\s*(\w+)\s*\}\}/.exec(sql.slice(i));
-      if (match) {
-        if (!names.includes(match[1])) names.push(match[1]);
-        i += match[0].length;
-        continue;
-      }
-    }
-    i += 1;
-  }
-  return names;
+  const names = new Set();
+  mapSqlTokens(sql, {
+    formatParam(name) {
+      names.add(name);
+      return "";
+    },
+  });
+  return [...names];
 }
 
 function stubParams(sql, index) {
-  let out = "";
-  let i = 0;
-  while (i < sql.length) {
-    const quotedEnd = skipSqlQuoted(sql, i);
-    if (quotedEnd !== -1) {
-      out += sql.slice(i, quotedEnd);
-      i = quotedEnd;
-      continue;
-    }
-    if (sql[i] === "-" && sql[i + 1] === "-") {
-      const newline = sql.indexOf("\n", i + 2);
-      const end = newline === -1 ? sql.length : newline + 1;
-      out += sql.slice(i, end);
-      i = end;
-      continue;
-    }
-    if (sql[i] === "/" && sql[i + 1] === "*") {
-      const end = sql.indexOf("*/", i + 2);
-      const close = end === -1 ? sql.length : end + 2;
-      out += sql.slice(i, close);
-      i = close;
-      continue;
-    }
-    if (sql[i] === "{" && sql[i + 1] === "{") {
-      const match = /^\{\{\s*(\w+)\s*\}\}/.exec(sql.slice(i));
-      if (match) {
-        out += PARAM_STUB[index.paramType.get(match[1])] || "'x'";
-        i += match[0].length;
-        continue;
-      }
-    }
-    out += sql[i];
-    i += 1;
-  }
-  return out;
+  return mapSqlTokens(sql, { formatParam: (name) => PARAM_STUB[index.paramType.get(name)] || "'x'" });
 }
 
 // Drop a leading DISTINCT/ALL modifier from the outer SELECT used for analysis (quote-aware).

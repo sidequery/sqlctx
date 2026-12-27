@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { createSqlctxRuntime } from "../index.js";
+import { interpolateParams } from "../adapters/params.js";
 import { extractSqlLiterals, generateClientSchema, generateSqlTypes } from "../codegen.js";
 
 function assert(condition, message) {
@@ -122,6 +123,27 @@ try {
   rejectedMalformed = true;
 }
 assert(rejectedMalformed, "malformed SQL should be rejected at generation time");
+
+for (const list of ["orders.status,,orders.revenue", "orders.status, /* removed */ ,orders.revenue", ",orders.status"]) {
+  let emptyProjection = false;
+  try {
+    await generateSqlTypes(TWO_MODELS, [`SELECT ${list} FROM orders`], { wasmUrl: wasmBytes });
+  } catch (error) {
+    emptyProjection = /Empty SELECT projection/.test(String(error));
+  }
+  assert(emptyProjection, `empty projection should fail before reconstructing ${list}`);
+}
+const escapedQuery = String.raw`SELECT orders.revenue FROM orders WHERE orders.status = E'O\'Reilly' AND orders.region = {{region}}`;
+const escapedTypes = await generateSqlTypes(TWO_MODELS, [escapedQuery], { wasmUrl: wasmBytes });
+assert(escapedTypes.includes(JSON.stringify(escapedQuery)), "original escape string stays in the generated key");
+assert(escapedTypes.includes('params: { "region": string }'), "parameter type after an escape string");
+assert(escapedTypes.includes('{"region":"string"}'), "runtime parameter metadata after an escape string");
+
+const rewritten = runtime.rewrite(TWO_MODELS, interpolateParams(escapedQuery, { region: "UK" }));
+assert(
+  rewritten.includes(String.raw`O\x27Reilly`) && rewritten.includes("'UK'"),
+  `rewritten SQL preserves the escaped name and bound region: ${rewritten}`,
+);
 
 // 8. Bare refs and table aliases resolve to the FROM model (like the engine + Python generator).
 const bareRefs = await generateSqlTypes(models, ["SELECT revenue, region FROM orders"], { wasmUrl: wasmBytes });

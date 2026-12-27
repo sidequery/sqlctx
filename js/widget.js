@@ -285,6 +285,7 @@ function render({ model, el }) {
   const grainSelectEl = el.querySelector(".grain-select");
   const statusEl = el.querySelector(".widget-status");
   let activeDimTimeout = null;
+  let pendingDimension = null;
 
   // -------------------------------------------------------------------------
   // State Management
@@ -299,29 +300,33 @@ function render({ model, el }) {
     model.save_changes();
   }
 
-  function scheduleActiveDimensionClear() {
-    if (activeDimTimeout) {
-      clearTimeout(activeDimTimeout);
-    }
-    activeDimTimeout = setTimeout(() => {
-      activeDimTimeout = null;
+  function cancelActiveDimensionClear() {
+    if (activeDimTimeout !== null) clearTimeout(activeDimTimeout);
+    activeDimTimeout = null;
+    pendingDimension = null;
+  }
+
+  function finishActiveDimension() {
+    const owned = pendingDimension !== null && model.get("active_dimension") === pendingDimension;
+    cancelActiveDimensionClear();
+    if (owned) {
       model.set("active_dimension", "");
       model.save_changes();
-    }, 400);
+    }
   }
 
   function clearActiveDimension() {
-    if (activeDimTimeout) {
-      clearTimeout(activeDimTimeout);
-      activeDimTimeout = null;
-    }
+    cancelActiveDimensionClear();
     model.set("active_dimension", "");
   }
 
   function toggleFilter(dimKey, value) {
     model.set("active_dimension", dimKey);
     setFilters(toggleFilterValue(getFilters(), dimKey, value));
-    scheduleActiveDimensionClear();
+    // All views have observed the new filters. Only this view owns the pending refresh.
+    cancelActiveDimensionClear();
+    pendingDimension = dimKey;
+    activeDimTimeout = setTimeout(finishActiveDimension, 400);
   }
 
   function removeFilter(dimKey, value) {
@@ -388,7 +393,10 @@ function render({ model, el }) {
         Object.keys(rows[0] || {}).find(
           (k) => k.includes("time") || k.includes("date") || k === "__time"
         );
-      const formattedSeriesRows = timeCol
+      // Brush endpoints come from these labels. Preserve sub-day timestamps so
+      // the backend does not expand a selection to whole calendar days.
+      const subDay = ["hour", "minute", "second"].includes(model.get("time_grain"));
+      const formattedSeriesRows = timeCol && !subDay
         ? rows.map((row) => Object.assign(Object.create(null), row, { [timeCol]: formatDate(row[timeCol]) }))
         : rows;
 
@@ -544,6 +552,8 @@ function render({ model, el }) {
   };
 
   const onFiltersChange = () => {
+    // A newer click in another view can select the same dimension.
+    cancelActiveDimensionClear();
     renderFilters();
     renderDimensions(); // Update active states
   };
@@ -583,10 +593,7 @@ function render({ model, el }) {
 
   // Cleanup
   return () => {
-    if (activeDimTimeout) {
-      clearTimeout(activeDimTimeout);
-      activeDimTimeout = null;
-    }
+    finishActiveDimension();
     metricSelectEl.removeEventListener("change", onMetricSelectChange);
     grainSelectEl.removeEventListener("change", onGrainSelectChange);
     model.off("change:metric_series_data", renderMetrics);

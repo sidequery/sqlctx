@@ -7757,15 +7757,33 @@ var jsx_runtime = __toESM(require_jsx_runtime(), 1);
 function columnTotal(rows, key, kind) {
   if (kind === "count")
     return rows.length;
-  const values = rows.map((row) => typeof row[key] === "number" ? row[key] : Number(row[key])).filter(Number.isFinite);
-  if (values.length === 0)
+  let count = 0;
+  let sum = 0;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const row of rows) {
+    const raw = row[key];
+    if (raw === null || raw === undefined || typeof raw === "boolean")
+      continue;
+    if (typeof raw === "string" && raw.trim() === "")
+      continue;
+    const value = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(value))
+      continue;
+    count += 1;
+    sum += value;
+    if (value < min)
+      min = value;
+    if (value > max)
+      max = value;
+  }
+  if (count === 0)
     return Number.NaN;
   if (kind === "min")
-    return Math.min(...values);
+    return min;
   if (kind === "max")
-    return Math.max(...values);
-  const sum = values.reduce((total, value) => total + value, 0);
-  return kind === "avg" ? sum / values.length : sum;
+    return max;
+  return kind === "avg" ? sum / count : sum;
 }
 var TOTAL_LABEL = { sum: "Σ", avg: "avg", min: "min", max: "max", count: "n" };
 function DataTable({
@@ -7970,8 +7988,24 @@ function displayDimValue(value) {
 function formatValue(value, hint = {}) {
   return formatUiValue(value, hint);
 }
+var BACKSLASH_ESCAPING_DIALECTS = new Set([
+  "clickhouse",
+  "bigquery",
+  "snowflake",
+  "spark",
+  "databricks",
+  "mysql",
+  "mariadb",
+  "hive",
+  "doris",
+  "starrocks",
+  "singlestore"
+]);
+function usesBackslashEscape(dialect) {
+  return typeof dialect === "string" && BACKSLASH_ESCAPING_DIALECTS.has(dialect.toLowerCase());
+}
 function sqlLiteral(value, dialect) {
-  if (dialect === "clickhouse")
+  if (usesBackslashEscape(dialect))
     value = value.replaceAll("\\", "\\\\");
   return `'${value.replaceAll("'", "''")}'`;
 }
@@ -8113,12 +8147,18 @@ function dimTypes(dimensions) {
 function catalogDimTypes(catalog) {
   return dimTypes(catalog.models.flatMap((model) => model.dimensions));
 }
+var FIELD_REF_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+var STRICT_DECIMAL_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+function isValidFieldRef(ref) {
+  return FIELD_REF_RE.test(ref);
+}
 function filterLiteral(value, type, dialect) {
-  if ((type === "numeric" || type === "number") && value.trim() !== "" && Number.isFinite(Number(value))) {
-    return value;
+  const trimmed = value.trim();
+  if ((type === "numeric" || type === "number") && STRICT_DECIMAL_RE.test(trimmed) && Number.isFinite(Number(trimmed))) {
+    return trimmed;
   }
   if (type === "boolean") {
-    const lower = value.toLowerCase();
+    const lower = trimmed.toLowerCase();
     if (lower === "true" || lower === "false")
       return lower;
   }
@@ -8128,8 +8168,11 @@ function likeEscape(pattern) {
   return pattern.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 function containsExpr(dimRef, text, dialect) {
+  if (!isValidFieldRef(dimRef)) {
+    throw new Error(`Invalid dimension reference: ${dimRef}`);
+  }
   const pattern = sqlLiteral(`%${likeEscape(text)}%`, dialect);
-  const escape2 = dialect === "clickhouse" ? "" : " ESCAPE '\\'";
+  const escape2 = dialect?.toLowerCase() === "clickhouse" ? "" : ` ESCAPE ${sqlLiteral("\\", dialect)}`;
   return `CAST(${dimRef} AS VARCHAR) ILIKE ${pattern}${escape2}`;
 }
 function membershipExpr(dimRef, filter, type, dialect) {
@@ -8169,7 +8212,11 @@ function filterExprs(filters, opts = {}) {
   for (const [dimRef, filter] of Object.entries(filters)) {
     if (dimRef === opts.excludeDim || isEmptyFilter(filter))
       continue;
-    const type = opts.types?.[dimRef];
+    if (!isValidFieldRef(dimRef))
+      continue;
+    if (opts.allowedDims && !opts.allowedDims.has(dimRef))
+      continue;
+    const type = opts.types && Object.hasOwn(opts.types, dimRef) ? opts.types[dimRef] : undefined;
     if (filter.mode === "contains") {
       out.push(containsExpr(dimRef, filter.pattern ?? "", opts.dialect));
       continue;
@@ -8205,6 +8252,7 @@ var GRAINS2 = new Set(ALL_GRAINS);
 var CONTEXT_COLUMNS = new Set(["none", "pctTotal", "delta", "deltaPct"]);
 var COMPARISONS = new Set(["off", "previous", "year", "custom"]);
 var FILTER_MODES = new Set(["include", "exclude", "contains"]);
+var FORBIDDEN_FILTER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 // webapp/src/state/ExplorerContext.tsx
 var ExplorerContext = import_react2.createContext(null);
@@ -9283,17 +9331,23 @@ var TOKEN_PROPERTIES = {
 };
 var KEY = "sqlctx-theme";
 function getTheme() {
-  const stored = localStorage.getItem(KEY);
-  if (stored === "light" || stored === "dark")
-    return stored;
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  try {
+    const stored = typeof localStorage !== "undefined" ? localStorage.getItem(KEY) : null;
+    if (stored === "light" || stored === "dark")
+      return stored;
+  } catch {}
+  return typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
 }
 function toggleTheme() {
-  const next = getTheme() === "dark" ? "light" : "dark";
-  localStorage.setItem(KEY, next);
+  const current = document.documentElement.dataset.theme ?? getTheme();
+  const next = current === "dark" ? "light" : "dark";
+  try {
+    if (typeof localStorage !== "undefined")
+      localStorage.setItem(KEY, next);
+  } catch {}
   applyTheme(next);
   return next;
 }
@@ -9316,6 +9370,13 @@ function mount(container, node) {
     roots.set(container, root);
   }
   import_react_dom2.flushSync(() => root.render(node));
+}
+function unmountContainer(container) {
+  const root = roots.get(container);
+  if (!root)
+    return;
+  roots.delete(container);
+  root.unmount();
 }
 function rowsOf(query) {
   return query.result?.sample_rows ?? query.result?.rows ?? [];
@@ -9520,5 +9581,6 @@ export {
   toComponentQuery,
   toComponentResult,
   toggleFilterValue,
-  toggleTheme
+  toggleTheme,
+  unmountContainer
 };

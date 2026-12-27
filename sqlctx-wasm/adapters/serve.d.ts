@@ -7,7 +7,7 @@ export interface ServeTransportOptions {
   query: (sql: string) => Promise<Record<string, unknown>[]>;
   /** Generated typed-client schema, used to distinguish top-level dotted metrics from model refs. */
   schema?: SchemaShape;
-  /** Optional target SQL dialect for string literal escaping in `runSql`. */
+  /** Input SQL dialect for filter validation and parameter quoting (default standard SQL). */
   dialect?: string;
 }
 
