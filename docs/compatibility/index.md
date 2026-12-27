@@ -14,10 +14,10 @@ Detailed compatibility documents describe field-level limitations where they exi
 | `gooddata` | `good-data` | `file_or_directory` | `.json` | Registered | Yes | 3 | [Detailed guide](bi-adapters.md#gooddata-ldm) |
 | `graphene` | `gsql` | `file_or_directory` | `.gsql` | Registered | No | 1 | [Detailed guide](graphene.md) |
 | `hex` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 8 | [Detailed guide](../adapter-fidelity-yaml.md#hex) |
-| `holistics` | `aml` | `file_or_directory` | `.aml` | Registered | Yes | 6 | [Detailed guide](../adapter-fidelity-yaml.md#holistics) |
+| `holistics` | `aml` | `file_or_directory` | `.aml` | Registered | Yes | 7 | [Detailed guide](../adapter-fidelity-yaml.md#holistics) |
 | `lightdash` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 0 | [Detailed guide](lightdash.md) |
-| `lookml` | `looker` | `file_or_directory` | `.lkml` | Registered | Yes | 12 | [Detailed guide](lookml.md) |
-| `malloy` | — | `file_or_directory` | `.malloy` | Registered | Yes | 18 | [Detailed guide](malloy.md) |
+| `lookml` | `looker` | `file_or_directory` | `.lkml` | Registered | Yes | 13 | [Detailed guide](lookml.md) |
+| `malloy` | — | `file_or_directory` | `.malloy` | Registered | Yes | 19 | [Detailed guide](malloy.md) |
 | `metricflow` | `dbt`, `dbt-semantic-layer` | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 8 | [Detailed guide](metricflow.md) |
 | `omni` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 6 | [Detailed guide](omni.md) |
 | `ossie` | `apache-ossie`, `osi`, `open-semantic-interchange` | `file_or_directory` | `.yml`, `.yaml`, `.json` | Registered | Yes | 5 | [Detailed guide](ossie.md) |
@@ -28,7 +28,7 @@ Detailed compatibility documents describe field-level limitations where they exi
 | `superset` | — | `file_or_directory` | `.yml`, `.yaml` | Registered | Yes | 5 | Registry summary only |
 | `tableau` | — | `file_or_directory` | `.tds`, `.twb`, `.tdsx`, `.twbx` | Registered | No | 5 | [Detailed guide](bi-adapters.md#tableau) |
 | `thoughtspot` | `thought-spot`, `tml` | `file_or_directory` | `.tml`, `.yml`, `.yaml` | Registered | Yes | 5 | [Detailed guide](bi-adapters.md#thoughtspot-tml) |
-| `tmdl` | `powerbi`, `power-bi` | `file_or_directory` | `.tmdl`, `.pbip` | Registered | Yes | 5 | [Detailed guide](bi-adapters.md#power-bi-tmdl) |
+| `tmdl` | `powerbi`, `power-bi` | `file_or_directory` | `.tmdl`, `.pbip` | Registered | Yes | 6 | [Detailed guide](bi-adapters.md#power-bi-tmdl) |
 | `yardstick` | `yardstick-sql` | `file_or_directory` | `.sql` | Registered | No | 1 | [Detailed guide](yardstick.md) |
 
 The native `sqlctx` adapter is included because it participates in the same conversion registry.
