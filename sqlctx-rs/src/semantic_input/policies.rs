@@ -444,6 +444,21 @@ impl<'a> Population<'a> {
         Ok(())
     }
 
+    pub(super) fn add_joined_inputs(&mut self, owner: &str, field: &str) -> Result<()> {
+        if let Some(dimension) = self
+            .graph
+            .get_model(owner)
+            .and_then(|model| model.graphene_joined_dimension(field))
+        {
+            for column in crate::core::outer_semantic_column_references(dimension.sql_expr())? {
+                if let Some(source) = column.model {
+                    self.add_model(&source);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn field(&mut self, reference: &str) -> Result<()> {
         if let Some((model, name)) = reference.split_once('.') {
             self.add_model(model);
@@ -485,6 +500,7 @@ impl<'a> Population<'a> {
             .or(context);
         if let Some(model) = model {
             self.add_model(model);
+            self.add_joined_inputs(model, &column.name.name)?;
         }
         // Bare physical filter columns must not bind to unrelated model metrics.
         if model.is_some() || self.graph.get_metric(&reference).is_some() {

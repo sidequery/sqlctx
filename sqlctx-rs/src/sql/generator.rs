@@ -613,6 +613,25 @@ impl<'a> SqlGenerator<'a> {
             )?;
         }
         let mut raw_column_dependencies = HashSet::new();
+        // Project a scoped role's inputs, including its own calculated fields, in
+        // the respective source CTEs. The owner expression runs after the join.
+        let mut add_joined_inputs = |owner: &str, name: &str| -> Result<()> {
+            for input in self.joined_dimension_inputs(owner, name)? {
+                raw_column_dependencies
+                    .insert((input.model.unwrap_or_else(|| owner.to_owned()), input.field));
+            }
+            Ok(())
+        };
+        for dimension in &dimension_refs {
+            add_joined_inputs(&dimension.model, &dimension.name)?;
+        }
+        for filter in &where_filters {
+            for column in crate::core::outer_semantic_column_references(filter)? {
+                if let Some(owner) = column.model {
+                    add_joined_inputs(&owner, &column.field)?;
+                }
+            }
+        }
         for metric_ref in &metric_refs {
             self.collect_inline_metric_column_dependencies(
                 metric_ref,
@@ -2002,6 +2021,21 @@ impl<'a> SqlGenerator<'a> {
             .or_else(|| metrics.first().map(|metric| metric.model.clone()))
     }
 
+    fn joined_dimension_inputs(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<Vec<SemanticColumnReference>> {
+        let Some(dimension) = self
+            .graph
+            .get_model(owner)
+            .and_then(|model| model.graphene_joined_dimension(name))
+        else {
+            return Ok(Vec::new());
+        };
+        crate::core::outer_semantic_column_references(dimension.sql_expr())
+    }
+
     fn find_required_models(
         &self,
         dimension_refs: &[DimensionRef],
@@ -2011,6 +2045,9 @@ impl<'a> SqlGenerator<'a> {
 
         for dim in dimension_refs {
             models.insert(dim.model.clone());
+            for input in self.joined_dimension_inputs(&dim.model, &dim.name)? {
+                models.extend(input.model);
+            }
         }
 
         for metric in metric_refs {
@@ -2031,6 +2068,12 @@ impl<'a> SqlGenerator<'a> {
                 let model_name = owner.strip_suffix("_cte").unwrap_or(&owner);
                 if self.graph.get_model(model_name).is_some() {
                     models.insert(model_name.to_string());
+                    for input in self
+                        .joined_dimension_inputs(model_name, &column.field)
+                        .unwrap_or_default()
+                    {
+                        models.extend(input.model);
+                    }
                 }
             }
         }
@@ -6190,6 +6233,17 @@ impl<'a> SqlGenerator<'a> {
         for filter_part in conjuncts {
             let columns =
                 crate::core::outer_semantic_column_references(&filter_part).unwrap_or_default();
+            if columns.iter().any(|column| {
+                column
+                    .model
+                    .as_deref()
+                    .and_then(|owner| self.graph.get_model(owner))
+                    .and_then(|model| model.graphene_joined_dimension(&column.field))
+                    .is_some()
+            }) {
+                main_filters.push(filter_part);
+                continue;
+            }
             let referenced_models = self.filter_referenced_models(&columns, &cte_model_set);
             let references_metric = self.filter_references_metric(&columns, &cte_model_set);
             let references_window_dimension = !self
@@ -6631,6 +6685,25 @@ impl<'a> SqlGenerator<'a> {
         dimension: &crate::core::Dimension,
         alias: &str,
     ) -> Result<String> {
+        if let (Some(sql), Some(owner)) = (dimension.sql.as_deref(), alias.strip_suffix("_cte")) {
+            let inputs = self.joined_dimension_inputs(owner, &dimension.name)?;
+            if !inputs.is_empty() {
+                let mut replacements = HashMap::new();
+                for input in inputs {
+                    let source = input.model.as_deref().unwrap_or(owner);
+                    let column = format!(
+                        "{}.{}",
+                        self.quote_identifier(&self.model_alias(source)),
+                        self.quote_identifier(&input.field)
+                    );
+                    replacements.insert((input.model, input.field), column);
+                }
+                return self.emit_expression(&crate::core::replace_outer_semantic_columns(
+                    parse_semantic_expression(sql)?,
+                    &replacements,
+                )?);
+            }
+        }
         if dimension.sql.is_none() {
             // A default dimension is a physical identifier, not authored SQL.
             // Parsing names such as "Order Date" as expressions loses that
@@ -7101,6 +7174,18 @@ impl<'a> SqlGenerator<'a> {
         let parsed = self.parse_where_expr(filter)?;
         let mut keys = HashMap::new();
         for column in crate::core::outer_semantic_column_references(filter)? {
+            if let Some(owner) = column.model.as_deref() {
+                if let Some(dimension) = self
+                    .graph
+                    .get_model(owner)
+                    .and_then(|model| model.graphene_joined_dimension(&column.field))
+                {
+                    let expression =
+                        self.dimension_select_expression(dimension, &self.model_alias(owner))?;
+                    keys.insert((column.model, column.field), format!("({expression})"));
+                    continue;
+                }
+            }
             let matches: Vec<_> = self
                 .graph
                 .models()

@@ -24,6 +24,7 @@ from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
 from sqlctx.core.relationship import Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
+from sqlctx.sql.fragment import rewrite_sql_column_spans
 
 _AGGREGATE_FUNCTIONS = {
     "avg",
@@ -389,6 +390,7 @@ class GrapheneAdapter(BaseAdapter):
                     entries.append((model, relationship, alias, target))
 
         created: dict[str, str] = {}
+        bindings: dict[str, dict[str, str]] = {}
         for model, relationship, alias, target in entries:
             targets = alias_targets.get(alias, set())
             collides = len(targets) > 1 or (alias in graph.models and alias != target)
@@ -402,11 +404,16 @@ class GrapheneAdapter(BaseAdapter):
                     alias_name = f"{scoped_alias}_{suffix}"
                     suffix += 1
                 relationship.name = alias_name
+                bindings.setdefault(model.name, {})[alias] = alias_name
             else:
                 alias_name = alias
             if alias_name in graph.models or alias_name in created:
                 continue
             created[alias_name] = target
+
+        # Rebind before cloning so aliases of an owner inherit its scoped joins.
+        for owner, aliases in bindings.items():
+            _bind_join_aliases(graph.models[owner], aliases)
 
         for alias_name, target in created.items():
             target_model = graph.models[target]
@@ -418,6 +425,29 @@ class GrapheneAdapter(BaseAdapter):
                 "alias_for": target,
             }
             graph.add_model(alias_model)
+
+
+def _bind_join_aliases(model: Model, aliases: dict[str, str]) -> None:
+    """Rebind only column qualifiers from this owner, leaving literals and nested scopes intact."""
+
+    def bind(column: exp.Column, _source: str) -> str | None:
+        target = aliases.get(column.table)
+        if not target or column.db or column.catalog:
+            return None
+        return exp.column(column.this.copy(), table=target).sql(dialect="duckdb")
+
+    joined_dimensions = []
+    for member in [*model.dimensions, *model.metrics]:
+        if not member.sql:
+            continue
+        rebound = rewrite_sql_column_spans(member.sql, bind, dialect="duckdb")
+        if rebound is None or rebound == member.sql:
+            continue
+        member.sql = rebound
+        if isinstance(member, Dimension):
+            joined_dimensions.append(member.name)
+    if joined_dimensions:
+        model.metadata["graphene"]["joined_dimensions"] = joined_dimensions
 
 
 class _GsqlParser:

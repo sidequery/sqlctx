@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable
 from copy import copy
 from functools import lru_cache
+from typing import NamedTuple
 
 import sqlglot
 from sqlglot import exp, select
@@ -29,6 +30,11 @@ from sqlctx.sql.parsing import parse_fragment as _parse_fragment
 from sqlctx.sql.parsing import parse_policy_fragment
 from sqlctx.sql.rendering import render_imported_identifiers, render_sql, split_instrumentation
 from sqlctx.validation import QueryValidationError
+
+
+class _JoinedDimension(NamedTuple):
+    sql: str
+    inputs: dict[str, set[str]]
 
 
 @lru_cache(maxsize=4096)
@@ -1212,6 +1218,36 @@ class SQLGenerator:
         """Build a quoted reference to a CTE column."""
         return f"{self._quote_identifier(self._cte_name(model_name))}.{self._quote_identifier(column_name)}"
 
+    def _joined_dimension(self, owner: str, name: str, granularity: str | None = None) -> _JoinedDimension | None:
+        """Bind Graphene role fields after the join, projecting only inputs in each source CTE."""
+        model = self.graph.models.get(owner)
+        graphene = (model.metadata or {}).get("graphene") if model else None
+        if not isinstance(graphene, dict) or name not in graphene.get("joined_dimensions", ()):
+            return None
+        dimension = model.get_dimension(name)
+        if dimension is None:
+            return None
+        self._ensure_sql_dimension(owner, dimension)
+        inputs: dict[str, set[str]] = {}
+
+        def bind(column: exp.Column, _source: str) -> str:
+            source = column.table or owner
+            inputs.setdefault(source, set()).add(column.name)
+            return self._cte_ref(source, column.name)
+
+        expression = rewrite_sql_column_spans(dimension.sql_expr, bind, dialect="duckdb")
+        if expression is None:
+            raise QueryValidationError(f"Invalid joined dimension '{owner}.{name}'")
+        grain = granularity or dimension.granularity
+        if grain and dimension.type == "time":
+            expression = self._date_trunc(grain, expression)
+        return _JoinedDimension(expression, inputs)
+
+    def _dimension_projection(self, model: str, name: str, grain: str | None) -> str:
+        if joined := self._joined_dimension(model, name, grain):
+            return joined.sql
+        return self._cte_ref(model, f"{name}__{grain}" if grain else name)
+
     def _key_projection_name(self, model_name: str, column: str) -> str:
         """Keep time identity separate from its default display bucket."""
         model = self.graph.get_model(model_name)
@@ -2085,6 +2121,14 @@ class SQLGenerator:
 
         # Extract columns needed for metric-level filters (before building CTEs)
         metric_filter_cols_by_model = self._extract_metric_filter_columns(planned_metrics)
+        cte_dimensions = []
+        for dim_ref, grain in parsed_dims:
+            owner, name = dim_ref.split(".", 1)
+            if joined := self._joined_dimension(owner, name, grain):
+                for source, inputs in joined.inputs.items():
+                    metric_filter_cols_by_model.setdefault(source, set()).update(inputs)
+            else:
+                cte_dimensions.append((dim_ref, grain))
         custom_join_cols_by_model = self._custom_join_columns_by_model(base_model_name, model_names[1:])
         for model_name, column_names in custom_join_cols_by_model.items():
             metric_filter_cols_by_model.setdefault(model_name, set()).update(column_names)
@@ -2115,7 +2159,7 @@ class SQLGenerator:
             metric_filter_cols = metric_filter_cols_by_model.get(model_name)
             cte_sql = self._build_model_cte(
                 model_name,
-                parsed_dims,
+                cte_dimensions,
                 planned_metrics,
                 model_filters if model_filters else None,
                 order_by=order_by,
@@ -2381,7 +2425,11 @@ class SQLGenerator:
             if "__" in dim:
                 dim = dim.rsplit("__", 1)[0]
             if "." in dim:
-                add_model(dim.split(".")[0])
+                owner, name = dim.split(".", 1)
+                add_model(owner)
+                if joined := self._joined_dimension(owner, name):
+                    for source in joined.inputs:
+                        add_model(source)
 
         # Then collect from metrics
         for metric in metrics:
@@ -2406,6 +2454,9 @@ class SQLGenerator:
                                     f"Model '{model_name}' not found (referenced in '{column}')"
                                 ) from error
                             add_model(model_name)
+                            if joined := self._joined_dimension(model_name, column.name):
+                                for source in joined.inputs:
+                                    add_model(source)
                 except SqlglotError:
                     logging.debug("Failed to parse filter for model extraction: %s", filter_expr, exc_info=True)
 
@@ -2608,6 +2659,7 @@ class SQLGenerator:
             referenced_models = set()
             references_metric = False
             window_dim_models: set[str] = set()
+            joined_fields = []
 
             for column in parsed.find_all(exp.Column):
                 table_name = column.table
@@ -2625,11 +2677,26 @@ class SQLGenerator:
                         if table_name == clean_name and model and model.get_metric(column_name):
                             references_metric = True
 
+                        if table_name == clean_name and (joined := self._joined_dimension(clean_name, column_name)):
+                            if not _column_is_bound_in_select(column, self.dialect):
+                                joined_fields.append((column, joined.sql))
+
                         # Check if this column is a window dimension
                         if model:
                             dim = model.get_dimension(column_name)
                             if dim and getattr(dim, "window", None) is not None:
                                 window_dim_models.add(clean_name)
+
+            # A role-dependent dimension only exists after the join.
+            if joined_fields:
+                for column, sql in joined_fields:
+                    expression = exp.Paren(this=_parse_fragment(sql, self.dialect))
+                    if column is parsed:
+                        parsed = expression
+                    else:
+                        column.replace(expression)
+                main_query_filters.append(parsed.sql(dialect=self.dialect))
+                continue
 
             # Window-dim filters take priority: kept separate so callers can
             # handle them appropriately.  In the standard path they go to the
@@ -2893,7 +2960,7 @@ class SQLGenerator:
                 field = order_field.replace(" DESC", "").replace(" ASC", "").strip()
                 if "." in field:
                     model_part, dim_part = field.split(".", 1)
-                    if model_part == model_name:
+                    if model_part == model_name and not self._joined_dimension(model_name, dim_part):
                         needed.add(dim_part)
 
         # Columns needed for metric-level filters
@@ -4464,9 +4531,8 @@ class SQLGenerator:
         inner_select_exprs: list[str] = []
         for (dim_ref, gran), internal_name in zip(parsed_dims, dim_internal_names, strict=True):
             dim_model_name, dim_name = dim_ref.split(".", 1)
-            cte_col_name = f"{dim_name}__{gran}" if gran else dim_name
             inner_select_exprs.append(
-                f"{self._cte_ref(dim_model_name, cte_col_name)} AS {self._quote_alias(internal_name)}"
+                f"{self._dimension_projection(dim_model_name, dim_name, gran)} AS {self._quote_alias(internal_name)}"
             )
         for pk_col, internal_name in zip(model.primary_key_columns, pk_internal_names, strict=True):
             inner_select_exprs.append(
@@ -4755,8 +4821,9 @@ class SQLGenerator:
         inner_selects: list[str] = []
         for (dim_ref, gran), internal_name in zip(parsed_dims, dim_internal_names, strict=True):
             dim_model, dim_name = dim_ref.split(".", 1)
-            source_name = f"{dim_name}__{gran}" if gran else dim_name
-            inner_selects.append(f"{self._cte_ref(dim_model, source_name)} AS {self._quote_alias(internal_name)}")
+            inner_selects.append(
+                f"{self._dimension_projection(dim_model, dim_name, gran)} AS {self._quote_alias(internal_name)}"
+            )
         for metric_name, metric in leaf_metrics.items():
             internal_name = metric_internal_names[metric_name]
             inner_selects.append(
@@ -5050,7 +5117,6 @@ class SQLGenerator:
         # Add dimensions
         for dim_ref, gran in parsed_dims:
             model_name, dim_name = dim_ref.split(".")
-            cte_col_name = f"{dim_name}__{gran}" if gran else dim_name
 
             # Check for custom alias first
             full_ref = f"{model_name}.{dim_name}__{gran}" if gran else dim_ref
@@ -5064,7 +5130,9 @@ class SQLGenerator:
                 else:
                     alias = base_alias
 
-            select_exprs.append(f"{self._cte_ref(model_name, cte_col_name)} AS {self._quote_alias(alias)}")
+            select_exprs.append(
+                f"{self._dimension_projection(model_name, dim_name, gran)} AS {self._quote_alias(alias)}"
+            )
             output_aliases[full_ref] = alias
             output_aliases[dim_ref] = alias
             output_aliases[base_alias] = alias
