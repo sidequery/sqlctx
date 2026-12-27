@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -321,7 +322,7 @@ class _TmdlParser:
                 stop_before_trailing_properties
                 and expression_lines
                 and line.indent == base_indent + 1
-                and _looks_like_block_trailing_property(line.content)
+                and _looks_like_block_trailing_property(line.content, expression_lines)
             ):
                 break
             expression_lines.extend(pending_blanks)
@@ -491,12 +492,54 @@ _TMDL_BARE_BOOLEAN_PROPERTIES = frozenset(
 )
 
 
-def _looks_like_block_trailing_property(content: str) -> bool:
+# A DAX identifier can coincide with a bare TMDL property. Quoted tokens and
+# comments must not contribute parentheses, operators, or keywords.
+_DAX_BLOCK_TOKEN = re.compile(
+    r"""(?P<comment>//[^\n]*|--[^\n]*|/\*.*?\*/)|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]|\w+|\S""",
+    re.DOTALL,
+)
+
+
+def _dax_can_end_here(lines: list[str]) -> bool:
+    depth = 0
+    last = ""
+    for token in _DAX_BLOCK_TOKEN.finditer("\n".join(lines)):
+        if token.lastgroup == "comment":
+            continue
+        last = token.group()
+        if last in {"(", "{"}:
+            depth += 1
+        elif last in {")", "}"}:
+            depth -= 1
+    return depth == 0 and last.lower() not in {
+        "",
+        "var",
+        "return",
+        "in",
+        "not",
+        "+",
+        "-",
+        "*",
+        "/",
+        "^",
+        "&",
+        "|",
+        "=",
+        "<",
+        ">",
+        ",",
+        ";",
+    }
+
+
+def _looks_like_block_trailing_property(content: str, expression_lines: list[str]) -> bool:
     name, sep, _remainder = _split_property_line(content)
     stripped_name = name.strip()
     if sep == ":" and bool(stripped_name):
         return True
-    return sep is None and stripped_name.lower() in _TMDL_BARE_BOOLEAN_PROPERTIES
+    return (
+        sep is None and stripped_name.lower() in _TMDL_BARE_BOOLEAN_PROPERTIES and _dax_can_end_here(expression_lines)
+    )
 
 
 def _parse_object_declaration(

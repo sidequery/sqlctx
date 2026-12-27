@@ -424,7 +424,9 @@ def test_multiple_connections_join(adapter):
     graph = adapter.parse(REAL_WORLD / "document_api_multiple_connections.twb")
 
     models_with_joins = [
-        m for m in graph.models.values() if m.sql and "JOIN" in m.sql and (m.metadata or {}).get("tableau_physical_joins")
+        m
+        for m in graph.models.values()
+        if m.sql and "JOIN" in m.sql and (m.metadata or {}).get("tableau_physical_joins")
     ]
     assert len(models_with_joins) >= 1
     assert all(m.relationships == [] for m in models_with_joins)

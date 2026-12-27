@@ -273,7 +273,7 @@ def _protect_tableau_literals_and_strip_comments(
     return "".join(out), replacements
 
 
-def _expanded_calculations(columns: list[ET.Element]) -> dict[str, str | None]:
+def _expanded_calculations(columns: list[ET.Element], *, local_owners: set[str]) -> dict[str, str | None]:
     """Inline calculated fields before deciding their source table and aggregation grain."""
     calculations = {
         _normalize_column_name(column.get("name", "")): calc
@@ -302,7 +302,7 @@ def _expanded_calculations(columns: list[ET.Element]) -> dict[str, str | None]:
                 calc_name = ref
             elif "." in ref:
                 qualifier, leaf = ref.rsplit(".", 1)
-                if qualifier.casefold() != "parameters" and leaf in calculations:
+                if qualifier in local_owners and qualifier.casefold() != "parameters" and leaf in calculations:
                     calc_name = leaf
             if calc_name is None:
                 continue
@@ -884,9 +884,7 @@ def _translate_formula(formula: str | None, *, field_names: dict[str, str] | Non
         return (None, True)
 
     protected, protected_replacements = _protect_tableau_literals_and_strip_comments(formula, field_names=field_names)
-    literal_values = {
-        sentinel: raw_value for sentinel, _, raw_value in protected_replacements if raw_value is not None
-    }
+    literal_values = {sentinel: raw_value for sentinel, _, raw_value in protected_replacements if raw_value is not None}
 
     # All syntax decisions share the same lexical boundary. Unsupported-looking
     # text inside a literal or comment is never visible to the checks below.
@@ -995,11 +993,7 @@ def _translate_dateadd(text: str, *, literal_values: dict[str, str] | None = Non
         raw_unit_arg = args[0].strip()
         if literal_values is not None and raw_unit_arg in literal_values:
             unit = literal_values[raw_unit_arg].strip().lower()
-        elif (
-            len(raw_unit_arg) >= 2
-            and raw_unit_arg[0] == raw_unit_arg[-1]
-            and raw_unit_arg[0] in ("'", '"')
-        ):
+        elif len(raw_unit_arg) >= 2 and raw_unit_arg[0] == raw_unit_arg[-1] and raw_unit_arg[0] in ("'", '"'):
             unit = raw_unit_arg[1:-1].strip().lower()
         else:
             return (result, False)
@@ -1010,7 +1004,6 @@ def _translate_dateadd(text: str, *, literal_values: dict[str, str] | None = Non
         replacement = f"date_add({date_expr}, INTERVAL ({amount}) {unit})"
         result = result[:start] + replacement + result[close_paren + 1 :]
         pos = start
-
 
 
 def _strip_brackets(name: str) -> str:
@@ -1759,7 +1752,11 @@ class TableauAdapter(BaseAdapter):
 
         count_tables: dict[str, str] = {}
         calculation_owners: dict[str, str | None] = {}
-        calculations = _expanded_calculations(columns)
+        # Resolve only qualifiers known to denote this datasource or its sole relation.
+        # A blended source can define the same calculation with a different formula.
+        calculations = _expanded_calculations(
+            columns, local_owners={owner for owner in (ds_elem.get("name"), single_owner) if owner}
+        )
         for col_elem in columns:
             raw_name = col_elem.get("name", "")
             if raw_name.startswith("[__tableau_internal_object_id__].["):

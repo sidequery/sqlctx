@@ -215,9 +215,34 @@ def test_lookml_rglob_skips_symlink_escaping_root(tmp_path):
     outside.write_text("view: secret { sql_table_name: secret ;; dimension: id { primary_key: yes } }")
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "orders.view.lkml").write_text("view: orders { sql_table_name: orders ;; dimension: id { primary_key: yes } }")
+    (proj / "orders.view.lkml").write_text(
+        "view: orders { sql_table_name: orders ;; dimension: id { primary_key: yes } }"
+    )
     (proj / "escape.view.lkml").symlink_to(outside)
 
     graph = LookMLAdapter().parse(proj)
     assert "orders" in graph.models
     assert "secret" not in graph.models
+
+
+def test_number_measure_dependencies_ignore_quoted_and_commented_placeholders(tmp_path):
+    (tmp_path / "orders.view.lkml").write_text("""
+    view: orders {
+      sql_table_name: orders ;;
+      dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+      dimension: amount { type: number sql: ${TABLE}.amount ;; }
+      measure: total {
+        type: number
+        sql: SUM(${amount}) /* ${orders.id} */ ;;
+      }
+      measure: twice {
+        type: number
+        sql: ${total} + SUM(${amount}) + LENGTH('${missing}') ;;
+      }
+    }
+    """)
+    graph = LookMLAdapter().parse(tmp_path)
+    layer = SemanticLayer(connection="duckdb://:memory:", auto_register=False)
+    layer.add_model(graph.get_model("orders"))
+    layer.adapter.raw_connection.execute("create table orders as select 1 as id, 12 as amount")
+    assert layer.query(metrics=["orders.total", "orders.twice"]).fetchone() == (12, 34)

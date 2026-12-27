@@ -458,7 +458,8 @@ fn recover_expression_py(
         allow_double_slash_comments,
         allow_block_comments,
     );
-    py.detach(|| to_json(recover_expression_with_dialect(input, d))).map_err(PyValueError::new_err)
+    py.detach(|| to_json(recover_expression_with_dialect(input, d)))
+        .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(
@@ -488,7 +489,8 @@ fn recover_query_py(
         allow_double_slash_comments,
         allow_block_comments,
     );
-    py.detach(|| to_json(recover_query_with_dialect(input, d))).map_err(PyValueError::new_err)
+    py.detach(|| to_json(recover_query_with_dialect(input, d)))
+        .map_err(PyValueError::new_err)
 }
 
 #[pyfunction(

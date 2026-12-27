@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import duckdb
 import pytest
 
 from sqlctx import Dimension, Metric, Model, Relationship, SecurityPolicy
 from sqlctx.adapters.malloy import MalloyAdapter
 from sqlctx.core.semantic_graph import SemanticGraph
+from tests.engine_helpers import compile_graph
 
 
 def _parse(tmp_path, source: str, *, strict: bool = False):
@@ -145,3 +147,65 @@ def test_malloy_export_one_to_many_custom_pk_keywords_and_security(tmp_path):
     )
     with pytest.raises(ValueError, match="security"):
         MalloyAdapter().export(g_sec, tmp_path / "sec.malloy")
+
+
+def test_joined_field_does_not_inherit_local_dimension_type(tmp_path):
+    graph = _parse(
+        tmp_path,
+        """
+    source: items is duckdb.table('items') extend {
+      primary_key: id
+      dimension: code is 1
+    }
+    source: orders is duckdb.table('orders') extend {
+      primary_key: id
+      join_one: items with item_id
+      dimension: code is 'A'
+      dimension: next_code is items.code + 1
+    }
+    """,
+        strict=True,
+    )
+    assert graph.get_model("orders").get_dimension("next_code").sql == "items.code + 1"
+
+
+def test_reserved_names_and_qualified_ratio_round_trip(tmp_path):
+    graph = SemanticGraph()
+    graph.add_model(
+        Model(
+            name="source",
+            table="orders",
+            primary_key=["year"],
+            dimensions=[Dimension(name="date", type="categorical", sql="order_date")],
+            metrics=[
+                Metric(name="count", agg="count"),
+                Metric(name="sales", agg="sum", sql="amount"),
+                Metric(name="average_price", type="ratio", numerator="source.sales", denominator="source.count"),
+            ],
+        )
+    )
+    out = tmp_path / "reserved.malloy"
+    adapter = MalloyAdapter(strict=True)
+    adapter.export(graph, out)
+    emitted = out.read_text()
+    assert "average_price is sales / `count`" in emitted
+    reparsed = adapter.parse(out)
+    orders = reparsed.get_model("source")
+    assert orders.primary_key == "year"
+    assert orders.get_dimension("date").sql == "order_date"
+    assert orders.get_metric("count").agg == "count"
+    with duckdb.connect() as con:
+        con.execute("create table orders as select * from (values (1, 3), (2, 5)) t(year, amount)")
+        assert con.execute(compile_graph(reparsed, metrics=["source.average_price"])).fetchone() == (4,)
+    with out.open("a") as f:
+        f.write("\nquery: totals is `source` -> { aggregate: `count` }\n")
+    assert "totals" in adapter.parse(out).saved_queries
+
+
+def test_composite_model_key_rejected_before_malloy_output(tmp_path):
+    graph = SemanticGraph()
+    graph.add_model(Model(name="orders", table="orders", primary_key=["year", "id"]))
+    out = tmp_path / "orders.malloy"
+    with pytest.raises(ValueError, match="composite primary key"):
+        MalloyAdapter().export(graph, out)
+    assert not out.exists()

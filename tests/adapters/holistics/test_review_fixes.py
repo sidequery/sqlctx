@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import duckdb
 import pytest
 
-from sqlctx import Dimension, Metric, Model, SecurityPolicy
+from sqlctx import Dimension, Model, SecurityPolicy
 from sqlctx.adapters.holistics import HolisticsAdapter
 from sqlctx.core.semantic_graph import SemanticGraph
+from tests.engine_helpers import compile_graph
 
 
 def test_unquote_preserves_utf8_and_escape_single_quotes_escapes_backslash(tmp_path):
@@ -129,3 +131,47 @@ Model orders {
     )
     with pytest.raises(ValueError, match="security"):
         HolisticsAdapter().export(g_sec, tmp_path / "sec.aml")
+
+
+def test_row_counts_keep_model_and_protect_string_data(tmp_path):
+    source = tmp_path / "counts.aml"
+    source.write_text("""
+    Model orders {
+      type: 'table'
+      table_name: 'orders'
+      dimension id { type: 'number' primary_key: true }
+      dimension label { type: 'text' }
+    }
+    Model items {
+      type: 'table'
+      table_name: 'items'
+      dimension id { type: 'number' primary_key: true }
+    }
+    Metric standalone_rows { type: 'number' definition: @aql count(orders);; }
+    Dataset sales {
+      models: [orders, items]
+      metric order_rows { type: 'number' definition: @aql orders | count();; }
+      metric item_rows { type: 'number' definition: @aql items | count_all();; }
+      metric matches { type: 'number' definition: @aql count_if(orders.label = 'count(orders)');; }
+    }
+    """)
+    graph = HolisticsAdapter().parse(source)
+    with duckdb.connect() as con:
+        con.execute("create table orders as select * from (values (1, 'count(orders)'), (2, 'other')) t(id, label)")
+        con.execute("create table items as select 1 as id")
+        for name, expected in (("order_rows", 2), ("item_rows", 1), ("standalone_rows", 2), ("matches", 1)):
+            assert con.execute(compile_graph(graph, metrics=[name])).fetchone() == (expected,)
+
+
+def test_counts_with_different_owners_require_separate_metrics(tmp_path):
+    source = tmp_path / "counts.aml"
+    source.write_text("""
+    Model orders { table_name: 'orders' }
+    Model items { table_name: 'items' }
+    Dataset sales {
+      models: [orders, items]
+      metric rows { type: 'number' definition: @aql count(orders) + count(items);; }
+    }
+    """)
+    with pytest.raises(ValueError, match="different model grains"):
+        HolisticsAdapter().parse(source)

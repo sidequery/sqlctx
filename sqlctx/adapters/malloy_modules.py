@@ -734,7 +734,7 @@ class MalloyModuleResolver:
             expression = expression.sqExpr()
         if not isinstance(expression, MalloyParser.SQIDContext):
             return None
-        return expression.id_().getText()
+        return expression.id_().getText().strip("`")
 
     @staticmethod
     def _synthetic_location(path: Path) -> MalloyLocation:

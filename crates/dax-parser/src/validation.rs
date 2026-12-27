@@ -621,6 +621,96 @@ fn validate_param_argument(
     }
 }
 
+// These signatures have no fixed position at which grouping ends. Keep
+// the fixed arguments in the catalog and validate the variable tail here.
+fn validate_grouping_arguments(
+    name: &str,
+    args: &[Expr],
+    kinds: &[ExprKind],
+    path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mut named = false;
+    let mut value_expected = false;
+    let mut table_seen = false;
+    let start = match name {
+        "SUMMARIZE" | "GROUPBY" => 1,
+        "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS" => 0,
+        _ => return,
+    };
+    for (i, arg) in args.iter().enumerate().skip(start) {
+        let arg = unparenthesized(arg);
+        let actual = kinds[i];
+        if value_expected {
+            check_expected_kind(
+                actual,
+                ExprKind::Scalar,
+                &format!("{path}.args[{i}]"),
+                "named expression",
+                issues,
+            );
+            value_expected = false;
+            continue;
+        }
+        if matches!(arg, Expr::Omitted) {
+            // Missing positional slots are handled by validate_call_arity.
+            continue;
+        }
+        if name != "ADDMISSINGITEMS" && matches!(arg, Expr::String(_)) {
+            named = true;
+            value_expected = true;
+            continue;
+        }
+        let is_column = column_reference_shape(arg);
+        let is_table = matches!(actual, ExprKind::Table | ExprKind::Unknown);
+        let valid = match name {
+            _ if named => false,
+            "SUMMARIZE" => {
+                is_column
+                    || matches!(arg, Expr::FunctionCall {name, ..}
+                if name.eq_ignore_ascii_case("ROLLUP") || name.eq_ignore_ascii_case("ROLLUPGROUP"))
+            }
+            "GROUPBY" => is_column,
+            "SUMMARIZECOLUMNS" => is_column || is_table,
+            // Optional show-all columns precede a required table, followed
+            // by grouping columns and optional filter tables.
+            "ADDMISSINGITEMS" => {
+                table_seen |= is_table;
+                is_column || is_table
+            }
+            _ => unreachable!(),
+        };
+        if !valid {
+            issue(
+                issues,
+                ValidationCode::InvalidArgumentType,
+                &format!("{path}.args[{i}]"),
+                if named {
+                    format!("{name} expects a quoted expression name")
+                } else {
+                    format!("invalid grouping argument {} in {name}", i + 1)
+                },
+            );
+        }
+    }
+    if value_expected {
+        issue(
+            issues,
+            ValidationCode::MissingRequiredArgument,
+            path,
+            format!("missing expression after the last name in {name}"),
+        );
+    }
+    if name == "ADDMISSINGITEMS" && !args.is_empty() && !table_seen {
+        issue(
+            issues,
+            ValidationCode::ExpectedTable,
+            path,
+            "ADDMISSINGITEMS requires a table",
+        );
+    }
+}
+
 fn validate_call_arity(
     name: &str,
     args: &[Expr],
@@ -747,6 +837,7 @@ fn validate_call_arity(
             );
         }
     }
+    validate_grouping_arguments(signature.name, args, arg_kinds, path, issues);
     match signature.result {
         ResultKind::Scalar => ExprKind::Scalar,
         ResultKind::Table => ExprKind::Table,
@@ -1079,6 +1170,36 @@ mod tests {
     use crate::{parse_expression, parse_query};
 
     use super::*;
+
+    #[test]
+    fn grouping_signatures_check_columns_tables_and_named_pairs() {
+        for source in [
+            "SUMMARIZE(Sales, 42)",
+            "GROUPBY(Sales, 42)",
+            "SUMMARIZECOLUMNS(42)",
+            "ADDMISSINGITEMS(42)",
+            "ADDMISSINGITEMS(Sales[Region])",
+            r#"SUMMARIZE(Sales, Sales[Region], "Missing value")"#,
+            r#"SUMMARIZECOLUMNS("X", 1, Sales[Region])"#,
+            r#"GROUPBY(Sales, "X", {1})"#,
+        ] {
+            let expr = parse_expression(source).unwrap();
+            assert!(
+                !validate_expression(&expr, ValidationOptions::default()).is_empty(),
+                "{source}"
+            );
+        }
+        for source in [
+            r#"SUMMARIZECOLUMNS(Sales[Region], FILTER(Sales, Sales[Amount] > 0), "A", 1, "B", 2)"#,
+            r#"SUMMARIZE(Sales, ROLLUP(Sales[Region]), "A", 1)"#,
+            r#"ADDMISSINGITEMS(, SUMMARIZECOLUMNS(Sales[Region]), Sales[Region])"#,
+            r#"GROUPBY(Sales, Sales[Region], "Total", SUMX(CURRENTGROUP(), Sales[Amount]))"#,
+        ] {
+            let expr = parse_expression(source).unwrap();
+            let issues = validate_expression(&expr, ValidationOptions::default());
+            assert!(issues.is_empty(), "{source}: {issues:?}");
+        }
+    }
 
     #[test]
     fn validates_builtin_arity_without_rejecting_future_functions_by_default() {

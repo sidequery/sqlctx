@@ -24,11 +24,10 @@ from sqlctx.sql.lookml_expression import (
 logger = logging.getLogger(__name__)
 
 
-def _sub_lookml_refs(sql: str, pattern: re.Pattern, repl) -> str:
-    """Apply ``pattern.sub(repl, ...)`` only outside SQL literals, quoted identifiers, and comments."""
+def _iter_lookml_refs(sql: str, pattern: re.Pattern):
+    """Find references only outside SQL literals, quoted identifiers, and comments."""
     if not sql or "${" not in sql:
-        return sql
-    out: list[str] = []
+        return
     seg_start = 0
     i = 0
     length = len(sql)
@@ -36,8 +35,7 @@ def _sub_lookml_refs(sql: str, pattern: re.Pattern, repl) -> str:
         ch = sql[i]
         if ch in ("'", '"', "`"):
             if seg_start < i:
-                out.append(pattern.sub(repl, sql[seg_start:i]))
-            start = i
+                yield from pattern.finditer(sql, seg_start, i)
             i += 1
             while i < length:
                 if ch == "'" and sql[i] == "\\" and i + 1 < length:
@@ -50,24 +48,21 @@ def _sub_lookml_refs(sql: str, pattern: re.Pattern, repl) -> str:
                     i += 1
                     break
                 i += 1
-            out.append(sql[start:i])
             seg_start = i
             continue
         if sql.startswith("--", i):
             if seg_start < i:
-                out.append(pattern.sub(repl, sql[seg_start:i]))
+                yield from pattern.finditer(sql, seg_start, i)
             end = sql.find("\n", i + 2)
             end = length if end < 0 else end + 1
-            out.append(sql[i:end])
             i = end
             seg_start = i
             continue
         if sql.startswith("/*", i):
             if seg_start < i:
-                out.append(pattern.sub(repl, sql[seg_start:i]))
+                yield from pattern.finditer(sql, seg_start, i)
             end = sql.find("*/", i + 2)
             end = length if end < 0 else end + 2
-            out.append(sql[i:end])
             i = end
             seg_start = i
             continue
@@ -80,15 +75,27 @@ def _sub_lookml_refs(sql: str, pattern: re.Pattern, repl) -> str:
                     close = sql.find(marker, marker_end + 1)
                     if close >= 0:
                         if seg_start < i:
-                            out.append(pattern.sub(repl, sql[seg_start:i]))
+                            yield from pattern.finditer(sql, seg_start, i)
                         end = close + len(marker)
-                        out.append(sql[i:end])
                         i = end
                         seg_start = i
                         continue
         i += 1
     if seg_start < length:
-        out.append(pattern.sub(repl, sql[seg_start:length]))
+        yield from pattern.finditer(sql, seg_start)
+
+
+def _sub_lookml_refs(sql: str, pattern: re.Pattern, repl) -> str:
+    """Substitute exactly the references visible to dependency analysis."""
+    out = []
+    offset = 0
+    for match in _iter_lookml_refs(sql, pattern):
+        out.append(sql[offset : match.start()])
+        out.append(repl(match) if callable(repl) else match.expand(repl))
+        offset = match.end()
+    if not out:
+        return sql
+    out.append(sql[offset:])
     return "".join(out)
 
 
@@ -1495,7 +1502,7 @@ class LookMLAdapter(BaseAdapter):
                 return f"({dim_sql})" if dim_sql else f"t.{rn}"
             return "1"
 
-        probe = replace_lookml_placeholders(cls._REF_RE.sub(_probe, sql), {"{model}": "t"})
+        probe = replace_lookml_placeholders(_sub_lookml_refs(sql, cls._REF_RE, _probe), {"{model}": "t"})
         try:
             import sqlglot
             from sqlglot import expressions as exp
@@ -2360,7 +2367,7 @@ class LookMLAdapter(BaseAdapter):
         def _expand_number_measure(m_def):
             """Return (complete_sql, is_filter_sensitive) or None if not (yet) expandable."""
             raw = replace_lookml_placeholders(m_def["sql"], {"${TABLE}": "{model}"})
-            refs = [(mm.group(1), mm.group(2)) for mm in self._REF_RE.finditer(raw)]
+            refs = [(mm.group(1), mm.group(2)) for mm in _iter_lookml_refs(raw, self._REF_RE)]
             # Cross-view refs and subqueries have no inline complete-SQL form.
             if any(v is not None and rn != "TABLE" for v, rn in refs) or self._has_subquery(raw):
                 return None
@@ -2382,7 +2389,7 @@ class LookMLAdapter(BaseAdapter):
                     return f"({{model}}.{rn})"
                 return f"({measure_full_sql_lookup[rn]})"
 
-            expanded = self._REF_RE.sub(_sub, raw)
+            expanded = _sub_lookml_refs(raw, self._REF_RE, _sub)
             # A valid measure-level expression must contain an aggregate (else it is a row-level
             # dimension expression, handled/skipped by _parse_measure itself).
             if not sql_has_aggregate(replace_lookml_placeholders(expanded, {"{model}": "x"})):
@@ -2471,7 +2478,7 @@ class LookMLAdapter(BaseAdapter):
                 continue
             _measure_refs[_mn] = {
                 _r.group(2)
-                for _r in self._REF_RE.finditer(measure_def.get("sql") or "")
+                for _r in _iter_lookml_refs(measure_def.get("sql") or "", self._REF_RE)
                 if _r.group(1) is None and _r.group(2) in measure_names and _r.group(2) != _mn
             }
         _surviving = {m.name for m in measures}
@@ -3472,7 +3479,8 @@ class LookMLAdapter(BaseAdapter):
 
                 referenced_measure = False
                 referenced_dimension = False
-                for _m in self._REF_RE.finditer(sql):
+                visible_refs = list(_iter_lookml_refs(sql, self._REF_RE))
+                for _m in visible_refs:
                     _v, _rn = _m.group(1), _m.group(2)
                     if _v is not None or _rn == "TABLE":
                         continue
@@ -3496,7 +3504,7 @@ class LookMLAdapter(BaseAdapter):
                 # aggregates like PERCENTILE_CONT(...) WITHIN GROUP (ORDER BY ${x}). Replacing
                 # every ${...}/{model} with a plain identifier lets sqlglot see the real agg.
                 has_inline_agg = sql_has_aggregate(
-                    replace_lookml_placeholders(self._REF_RE.sub("x", sql), {"{model}": "x"})
+                    replace_lookml_placeholders(_sub_lookml_refs(sql, self._REF_RE, "x"), {"{model}": "x"})
                 )
                 # A reference to a FILTER-SENSITIVE measure (one whose folded filter a plain
                 # derived dependency would drop) must be inlined through the complete-SQL path,
@@ -3504,7 +3512,7 @@ class LookMLAdapter(BaseAdapter):
                 # silently expands to SUM(amount)*2 over ALL rows, ignoring completed_sum's filter.
                 refs_filter_sensitive = any(
                     _m.group(1) is None and _m.group(2) != "TABLE" and _m.group(2) in filter_sensitive_measures
-                    for _m in self._REF_RE.finditer(sql)
+                    for _m in visible_refs
                 )
                 needs_complete = (
                     (referenced_measure and referenced_dimension) or has_inline_agg or refs_filter_sensitive
@@ -3523,15 +3531,13 @@ class LookMLAdapter(BaseAdapter):
                             name,
                         )
                         return None
-                    cross_view = any(
-                        m.group(1) is not None and m.group(2) != "TABLE" for m in self._REF_RE.finditer(sql)
-                    )
+                    cross_view = any(m.group(1) is not None and m.group(2) != "TABLE" for m in visible_refs)
                     unexpandable = expand_measures and any(
                         m.group(1) is None
                         and m.group(2) != "TABLE"
                         and not _is_dim_ref(m.group(2))
                         and m.group(2) not in measure_full_sql_lookup
-                        for m in self._REF_RE.finditer(sql)
+                        for m in visible_refs
                     )
                     if (
                         cross_view
@@ -3957,7 +3963,7 @@ class LookMLAdapter(BaseAdapter):
                 return f"{{model}}.{ref_name}"
             return ref_name
 
-        return self._REF_RE.sub(_resolve, sql)
+        return _sub_lookml_refs(sql, self._REF_RE, _resolve)
 
     def _parse_post_sql_measure(
         self,
@@ -4025,7 +4031,7 @@ class LookMLAdapter(BaseAdapter):
         # through to a bare {model}.<measure>. A complete number measure is projected via a raw
         # alias, not a <measure> column, so this post-SQL measure would compile against a missing
         # column. Drop it rather than emit an empty/missing-column CTE.
-        for _m in self._REF_RE.finditer(sql):
+        for _m in _iter_lookml_refs(sql, self._REF_RE):
             _rn = _m.group(2)
             if (
                 _m.group(1) is None
@@ -4310,7 +4316,7 @@ class LookMLAdapter(BaseAdapter):
             owner, owner_alias = base_model_name, explore_name
             aliases = {explore_name: base_model_name, base_model_name: base_model_name}
             aliases.update({j["name"]: j.get("from", j["name"]) for j in explore_def.get("joins", [])})
-            referenced = {name for name, _ in re.findall(r"\$\{(\w+)\.(\w+)\}", join_def.get("sql_on", ""))}
+            referenced = {m[1] for m in _iter_lookml_refs(join_def.get("sql_on", ""), self._REF_RE) if m[1]}
             other = referenced - {join_def.get("name")}
             if not (other & {base_model_name, explore_name}) and len(other) == 1:
                 candidate = next(iter(other))
@@ -4350,7 +4356,7 @@ class LookMLAdapter(BaseAdapter):
         import sqlglot
         from sqlglot import expressions as exp
 
-        refs = re.findall(r"\$\{(\w+)\.(\w+)\}", sql_on)
+        refs = [m.groups() for m in _iter_lookml_refs(sql_on, self._REF_RE) if m[1]]
         replacements = {f"${{{model}.{column}}}": f'"{model}"."{column}"' for model, column in refs}
         try:
             tree = sqlglot.parse_one(replace_lookml_placeholders(sql_on, replacements))
@@ -4477,7 +4483,8 @@ class LookMLAdapter(BaseAdapter):
                 aliases = {base: base, explore["name"]: base}
                 aliases.update({j["name"]: j.get("from", j["name"]) for j in joins})
                 for join in joins:
-                    for alias, field in self._REF_RE.findall(join.get("sql_on", "")):
+                    for match in _iter_lookml_refs(join.get("sql_on", ""), self._REF_RE):
+                        alias, field = match.groups()
                         target = aliases.get(alias)
                         if not target:
                             continue
@@ -5810,7 +5817,7 @@ class LookMLAdapter(BaseAdapter):
                             if (
                                 unquoted
                                 and unquoted[0] not in "-><!=([^"
-                                and not any(ch in unquoted for ch in "%_,\"\n\r")
+                                and not any(ch in unquoted for ch in '%_,"\n\r')
                                 and unquoted.lower() not in ("null", "empty", "yes", "no", "true", "false")
                                 and not re.match(r"(?i)^not\s", unquoted)
                                 and not self._filter_is_number(unquoted)

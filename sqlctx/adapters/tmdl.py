@@ -274,9 +274,7 @@ def _collect_tmdl_files(source_path: Path) -> tuple[Path, list[Path]]:
 
     definition_dir = source_path / "definition"
     root = definition_dir if definition_dir.is_dir() else source_path
-    files = sorted(
-        p for p in root.rglob("*.tmdl") if p.is_file() and not p.is_symlink() and safe_is_within(p, root)
-    )
+    files = sorted(p for p in root.rglob("*.tmdl") if p.is_file() and not p.is_symlink() and safe_is_within(p, root))
     if not files:
         raise ValueError(f"No TMDL files found in {source_path}")
     return root, files
@@ -1487,10 +1485,8 @@ def _extract_dax_agg_from_ast(
         ):
             lhs, rhs = typed_column(right.left, "numeric"), typed_column(right.right, "numeric")
             if lhs and rhs:
-                # DAX coerces BLANK to 0 in multiplication, so a non-empty table
-                # with NULL operands yields 0 rather than SQL NULL while an empty
-                # table still yields NULL (DAX BLANK).
-                return None, f"SUM(COALESCE({lhs}, 0) * COALESCE({rhs}, 0))"
+                # Multiplication propagates BLANK and SUMX ignores blank products.
+                return None, f"SUM({lhs} * {rhs})"
         if func == "divide":
             numerator, denominator = aggregate(left, "numeric"), aggregate(right, "numeric")
             if numerator and denominator:

@@ -606,3 +606,26 @@ def test_package_resource_limits(adapter, tmp_path, monkeypatch, limit, match):
     monkeypatch.setattr(tableau_module, limit, 1)
     with pytest.raises(ValueError, match=match):
         adapter.parse(package)
+
+
+def test_blended_calculation_does_not_inline_local_namesake(adapter, tmp_path):
+    source = tmp_path / "sales.twb"
+    source.write_text("""
+    <workbook><datasources>
+      <datasource name="sales">
+        <connection><relation type="table" name="items" table="[items]"/></connection>
+        <column name="[Margin]" role="measure" datatype="real"><calculation formula="[profit] * 2"/></column>
+        <column name="[local]" role="measure" datatype="real"><calculation formula="[sales].[Margin] + 1"/></column>
+        <column name="[blended]" role="measure" datatype="real"><calculation formula="[Other Source].[Margin] + 1"/></column>
+      </datasource>
+      <datasource name="Other Source">
+        <connection><relation type="table" name="external" table="[external]"/></connection>
+        <column name="[Margin]" role="measure" datatype="real"><calculation formula="[profit] * 3"/></column>
+      </datasource>
+    </datasources></workbook>
+    """)
+    sales = adapter.parse(source).get_model("sales")
+    assert "profit * 2" in sales.get_metric("local").sql
+    blended = sales.get_metric("blended")
+    assert not blended.public and blended.sql == "NULL"
+    assert blended.metadata["tableau_formula"] == "[Other Source].[Margin] + 1"

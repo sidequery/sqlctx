@@ -440,11 +440,15 @@ def test_contains_nested_args():
 
 def test_nested_if_blocks():
     """Nested IF/THEN/ELSE/END blocks with outer ELSEIF are fully translated."""
-    sql, ok = _translate_formula("IF [x]=1 THEN IF [y]=2 THEN 'a' ELSEIF [y]=3 THEN 'b' ELSE 'c' END ELSEIF [x]=4 THEN 'd' ELSE 'e' END")
+    sql, ok = _translate_formula(
+        "IF [x]=1 THEN IF [y]=2 THEN 'a' ELSEIF [y]=3 THEN 'b' ELSE 'c' END ELSEIF [x]=4 THEN 'd' ELSE 'e' END"
+    )
     assert ok
     assert "ELSEIF" not in sql.upper()
     assert sql.upper().count("CASE WHEN") == 2
-    assert sql == "CASE WHEN x=1 THEN CASE WHEN y=2 THEN 'a' WHEN y=3 THEN 'b' ELSE 'c' END WHEN x=4 THEN 'd' ELSE 'e' END"
+    assert (
+        sql == "CASE WHEN x=1 THEN CASE WHEN y=2 THEN 'a' WHEN y=3 THEN 'b' ELSE 'c' END WHEN x=4 THEN 'd' ELSE 'e' END"
+    )
 
 
 def test_unclosed_if_no_redos():
@@ -517,4 +521,3 @@ def test_chained_string_concat_and_date_literal_and_double_equals():
     sql4, ok4 = _translate_formula("[created_at] >= #2024-01-15 10:30:00#")
     assert ok4
     assert sql4 == "created_at >= TIMESTAMP '2024-01-15 10:30:00'"
-

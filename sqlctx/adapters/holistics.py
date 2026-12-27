@@ -297,7 +297,7 @@ class HolisticsAdapter(BaseAdapter):
         # real standalone metric via the `not in graph.metrics` guard below.
         for metric in standalone_metrics.values():
             if metric.name not in graph.metrics:
-                graph.add_metric(metric)
+                graph.add_metric(metric, model_name=_native(metric).get("owner"))
         for model in dataset_models.values():
             if model.name not in graph.models:
                 graph.add_model(model)
@@ -703,7 +703,9 @@ def _parse_document(content: str, file_path: Path) -> list[AmlItem]:
 def _load_documents(source_path: Path) -> list[_AmlDocument]:
     if source_path.is_dir():
         files = sorted(
-            p for p in source_path.rglob("*.aml") if p.is_file() and not p.is_symlink() and safe_is_within(p, source_path)
+            p
+            for p in source_path.rglob("*.aml")
+            if p.is_file() and not p.is_symlink() and safe_is_within(p, source_path)
         )
         root = source_path
     else:
@@ -1901,6 +1903,7 @@ def _bind_aql_models(
         return f"{model}.{column.this.sql()}"
 
     if isinstance(field, Metric) and field.type == "ratio" and (field.numerator or field.denominator):
+
         def _qualify_ratio_ref(ref: str | None) -> str | None:
             if not ref or "." not in ref:
                 return ref
@@ -1925,22 +1928,40 @@ def _bind_aql_models(
     if not field.sql:
         return
 
-    # AQL table-level row counts (`orders | count()` or `count(orders)`) initially
-    # lower to `COUNT(orders)`. When the argument names a known model (not a
-    # column), rewrite it to `COUNT(*)`.
-    def _rewrite_table_count(sql_text: str) -> str:
-        def _repl(match: re.Match[str]) -> str:
-            ref = match.group(1).strip()
-            qualified = _qualify_name(ref, context)
-            if ref in models or qualified in models:
-                return "COUNT(*)"
-            return match.group(0)
+    # COUNT(*) contains no columns for the graph planner to bind. Remember the
+    # model before discarding its name, including when a pipe already lowered
+    # count_all() to a star. Standalone and dataset metrics both use this owner.
+    count_owners: set[str] = set()
 
-        return re.sub(r"\bCOUNT\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)", _repl, sql_text, flags=re.IGNORECASE)
+    def count_owner(ref: str) -> str | None:
+        qualified = _qualify_name(ref, context)
+        return qualified if qualified in models else ref if ref in models else None
 
-    rewritten_count = _rewrite_table_count(field.sql)
-    if rewritten_count != field.sql:
-        field.sql = rewritten_count
+    pipeline = _split_aql_pipeline(native["body"])
+    if len(pipeline) > 1 and re.fullmatch(r"count_all\s*(?:\(\s*\))?", pipeline[1], re.I):
+        if owner := count_owner(pipeline[0]):
+            count_owners.add(owner)
+
+    def bind_count(match: re.Match[str]) -> str:
+        if owner := count_owner(match[1]):
+            count_owners.add(owner)
+            return "COUNT(*)"
+        return match[0]
+
+    # Do not turn data such as 'count(orders)' into a different literal.
+    count_call = re.compile(r"\bCOUNT\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)", re.I)
+    parts = []
+    offset = 0
+    for start, end, _ in protected_sql_spans(field.sql):
+        parts.append(count_call.sub(bind_count, field.sql[offset:start]))
+        parts.append(field.sql[start:end])
+        offset = end
+    parts.append(count_call.sub(bind_count, field.sql[offset:]))
+    if len(count_owners) > 1:
+        raise ValueError(f"Holistics metric {field.name} counts rows at different model grains")
+    if count_owners:
+        native["owner"] = next(iter(count_owners))
+        field.sql = "".join(parts)
         native["state"] = _definition_state(field)
 
     sql = rewrite_sql_column_spans(field.sql, qualify)
@@ -2129,7 +2150,8 @@ def _bind_dataset_fields(
     expressions = {key: sql for key, sql in expressions.items() if _native(dimensions[key]).get("requires_join")}
     for metric in metrics:
         if metric.sql:
-            owners = set()
+            initial_owner = _native(metric).get("owner")
+            owners = {initial_owner} if initial_owner else set()
             expanded = expand(metric.sql, set(), owners)
             if expanded != metric.sql:
                 if len(owners) > 1:
@@ -2939,7 +2961,9 @@ def _assert_safe_tagged_body(body: str, location: str) -> str:
     """Reject AML tagged block terminator ';;' inside exported @sql/@aql bodies."""
     if ";;" in body:
         detail = f"Holistics tagged block for '{location}' contains ';;', which terminates @sql/@aql blocks in AML"
-        record_export_feature("tagged_block_terminator", "unsupported", source="holistics", location=location, detail=detail)
+        record_export_feature(
+            "tagged_block_terminator", "unsupported", source="holistics", location=location, detail=detail
+        )
         raise ValueError(detail)
     return body
 

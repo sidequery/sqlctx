@@ -70,54 +70,14 @@ fn row_table_argument(name: &str, argument: usize) -> Option<usize> {
     }
 }
 
-fn is_dax_enum_keyword(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "ASC"
-            | "DESC"
-            | "SECOND"
-            | "MINUTE"
-            | "HOUR"
-            | "DAY"
-            | "WEEK"
-            | "MONTH"
-            | "QUARTER"
-            | "YEAR"
-            | "NONE"
-            | "ONEWAY"
-            | "ONEWAY_LEFTFILTERSRIGHT"
-            | "ONEWAY_RIGHTFILTERSLEFT"
-            | "BOTH"
-            | "SKIP"
-            | "DENSE"
-            | "ABS"
-            | "REL"
-            | "DEFAULT"
-            | "KEEP"
-            | "BLANKS"
-            | "FIRST"
-            | "LAST"
-            | "HIGHESTPARENT"
-            | "LOWESTPARENT"
-    )
-}
-
 fn is_function_literal(
     func_name: &str,
     arg_index: usize,
     category: Option<ArgumentCategory>,
     expr: &Expr,
 ) -> bool {
-    match category {
-        Some(ArgumentCategory::TypeName) => return valid_type_name_shape(expr),
-        Some(ArgumentCategory::Enum) => {
-            if let Expr::Identifier(name) = unparenthesized(expr) {
-                if is_dax_enum_keyword(name) {
-                    return true;
-                }
-            }
-        }
-        _ => {}
+    if matches!(category, Some(ArgumentCategory::TypeName)) {
+        return valid_type_name_shape(expr);
     }
     let Expr::Identifier(name) = unparenthesized(expr) else {
         return false;
@@ -129,13 +89,21 @@ fn is_function_literal(
             upper_arg.as_str(),
             "NONE" | "ONEWAY" | "ONEWAY_LEFTFILTERSRIGHT" | "ONEWAY_RIGHTFILTERSLEFT" | "BOTH"
         ),
-        ("RANKX", 3) | ("TOPN", _) | ("ORDERBY", _) => matches!(
+        // The preceding scalar/table/order expression is a normal reference,
+        // even if its spelling happens to match an enum in another slot.
+        ("ORDERBY", i) if i % 2 == 1 => matches!(
             upper_arg.as_str(),
             "ASC" | "DESC" | "BLANKS" | "FIRST" | "LAST" | "DEFAULT"
         ),
         ("RANKX", 4) | ("RANK", 0) => matches!(upper_arg.as_str(), "SKIP" | "DENSE"),
         ("WINDOW", 1 | 3) => matches!(upper_arg.as_str(), "ABS" | "REL"),
-        ("WINDOW", 6) | ("OFFSET", 3) | ("INDEX", 3) | ("RANK", 3) | ("ROWNUMBER", 2) => matches!(
+        ("WINDOW", 6)
+        | ("OFFSET", 3)
+        | ("INDEX", 3)
+        | ("RANK", 3)
+        | ("ROWNUMBER", 2)
+        | ("RUNNINGSUM", 3)
+        | ("MOVINGAVERAGE", 5) => matches!(
             upper_arg.as_str(),
             "DEFAULT" | "KEEP" | "BLANKS" | "FIRST" | "LAST"
         ),
@@ -144,15 +112,23 @@ fn is_function_literal(
         | ("INDEX", 6)
         | ("RANK", 6)
         | ("ROWNUMBER", 5)
-        | ("RUNNINGSUM", _)
-        | ("MOVINGAVERAGE", _) => matches!(
+        | ("RUNNINGSUM", 4)
+        | ("MOVINGAVERAGE", 6) => matches!(
             upper_arg.as_str(),
-            "NONE" | "HIGHESTPARENT" | "LOWESTPARENT" | "ABS" | "REL"
+            "NONE" | "HIGHESTPARENT" | "LOWESTPARENT"
         ),
-        ("DATESINPERIOD" | "DATEADD" | "PARALLELPERIOD" | "DATEDIFF", _) => matches!(
+        ("DATEDIFF", 2) => matches!(
             upper_arg.as_str(),
             "SECOND" | "MINUTE" | "HOUR" | "DAY" | "WEEK" | "MONTH" | "QUARTER" | "YEAR"
         ),
+        ("DATESINPERIOD", 3) | ("DATEADD", 2) => matches!(
+            upper_arg.as_str(),
+            "DAY" | "WEEK" | "MONTH" | "QUARTER" | "YEAR"
+        ),
+        ("PARALLELPERIOD", 2) => matches!(upper_arg.as_str(), "MONTH" | "QUARTER" | "YEAR"),
+        _ if matches!(category, Some(ArgumentCategory::Enum)) => {
+            matches!(upper_arg.as_str(), "ASC" | "DESC")
+        }
         _ => false,
     }
 }
@@ -930,6 +906,25 @@ mod tests {
                     measures: vec![],
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn enum_names_are_resolved_normally_outside_their_own_slots() {
+        for (source, index) in [
+            ("DATEADD(Year, 1, MONTH)", 0),
+            ("DATEDIFF(Sales[Amount], DAY, YEAR)", 1),
+            ("TOPN(1, FIRST, 1, DESC)", 1),
+            ("ORDERBY(LAST, ASC)", 0),
+            ("RUNNINGSUM(NONE)", 0),
+            ("MOVINGAVERAGE(ABS, 3)", 0),
+            ("DATEADD(Sales[Amount], 1, DENSE)", 2),
+        ] {
+            let expr = parse_expression(source).unwrap();
+            let issues = validate_expression_against_model(&expr, &model());
+            assert_eq!(issues.len(), 1, "{source}: {issues:?}");
+            assert_eq!(issues[0].code, ModelValidationCode::UnknownIdentifier);
+            assert_eq!(issues[0].path, format!("$.args[{index}]"));
         }
     }
 

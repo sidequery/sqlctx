@@ -723,7 +723,11 @@ fn expr_starts_with_minus(mut expr: &Expr, mut parent: u8) -> bool {
             } => return true,
             Expr::Binary { op, left, .. } => {
                 let p = binary_precedence(op);
-                parent = if matches!(op, BinaryOp::Pow) { p + 1 } else { p };
+                parent = if matches!(op, BinaryOp::Pow) {
+                    p + 1
+                } else {
+                    p
+                };
                 expr = left;
             }
             _ => return false,

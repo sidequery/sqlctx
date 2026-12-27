@@ -513,7 +513,10 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 ',' => {
+                    // When commas also separate arguments, a comma following
+                    // an expression starts a new argument, e.g. IF(TRUE(),1, 0).
                     if self.dialect.allow_decimal_comma
+                        && self.dialect.allow_semicolon_separators
                         && matches!(self.peek_byte_n(1), Some(b'0'..=b'9'))
                     {
                         let end = self.lex_number()?;
@@ -993,62 +996,78 @@ impl BinaryOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub enum Expr {
-    Number(String),
-    String(String),
-    DateTime(String),
-    Boolean(bool),
-    Blank,
-    Omitted,
+// ExprParts has the same variants and child types as Expr, but no destructor
+// on the outer node. Keep one definition so new variants appear in both APIs.
+macro_rules! expression_type {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        pub enum $name {
+            Number(String),
+            String(String),
+            DateTime(String),
+            Boolean(bool),
+            Blank,
+            Omitted,
 
-    Parameter(String), // @param (START AT)
+            Parameter(String), // @param (START AT)
 
-    Identifier(String),  // variables, etc.
-    TableRef(TableName), // bare table reference: 'Sales' or Sales
-    BracketRef(String),  // [Measure] / [Column]
-    TableColumnRef {
-        table: TableName,
-        column: String,
-    },
-    HierarchyRef {
-        table: TableName,
-        column: String,
-        levels: Vec<String>,
-    },
+            Identifier(String),  // variables, etc.
+            TableRef(TableName), // bare table reference: 'Sales' or Sales
+            BracketRef(String),  // [Measure] / [Column]
+            TableColumnRef {
+                table: TableName,
+                column: String,
+            },
+            HierarchyRef {
+                table: TableName,
+                column: String,
+                levels: Vec<String>,
+            },
 
-    FunctionCall {
-        name: String,
-        args: Vec<Expr>,
-    },
+            FunctionCall {
+                name: String,
+                args: Vec<Expr>,
+            },
 
-    DataTable {
-        columns: Vec<DataTableColumn>,
-        rows: Vec<Vec<Expr>>,
-    },
+            DataTable {
+                columns: Vec<DataTableColumn>,
+                rows: Vec<Vec<Expr>>,
+            },
 
-    Unary {
-        op: UnaryOp,
-        expr: Box<Expr>,
-    },
-    Binary {
-        op: BinaryOp,
-        left: Box<Expr>,
-        right: Box<Expr>,
-    },
+            Unary {
+                op: UnaryOp,
+                expr: Box<Expr>,
+            },
+            Binary {
+                op: BinaryOp,
+                left: Box<Expr>,
+                right: Box<Expr>,
+            },
 
-    VarBlock {
-        decls: Vec<VarDecl>,
-        body: Box<Expr>,
-    },
+            VarBlock {
+                decls: Vec<VarDecl>,
+                body: Box<Expr>,
+            },
 
-    // Table constructor: { <row>, <row>, ... } where row is scalar or tuple (..)
-    // Stored as rows of expressions (columns per row).
-    TableConstructor(Vec<Vec<Expr>>),
+            // Table constructor: { <row>, <row>, ... } where row is scalar or tuple (..)
+            // Stored as rows of expressions (columns per row).
+            TableConstructor(Vec<Vec<Expr>>),
 
-    Paren(Box<Expr>),
-    Tuple(Vec<Expr>),
+            Paren(Box<Expr>),
+            Tuple(Vec<Expr>),
+        }
+    };
 }
+
+expression_type!(
+    Expr,
+    "DAX expression. Borrow to inspect, or use [Expr::into_parts] to move fields out."
+);
+expression_type!(
+    ExprParts,
+    "Owned fields of one [Expr] node. Its children remain stack-safe [Expr] values."
+);
 
 impl Drop for Expr {
     fn drop(&mut self) {
@@ -1061,6 +1080,72 @@ impl Drop for Expr {
 }
 
 impl Expr {
+    /// Consume one node without cloning its children. Since `Expr` now has
+    /// iterative `Drop`, migrate a by-value `match expr { Expr::FunctionCall ...
+    /// }` to `match expr.into_parts() { ExprParts::FunctionCall ... }`.
+    ///
+    /// ```
+    /// use dax_parser::{parse_expression, ExprParts};
+    /// let expr = parse_expression("SUM(Sales[Amount])").unwrap();
+    /// let ExprParts::FunctionCall { name, args } = expr.into_parts() else { unreachable!() };
+    /// assert_eq!(name, "SUM");
+    /// assert_eq!(args.len(), 1);
+    /// ```
+    pub fn into_parts(mut self) -> ExprParts {
+        use std::mem::{replace, take};
+        let table = |t: &mut TableName| replace(t, TableName::unquoted(""));
+        let child = |node: &mut Box<Expr>| replace(node, Box::new(Expr::Blank));
+        match &mut self {
+            Self::Number(x) => ExprParts::Number(take(x)),
+            Self::String(x) => ExprParts::String(take(x)),
+            Self::DateTime(x) => ExprParts::DateTime(take(x)),
+            Self::Boolean(x) => ExprParts::Boolean(*x),
+            Self::Blank => ExprParts::Blank,
+            Self::Omitted => ExprParts::Omitted,
+            Self::Parameter(x) => ExprParts::Parameter(take(x)),
+            Self::Identifier(x) => ExprParts::Identifier(take(x)),
+            Self::TableRef(t) => ExprParts::TableRef(table(t)),
+            Self::BracketRef(x) => ExprParts::BracketRef(take(x)),
+            Self::TableColumnRef { table: t, column } => ExprParts::TableColumnRef {
+                table: table(t),
+                column: take(column),
+            },
+            Self::HierarchyRef {
+                table: t,
+                column,
+                levels,
+            } => ExprParts::HierarchyRef {
+                table: table(t),
+                column: take(column),
+                levels: take(levels),
+            },
+            Self::FunctionCall { name, args } => ExprParts::FunctionCall {
+                name: take(name),
+                args: take(args),
+            },
+            Self::DataTable { columns, rows } => ExprParts::DataTable {
+                columns: take(columns),
+                rows: take(rows),
+            },
+            Self::Unary { op, expr } => ExprParts::Unary {
+                op: op.clone(),
+                expr: child(expr),
+            },
+            Self::Binary { op, left, right } => ExprParts::Binary {
+                op: op.clone(),
+                left: child(left),
+                right: child(right),
+            },
+            Self::VarBlock { decls, body } => ExprParts::VarBlock {
+                decls: take(decls),
+                body: child(body),
+            },
+            Self::TableConstructor(rows) => ExprParts::TableConstructor(take(rows)),
+            Self::Paren(x) => ExprParts::Paren(child(x)),
+            Self::Tuple(args) => ExprParts::Tuple(take(args)),
+        }
+    }
+
     fn push_children(node: &mut Expr, stack: &mut Vec<Expr>) {
         match node {
             Expr::Unary { expr, .. } | Expr::Paren(expr) => {
@@ -2037,25 +2122,16 @@ impl Parser {
         min_bp: u8,
     ) -> Result<Expr, ParseError> {
         loop {
+            // A doc comment between DEFINE entries belongs to the next
+            // declaration. Only consume it here if this expression continues.
+            let before_comments = self.i;
             self.skip_doc_comments();
-            let Some((op, lbp, rbp)) = self.peek_infix_op() else {
+            let Some((op, _, rbp)) = self.peek_infix_op().filter(|(_, lbp, _)| *lbp >= min_bp)
+            else {
+                self.i = before_comments;
                 break;
             };
-            if lbp < min_bp {
-                break;
-            }
-
-            // consume operator token/keyword
-            match op {
-                BinaryOp::In => {
-                    // IN is an identifier token
-                    self.bump();
-                }
-                _ => {
-                    self.bump();
-                }
-            }
-
+            self.bump();
             let rhs = self.parse_expr_bp(rbp)?;
             let binary = Expr::Binary {
                 op,
@@ -3319,7 +3395,7 @@ mod tests {
             )"#,
         )
         .unwrap();
-        let Expr::DataTable { columns, rows } = &expr else {
+        let ExprParts::DataTable { columns, rows } = expr.into_parts() else {
             panic!("expected DATATABLE AST");
         };
         assert_eq!(columns.len(), 3);
@@ -4021,6 +4097,38 @@ mod tests {
     }
 
     #[test]
+    fn definition_docs_survive_expression_lookahead_and_formatting() {
+        let source = "DEFINE\n/// first\nMEASURE T[A] = 1\n/// inside\n+ 2\n/// second\nMEASURE T[B] = 3\nEVALUATE T";
+        let query = parse_query(source).unwrap();
+        let defs = &query.define.as_ref().unwrap().defs;
+        assert!(matches!(&defs[0], Definition::Measure { doc: Some(doc), .. } if doc == "first"));
+        assert!(matches!(&defs[1], Definition::Measure { doc: Some(doc), .. } if doc == "second"));
+        let formatted = format_query(&query);
+        assert!(formatted.contains("1 + 2"));
+        assert_eq!(parse_query(&formatted).unwrap(), query);
+    }
+
+    #[test]
+    fn comma_list_dialect_keeps_separators_before_digits() {
+        let dialect = Dialect {
+            allow_decimal_comma: true,
+            allow_semicolon_separators: false,
+            ..Dialect::default()
+        };
+        let expected = parse_expression("IF(TRUE(), 1, 0)").unwrap();
+        for source in ["IF(TRUE(),1, 0)", "IF(TRUE(), 1, 0)"] {
+            assert_eq!(
+                parse_expression_with_dialect(source, dialect).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            parse_expression_with_dialect("1,25", dialect).unwrap(),
+            num!("1,25")
+        );
+    }
+
+    #[test]
     fn parser_new_with_empty_tokens_does_not_panic() {
         let mut parser = Parser::new(Vec::new(), Dialect::default());
         assert!(parser.parse_formula_expression().is_err());
@@ -4093,8 +4201,9 @@ mod tests {
         assert!(parse_expression_with_dialect("F(1, 2)", d).is_err());
 
         // Localized decimal-comma DATATABLE validates cleanly.
-        let dt = parse_expression_with_dialect(r#"DATATABLE("X"; DOUBLE; { { 1,5 }; { ,25 } })"#, d)
-            .unwrap();
+        let dt =
+            parse_expression_with_dialect(r#"DATATABLE("X"; DOUBLE; { { 1,5 }; { ,25 } })"#, d)
+                .unwrap();
         let issues = validate_expression(&dt, ValidationOptions::default());
         assert!(issues.is_empty(), "unexpected DATATABLE issues: {issues:?}");
     }

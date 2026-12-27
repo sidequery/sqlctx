@@ -76,3 +76,25 @@ def test_tmdl_export_rejects_security_and_rglob_blocks_symlink_escape(tmp_path):
     parsed = TMDLAdapter().parse(proj)
     assert "Sales" in parsed.models
     assert "Secret" not in parsed.models
+
+
+def test_boolean_property_name_can_be_returned_variable(tmp_path):
+    source = tmp_path / "sales.tmdl"
+    source.write_text(
+        "table Sales\n"
+        "    column Id\n        dataType: int64\n"
+        "    measure Visible =\n"
+        "        VAR isHidden = TRUE()\n"
+        "        RETURN // property-shaped value\n"
+        "        isHidden\n"
+        "    measure Hidden =\n"
+        "        VAR isActive = TRUE()\n"
+        "        RETURN\n"
+        "        isActive\n"
+        "        isHidden\n"
+    )
+    sales = TMDLAdapter().parse(source).get_model("Sales")
+    assert sales.get_metric("Visible").public
+    assert sales.get_metric("Visible").dax.rstrip().endswith("isHidden")
+    assert not sales.get_metric("Hidden").public
+    assert sales.get_metric("Hidden").dax.rstrip().endswith("isActive")
