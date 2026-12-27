@@ -56,6 +56,18 @@ fn expression_sql(expression: &Expression) -> Result<String> {
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
+// Implicit dimensions name a physical column. Quote the whole name in the
+// binding dialect before applying a requested or declared time grain.
+fn dimension_input_sql(dimension: &Dimension, granularity: Option<&str>) -> String {
+    if dimension.sql.is_some() {
+        return dimension.sql_with_granularity(granularity);
+    }
+    dimension
+        .clone()
+        .with_sql(SqlGenerator::quote_canonical_identifier(&dimension.name))
+        .sql_with_granularity(granularity)
+}
+
 fn aggregate_name(expression: &Expression) -> Option<String> {
     match expression {
         Expression::AggregateFunction(function) => return Some(function.name.to_ascii_lowercase()),
@@ -438,7 +450,7 @@ impl Bindings {
             // Ordinary ad hoc aggregates read physical columns, even when
             // the model exposes a calculated dimension under the same name.
             if let Some(dimension) = dimension.filter(|_| self.strict_fields) {
-                let dim_sql = dimension.sql_with_granularity(granularity);
+                let dim_sql = dimension_input_sql(dimension, granularity);
                 let dim_sql = crate::core::replace_model_placeholder(&dim_sql, None)
                     .unwrap_or_else(|_| dim_sql.replace("{model}.", ""));
                 let parsed = parse_sql_with_dialect(&dim_sql, DialectType::DuckDB)?;
@@ -540,9 +552,7 @@ impl Bindings {
                 ));
             }
             owner = Some(table.to_owned());
-            let sql = dimension
-                .sql_with_granularity(granularity)
-                .replace("{model}.", "");
+            let sql = dimension_input_sql(dimension, granularity).replace("{model}.", "");
             replacements.insert(
                 (
                     column.table.as_ref().map(|t| t.name.clone()),

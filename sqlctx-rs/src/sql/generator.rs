@@ -11313,6 +11313,42 @@ cubes:
     }
 
     #[test]
+    fn native_adhoc_aggregates_keep_quoted_implicit_columns() {
+        let mut graph = SemanticGraph::new();
+        graph.add_model(
+            Model::new("orders", "id")
+                .with_sql(r#"SELECT 1 AS id, 'paid' AS "Order Status", DATE '2026-02-12' AS "Order Date""#)
+                .with_dimension(Dimension::categorical("Order Status"))
+                .with_dimension(Dimension::time("Order Date").with_granularity("month"))
+        ).unwrap();
+        let prepare = |_: &SemanticGraph, _: &mut SemanticQuery| Ok(());
+        for strict in [false, true] {
+            let mut rewriter = crate::sql::QueryRewriter::new(&graph);
+            if strict {
+                rewriter = rewriter.with_query_preparer(&prepare, "", true);
+            }
+            let sql = rewriter
+                .rewrite(
+                    r#"SELECT LOWER("Order Status") AS category, MAX("Order Status") AS latest,
+                          MAX(o."Order Date") AS last_order_date
+                   FROM orders AS o GROUP BY LOWER("Order Status")"#,
+                )
+                .unwrap();
+            assert!(sql.contains(r#"orders_cte."Order Status""#), "{sql}");
+            assert!(sql.contains(r#"orders_cte."Order Date""#), "{sql}");
+            assert_eq!(sql.contains("DATE_TRUNC("), strict, "{sql}");
+            check_native_rows(
+                &sql,
+                if strict {
+                    "SELECT 'paid', 'paid', DATE '2026-02-01'"
+                } else {
+                    "SELECT 'paid', 'paid', DATE '2026-02-12'"
+                },
+            );
+        }
+    }
+
+    #[test]
     fn native_snapshot_totals_honor_aliases_and_metric_predicates() {
         let mut balance = Metric::sum("balance", "amount");
         balance.non_additive_dimension = Some("day".into());
