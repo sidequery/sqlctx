@@ -557,7 +557,9 @@ class MetricsExplorer(anywidget.AnyWidget):
         return keys
 
     def _validated_time_grain(self) -> str:
-        allowed = set(self.time_grain_options or ["second", "minute", "hour", "day", "week", "month", "quarter", "year"])
+        allowed = set(
+            self.time_grain_options or ["second", "minute", "hour", "day", "week", "month", "quarter", "year"]
+        )
         grain = self.time_grain or "day"
         if grain not in allowed:
             raise ValueError(f"Unsupported time grain: {grain!r}")

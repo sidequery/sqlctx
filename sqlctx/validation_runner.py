@@ -109,13 +109,22 @@ def validate_directory(
                 report.errors.append(
                     f"Model '{model_name}' relationship '{rel.name}' references through model '{rel.through}' which doesn't exist"
                 )
-            fk_cols = getattr(rel, "foreign_key_columns", None) or []
-            pk_cols = getattr(rel, "primary_key_columns", None) or []
-            if fk_cols and pk_cols and len(fk_cols) != len(pk_cols):
-                report.errors.append(
-                    f"Model '{model_name}' relationship '{rel.name}' has mismatched composite key arity "
-                    f"({len(fk_cols)} foreign_key vs {len(pk_cols)} primary_key)"
-                )
+            if rel.type == "many_to_many" and rel.through:
+                source_keys, target_keys = rel.junction_key_columns()
+                target = graph.models.get(rel.related_model)
+                target_pk = rel.primary_key_columns or (target.primary_key_columns if target else [])
+                pairs = [
+                    ("source junction", source_keys, model.primary_key_columns),
+                    ("target junction", target_keys, target_pk),
+                ]
+            else:
+                pairs = [("direct", rel.foreign_key_columns, rel.primary_key_columns)]
+            for side, fk_cols, pk_cols in pairs:
+                if fk_cols and pk_cols and len(fk_cols) != len(pk_cols):
+                    report.errors.append(
+                        f"Model '{model_name}' relationship '{rel.name}' has mismatched composite key arity "
+                        f"({side}: {len(fk_cols)} foreign_key vs {len(pk_cols)} primary_key)"
+                    )
 
         # Hex ``view`` resources reference a base model by name and carry their
         # own ``contents``. Both are required by the Hex spec, but views are

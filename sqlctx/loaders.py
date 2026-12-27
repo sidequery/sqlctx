@@ -3,6 +3,7 @@
 import ast
 import copy
 import logging
+import re
 import runpy
 import sys
 import warnings
@@ -505,9 +506,15 @@ def _load_from_directory(
     # Find and parse all files (just the requested one in single-file mode).
     # Discovery and parsing must agree on a single batch, even when a writer
     # commits while we are importing a large project.
+    # A subtree or a single model can belong to a wider apply transaction.
+    # Use an actual project boundary when known. Otherwise the journal reader
+    # stops at the owner, permission and mount boundaries, as for direct reads.
+    from sqlctx.config import find_config
+
+    config_path = find_config(directory)
     yaml_snapshot = read_yaml_snapshot(
         (path for path in scan_files if path.suffix.lower() in (".yaml", ".yml") and path.is_file()),
-        project_root=directory,
+        project_root=config_path.parent if config_path else None,
     )
     # Cross-file references must bind within a format, without handing unrelated
     # YAML or pruned files to a directory parser.
@@ -525,7 +532,13 @@ def _load_from_directory(
             continue
 
         if allow_python and _try_load_python_file(
-            file_path, directory, all_models, all_metrics, import_warnings, strict=strict
+            file_path,
+            directory,
+            all_models,
+            all_metrics,
+            import_warnings,
+            strict=strict,
+            explicit=only_file is not None,
         ):
             continue
 
@@ -975,19 +988,29 @@ def _load_from_directory(
         if model.name not in layer.graph.models:
             layer.add_model(model)
 
-    # Register graph-level metrics and parameters after models. Register base
-    # metrics before composite metrics (e.g. MetricFlow synthetic ratio helpers
-    # like `share_numerator` before `share`).
-    _composite_metric_types = {"ratio", "derived", "cumulative", "time_comparison"}
-    ordered_metrics = sorted(
-        all_metrics.values(),
-        key=lambda m: 1 if getattr(m, "type", None) in _composite_metric_types else 0,
-    )
-    for metric in ordered_metrics:
-        if metric.name not in layer.graph.metrics:
-            layer.add_metric(metric)
-            if metric.name in all_metric_owners:
-                layer.graph.metric_owners[metric.name] = all_metric_owners[metric.name]
+    # Resolve dependencies against the full namespace before registering
+    # metrics. SemanticLayer.add_metric validates immediately, so categorizing
+    # metrics as base/composite alone breaks forward references between formulas.
+    from graphlib import CycleError, TopologicalSorter
+
+    from sqlctx.validation import MetricValidationError, _direct_metric_dependencies
+
+    pending = {name: metric for name, metric in all_metrics.items() if name not in layer.graph.metrics}
+    if pending:
+        catalog = copy.copy(layer.graph)
+        catalog.metrics = {**layer.graph.metrics, **pending}
+        dependencies = TopologicalSorter()
+        for name, metric in pending.items():
+            refs = _direct_metric_dependencies(metric, catalog, all_metric_owners.get(name))
+            dependencies.add(name, *(ref for ref in refs if ref in pending))
+        try:
+            ordered_names = list(dependencies.static_order())
+        except CycleError as exc:
+            raise MetricValidationError(f"Metric circular dependency: {' -> '.join(exc.args[1])}") from exc
+        for name in ordered_names:
+            layer.add_metric(pending[name])
+            if name in all_metric_owners:
+                layer.graph.metric_owners[name] = all_metric_owners[name]
 
     for parameter in all_parameters.values():
         if parameter.name not in layer.graph.parameters:
@@ -1129,7 +1152,7 @@ def _finalize_bsl_join_aliases(all_models: dict) -> None:
 _PYTHON_SEMANTIC_CALLS = frozenset({"Model", "SemanticLayer", "SemanticGraph", "Dimension", "Metric"})
 
 
-def _looks_like_python_semantic_definition(file_path: Path) -> bool:
+def _looks_like_python_semantic_definition(file_path: Path, *, explicit: bool = False, strict: bool = True) -> bool:
     """Return True if a Python file is a sqlctx definition file or imports and calls sqlctx constructors."""
     name = file_path.name.lower()
     if name == "sqlctx.py" or name.endswith(".sqlctx.py"):
@@ -1139,9 +1162,18 @@ def _looks_like_python_semantic_definition(file_path: Path) -> bool:
         return False
 
     try:
-        content = file_path.read_text(encoding="utf-8")
+        content = file_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        if explicit:
+            _handle_parse_error(file_path, exc, strict=strict)
+        return False
+    try:
         tree = ast.parse(content, filename=str(file_path))
-    except (OSError, UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        # A parse failure must never authorize execution. Report broken
+        # definitions, while leaving unrelated Python files out of discovery.
+        if explicit or re.search(r"(?m)^\s*(?:from|import)\s+sqlctx\b", content):
+            _handle_parse_error(file_path, exc, strict=strict)
         return False
 
     imports_sqlctx = False
@@ -1885,9 +1917,10 @@ def _try_load_python_file(
     import_warnings: list[dict[str, object]],
     *,
     strict: bool,
+    explicit: bool = False,
 ) -> bool:
     """Load semantic definitions from a Python file if it looks like sqlctx code."""
-    if not _looks_like_python_semantic_definition(file_path):
+    if not _looks_like_python_semantic_definition(file_path, explicit=explicit, strict=strict):
         return False
 
     from sqlctx.core.semantic_layer import SemanticLayer

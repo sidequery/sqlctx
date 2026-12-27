@@ -23,7 +23,14 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from sqlctx.server.common import ServerLimits, to_json_compatible
+from sqlctx.server.common import (
+    QueryConcurrencyError,
+    ServerLimits,
+    check_response_size,
+    execute_bounded,
+    request_limits,
+    to_json_compatible,
+)
 from sqlctx.vendor_assets import inline_vendor_scripts
 
 ChartMark = Literal["auto", "bar", "line", "area", "scatter", "point"]
@@ -242,9 +249,7 @@ class TimeRange:
         return self.key
 
     def to_expressions(self, context: _FilterContext) -> list[str]:
-        return _range_filter_expressions(
-            context.dimension_ref(self.field), self.min, self.max, dialect=context.dialect
-        )
+        return _range_filter_expressions(context.dimension_ref(self.field), self.min, self.max, dialect=context.dialect)
 
     def to_table_expressions(self, context: _FilterContext) -> list[str]:
         return _range_table_filter_expressions(
@@ -756,7 +761,11 @@ class CrossfilterSession:
             watermark_error = _validate_source_watermark_sql(self.source_watermark_sql, self.chart.layer)
             if watermark_error is not None:
                 raise ValueError(watermark_error)
-            row = self.chart.layer.adapter.execute(self.source_watermark_sql).fetchone()
+            if request_limits.get() is not None:
+                rows = execute_bounded(self.chart.layer, self.source_watermark_sql)
+                row = tuple(rows[0].values()) if rows else None
+            else:
+                row = self.chart.layer.adapter.execute(self.source_watermark_sql).fetchone()
             if row is None:
                 return {
                     "protocol": "sqlctx-source-watermark-v1",
@@ -893,7 +902,11 @@ class CrossfilterDashboard:
         if duplicate_ids:
             raise ValueError(f"Duplicate crossfilter tab id(s): {', '.join(sorted(duplicate_ids))}")
         if query_endpoint is not None:
-            if not isinstance(query_endpoint, str) or not query_endpoint.startswith("/") or query_endpoint.startswith("//"):
+            if (
+                not isinstance(query_endpoint, str)
+                or not query_endpoint.startswith("/")
+                or query_endpoint.startswith("//")
+            ):
                 raise ValueError(f"query_endpoint must be a relative path starting with '/': {query_endpoint!r}")
         self.title = title
         self.tabs = list(tabs)
@@ -993,6 +1006,7 @@ class CrossfilterDashboard:
             "renderer": "sqlctx-crossfilter-tabs",
             "protocol": "sqlctx-crossfilter-v1",
             "spec_endpoint": spec_endpoint,
+            "title": self.title,
             "tabs": tabs,
         }
 
@@ -1086,7 +1100,7 @@ class CrossfilterDashboard:
         query_endpoint = self.query_endpoint
         spec_endpoint = "/crossfilter/spec"
         effective_limits = limits or ServerLimits()
-        request_lock = threading.RLock()
+        request_lock = threading.Lock()
         app = FastAPI(title=self.title)
         app.state.dashboard = dashboard
 
@@ -1098,8 +1112,42 @@ class CrossfilterDashboard:
                 return json_response({"error": "Unauthorized"}, status_code=401)
             return None
 
+        async def render_response(build, *, as_html=False):
+            # One session owns mutable lazy caches. Do not let a slow query
+            # hold up the event loop, or a queued request wait indefinitely.
+            deadline = time.monotonic() + effective_limits.queue_timeout_seconds
+
+            def run():
+                if not request_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                    raise QueryConcurrencyError("Dashboard query queue timed out")
+                token = request_limits.set(effective_limits)
+                try:
+                    payload = build()
+                    response = HTMLResponse(payload) if as_html else json_response(payload)
+                    check_response_size(response.body)
+                    return response
+                finally:
+                    request_limits.reset(token)
+                    request_lock.release()
+
+            try:
+                # The worker retains its lock through cleanup even after a
+                # caller deadline. Each database cursor also has a hard limit.
+                with anyio.fail_after(effective_limits.timeout_seconds):
+                    return await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+            except QueryConcurrencyError as exc:
+                return json_response({"error": str(exc)}, status_code=429)
+            except TimeoutError:
+                return json_response({"error": "Query timed out"}, status_code=504)
+            except Exception as exc:
+                if isinstance(exc, ValueError) and str(exc) == "Query exceeded server execution deadline":
+                    return json_response({"error": "Query timed out"}, status_code=504)
+                return json_response({"error": _safe_dashboard_error_message(exc)}, status_code=400)
+
         @app.get("/")
         def index():
+            if auth_token:
+                return HTMLResponse(_dashboard_sign_in_html())
             return RedirectResponse(url="/crossfilter.html")
 
         @app.get("/readyz")
@@ -1110,8 +1158,7 @@ class CrossfilterDashboard:
             auth_err = _check_auth(request)
             if auth_err is not None:
                 return auth_err
-            rendered = await anyio.to_thread.run_sync(lambda: dashboard.to_lazy_html(spec_endpoint=spec_endpoint))
-            return HTMLResponse(rendered)
+            return await render_response(lambda: dashboard.to_lazy_html(spec_endpoint=spec_endpoint), as_html=True)
 
         crossfilter_html.__annotations__["request"] = Request
         app.add_api_route("/crossfilter.html", crossfilter_html, methods=["GET"])
@@ -1120,8 +1167,7 @@ class CrossfilterDashboard:
             auth_err = _check_auth(request)
             if auth_err is not None:
                 return auth_err
-            spec_payload = await anyio.to_thread.run_sync(lambda: dashboard.to_lazy_spec(spec_endpoint=spec_endpoint))
-            return json_response(spec_payload)
+            return await render_response(lambda: dashboard.to_lazy_spec(spec_endpoint=spec_endpoint))
 
         crossfilter_json.__annotations__["request"] = Request
         app.add_api_route("/crossfilter.json", crossfilter_json, methods=["GET"])
@@ -1130,11 +1176,7 @@ class CrossfilterDashboard:
             auth_err = _check_auth(request)
             if auth_err is not None:
                 return auth_err
-            try:
-                result = await anyio.to_thread.run_sync(lambda: dashboard.tab_spec(tab, include_data=False))
-            except Exception as exc:
-                return json_response({"error": _safe_dashboard_error_message(exc)}, status_code=400)
-            return json_response(result)
+            return await render_response(lambda: dashboard.tab_spec(tab, include_data=False))
 
         crossfilter_spec.__annotations__["request"] = Request
         crossfilter_spec.__annotations__["tab"] = str
@@ -1152,29 +1194,16 @@ class CrossfilterDashboard:
                 allowed_origins,
             ):
                 return json_response({"error": "Cross-origin request rejected"}, status_code=403)
-            raw_body = await request.body()
-            if len(raw_body) > max_request_body_bytes:
-                return json_response({"error": "Request body too large"}, status_code=413)
+            raw_body = bytearray()
+            async for chunk in request.stream():
+                if len(raw_body) + len(chunk) > max_request_body_bytes:
+                    return json_response({"error": "Request body too large"}, status_code=413)
+                raw_body.extend(chunk)
             try:
                 payload = json.loads(raw_body or b"{}")
-
-                from sqlctx.server.common import request_limits
-
-                def _run():
-                    token = request_limits.set(effective_limits)
-                    try:
-                        with request_lock:
-                            return dashboard.handle_request(payload)
-                    finally:
-                        request_limits.reset(token)
-
-                with anyio.fail_after(effective_limits.timeout_seconds):
-                    response = await anyio.to_thread.run_sync(_run)
-            except TimeoutError:
-                return json_response({"error": "Query timed out"}, status_code=504)
-            except Exception as exc:
-                return json_response({"error": _safe_dashboard_error_message(exc)}, status_code=400)
-            return json_response(response)
+            except ValueError:
+                return json_response({"error": "Invalid JSON"}, status_code=400)
+            return await render_response(lambda: dashboard.handle_request(payload))
 
         crossfilter_query.__annotations__["request"] = Request
         app.add_api_route(query_endpoint, crossfilter_query, methods=["POST"])
@@ -1243,6 +1272,9 @@ class CrossfilterDashboard:
                 if parsed.path == "/readyz":
                     body = json.dumps({"status": "ok", "tabs": [tab.id for tab in dashboard.tabs]}).encode("utf-8")
                     self._send_bytes(HTTPStatus.OK, "application/json", body)
+                    return
+                if auth_token and parsed.path == "/":
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", _dashboard_sign_in_html().encode())
                     return
                 if not self._check_auth():
                     return
@@ -1334,7 +1366,7 @@ class CrossfilterDashboard:
 
         server = ThreadingHTTPServer((host, port), Handler)
         server.daemon_threads = True
-        print(f"Serving database-backed chart at http://{host}:{port}/crossfilter.html")
+        print(f"Serving database-backed chart at http://{host}:{port}/")
         server.serve_forever()
 
 
@@ -1888,10 +1920,10 @@ class CrossfilterPlanner:
             aliases=self.chart._output_aliases(),
         )
         grouped_sql = _strip_sqlctx_comment(grouped_sql).strip()
-        result = self.chart.layer.adapter.execute(
-            f"SELECT COUNT(*) AS total_groups FROM (\n{grouped_sql}\n) AS sqlctx_group_count"
-        ).fetchone()
-        return int(result[0] if result else 0)
+        result = _execute_rows(
+            self.chart.layer, f"SELECT COUNT(*) AS total_groups FROM (\n{grouped_sql}\n) AS sqlctx_group_count"
+        )["rows"]
+        return int(next(iter(result[0].values()))) if result else 0
 
     def _filter_expressions(
         self,
@@ -2489,20 +2521,14 @@ class ChartBuilder:
         normalized = _normalize_renderer(renderer)
         spec = self.to_renderer(normalized)
         safe_json = (
-            json.dumps(spec, default=str)
-            .replace("<", "\\u003c")
-            .replace(">", "\\u003e")
-            .replace("&", "\\u0026")
+            json.dumps(spec, default=str).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         )
         title = self.title or _default_title(self.metrics, self.dimensions)
 
         if normalized == "vega-lite":
             selection_name = self.selection.name if self.selection else ""
             safe_selection_name = (
-                json.dumps(selection_name)
-                .replace("<", "\\u003c")
-                .replace(">", "\\u003e")
-                .replace("&", "\\u0026")
+                json.dumps(selection_name).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
             )
             return _html_shell(
                 title,
@@ -2724,9 +2750,13 @@ class ChartBuilder:
             use_preaggregations=self.use_preaggregations,
             aliases=self._output_aliases(),
         )
-        result = self.layer.adapter.execute(sql)
-        columns = [desc[0] for desc in result.description]
-        rows = [{col: to_json_compatible(value) for col, value in zip(columns, row)} for row in result.fetchall()]
+        if request_limits.get() is not None:
+            rows = execute_bounded(self.layer, sql)
+            columns = list(rows[0]) if rows else [*self._dimension_aliases(), *self._metric_aliases()]
+        else:
+            result = self.layer.adapter.execute(sql)
+            columns = [desc[0] for desc in result.description]
+            rows = [{col: to_json_compatible(value) for col, value in zip(columns, row)} for row in result.fetchall()]
         dimension_columns = columns[: len(self.dimensions)]
         metric_columns = columns[len(self.dimensions) : len(self.dimensions) + len(self.metrics)]
 
@@ -3061,6 +3091,8 @@ def _filter_ignore_key(filter_def: CrossfilterFilter, context: _FilterContext) -
 
 
 def _execute_rows(layer: Any, sql: str) -> dict[str, Any]:
+    if request_limits.get() is not None:
+        return {"sql": sql, "rows": execute_bounded(layer, sql)}
     result = layer.adapter.execute(sql)
     columns = [desc[0] for desc in result.description]
     rows = [{col: to_json_compatible(value) for col, value in zip(columns, row)} for row in result.fetchall()]
@@ -3602,6 +3634,11 @@ def _default_title(metrics: list[str], dimensions: list[str]) -> str:
     return metric_label
 
 
+def _dashboard_sign_in_html() -> str:
+    """Serve the static renderer without a dashboard title, spec, rows or credentials."""
+    return _html_shell("sqlctx dashboard", _crossfilter_body("null"))
+
+
 def _crossfilter_body(safe_json: str) -> str:
     return """
 <style>
@@ -3708,8 +3745,53 @@ __VENDOR_SCRIPTS__
   window.dispatchEvent(new Event('sqlctx:observable-plot-ready'));
 </script>
 <script>
-(function () {
-  const payload = JSON.parse(document.getElementById('chart-spec').textContent);
+(async function () {
+  let payload = JSON.parse(document.getElementById('chart-spec').textContent);
+  let dashboardFetch = window.fetch.bind(window);
+  if (payload === null) {
+    const root = document.getElementById('crossfilter-root');
+    root.hidden = true;
+    const form = document.createElement('form');
+    form.innerHTML = '<label>Dashboard token <input type="password" required autocomplete="off"></label> ' +
+      '<button>Sign in</button><p role="alert"></p>';
+    root.before(form);
+    payload = await new Promise(resolve => {
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const input = form.querySelector('input');
+        const button = form.querySelector('button');
+        const token = input.value;
+        input.value = '';
+        button.disabled = true;
+        // Keep the credential only in this page's closure. Standalone charts
+        // without login continue using the normal fetch implementation.
+        const authorizedFetch = (endpoint, options = {}) => {
+          const url = new URL(endpoint, location.href);
+          if (url.origin !== location.origin) throw new Error('Expected a same-origin dashboard endpoint');
+          const headers = new Headers(options.headers);
+          headers.set('Authorization', 'Bearer ' + token);
+          return fetch(url, { ...options, headers, mode: 'same-origin', redirect: 'error' });
+        };
+        try {
+          const response = await authorizedFetch('/crossfilter.json');
+          if (!response.ok) throw new Error('Could not open dashboard (' + response.status + ')');
+          const spec = await response.json();
+          dashboardFetch = authorizedFetch;
+          form.remove();
+          root.hidden = false;
+          resolve(spec);
+        } catch (error) {
+          form.querySelector('[role=alert]').textContent = error.message;
+          button.disabled = false;
+          input.focus();
+        }
+      };
+    });
+    if (payload.title) {
+      document.title = payload.title;
+      document.querySelector('main h1').textContent = payload.title;
+    }
+  }
   const tabEntries = payload.tabs || [{ id: 'default', label: payload.title || 'Explorer', spec: payload }];
   let activeTabIndex = 0;
   let spec;
@@ -3886,7 +3968,7 @@ __VENDOR_SCRIPTS__
     if (tab._specPromise) return tab._specPromise;
     const endpoint = tab.spec_endpoint || payload.spec_endpoint;
     if (!endpoint) throw new Error(`No spec endpoint for ${tab.id || 'tab'}`);
-    tab._specPromise = fetch(endpoint)
+    tab._specPromise = dashboardFetch(endpoint)
       .then(response => {
         if (!response.ok) throw new Error(`Dashboard spec query failed: ${response.status}`);
         return response.json();
@@ -4066,7 +4148,7 @@ __VENDOR_SCRIPTS__
         interaction_preaggregations: interactionPreaggEnabled()
       };
       document.documentElement.dataset.sqlctxCrossfilterLastRequest = JSON.stringify(body).slice(0, 1500);
-      const response = await fetch(liveEndpoint, {
+      const response = await dashboardFetch(liveEndpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body)
@@ -4104,7 +4186,7 @@ __VENDOR_SCRIPTS__
     if (!liveEndpoint || !interactionPreaggEnabled()) return;
     if (type === 'xRange' && !xRangeIsSemanticDimension()) return;
     try {
-      const response = await fetch(liveEndpoint, {
+      const response = await dashboardFetch(liveEndpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -5154,7 +5236,7 @@ __VENDOR_SCRIPTS__
       },
       async query(filters = requestFilters(), event = 'custom', active = null) {
         if (!liveEndpoint) return { rows: filteredRows(), views: liveViews };
-        const response = await fetch(liveEndpoint, {
+        const response = await dashboardFetch(liveEndpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ tab: currentTabId(), event, active, filters, interaction_preaggregations: interactionPreaggEnabled() })

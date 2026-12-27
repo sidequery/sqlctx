@@ -227,7 +227,9 @@ class SparkAdapter(BaseDatabaseAdapter):
         port = parsed.port or 10000
 
         # Parse database from path
-        database = parsed.path.lstrip("/") if parsed.path else "default"
+        database = unquote(parsed.path.lstrip("/")) if parsed.path else "default"
+        if not database:
+            database = "default"
 
         # Parse username
         username = unquote(parsed.username) if parsed.username else None

@@ -566,3 +566,61 @@ def test_committed_headless_dashboard_example_is_declarative():
     assert '"orders.revenue"' in dashboard_source
     assert "export type Metric = typeof sqlctxSchema.metrics[number];" in generated_source
     assert '"orders.created_at__month"' in generated_source
+
+
+def test_crossfilter_dashboard_asgi_limits_cover_data_and_serialized_response():
+    from fastapi.testclient import TestClient
+
+    from sqlctx.server.common import ServerLimits
+
+    layer = _build_layer()
+    dashboard = DashboardDocument.from_dict(_dashboard_payload()).to_crossfilter_dashboard(layer)
+    query = {"tab": "overview", "filters": [], "interaction_preaggregations": False}
+    with TestClient(dashboard.to_asgi_app(limits=ServerLimits(max_rows=1))) as client:
+        for response in (client.get("/crossfilter.json"), client.post("/crossfilter/query", json=query)):
+            assert response.status_code == 400
+            assert "row or byte limit" in response.json()["error"]
+    # Every individual result fits. The assembled dashboard response is larger.
+    with TestClient(dashboard.to_asgi_app(limits=ServerLimits(max_bytes=1024))) as client:
+        response = client.post("/crossfilter/query", json=query)
+        assert response.status_code == 400
+        assert "Response exceeds 1024 bytes" in response.json()["error"]
+
+
+def test_crossfilter_dashboard_asgi_respects_queue_and_execution_deadlines():
+    from fastapi.testclient import TestClient
+
+    from sqlctx.server.common import ServerLimits
+
+    layer = _build_layer()
+    dashboard = DashboardDocument.from_dict(_dashboard_payload()).to_crossfilter_dashboard(layer)
+    query = {"tab": "overview", "filters": [], "interaction_preaggregations": False}
+    limits = ServerLimits(max_concurrency=1, queue_timeout_seconds=0)
+    with TestClient(dashboard.to_asgi_app(limits=limits)) as client:
+        with limits.slots:
+            assert client.post("/crossfilter/query", json=query).status_code == 429
+        assert client.post("/crossfilter/query", json=query).status_code == 200
+    with TestClient(dashboard.to_asgi_app(limits=ServerLimits(timeout_seconds=1e-6))) as client:
+        assert client.post("/crossfilter/query", json=query).status_code == 504
+
+
+def test_crossfilter_dashboard_browser_entry_and_authenticated_data():
+    from fastapi.testclient import TestClient
+
+    layer = _build_layer()
+    dashboard = DashboardDocument.from_dict(_dashboard_payload()).to_crossfilter_dashboard(layer)
+    with TestClient(dashboard.to_asgi_app(auth_token="example-token")) as client:
+        login = client.get("/")
+        assert login.status_code == 200
+        assert "example-token" not in login.text
+        assert dashboard.title not in login.text
+        assert client.get("/crossfilter.json").status_code == 401
+        assert client.get("/crossfilter/spec?tab=overview").status_code == 401
+        headers = {"authorization": "Bearer example-token"}
+        spec = client.get("/crossfilter.json", headers=headers)
+        assert spec.status_code == 200
+        assert spec.json()["title"] == dashboard.title
+        assert client.get("/crossfilter/spec?tab=overview", headers=headers).status_code == 200
+        result = client.post("/crossfilter/query", json={"tab": "overview", "filters": []}, headers=headers)
+        assert result.status_code == 200
+        assert len(result.json()["rows"]) == 3

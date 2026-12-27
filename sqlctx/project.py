@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from sqlctx.config import SqlctxConfig, build_connection_string, find_config, get_init_sql, load_config
-from sqlctx.paths import is_within
+from sqlctx.paths import duckdb_file_url, is_within
 
 
 class ProjectResolutionError(ValueError):
@@ -149,12 +149,12 @@ def _validate_ancestor_config_trust(config: SqlctxConfig, config_root: Path, con
             )
     if config.pg_server.password_file and not is_within(Path(config.pg_server.password_file), config_root):
         raise ProjectResolutionError(
-            f"Auto-discovered ancestor config references out-of-tree pg_server.password_file; "
+            "Auto-discovered ancestor config references out-of-tree pg_server.password_file; "
             "pass --config explicitly to trust it"
         )
     if config.api_server.auth_token_file and not is_within(Path(config.api_server.auth_token_file), config_root):
         raise ProjectResolutionError(
-            f"Auto-discovered ancestor config references out-of-tree api_server.auth_token_file; "
+            "Auto-discovered ancestor config references out-of-tree api_server.auth_token_file; "
             "pass --config explicitly to trust it"
         )
     if "models_dir" in config_values and not is_within(Path(config.models_dir), config_root):
@@ -307,7 +307,7 @@ class ProjectContext:
                     init_sql=file_views,
                     source="--db",
                 )
-            return ResolvedConnection(connection=f"duckdb:///{path}", database=path, source="--db")
+            return ResolvedConnection(connection=duckdb_file_url(path), database=path, source="--db")
 
         if self.config is not None and self.config.connection is not None:
             database_path = None
@@ -349,7 +349,7 @@ class ProjectContext:
             raise ProjectResolutionError(f"Multiple databases found: {choices}; pass --db or --connection")
         if matches:
             path = matches[0]
-            return ResolvedConnection(connection=f"duckdb:///{path}", database=path, source="project data")
+            return ResolvedConnection(connection=duckdb_file_url(path), database=path, source="project data")
 
         # No database file: raw data files in data/ still make a queryable project.
         from sqlctx.datafiles import discover_data_files

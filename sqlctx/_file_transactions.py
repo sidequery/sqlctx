@@ -49,7 +49,7 @@ def directory_lock(directory: Path, *, shared: bool = False) -> Iterator[None]:
             ctypes.POINTER(_Overlapped),
         ]
         unlock_file_ex.restype = ctypes.c_int
-        LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+        lockfile_exclusive_lock = 0x00000002
 
         # Windows cannot lock a directory handle. Keep the lock file in place
         # so waiters and new arrivals always open the same underlying file.
@@ -70,7 +70,7 @@ def directory_lock(directory: Path, *, shared: bool = False) -> Iterator[None]:
         with handle as lock:
             os_handle = msvcrt.get_osfhandle(lock.fileno())
             overlapped = _Overlapped()
-            flags = 0 if shared else LOCKFILE_EXCLUSIVE_LOCK
+            flags = 0 if shared else lockfile_exclusive_lock
             if not lock_file_ex(os_handle, flags, 0, 1, 0, ctypes.byref(overlapped)):
                 raise ctypes.WinError(ctypes.get_last_error())
             try:

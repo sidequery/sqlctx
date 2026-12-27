@@ -56,18 +56,60 @@ def build_auto_model(
 
         import re
 
-        _SIMPLE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-        _RESERVED_WORDS = {
-            "all", "and", "as", "by", "case", "cast", "create", "default", "desc",
-            "distinct", "drop", "else", "end", "false", "from", "full", "group",
-            "having", "in", "inner", "insert", "into", "is", "join", "left", "like",
-            "limit", "not", "null", "offset", "on", "or", "order", "outer", "primary",
-            "right", "select", "table", "then", "true", "union", "update", "using",
-            "values", "when", "where", "window", "with",
+        simple_ident = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+        reserved_words = {
+            "all",
+            "and",
+            "as",
+            "by",
+            "case",
+            "cast",
+            "create",
+            "default",
+            "desc",
+            "distinct",
+            "drop",
+            "else",
+            "end",
+            "false",
+            "from",
+            "full",
+            "group",
+            "having",
+            "in",
+            "inner",
+            "insert",
+            "into",
+            "is",
+            "join",
+            "left",
+            "like",
+            "limit",
+            "not",
+            "null",
+            "offset",
+            "on",
+            "or",
+            "order",
+            "outer",
+            "primary",
+            "right",
+            "select",
+            "table",
+            "then",
+            "true",
+            "union",
+            "update",
+            "using",
+            "values",
+            "when",
+            "where",
+            "window",
+            "with",
         }
 
         def _quote_ident(name: str) -> str:
-            if _SIMPLE_IDENT.match(name) and name.lower() not in _RESERVED_WORDS:
+            if simple_ident.match(name) and name.lower() not in reserved_words:
                 return name
             return '"' + name.replace('"', '""') + '"'
 

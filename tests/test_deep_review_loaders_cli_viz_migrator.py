@@ -8,11 +8,9 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
-
 
 # ---------------------------------------------------------------------------
 # Phase 1: paths, yaml_compat, _yaml_snapshot, datafiles, config, project,
@@ -113,9 +111,7 @@ def test_config_empty_yaml_single_pass_env_secret_redaction_and_uri_encoding(
 
     # ValidationError must redact secret values.
     bad_cfg = tmp_path / "bad.yaml"
-    bad_cfg.write_text(
-        "connection:\n  type: postgres\n  port: not_a_port\n  password: MY_SUPER_SECRET_PW_999\n"
-    )
+    bad_cfg.write_text("connection:\n  type: postgres\n  port: not_a_port\n  password: MY_SUPER_SECRET_PW_999\n")
     with pytest.raises(Exception) as exc_info:
         load_config(bad_cfg)
     assert "MY_SUPER_SECRET_PW_999" not in str(exc_info.value)
@@ -212,9 +208,7 @@ def test_loaders_allow_python_false_comment_py_and_symlink_escape(tmp_path: Path
 
     # allow_python=False must skip sqlctx.py as well.
     marker2 = tmp_path / "sqlctx_py_ran.txt"
-    (models_dir / "sqlctx.py").write_text(
-        f"import pathlib\npathlib.Path({str(marker2)!r}).write_text('ran')\n"
-    )
+    (models_dir / "sqlctx.py").write_text(f"import pathlib\npathlib.Path({str(marker2)!r}).write_text('ran')\n")
     layer2 = SemanticLayer(auto_register=False)
     load_from_directory(layer2, str(models_dir), allow_python=False)
     assert not marker2.exists()
@@ -637,32 +631,55 @@ def test_widget_auto_model_restores_layer_and_escapes_identifiers():
 
 def test_widget_filter_column_extraction_and_literal_escaping():
     pytest.importorskip("anywidget")
-    from sqlctx.widget._widget import _escape_sql_literal, _extract_filter_columns
+    pytest.importorskip("pyarrow")
+    from sqlctx import Dimension, Metric, Model, SemanticLayer
+    from sqlctx.widget import MetricsExplorer
 
-    cols = _extract_filter_columns(["orders.region = 'US'", "status = 'paid'"])
-    assert "region" in cols
-    assert "status" in cols
-
-    assert _escape_sql_literal("O'Reilly") == "O''Reilly"
-    assert _escape_sql_literal("a\\b", dialect="mysql") == "a\\\\b"
+    with SemanticLayer(auto_register=False) as layer:
+        layer.conn.execute("create table orders as select 'US' as region, 'paid' as status")
+        layer.add_model(
+            Model(
+                name="orders",
+                table="orders",
+                dimensions=[Dimension(name="region", type="categorical"), Dimension(name="status", type="categorical")],
+                metrics=[Metric(name="order_count", agg="count")],
+            )
+        )
+        widget = MetricsExplorer(layer)
+        try:
+            assert widget._extract_filter_columns(["orders.region = 'US'", "status = 'paid'"]) == ["region", "status"]
+            assert widget._format_sql_literal("O'Reilly") == "'O''Reilly'"
+            layer.dialect = "mysql"
+            assert widget._format_sql_literal("a\\b") == "'a\\\\b'"
+        finally:
+            widget.close()
 
 
 def test_workbench_escapes_rich_markup_and_blocks_demo_data_exec(tmp_path: Path):
     pytest.importorskip("textual")
-    import inspect
+    pytest.importorskip("textual_plotext")
+    import asyncio
 
-    from sqlctx.workbench.app import SemanticLayerWorkbench
+    from rich.text import Text
 
-    marker = tmp_path / "workbench_pwned.txt"
-    (tmp_path / "demo_data.py").write_text(
-        f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran')\n"
+    from sqlctx.workbench.app import SidequeryWorkbench
+
+    marker = tmp_path / "demo_executed.txt"
+    (tmp_path / "demo_data.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran')\n")
+    (tmp_path / "orders.yml").write_text(
+        "models:\n  - name: orders\n    table: orders\n    description: '[bold]literal[/bold]'\n"
     )
-    wb = SemanticLayerWorkbench(directory=str(tmp_path), demo_mode=True)
-    src = inspect.getsource(SemanticLayerWorkbench)
-    assert "spec_from_file_location" not in src
-    assert "markup.escape" in src or "rich_escape" in src
-    assert wb is not None
-    assert not marker.exists()
+
+    async def inspect_demo():
+        app = SidequeryWorkbench(directory=tmp_path, demo_mode=True)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert app.layer.conn.execute("select count(*) from orders").fetchone()[0] > 0
+            tooltip = app.query_one("#tree").root.children[0].data["tooltip"]
+            assert "[bold]literal[/bold]" in Text.from_markup(tooltip).plain
+            assert not marker.exists()
+
+    asyncio.run(inspect_demo())
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +692,10 @@ def test_migrator_1_outer_join_subquery_where_not_hoisted():
     from sqlctx.core.migrator import Migrator
 
     layer = SemanticLayer(auto_register=False)
+    layer.conn.execute("create table customers(id integer, region varchar)")
+    layer.conn.execute("insert into customers values (1,'east'), (2,'west'), (3,'north')")
+    layer.conn.execute("create table orders(id integer, customer_id integer, status varchar)")
+    layer.conn.execute("insert into orders values (10,1,'active'), (11,1,'paid'), (12,2,'inactive')")
     migrator = Migrator(layer)
     query = """
         SELECT c.region, COUNT(o.id) AS active_orders
@@ -687,6 +708,9 @@ def test_migrator_1_outer_join_subquery_where_not_hoisted():
     report = migrator.analyze_queries([query])
     analysis = report.query_analyses[0]
     assert not any("active" in f for f in analysis.filters)
+    assert sorted(layer.conn.execute(query).fetchall()) == [("east", 1), ("north", 0), ("west", 0)]
+    assert analysis.success and analysis.rewrite_blocker and not analysis.can_rewrite
+    assert migrator.generate_rewritten_queries(report) == {}
 
     # Also test RIGHT JOIN: left FROM subquery WHERE must not be hoisted either.
     query_right = """
@@ -697,6 +721,9 @@ def test_migrator_1_outer_join_subquery_where_not_hoisted():
     """
     report_r = migrator.analyze_queries([query_right])
     assert not any("paid" in f for f in report_r.query_analyses[0].filters)
+    assert set(layer.conn.execute(query_right).fetchall()) == {("paid", 1), (None, 2)}
+    assert report_r.parseable_queries == 1 and report_r.query_analyses[0].rewrite_blocker
+    assert migrator.generate_rewritten_queries(report_r) == {}
 
 
 def test_migrator_2_where_and_having_parenthesize_or_precedence():
@@ -756,7 +783,9 @@ def test_migrator_4_single_table_alias_preserved_and_executable():
     layer.conn.execute("CREATE TABLE orders(amount DOUBLE, status VARCHAR, region VARCHAR)")
     layer.conn.execute("INSERT INTO orders VALUES (10, 'paid', 'US'), (25, 'paid', 'EU')")
 
-    query = "SELECT o.status, SUM(o.amount) AS rev FROM orders o WHERE o.region = 'US' GROUP BY o.status ORDER BY o.status"
+    query = (
+        "SELECT o.status, SUM(o.amount) AS rev FROM orders o WHERE o.region = 'US' GROUP BY o.status ORDER BY o.status"
+    )
     expected = layer.conn.execute(query).fetchall()
 
     migrator = Migrator(layer)
@@ -770,26 +799,43 @@ def test_migrator_4_single_table_alias_preserved_and_executable():
     assert layer.sql(rewritten).fetchall() == expected
 
 
-def test_migrator_5_limit_zero_preserved_and_subquery_limit_ignored():
-    from sqlctx import SemanticLayer
+def test_migrator_5_limit_zero_preserved_and_nested_modifiers_block_flattening():
+    from sqlctx import Dimension, Metric, Model, SemanticLayer
     from sqlctx.core.migrator import Migrator
 
     layer = SemanticLayer(auto_register=False)
+    layer.conn.execute("create table orders as select 'paid' as status from range(10)")
+    layer.conn.execute("insert into orders values ('pending')")
+    layer.add_model(
+        Model(
+            name="orders",
+            table="orders",
+            dimensions=[Dimension(name="status", type="categorical")],
+            metrics=[Metric(name="cnt", agg="count", sql="*")],
+        )
+    )
     migrator = Migrator(layer)
     queries = [
         "SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status LIMIT 0",
         "SELECT status, COUNT(*) AS cnt FROM (SELECT status FROM orders LIMIT 5) sub GROUP BY status LIMIT 20",
         "SELECT status, COUNT(*) AS cnt FROM (SELECT status FROM orders LIMIT 5) sub GROUP BY status",
+        "WITH grouped AS (SELECT status FROM orders GROUP BY status HAVING count(*) > 2) SELECT count(*) FROM grouped",
     ]
     report = migrator.analyze_queries(queries)
     rewritten = migrator.generate_rewritten_queries(report)
 
     assert report.query_analyses[0].limit == 0
     assert "LIMIT 0" in rewritten["query_1"]
+    assert layer.sql(rewritten["query_1"]).fetchall() == []
     assert report.query_analyses[1].limit == 20
-    assert "LIMIT 20" in rewritten["query_2"]
     assert report.query_analyses[2].limit is None
-    assert "LIMIT" not in rewritten["query_3"]
+    assert layer.conn.execute(queries[1]).fetchall() == [("paid", 5)]
+    assert layer.conn.execute(queries[2]).fetchall() == [("paid", 5)]
+    assert layer.conn.execute(queries[3]).fetchall() == [(1,)]
+    assert set(rewritten) == {"query_1"}
+    assert report.rewritable_queries == 1
+    for analysis in report.query_analyses[1:]:
+        assert analysis.success and analysis.rewrite_blocker and analysis.suggested_rewrite is None
 
 
 def test_migrator_6_order_by_ignores_window_and_subquery_order_by():
@@ -809,7 +855,7 @@ def test_migrator_6_order_by_ignores_window_and_subquery_order_by():
 
 
 def test_migrator_7_cumulative_distinct_and_deterministic_group_by_order():
-    from sqlctx import SemanticLayer
+    from sqlctx import Model, SemanticLayer
     from sqlctx.core.migrator import Migrator
 
     layer = SemanticLayer(auto_register=False)
@@ -820,11 +866,14 @@ def test_migrator_7_cumulative_distinct_and_deterministic_group_by_order():
     assert distinct_sql.startswith("SELECT DISTINCT\n")
     assert distinct_sql.index("orders.region") < distinct_sql.index("orders.status")
 
-    cum_report = migrator.analyze_queries(
-        ["SELECT order_date, SUM(amount) OVER (ORDER BY order_date) AS running_total FROM orders"]
-    )
+    layer.conn.execute("create table orders(order_date date, amount integer)")
+    layer.conn.execute("insert into orders values ('2025-01-02', 2), ('2025-01-01', 7), ('2025-01-03', 4)")
+    query = "SELECT order_date, SUM(amount) OVER (ORDER BY order_date) AS running_total FROM orders"
+    cum_report = migrator.analyze_queries([query])
     cum_sql = migrator.generate_rewritten_queries(cum_report)["query_1"]
     assert "orders.running_total" in cum_sql
+    layer.add_model(Model(**migrator.generate_models(cum_report)["orders"]))
+    assert sorted(layer.sql(cum_sql).fetchall()) == sorted(layer.conn.execute(query).fetchall())
 
 
 def test_migrator_8_relationships_do_not_invent_nonexistent_id_pk():
@@ -901,6 +950,8 @@ def test_migrator_10_split_sql_statements_backslash_and_comments():
     # MySQL dialect: backslash DOES escape quote inside single quotes.
     mysql_stmts = split_sql_statements("SELECT 'it\\'s;here'; SELECT 2;", dialect="mysql")
     assert mysql_stmts == ["SELECT 'it\\'s;here'", "SELECT 2"]
+    for dialect, stmt in [("snowflake", "SELECT 'it\\'s;here'"), ("mysql", 'SELECT "a\\"b;c"')]:
+        assert split_sql_statements(f"{stmt}; SELECT 2;", dialect=dialect) == [stmt, "SELECT 2"]
 
     # PostgreSQL E'...' escape string: backslash escapes quote.
     pg_stmts = split_sql_statements("SELECT E'it\\'s;here'; SELECT 2;", dialect="postgres")

@@ -350,3 +350,48 @@ def test_dashboard_select_fields_drive_browser_breakdowns(
     assert page.evaluate("window.__SQLCTX_CROSSFILTER_API__.spec.interactions.select.fields") == ["channel"]
     assert page.evaluate("window.__SQLCTX_CROSSFILTER_API__.interactionPlan.select.fields[0].id") == ("orders.channel")
     assert errors == []
+
+
+def test_crossfilter_browser_sign_in_loads_tab_and_brush(browser_page):
+    """Exercise the real ASGI app through the browser's same-origin requests."""
+    from fastapi.testclient import TestClient
+
+    from sqlctx.viz import CrossfilterDashboard, CrossfilterTab
+
+    page, errors = browser_page
+    layer = _build_layer()
+    dashboard = CrossfilterDashboard(
+        "Authenticated revenue",
+        [
+            CrossfilterTab(
+                field,
+                field.title(),
+                layer.chart(
+                    ["orders.revenue", "orders.order_count"], by=["orders.created_at__month", f"orders.{field}"]
+                ).crossfilter(renderer="d3"),
+            )
+            for field in ("region", "channel")
+        ],
+    )
+    token = "browser-demo-token"
+    with TestClient(dashboard.to_asgi_app(auth_token=token), base_url="https://sqlctx.test") as client:
+
+        def serve(route, request):
+            headers = {k: v for k, v in request.headers.items() if k in ("authorization", "origin", "content-type")}
+            response = client.request(request.method, request.url, headers=headers, content=request.post_data)
+            route.fulfill(
+                status=response.status_code, content_type=response.headers["content-type"], body=response.content
+            )
+
+        page.route("https://sqlctx.test/**", serve)
+        page.goto("https://sqlctx.test/")
+        page.get_by_label("Dashboard token").fill(token)
+        page.get_by_role("button", name="Sign in").click()
+        page.locator("button[data-tab-index='1']").click()
+        page.wait_for_function(
+            "window.__SQLCTX_CROSSFILTER__?.activeTab === 'channel' && window.__SQLCTX_CROSSFILTER__.filteredRows > 0"
+        )
+        page.evaluate("window.__SQLCTX_CROSSFILTER_API__.setXRange('2024-01-01', '2024-02-01')")
+        page.wait_for_function("document.documentElement.dataset.sqlctxCrossfilterSemanticFilters === '2'")
+        assert page.evaluate("window.__SQLCTX_CROSSFILTER__.filteredRows") == 4
+        assert errors == []

@@ -12,6 +12,7 @@ from textual.widgets import Tree as TreeWidget
 from textual_plotext import PlotextPlot
 
 from sqlctx import SemanticLayer, load_from_directory
+from sqlctx.paths import duckdb_file_url
 from sqlctx.workbench.examples import EXAMPLE_QUERIES
 
 
@@ -282,7 +283,9 @@ class SidequeryWorkbench(App):
                     try:
                         for table in ["customers", "products", "orders"]:
                             rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
-                            columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
+                            columns = [
+                                desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description
+                            ]
                             create_sql = demo_conn.execute(
                                 f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'"
                             ).fetchone()[0]
@@ -310,7 +313,7 @@ class SidequeryWorkbench(App):
                             if path.is_file() and is_within(path, self.directory)
                         )
                         if db_files:
-                            connection = f"duckdb:///{db_files[0]}"
+                            connection = duckdb_file_url(db_files[0].absolute())
 
                 # Only pass connection if it's not None (to use default parameter)
                 if connection:
@@ -419,9 +422,7 @@ class SidequeryWorkbench(App):
                         if dim.description:
                             dim_tooltip_parts.append(f"\n{markup_escape(str(dim.description))}")
 
-                        dims_node.add_leaf(
-                            esc_dim, data={"type": "dimension", "tooltip": "\n".join(dim_tooltip_parts)}
-                        )
+                        dims_node.add_leaf(esc_dim, data={"type": "dimension", "tooltip": "\n".join(dim_tooltip_parts)})
 
                 # Add metrics
                 if model.metrics:

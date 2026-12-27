@@ -58,7 +58,9 @@ def initialize_layer(
         if db_path == ":memory:":
             connection = "duckdb:///:memory:"
         else:
-            connection = f"duckdb:///{Path(db_path).absolute()}"
+            from sqlctx.paths import duckdb_file_url
+
+            connection = duckdb_file_url(Path(db_path).absolute())
 
     _layer = SemanticLayer(
         connection=connection,

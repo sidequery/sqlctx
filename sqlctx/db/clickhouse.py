@@ -316,7 +316,9 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
         parsed = urlparse(url)
 
         # Parse path: /database
-        database = parsed.path.lstrip("/") if parsed.path else "default"
+        database = unquote(parsed.path.lstrip("/")) if parsed.path else "default"
+        if not database:
+            database = "default"
 
         # Parse query parameters
         params = {}

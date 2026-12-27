@@ -122,12 +122,9 @@ def read_yaml_snapshot(
     with ExitStack() as locks:
         for folder in sorted({path.parent for path in resolved.values()}):
             locks.enter_context(directory_lock(folder, shared=True))
-        ancestors_by_target = {
-            target: _ancestor_roots(target, resolved_project_root) for target in resolved.values()
-        }
+        ancestors_by_target = {target: _ancestor_roots(target, resolved_project_root) for target in resolved.values()}
         journals = {
-            root: pending_batch(root)
-            for root in {root for roots in ancestors_by_target.values() for root in roots}
+            root: pending_batch(root) for root in {root for roots in ancestors_by_target.values() for root in roots}
         }
         snapshot = {}
         for path, target in resolved.items():

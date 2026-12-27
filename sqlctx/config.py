@@ -9,7 +9,7 @@ from urllib.parse import quote, urlencode
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from sqlctx.paths import is_within
+from sqlctx.paths import duckdb_file_url
 from sqlctx.runtime import default_engine
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
@@ -515,6 +515,8 @@ def _expand_data_paths(entries: list[str], base: Path) -> list[str]:
 
     import glob as glob_module
 
+    from sqlctx.paths import is_within
+
     base_resolved = base.resolve()
     resolved: list[str] = []
     for entry in entries:
@@ -574,38 +576,34 @@ def build_connection_string(config: SqlctxConfig) -> str:
     if not config.connection:
         return "duckdb:///:memory:"
 
+    if isinstance(config.connection, (PostgreSQLConnection, ClickHouseConnection, SparkConnection)):
+        _validate_uri_authority_component(config.connection.host, f"{config.connection.type} host")
+    elif isinstance(config.connection, BigQueryConnection):
+        _validate_uri_authority_component(config.connection.project_id, "bigquery project_id")
+
     if isinstance(config.connection, DuckDBConnection):
-        if config.connection.path == ":memory:":
-            encoded_path = ":memory:"
-        else:
-            encoded_path = quote(config.connection.path, safe="/:\\")
-        connection = f"duckdb:///{encoded_path}"
+        connection = duckdb_file_url(config.connection.path)
         if config.connection.config:
             connection = f"{connection}?{urlencode(config.connection.config)}"
         return connection
     elif isinstance(config.connection, FilesConnection):
         return "duckdb:///:memory:"
     elif isinstance(config.connection, PostgreSQLConnection):
-        host = _validate_uri_authority_component(config.connection.host, "postgres host")
-        database = quote(config.connection.database, safe="")
         password = _connection_password(config.connection)
         password_part = f":{quote(password, safe='')}" if password else ""
         return (
             f"postgres://{quote(config.connection.username, safe='')}{password_part}@"
-            f"{host}:{config.connection.port}/{database}"
+            f"{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
         )
     elif isinstance(config.connection, BigQueryConnection):
-        project_id = _validate_uri_authority_component(config.connection.project_id, "bigquery project_id")
         dataset_part = f"/{quote(config.connection.dataset_id, safe='')}" if config.connection.dataset_id else ""
-        return f"bigquery://{project_id}{dataset_part}"
+        return f"bigquery://{quote(config.connection.project_id, safe='')}{dataset_part}"
     elif isinstance(config.connection, ClickHouseConnection):
-        host = _validate_uri_authority_component(config.connection.host, "clickhouse host")
-        database = quote(config.connection.database, safe="")
         password = _connection_password(config.connection)
         password_part = f":{quote(password, safe='')}" if password else ""
         return (
             f"clickhouse://{quote(config.connection.username, safe='')}{password_part}@"
-            f"{host}:{config.connection.port}/{database}"
+            f"{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
         )
     elif isinstance(config.connection, SnowflakeConnection):
         account = _validate_uri_authority_component(config.connection.account, "snowflake account")
@@ -627,16 +625,14 @@ def build_connection_string(config: SqlctxConfig) -> str:
             raise ValueError("snowflake connection requires password or password_file")
         return f"snowflake://{quote(config.connection.username, safe='')}:{quote(password, safe='')}@{account}{path}{query}"
     elif isinstance(config.connection, SparkConnection):
-        host = _validate_uri_authority_component(config.connection.host, "spark host")
-        database = quote(config.connection.database, safe="")
         if config.connection.username:
             password = _connection_password(config.connection)
             password_part = f":{quote(password, safe='')}" if password else ""
             return (
                 f"spark://{quote(config.connection.username, safe='')}{password_part}@"
-                f"{host}:{config.connection.port}/{database}"
+                f"{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
             )
-        return f"spark://{host}:{config.connection.port}/{database}"
+        return f"spark://{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
     elif isinstance(config.connection, ADBCConnection):
         conn = config.connection
         driver = _validate_uri_authority_component(conn.driver, "adbc driver")

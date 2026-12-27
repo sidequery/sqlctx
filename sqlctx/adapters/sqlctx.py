@@ -20,6 +20,7 @@ from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.core.table_calculation import TableCalculation
 from sqlctx.runtime import native_authoring
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
+from sqlctx.yaml_compat import split_sql_frontmatter as _split_sql_frontmatter
 
 NATIVE_FORMAT_VERSION = 1
 ROOT_FIELDS = {
@@ -320,6 +321,11 @@ def normalize_sql_frontmatter(frontmatter: dict) -> dict:
     # itself make the frontmatter look like a model definition. Graph metadata is
     # extracted separately by the caller before this decision.
     normalized.pop("metadata", None)
+    # ``metrics`` is valid both at root level and on a single model. If no
+    # other model fields remain, treat ``metrics`` as root-level rather than an
+    # incomplete model.
+    if set(normalized) == {"metrics"}:
+        normalized.pop("metrics", None)
     return normalized
 
 
@@ -364,91 +370,82 @@ class SqlctxAdapter(BaseAdapter):
 
         # Handle .sql files
         if source_path.suffix == ".sql":
-            # Read file content to check if it's pure SQL or has frontmatter
-            with open(source_path) as f:
-                content = f.read()
+            header, body = _split_sql_frontmatter(source_path.read_text())
+            try:
+                frontmatter = _yaml_safe_load(header) if header and header.strip() else {}
+                if frontmatter is None:
+                    frontmatter = {}
+                if not isinstance(frontmatter, dict):
+                    raise ValueError("SQL frontmatter must be a YAML mapping")
+            except (ValueError, yaml.YAMLError) as exc:
+                raise ValueError(f"{source_path}: invalid SQL definitions: {exc}") from exc
 
             # Keep YAML frontmatter on the same validation and inheritance
             # path as standalone YAML. Only SQL parsing depends on the engine.
             native = native_authoring()
-            if native:
-                if not content.lstrip().startswith("---"):
+            model_header = normalize_sql_frontmatter(frontmatter)
+            # A root-only (including empty) header may accompany complete SQL
+            # models. Parse the body exactly as we would a standalone SQL file.
+            try:
+                if native:
                     from sqlctx.rust_bridge import parse_sql_file_with_rust
 
-                    graph = parse_sql_file_with_rust(content)
-                    self._resolve_inheritance(graph)
-                    return graph
-                models = []
-            else:
-                from sqlctx.core.sql_definitions import parse_sql_models
-
-                models = parse_sql_models(content)
-            if models:
-                from sqlctx.core.sql_definitions import parse_sql_graph_definitions
-
-                for model in models:
-                    graph.add_model(model)
-                try:
-                    sql_metrics, sql_segments, sql_parameters = parse_sql_graph_definitions(content)
-                except Exception as exc:
-                    raise ValueError(f"{source_path}: invalid SQL graph definitions: {exc}") from exc
-                model_metric_names = {metric.name for model in models for metric in model.metrics}
-                for metric in sql_metrics:
-                    if metric.name not in model_metric_names:
-                        graph.add_metric(metric)
-                for param in sql_parameters:
-                    graph.add_parameter(param)
-            else:
-                # YAML frontmatter + SQL metrics/segments
-                try:
-                    if native:
+                    graph = parse_sql_file_with_rust(body)
+                    if model_header and not graph.models:
                         from sqlctx.rust_bridge import parse_sql_graph_definitions_extended_with_rust
 
-                        _, header, body = content.split("---", 2)
-                        frontmatter = _yaml_safe_load(header) or {}
                         sql_metrics, sql_segments, sql_parameters, sql_preaggs = (
                             parse_sql_graph_definitions_extended_with_rust(body)
                         )
-                    else:
-                        from sqlctx.core.sql_definitions import parse_sql_file_with_frontmatter_extended
-
-                        frontmatter, sql_metrics, sql_segments, sql_parameters, sql_preaggs = (
-                            parse_sql_file_with_frontmatter_extended(source_path)
-                        )
-                except Exception as exc:
-                    raise ValueError(f"{source_path}: invalid SQL definitions: {exc}") from exc
-
-                self._parse_consumption_catalogs(frontmatter or {}, graph, source_path)
-
-                # Parse frontmatter as a model only when it still contains model fields
-                # after native contract metadata such as `version`/`metadata` is removed.
-                normalized_frontmatter = normalize_sql_frontmatter(frontmatter) if frontmatter else {}
-                if normalized_frontmatter:
-                    # ``metadata`` is a valid model field, so re-attach it when the
-                    # frontmatter is a model so the model keeps its own metadata.
-                    if frontmatter.get("metadata") is not None:
-                        normalized_frontmatter["metadata"] = frontmatter["metadata"]
-                    model = self._parse_model(normalized_frontmatter, source_path=source_path)
-                    if model:
-                        # Add SQL-defined metrics/segments to the model
-                        model.metrics.extend(sql_metrics)
-                        model.segments.extend(sql_segments)
-                        if sql_preaggs:
-                            model.pre_aggregations.extend(sql_preaggs)
-                        graph.add_model(model)
+                        graph = SemanticGraph()
                 else:
-                    # No model frontmatter - treat as graph-level metrics/segments.
-                    # Root-only ``metadata`` (e.g. Snowflake Cortex top-level
-                    # sections) is preserved on the graph here.
-                    graph_metadata = frontmatter.get("metadata") if frontmatter else None
-                    if isinstance(graph_metadata, dict):
-                        graph.metadata.update(graph_metadata)
-                    for metric in sql_metrics:
-                        graph.add_metric(metric)
-                    for param in sql_parameters:
-                        graph.add_parameter(param)
-                    # Segments need to be attached to models, skip if no model
+                    from sqlctx.core.sql_definitions import _parse_sql_statements, parse_sql_models
 
+                    for model in parse_sql_models(body):
+                        graph.add_model(model)
+                    _, _, _, sql_metrics, sql_segments, sql_parameters, sql_preaggs = _parse_sql_statements(body)
+                    if not model_header:
+                        model_metrics = {metric.name for model in graph.models.values() for metric in model.metrics}
+                        for metric in sql_metrics:
+                            if metric.name not in model_metrics:
+                                graph.add_metric(metric)
+                        for param in sql_parameters:
+                            graph.add_parameter(param)
+            except Exception as exc:
+                raise ValueError(f"{source_path}: invalid SQL definitions: {exc}") from exc
+
+            if model_header:
+                if graph.models:
+                    raise ValueError(
+                        f"{source_path}: cannot combine single-model frontmatter with SQL model declarations"
+                    )
+                if frontmatter.get("metadata") is not None:
+                    model_header["metadata"] = frontmatter["metadata"]
+                model = self._parse_model(model_header, source_path=source_path)
+                if model:
+                    model.metrics.extend(sql_metrics)
+                    model.segments.extend(sql_segments)
+                    model.pre_aggregations.extend(sql_preaggs)
+                    graph.add_model(model)
+                for param in sql_parameters:
+                    graph.add_parameter(param)
+            else:
+                if isinstance(frontmatter.get("metadata"), dict):
+                    graph.metadata.update(frontmatter["metadata"])
+                for metric_def in frontmatter.get("metrics") or []:
+                    metric = self._parse_metric(metric_def, source_path=source_path, context="metric")
+                    if metric:
+                        graph.add_metric(metric)
+
+            for param_def in frontmatter.get("parameters") or []:
+                parameter = self._parse_parameter(param_def, source_path=source_path, context="parameter")
+                if parameter:
+                    graph.add_parameter(parameter)
+            for model_def in frontmatter.get("models") or []:
+                fm_model = self._parse_model(model_def, source_path=source_path)
+                if fm_model:
+                    graph.add_model(fm_model)
+            self._parse_consumption_catalogs(frontmatter, graph, source_path)
             self._resolve_inheritance(graph)
             return graph
 

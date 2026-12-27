@@ -35,6 +35,7 @@ from sqlctx.core.relationship import Relationship
 from sqlctx.core.segment import Segment
 from sqlctx.sql.aggregation_detection import sql_has_aggregate
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
+from sqlctx.yaml_compat import split_sql_frontmatter
 
 
 def _split_top_level(text: str, delimiter: str = ",") -> list[str]:
@@ -768,9 +769,6 @@ def parse_sql_model(sql: str) -> Model | None:
     return models[0]
 
 
-_FRONTMATTER_RE = re.compile(r"\A(?:\ufeff)?[ \t]*---[ \t]*\r?\n(?:(.*?)\r?\n)?[ \t]*---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
-
-
 def parse_sql_file_with_frontmatter_extended(
     path: Path,
 ) -> tuple[dict, list[Metric], list[Segment], list[Parameter], list[PreAggregation]]:
@@ -785,22 +783,12 @@ def parse_sql_file_with_frontmatter_extended(
     with open(path) as f:
         content = f.read()
 
-    frontmatter: dict = {}
-    sql_body = content
-
-    match = _FRONTMATTER_RE.match(content)
-    if match:
-        frontmatter_text = (match.group(1) or "").strip()
-        sql_body = content[match.end() :].strip()
-        if frontmatter_text:
-            loaded = _yaml_safe_load(frontmatter_text)
-            if loaded is None:
-                frontmatter = {}
-            elif isinstance(loaded, dict):
-                frontmatter = loaded
-            else:
-                raise ValueError(f"SQL frontmatter in {path} must be a YAML mapping")
-
+    header, sql_body = split_sql_frontmatter(content)
+    frontmatter = _yaml_safe_load(header) if header else {}
+    if frontmatter is None:
+        frontmatter = {}
+    if not isinstance(frontmatter, dict):
+        raise ValueError(f"SQL frontmatter in {path} must be a YAML mapping")
     _, _, _, metrics, segments, parameters, pre_aggregations = _parse_sql_statements(sql_body)
 
     return frontmatter, metrics, segments, parameters, pre_aggregations

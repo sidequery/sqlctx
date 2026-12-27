@@ -52,6 +52,7 @@ from sqlctx.cli_polish import (
 )
 from sqlctx.click_compat import Context, ParameterSource
 from sqlctx.config import SqlctxConfig
+from sqlctx.paths import duckdb_file_url
 from sqlctx.project import ProjectContext, ProjectResolutionError
 
 
@@ -244,9 +245,9 @@ def _populate_demo_tables(target_executor) -> None:
         for table in ["customers", "products", "orders"]:
             rows = demo_conn.execute(f"SELECT * FROM {table}").fetchall()
             columns = [desc[0] for desc in demo_conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
-            create_sql = demo_conn.execute(
-                f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'"
-            ).fetchone()[0]
+            create_sql = demo_conn.execute(f"SELECT sql FROM duckdb_tables() WHERE table_name = '{table}'").fetchone()[
+                0
+            ]
             target_executor.execute(create_sql)
             if rows:
                 placeholders = ", ".join(["?" for _ in columns])
@@ -678,7 +679,11 @@ def _absolute_duckdb_url(connection: str) -> str:
     location, separator, query = connection.removeprefix("duckdb://").partition("?")
     if location in {"", ":memory:"}:
         return connection
-    return f"duckdb://{(Path.cwd() / Path(location).expanduser()).resolve()}{separator}{query}"
+    from urllib.parse import quote, unquote
+
+    absolute = (Path.cwd() / Path(unquote(location)).expanduser()).resolve()
+    encoded = quote(str(absolute), safe="/:\\")
+    return f"duckdb://{encoded}{separator}{query}"
 
 
 def _unsaved_connection_comment(connection: str, root: Path) -> str:
@@ -820,7 +825,7 @@ def init(
                 raise InvocationError("--from accepts at most one DuckDB database")
 
             if db_files:
-                connection_str = f"duckdb:///{db_files[0]}"
+                connection_str = duckdb_file_url(db_files[0])
                 init_sql = None
                 connection_config = {"type": "duckdb", "path": _portable_config_path(db_files[0], root)}
             else:
@@ -947,7 +952,7 @@ def demo(
             result = scaffold_demo_project(root, force=force)
 
         sample_sql = "SELECT orders.status, orders.revenue, orders.order_count FROM orders ORDER BY orders.status"
-        layer = SemanticLayer(connection=f"duckdb:///{root / 'data' / 'demo.duckdb'}")
+        layer = SemanticLayer(connection=duckdb_file_url(root / "data" / "demo.duckdb"))
         load_from_directory(layer, str(root / "models"))
         cursor = layer.sql(sample_sql)
         columns = [description[0] for description in cursor.description]
@@ -2425,9 +2430,7 @@ def dashboard_serve(
             server_label="dashboard server",
         )
         cors_origins_resolved = (
-            list(cors_origin)
-            if cors_origin is not None
-            else (api_config.cors_origins if api_config else None)
+            list(cors_origin) if cors_origin is not None else (api_config.cors_origins if api_config else None)
         )
         emit_diagnostic(f"Dashboard: {document.title}")
         emit_diagnostic(f"Web UI: http://{resolved_host}:{resolved_port}/")

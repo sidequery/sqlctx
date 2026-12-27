@@ -69,6 +69,22 @@ def _is_metric_or_dimension(reference: str, graph: "SemanticGraph") -> bool:
 
 def _filter_contains_subquery(expression: str) -> str | None:
     """Return an error message if a consumption filter contains a subquery or multiple statements."""
+    if native_authoring():
+        import json
+
+        from sqlctx.rust_bridge import _call_semantic_entrypoint, get_rust_module
+
+        # Inspect the predicate in query context. The catalog binder below
+        # still validates fragment boundaries and resolves its field references.
+        statement = json.loads(
+            _call_semantic_entrypoint(
+                get_rust_module(), "inspect_transport_sql", f"select 1 where {expression}", "duckdb"
+            )
+        )
+        if statement["expression_subquery"]:
+            return "filter expression cannot contain subqueries"
+        return None
+
     import sqlglot
     from sqlglot import exp
 
@@ -98,13 +114,13 @@ def _validate_consumption_expressions(
     from sqlctx.core.consumption import expression_field_references
     from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 
-    if field_kind == "filter":
-        for expression in expressions:
-            subquery_error = _filter_contains_subquery(expression)
-            if subquery_error is not None:
-                return [f"{label} contains an invalid {field_kind} expression: {subquery_error}"]
-
     try:
+        if field_kind == "filter":
+            for expression in expressions:
+                subquery_error = _filter_contains_subquery(expression)
+                if subquery_error is not None:
+                    return [f"{label} contains an invalid {field_kind} expression: {subquery_error}"]
+
         references = expression_field_references(
             expressions,
             base_model,
@@ -735,31 +751,16 @@ def _direct_metric_dependencies(
     owner_model_name: str | None = None,
 ) -> list[str]:
     """Return direct metric reference names referenced by ``measure`` across all metric types."""
-    deps: list[str] = []
-    seen: set[str] = set()
-
-    def add_dep(ref: str | None) -> None:
-        if ref and isinstance(ref, str):
-            cleaned = ref.strip()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                deps.append(cleaned)
-
-    if measure.type == "derived":
-        for dep in measure.get_dependencies(graph):
-            add_dep(dep)
-    elif measure.type == "ratio":
-        add_dep(measure.numerator)
-        add_dep(measure.denominator)
-    elif measure.type == "time_comparison":
-        add_dep(getattr(measure, "base_metric", None))
-    elif measure.type == "cumulative":
-        add_dep(getattr(measure, "base_metric", None))
-    elif not measure.type and not measure.agg and measure.sql:
+    if measure.type in {"derived", "ratio", "time_comparison", "cumulative"}:
+        if measure.type == "cumulative" and measure.agg:
+            # A parsed aggregate's argument is a physical column.
+            return []
+        return sorted(ref.strip() for ref in measure.get_dependencies(graph, owner_model_name) if ref.strip())
+    if not measure.type and not measure.agg and measure.sql:
         sql_ref = measure.sql.strip()
         if "." in sql_ref and " " not in sql_ref and not any(op in sql_ref for op in ["+", "-", "*", "/", "(", ")"]):
-            add_dep(sql_ref)
-    return deps
+            return [sql_ref]
+    return []
 
 
 def validate_table_calculation(calc, graph: "SemanticGraph") -> tuple[list[str], list[str]]:
@@ -836,7 +837,9 @@ def validate_metric(
             if not model:
                 errors.append(f"Metric '{measure.name}': model '{ref_model_name}' not found")
             elif not model.get_metric(measure_name):
-                errors.append(f"Metric '{measure.name}': measure '{measure_name}' not found in model '{ref_model_name}'")
+                errors.append(
+                    f"Metric '{measure.name}': measure '{measure_name}' not found in model '{ref_model_name}'"
+                )
 
     # Validate based on type
     if measure.type == "ratio":
@@ -879,7 +882,7 @@ def validate_metric(
             return errors
 
         # Auto-detect dependencies and check for circular references
-        dependencies = measure.get_dependencies(graph)
+        dependencies = measure.get_dependencies(graph, owner_model_name)
         self_qualified = _metric_node_key(owner_model_name, measure.name)
 
         # Check for self-reference first
@@ -988,7 +991,9 @@ def _check_circular_dependencies(
 
     on_stack = {root_key}
     order = [root_key]
-    frames = [(root_key, owner_model_name, measure, iter(_direct_metric_dependencies(measure, graph, owner_model_name)))]
+    frames = [
+        (root_key, owner_model_name, measure, iter(_direct_metric_dependencies(measure, graph, owner_model_name)))
+    ]
 
     while frames:
         current_key, current_owner, current_metric, dependencies = frames[-1]
@@ -1028,7 +1033,7 @@ def _collect_metric_models(
     visited: set[str] | None = None,
 ) -> set[str]:
     """Recursively collect all models required by a metric (including ratio/derived/time_comparison)."""
-    import re
+    from sqlctx.core.dependency_analyzer import _extract_column_reference_parts
 
     if visited is None:
         visited = set()
@@ -1063,27 +1068,21 @@ def _collect_metric_models(
     def collect_sql_model_refs(sql_text: str | None) -> None:
         if not sql_text or not isinstance(sql_text, str):
             return
-        for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b", sql_text):
-            candidate_model = match.group(1)
+        for candidate_model, column in _extract_column_reference_parts(sql_text):
+            if not candidate_model or f"{candidate_model}.{column}" in graph.metrics:
+                continue
             try:
                 graph.get_model(candidate_model)
                 models.add(candidate_model)
             except KeyError:
                 pass
 
-    if measure.type == "ratio":
-        collect_ref(measure.numerator)
-        collect_ref(measure.denominator)
-    elif measure.type == "derived":
-        for dep in measure.get_dependencies(graph):
+    if measure.type in ("derived", "ratio", "time_comparison", "cumulative"):
+        for dep in _direct_metric_dependencies(measure, graph, metric_model_name):
             collect_ref(dep)
-        collect_sql_model_refs(measure.sql)
-    elif measure.type == "time_comparison":
-        collect_ref(getattr(measure, "base_metric", None))
-    elif measure.type == "cumulative":
-        collect_ref(getattr(measure, "base_metric", None))
-        collect_sql_model_refs(measure.sql)
-        collect_sql_model_refs(getattr(measure, "window_expression", None))
+        if measure.type in ("derived", "cumulative"):
+            collect_sql_model_refs(measure.sql)
+            collect_sql_model_refs(measure.window_expression)
     elif measure.type == "conversion":
         for event_name in (getattr(measure, "base_event", None), getattr(measure, "conversion_event", None)):
             if isinstance(event_name, str) and event_name in graph.models:
