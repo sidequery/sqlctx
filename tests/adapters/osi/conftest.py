@@ -34,7 +34,7 @@ class RustOSIAdapter:
         source_path = Path(source)
         if not source_path.exists():
             raise FileNotFoundError(f"Path does not exist: {source_path}")
-        return load_osi_graph_with_rust(source_path)
+        return load_osi_graph_with_rust(source_path, legacy=True)
 
     def export(self, graph, output_path, dialects=None) -> None:
         from sqlctx.rust_bridge import export_osi_with_rust

@@ -445,6 +445,13 @@ fn load_graph_from_directory(path: &str) -> PyResult<String> {
     })
 }
 
+/// Parse a legacy OSI file or directory for explicit pre-profile migrations.
+#[pyfunction]
+fn load_legacy_osi(path: &str) -> PyResult<String> {
+    crate::runtime::load_legacy_osi(std::path::Path::new(path))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 /// Export a native-YAML graph (plus optional graph-level metrics and top-level
 /// `metadata`) to OSI YAML.
 #[pyfunction]
@@ -1723,6 +1730,7 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_graph_with_sql, m)?)?;
     m.add_function(wrap_pyfunction!(parse_sql_file_payload, m)?)?;
     m.add_function(wrap_pyfunction!(load_graph_from_directory, m)?)?;
+    m.add_function(wrap_pyfunction!(load_legacy_osi, m)?)?;
     m.add_function(wrap_pyfunction!(export_osi, m)?)?;
     m.add_function(wrap_pyfunction!(parse_sql_definitions_payload, m)?)?;
     m.add_function(wrap_pyfunction!(parse_sql_graph_definitions_payload, m)?)?;

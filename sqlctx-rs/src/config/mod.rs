@@ -10,14 +10,14 @@ mod yaml_transaction;
 pub use yaml_transaction::YamlBatch;
 
 pub use crate::adapters::cube::CubeConfig;
-#[cfg(feature = "python")]
-pub(crate) use loader::parse_sql_file_payload;
 pub use loader::{
     load_from_directory, load_from_directory_with_metadata, load_from_file,
     load_from_file_with_metadata, load_from_sql_string_with_metadata, load_from_string,
     load_from_string_with_metadata, load_literal_sources_with_metadata,
     load_literal_yaml_with_metadata, ConfigFormat, LoadedGraphMetadata, LoadedModelSource,
 };
+#[cfg(feature = "python")]
+pub(crate) use loader::{load_legacy_osi_with_metadata, parse_sql_file_payload};
 pub use schema::{ModelConfig, SqlctxConfig};
 pub use sql_parser::{
     parse_sql_definitions, parse_sql_graph_definitions, parse_sql_graph_definitions_extended,

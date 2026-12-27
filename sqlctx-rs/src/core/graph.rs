@@ -59,14 +59,32 @@ impl JoinStep {
         if left.trim() == right.trim() {
             return true;
         }
+        // Match terms from the front. An AND inside a quoted identifier is
+        // part of that identifier, never the separator between key pairs.
         static EQUALITY: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
             let column = r#"\{(?:from|to)\}\s*\.\s*(?:[a-zA-Z_][a-zA-Z_0-9]*|"(?:[^"]|"")+")"#;
-            regex::Regex::new(&format!(r"^\s*({column})\s*=\s*({column})\s*$")).unwrap()
+            regex::Regex::new(&format!(
+                r"^\s*({column})\s*=\s*({column})\s*(?:((?i:AND))\b|$)"
+            ))
+            .unwrap()
         });
-        let (Some(a), Some(b)) = (EQUALITY.captures(left), EQUALITY.captures(right)) else {
-            return false;
-        };
-        (a[1] == b[2] && a[2] == b[1]) || (a[1] == b[1] && a[2] == b[2])
+        let (mut l, mut r) = (left, right);
+        loop {
+            let (Some(a), Some(b)) = (EQUALITY.captures(l), EQUALITY.captures(r)) else {
+                return false;
+            };
+            if !((a[1] == b[2] && a[2] == b[1]) || (a[1] == b[1] && a[2] == b[2])) {
+                return false;
+            }
+            match (a.get(3), b.get(3)) {
+                (None, None) => return true,
+                (Some(end_l), Some(end_r)) => {
+                    l = &l[end_l.end()..];
+                    r = &r[end_r.end()..];
+                }
+                _ => return false,
+            }
+        }
     }
 
     fn equivalent(&self, other: &Self) -> bool {
@@ -2731,5 +2749,43 @@ mod tests {
             graph.find_join_path_with_context("hub0", "hub24", Some(&context)),
             Err(SqlctxError::AmbiguousJoinPath { .. })
         ));
+    }
+
+    #[test]
+    fn reciprocal_composite_joins_compare_every_key() {
+        for second in ["part_b", "other"] {
+            let mut graph = SemanticGraph::new();
+            graph
+                .add_model(
+                    Model::new("orders", "part_a")
+                        .with_table("raw_orders")
+                        .with_primary_key_columns(vec!["part_a".into(), "part_b".into()])
+                        .with_metric(Metric::sum("revenue", "amount"))
+                        .with_relationship(Relationship::one_to_many("items").with_condition(
+                            "{from}.part_a = {to}.part_a AND {from}.part_b = {to}.part_b",
+                        )),
+                )
+                .unwrap();
+            let condition =
+                format!("{{from}}.part_a = {{to}}.part_a and {{from}}.{second} = {{to}}.part_b");
+            graph
+                .add_model(
+                    Model::new("items", "id")
+                        .with_table("raw_items")
+                        .with_dimension(Dimension::categorical("category"))
+                        .with_relationship(
+                            Relationship::many_to_one("orders").with_condition(condition),
+                        ),
+                )
+                .unwrap();
+            for (from, to) in [("items", "orders"), ("orders", "items")] {
+                let path = graph.find_join_path(from, to);
+                if second == "part_b" {
+                    assert_eq!(path.unwrap().steps.len(), 1);
+                } else {
+                    assert!(matches!(path, Err(SqlctxError::AmbiguousJoinPath { .. })));
+                }
+            }
+        }
     }
 }

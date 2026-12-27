@@ -1134,6 +1134,13 @@ pub fn load_graph_from_directory(path: &str) -> Result<String> {
     serialize_decorated_payload(runtime.loaded_graph_payload())
 }
 
+/// Import legacy OSI with the same graph payload as normal config loading.
+#[cfg(feature = "python")]
+pub(crate) fn load_legacy_osi(path: &Path) -> Result<String> {
+    let loaded = crate::config::load_legacy_osi_with_metadata(path)?;
+    serialize_decorated_payload(SqlctxRuntime::from_loaded(loaded).loaded_graph_payload())
+}
+
 /// Export a graph to OSI YAML using the requested dialects.
 ///
 /// `models_yaml` is native sqlctx YAML (models + their owned metrics +
@@ -5066,46 +5073,29 @@ impl SqlctxRuntime {
         }
     }
 
-    pub fn from_yaml(yaml: &str) -> Result<Self> {
-        let loaded = load_literal_yaml_with_metadata(yaml)?;
-        let query_validation =
-            QueryValidationContext::from_top_level_metrics(&loaded.top_level_metrics);
-        Ok(Self {
-            query_validation,
+    fn from_loaded(loaded: crate::config::LoadedGraphMetadata) -> Self {
+        Self {
+            query_validation: QueryValidationContext::from_top_level_metrics(
+                &loaded.top_level_metrics,
+            ),
             top_level_metrics: loaded.top_level_metrics,
             model_order: loaded.model_order,
             original_model_metrics: loaded.original_model_metrics,
             model_sources: loaded.model_sources,
             graph: loaded.graph,
-        })
+        }
+    }
+
+    pub fn from_yaml(yaml: &str) -> Result<Self> {
+        load_literal_yaml_with_metadata(yaml).map(Self::from_loaded)
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let loaded = load_from_file_with_metadata(path)?;
-        let query_validation =
-            QueryValidationContext::from_top_level_metrics(&loaded.top_level_metrics);
-        Ok(Self {
-            query_validation,
-            top_level_metrics: loaded.top_level_metrics,
-            model_order: loaded.model_order,
-            original_model_metrics: loaded.original_model_metrics,
-            model_sources: loaded.model_sources,
-            graph: loaded.graph,
-        })
+        load_from_file_with_metadata(path).map(Self::from_loaded)
     }
 
     pub fn from_directory(path: impl AsRef<Path>) -> Result<Self> {
-        let loaded = load_from_directory_with_metadata(path)?;
-        let query_validation =
-            QueryValidationContext::from_top_level_metrics(&loaded.top_level_metrics);
-        Ok(Self {
-            query_validation,
-            top_level_metrics: loaded.top_level_metrics,
-            model_order: loaded.model_order,
-            original_model_metrics: loaded.original_model_metrics,
-            model_sources: loaded.model_sources,
-            graph: loaded.graph,
-        })
+        load_from_directory_with_metadata(path).map(Self::from_loaded)
     }
 
     pub fn graph(&self) -> &SemanticGraph {
@@ -5646,7 +5636,10 @@ fn collect_metric_models(
                 }
             }
         }
-        for dep in extract_dependencies_with_context(metric, Some(graph), None) {
+        // Keep graph-level names intact until recursive lookup. Resolving
+        // them against model members first can select a dataset's display
+        // copy of a graph calculation as a physical source.
+        for dep in extract_dependencies_with_context(metric, None, None) {
             refs.push(dep);
         }
         for dep in refs {
@@ -9529,5 +9522,41 @@ datasets:
         assert!(!validate_query_with_yaml(source, invalid)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn graph_calculation_does_not_join_dataset_display_copy() {
+        let mut graph = SemanticGraph::new();
+        let revenue = Metric::derived("revenue", "SUM((items.quantity * merchants.price))");
+        graph
+            .add_model(
+                Model::new("commerce", "id")
+                    .with_table("commerce")
+                    .with_metric(revenue.clone()),
+            )
+            .unwrap();
+        graph
+            .add_model(
+                Model::new("items", "id")
+                    .with_table("items")
+                    .with_relationship(
+                        Relationship::many_to_one("merchants").with_keys("merchant_id", "id"),
+                    ),
+            )
+            .unwrap();
+        graph
+            .add_model(Model::new("merchants", "id").with_table("merchants"))
+            .unwrap();
+        graph.add_metric_unvalidated(revenue).unwrap();
+        graph
+            .add_metric_unvalidated(Metric::derived("half", "revenue / 2"))
+            .unwrap();
+        let metrics = vec!["half".to_string()];
+        let context = QueryValidationContext::default();
+        assert_eq!(
+            find_models_for_query_with_context(&graph, &context, &[], &metrics),
+            BTreeSet::from(["items".to_string(), "merchants".to_string()])
+        );
+        assert!(validate_query_references(&graph, &metrics, &[], &context).is_empty());
     }
 }

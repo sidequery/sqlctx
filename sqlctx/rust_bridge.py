@@ -702,11 +702,13 @@ def _graph_from_loaded_payload(payload: dict, *, empty_filters_to_none: bool = F
     return graph
 
 
-def load_osi_graph_with_rust(source: str | Path) -> SemanticGraph:
-    """Parse OSI YAML (file or directory) via sqlctx-rs into a Python graph."""
+def load_osi_graph_with_rust(source: str | Path, *, legacy: bool = False) -> SemanticGraph:
+    """Parse OSI YAML, opting into LegacyOSIAdapter semantics only for migration."""
     rust_module = get_rust_module()
     path = Path(source)
-    if path.is_dir():
+    if legacy:
+        payload = json.loads(rust_module.load_legacy_osi(str(path)))
+    elif path.is_dir():
         payload = json.loads(rust_module.load_graph_from_directory(str(path)))
     else:
         payload = json.loads(rust_module.load_graph_with_yaml(path.read_text()))

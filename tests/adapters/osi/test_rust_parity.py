@@ -1,4 +1,4 @@
-"""Differential parity: pure-Python OSIAdapter vs sqlctx-rs.
+"""Differential parity: pure-Python LegacyOSIAdapter vs the legacy sqlctx-rs adapter.
 
 Runs every OSI fixture through both implementations and asserts the resulting
 semantic graphs (and re-exported OSI documents) are equivalent. Skipped when the
@@ -92,8 +92,21 @@ def _canonical_graph(graph) -> dict:
 def test_osi_import_parity(fixture):
     """Rust import of each fixture matches the Python adapter."""
     python_graph = PyOSIAdapter().parse(str(fixture))
-    rust_graph = load_osi_graph_with_rust(str(fixture))
+    rust_graph = load_osi_graph_with_rust(fixture, legacy=True)
     assert _canonical_graph(rust_graph) == _canonical_graph(python_graph)
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_legacy_osi_requires_explicit_opt_in(tmp_path, directory):
+    """Undeclared key fields are valid only in the pre-profile import path."""
+    path = tmp_path / "legacy.yaml"
+    path.write_text((FIXTURE_DIR / "mdb_member_knowledge.yaml").read_text())
+    source = tmp_path if directory else path
+    with pytest.raises(ValueError, match="ossie.semantic.dataset.key_field_unknown"):
+        load_osi_graph_with_rust(source)
+    assert _canonical_graph(load_osi_graph_with_rust(source, legacy=True)) == _canonical_graph(
+        PyOSIAdapter().parse(source)
+    )
 
 
 def _by_name(items) -> dict:
@@ -139,7 +152,7 @@ def test_osi_roundtrip_parity(fixture, tmp_path):
     out.write_text(rust_yaml)
 
     python_graph = PyOSIAdapter().parse(str(out))
-    rust_graph = load_osi_graph_with_rust(str(out))
+    rust_graph = load_osi_graph_with_rust(out, legacy=True)
     assert _canonical_graph(rust_graph) == _canonical_graph(python_graph)
 
 

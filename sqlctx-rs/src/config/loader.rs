@@ -115,16 +115,34 @@ pub fn load_from_string(content: &str) -> Result<SemanticGraph> {
 
 /// Load a semantic graph from YAML with parsing metadata used by Python bridge.
 pub fn load_from_string_with_metadata(content: &str) -> Result<LoadedGraphMetadata> {
-    load_yaml_with_metadata_inner(content, true)
+    load_yaml_with_metadata_inner(content, detect_format(content)?, true)
 }
 
 /// Parse caller-supplied YAML literally, without access to process environment variables.
 pub fn load_literal_yaml_with_metadata(content: &str) -> Result<LoadedGraphMetadata> {
-    load_yaml_with_metadata_inner(content, false)
+    load_yaml_with_metadata_inner(content, detect_format(content)?, false)
 }
 
-fn load_yaml_with_metadata_inner(content: &str, expand_env: bool) -> Result<LoadedGraphMetadata> {
-    let format = detect_format(content)?;
+/// Only explicit migration callers select the pre-profile OSI adapter. Ordinary
+/// config discovery must still validate versioned documents with Ossie.
+#[cfg(feature = "python")]
+pub(crate) fn load_legacy_osi_with_metadata(path: &Path) -> Result<LoadedGraphMetadata> {
+    if path.is_dir() {
+        let sources = directory_sources(path)?
+            .into_iter()
+            .filter(|(name, _)| super::yaml_transaction::is_yaml(Path::new(name)));
+        load_sources_with_metadata(sources, false, |_| Ok(ConfigFormat::Osi))
+    } else {
+        let mut snapshot = super::yaml_transaction::snapshot(&[path.to_owned()])?;
+        load_yaml_with_metadata_inner(&snapshot.remove(path).unwrap(), ConfigFormat::Osi, false)
+    }
+}
+
+fn load_yaml_with_metadata_inner(
+    content: &str,
+    format: ConfigFormat,
+    expand_env: bool,
+) -> Result<LoadedGraphMetadata> {
     let parsed = if expand_env {
         parse_content_with_extends(content, format)?
     } else {
@@ -557,7 +575,10 @@ pub fn load_from_directory(dir: impl AsRef<Path>) -> Result<SemanticGraph> {
 
 /// Load all YAML files from a directory into a semantic graph with metadata.
 pub fn load_from_directory_with_metadata(dir: impl AsRef<Path>) -> Result<LoadedGraphMetadata> {
-    let dir = dir.as_ref();
+    load_sources_with_metadata(directory_sources(dir.as_ref())?, true, detect_format)
+}
+
+fn directory_sources(dir: &Path) -> Result<Vec<(String, String)>> {
     if !dir.is_dir() {
         return Err(SqlctxError::Validation(format!(
             "Path is not a directory: {}",
@@ -594,7 +615,7 @@ pub fn load_from_directory_with_metadata(dir: impl AsRef<Path>) -> Result<Loaded
             .into_owned();
         sources.push((name, content));
     }
-    load_sources_with_metadata(sources, true)
+    Ok(sources)
 }
 
 /// Load host-supplied file contents without reading files or process environment.
@@ -603,12 +624,13 @@ pub fn load_from_directory_with_metadata(dir: impl AsRef<Path>) -> Result<Loaded
 pub fn load_literal_sources_with_metadata(
     sources: impl IntoIterator<Item = (String, String)>,
 ) -> Result<LoadedGraphMetadata> {
-    load_sources_with_metadata(sources, false)
+    load_sources_with_metadata(sources, false, detect_format)
 }
 
 fn load_sources_with_metadata(
     sources: impl IntoIterator<Item = (String, String)>,
     expand_environment: bool,
+    yaml_format: fn(&str) -> Result<ConfigFormat>,
 ) -> Result<LoadedGraphMetadata> {
     let mut all_models: HashMap<String, Model> = HashMap::new();
     let mut all_extends_map: HashMap<String, String> = HashMap::new();
@@ -636,7 +658,7 @@ fn load_sources_with_metadata(
 
         match ext.as_deref() {
             Some("yml") | Some("yaml") => {
-                let format = detect_format(&content).map_err(|error| {
+                let format = yaml_format(&content).map_err(|error| {
                     SqlctxError::Validation(format!("Cannot load {path}: {error}"))
                 })?;
                 let parsed = if expand_environment {
