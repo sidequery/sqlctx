@@ -1662,11 +1662,13 @@ fn resolve_wasm_aggregate_projection(
     default_model: &str,
     projection: &str,
 ) -> Result<String> {
-    let Some((agg_name, inner_expr)) = parse_simple_metric_aggregation(projection) else {
+    let Some(MetricAggregation::Simple(agg_name, inner_expr)) =
+        infer_sql_metric_aggregation(projection)
+    else {
         return resolve_wasm_expression_projection_metric(runtime, aliases, projection);
     };
 
-    let target_agg = match agg_name.as_str() {
+    let target_agg = match agg_name {
         "sum" => Aggregation::Sum,
         "avg" => Aggregation::Avg,
         "min" => Aggregation::Min,
@@ -1678,6 +1680,9 @@ fn resolve_wasm_aggregate_projection(
         "variance_pop" => Aggregation::VariancePop,
         "count" => Aggregation::Count,
         "count_distinct" => Aggregation::CountDistinct,
+        "expression" => {
+            return resolve_wasm_expression_projection_metric(runtime, aliases, projection)
+        }
         _ => {
             return Err(SqlctxError::Validation(format!(
                 "wasm rewrite fallback does not support function/aggregate projection '{projection}'"
@@ -4254,6 +4259,19 @@ pub fn parse_simple_metric_aggregation(sql_expr: &str) -> Option<(String, Option
 pub(crate) enum MetricAggregation {
     Simple(&'static str, Option<String>),
     Complete,
+}
+
+/// SQL definitions and projection matching preserve inline approximate
+/// aggregates as authored expressions. The metric API infers the explicit
+/// aggregation and its scalar input for the same calls.
+pub(crate) fn infer_sql_metric_aggregation(sql: &str) -> Option<MetricAggregation> {
+    match infer_metric_aggregation(sql)? {
+        MetricAggregation::Simple("approx_count_distinct", _) => Some(MetricAggregation::Simple(
+            "expression",
+            Some(sql.to_owned()),
+        )),
+        other => Some(other),
+    }
 }
 
 /// Only extract an aggregate when its entire argument is representable as a
@@ -7650,6 +7668,26 @@ models:
         assert!(err
             .to_string()
             .contains("ORDER BY position 2 is out of range"));
+    }
+
+    #[test]
+    fn wasm_approximate_distinct_matches_the_authored_sql_metric() {
+        let model = parse_sql_model_config(
+            "MODEL (name orders, table orders, primary_key id);
+             METRIC users AS APPROX_COUNT_DISTINCT(customer_id);",
+        )
+        .unwrap();
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        let runtime = SqlctxRuntime::from_graph(graph);
+        let reference = resolve_wasm_aggregate_projection(
+            &runtime,
+            &HashMap::new(),
+            "orders",
+            "APPROX_COUNT_DISTINCT(customer_id)",
+        )
+        .unwrap();
+        assert_eq!(reference, "orders.users");
     }
 
     #[test]
