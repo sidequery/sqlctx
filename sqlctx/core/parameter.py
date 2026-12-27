@@ -179,6 +179,10 @@ class Parameter(BaseModel):
             return str(value)
 
 
+class _ResolvedFilter(str):
+    """A consumption-contract predicate whose parameters have already been bound."""
+
+
 class ParameterSet:
     """Collection of parameter values for a query execution."""
 
@@ -251,7 +255,7 @@ class ParameterSet:
         """
         from sqlctx.core.template import _substitute_markers_in_sql, is_sql_template, render_parameter_template
 
-        if not self.parameters or not is_sql_template(sql):
+        if isinstance(sql, _ResolvedFilter) or not self.parameters or not is_sql_template(sql):
             return sql
 
         # Simple placeholders share validation and preserve unknown names even

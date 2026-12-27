@@ -231,7 +231,7 @@ class TestSecurityPolicyAndVisibility:
     def test_public_metric_order_alias_and_parameter_context(self, alias):
         import sqlglot
 
-        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+        with SemanticLayer(auto_register=False, enforce_visibility=True) as layer:
             layer.add_model(
                 Model(
                     name="orders",
@@ -263,7 +263,7 @@ class TestSecurityPolicyAndVisibility:
 
     @pytest.fixture
     def sales_layer(self):
-        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+        with SemanticLayer(auto_register=False, enforce_visibility=True) as layer:
             layer.add_model(
                 Model(
                     name="sales",
@@ -312,7 +312,7 @@ class TestSecurityPolicyAndVisibility:
 
     @pytest.mark.parametrize("use_explore", [False, True])
     def test_query_filter_literal_stays_literal(self, use_explore):
-        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+        with SemanticLayer(auto_register=False, enforce_visibility=True) as layer:
             layer.add_model(
                 Model(
                     name="orders",
@@ -322,16 +322,23 @@ class TestSecurityPolicyAndVisibility:
                     required_filters=["label"],
                 )
             )
-            layer.graph.add_parameter(Parameter(name="state", type="string", default_value="active"))
             layer.adapter.execute(
-                "create table raw_orders as select * from (values ('{{ 1 + 2 }}',10),('3',20)) t(label, amount)"
+                "create table raw_orders as select * from (values ('{{ 1 + 2 }}',10),('3',20),"
+                "('{{ state }}',30),('active',40)) t(label, amount)"
             )
             layer.add_explore(Explore(name="sales", model="orders", allowed_filter_fields=["label"]))
-            assert layer.query(
-                metrics=["orders.revenue"],
-                filters=["orders.label = '{{ 1 + 2 }}'"],
-                explore="sales" if use_explore else None,
-            ).fetchall() == [(10,)]
+            selection = {"metrics": ["orders.revenue"], "explore": "sales" if use_explore else None}
+            literal = ["orders.label = '{{ 1 + 2 }}'"]
+            assert layer.query(filters=literal, **selection).fetchall() == [(10,)]
+            layer.graph.add_parameter(Parameter(name="state", type="string", default_value="active"))
+            layer.graph.add_parameter(Parameter(name="needle", type="string"))
+            assert layer.query(filters=literal, **selection).fetchall() == [(10,)]
+            supplied = {"filters": ["orders.label = {{ needle }}"], "parameters": {"needle": "{{ state }}"}}
+            assert layer.query(**selection, **supplied).fetchall() == [(30,)]
+            layer.add_saved_query(SavedQuery(name="by_label", **selection, **supplied))
+            assert layer.query(saved_query="by_label").fetchall() == [(30,)]
+            if layer.engine == "rust":
+                assert layer.last_engine_selection["engine"] == "rust"
 
     def test_policy_environments_sandboxed_and_cleared_globals(self):
         access_env, rf_env = policy_environments()
@@ -494,7 +501,7 @@ class TestTransportSecurity:
             assert layer.sql(f"select revenue from {model}").fetchall() == [(11,)]
 
     def test_visibility_accepts_generated_conversion_scopes(self):
-        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+        with SemanticLayer(auto_register=False, enforce_visibility=True) as layer:
             layer.add_model(
                 Model(
                     name="events",
@@ -524,9 +531,7 @@ class TestTransportSecurity:
             assert layer.sql("select converted from events", user_attributes={"tenant": 1}).fetchall() == [(0.5,)]
 
     def test_visibility_accepts_generated_join_key_rollup(self):
-        with SemanticLayer(
-            engine="python", auto_register=False, enforce_visibility=True, use_preaggregations=True
-        ) as layer:
+        with SemanticLayer(auto_register=False, enforce_visibility=True, use_preaggregations=True) as layer:
             layer.add_model(
                 Model(
                     name="orders",
@@ -551,11 +556,16 @@ class TestTransportSecurity:
             layer.adapter.execute("create table orders_preagg_by_customer as select 1 customer_id, 12 revenue_raw")
             layer.adapter.execute("create table customer_rows as select 1 id, 'west' region")
             query = "select orders.revenue, customers.region from orders order by customers.region"
-            assert layer.explain_sql(query).chosen_plan == "join_key_preaggregation"
+            plan = layer.explain_sql(query)
+            if plan.chosen_plan == "rust_semantic_rewriter":
+                assert layer.last_engine_selection["engine"] == "rust"
+            else:
+                assert plan.chosen_plan == "join_key_preaggregation"
+            assert "orders_preagg_by_customer" in plan.rewritten_sql
             assert layer.sql(query).fetchall() == [(12, "west")]
 
     def _secured_layer(self) -> SemanticLayer:
-        layer = SemanticLayer(engine="python", auto_register=False, enforce_visibility=True)
+        layer = SemanticLayer(auto_register=False, enforce_visibility=True)
         layer.adapter.execute("CREATE TABLE orders_tbl (id INT, status VARCHAR, secret_col VARCHAR)")
         layer.adapter.execute("INSERT INTO orders_tbl VALUES (1, 'paid', 'topsecret')")
         layer.adapter.execute("CREATE TABLE secret_tbl (id INT, payload VARCHAR)")
@@ -621,10 +631,9 @@ class TestTransportSecurity:
             "SELECT status FROM orders FOR UPDATE",
             "SELECT * FROM yardstick('orders', 'cnt')",
             "SELECT * FROM sqlctx_query('orders', 'cnt')",
-            "WITH s AS (SELECT id FROM orders) SELECT r.* FROM s JOIN secret_model r ON TRUE",
         ],
     )
-    def test_python_transport_blocks_all_bypasses_with_security_error(self, query):
+    def test_transport_blocks_unsupported_queries_with_security_error(self, query):
         layer = self._secured_layer()
         try:
             with pytest.raises(SecurityError):
@@ -632,9 +641,21 @@ class TestTransportSecurity:
         finally:
             layer.adapter.close()
 
-    def test_mixed_case_union_requires_two_scoped_branches(self):
-        from sqlctx.sql.query_rewriter import QueryRewriter
+    def test_unavailable_secured_join_denied_before_execution(self):
+        layer = self._secured_layer()
+        try:
+            query = "WITH s AS (SELECT id FROM orders) SELECT r.* FROM s JOIN secret_model r ON TRUE"
+            # This shape is not implemented by the strict native planner. It
+            # must stop at planning, without falling back or returning any SQL.
+            with pytest.raises((SecurityError, UnsupportedSemanticFeaturesError)) as denied:
+                rewrite_transport_sql(layer, query, user_attributes={}, transport="test", strict=False)
+            if isinstance(denied.value, UnsupportedSemanticFeaturesError):
+                assert denied.value.capabilities == ["rewrite.policy_select_shape"]
+                assert layer.last_engine_selection["engine"] == "rust"
+        finally:
+            layer.adapter.close()
 
+    def test_mixed_case_union_requires_two_scoped_branches(self):
         layer = self._secured_layer()
         try:
             layer.adapter.execute("insert into orders_tbl values (2, 'pending', 'other')")
@@ -644,13 +665,23 @@ class TestTransportSecurity:
             # Older planners leave the uppercase branch untouched. The
             # transport must reject that partial rewrite. When both spellings
             # resolve, each branch must independently apply the row filter.
-            upper = QueryRewriter(layer.graph, use_rust_rewriter=False, enforce_visibility=True).explain(
-                "SELECT status FROM ORDERS", strict=False, user_attributes=attributes
-            )
-            if upper.chosen_plan == "passthrough_plain_sql":
+            try:
+                upper = rewrite_transport_sql(
+                    layer, "SELECT status FROM ORDERS", user_attributes=attributes, transport="test", strict=False
+                )
+            except UnsupportedSemanticFeaturesError as exc:
+                assert exc.capabilities == ["rewrite.policy_select_shape"]
+                assert layer.last_engine_selection["engine"] == "rust"
+                with pytest.raises(UnsupportedSemanticFeaturesError) as denied:
+                    rewrite_transport_sql(layer, query, user_attributes=attributes, transport="test", strict=False)
+                assert denied.value.capabilities == ["rewrite.policy_select_shape"]
+                assert layer.last_engine_selection["engine"] == "rust"
+            except SecurityError as exc:
+                assert "could not be proven" in str(exc)
                 with pytest.raises(SecurityError, match="unrewritten source"):
                     rewrite_transport_sql(layer, query, user_attributes=attributes, transport="test", strict=False)
             else:
+                assert layer.adapter.execute(upper).fetchall() == [("paid",)]
                 rewritten = rewrite_transport_sql(
                     layer, query, user_attributes=attributes, transport="test", strict=False
                 )
@@ -714,7 +745,7 @@ class TestTransportSecurity:
             layer.adapter.close()
 
     def test_schema_exposure_activates_controls_and_denies_raw_sql(self):
-        layer = SemanticLayer(engine="python", auto_register=False)
+        layer = SemanticLayer(auto_register=False)
         try:
             layer.add_model(
                 Model(

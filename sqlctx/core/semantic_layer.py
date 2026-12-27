@@ -1356,6 +1356,8 @@ class SemanticLayer:
 
         self.last_engine_selection = None
         if explore or saved_query:
+            from sqlctx.core.parameter import _ResolvedFilter
+
             with authoring_engine(self._authoring_engine):
                 (
                     metrics,
@@ -1381,6 +1383,8 @@ class SemanticLayer:
                     timezone=timezone,
                     dialect=dialect or self.dialect,
                 )
+            if filters:
+                filters = [_ResolvedFilter(sql) for sql in filters]
         else:
             consumption_base_model = None
         metrics = metrics or []
@@ -1446,10 +1450,36 @@ class SemanticLayer:
             allow_rust = False
             self.last_engine_selection = {"engine": "python", "reason": str(error)}
 
+        native_filters = filters
+        if self._native_active and filters and any("{" in sql for sql in filters):
+            from sqlctx.core.parameter import ParameterSet
+            from sqlctx.core.template import is_sql_template
+            from sqlctx.core.transport_security import controls_are_active
+
+            # Native validation and generation both read their filters as
+            # MiniJinja templates. Resolve caller placeholders once and pass
+            # any remaining template syntax (including value text) as data.
+            with authoring_engine("rust"):
+                bindings = ParameterSet(self.graph.parameters, parameters, dialect=dialect or self.dialect)
+                native_filters = []
+                allow_blocks = (
+                    bool(self.graph.parameters) and not (explore or saved_query) and not controls_are_active(self)
+                )
+                for sql in filters:
+                    if allow_blocks and sql.lstrip().startswith(("{%", "{#")):
+                        native_filters.append(sql)
+                        continue
+                    sql = bindings.interpolate(sql, allow_templates=False)
+                    if is_sql_template(sql):
+                        # Quote each opening brace independently, so literal
+                        # text cannot close a raw block early.
+                        sql = sql.replace("{", "{% raw %}{{% endraw %}")
+                    native_filters.append(sql)
+
         filter_context = None
         if self._use_rust_query_validation and has_required_filters(self.graph):
             filter_context = {
-                "filters": filters or [],
+                "filters": native_filters or [],
                 "segments": segments or [],
                 "parameter_values": parameters or {},
                 "ungrouped": ungrouped,
@@ -1498,7 +1528,7 @@ class SemanticLayer:
                 prepared=prepared,
                 metrics=metrics,
                 dimensions=dimensions,
-                filters=filters,
+                filters=native_filters,
                 segments=segments,
                 order_by=order_by,
                 limit=limit,
