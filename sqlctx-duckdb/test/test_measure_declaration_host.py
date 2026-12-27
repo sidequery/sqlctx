@@ -35,6 +35,34 @@ def test_measure_declaration_recomputes_average(native_grammar):
     assert any("aov" in row.values() for row in results[4])
 
 
+def test_plain_window_measures_keep_the_declaring_views_frame():
+    if not execute("select version() as v", setup="")[0][0]["v"].startswith("v2"):
+        pytest.skip("Native AT syntax requires DuckDB 2")
+    running, grouped, totals = execute(
+        """
+        select id, running_total from window_sales order by id;
+        select region, aggregate(revenue) as amounts, aggregate("Overall sales") as rolled
+        from window_sales group by region order by region;
+        select aggregate("Overall sales") as rolled, aggregate("Overall sales") at (all) as recomputed
+        from window_sales;
+        """,
+        setup=ORDERS
+        + """
+        create view window_sales as select id, region,
+            sum(amount::double) as measure revenue,
+            sum(amount::double) over (order by id) as measure running_total,
+            sum(amount::double) over () as measure "Overall sales"
+        from orders;
+        """,
+    )
+    assert running == [{"id": 1, "running_total": 10}, {"id": 2, "running_total": 40}, {"id": 3, "running_total": 120}]
+    assert grouped == [
+        {"region": "east", "amounts": 80, "rolled": 120},
+        {"region": "west", "amounts": 40, "rolled": 240},
+    ]
+    assert totals == [{"rolled": 360, "recomputed": 120}]
+
+
 def test_descending_discrete_measure_preserves_rank_at_integral_boundary():
     (rows,) = execute(
         "select aggregate(middle_desc) as descending_value, aggregate(middle_asc) as ascending_value from ranks;",

@@ -1500,17 +1500,20 @@ YardstickCreateViewInfo *FindNativeYardstickMeasures(const char *sql_p) {
                 }
                 // Only metadata receives the new SELECT aliases. Executable SQL
                 // keeps the header and original aliases used by GROUP BY/HAVING.
-                // A star probe qualifies columns with catalog.schema.table.
-                // Recomputed dimensions read the same input under an inner alias.
-                if (expanded_dimensions && select.from_table &&
+                // Star expansion qualifies inputs inside REPLACE expressions as
+                // well as plain columns. The recomputation alias replaces the
+                // base relation, not a struct root or a lambda parameter.
+                if (declaration == capture.measures.end() && expanded_dimensions && select.from_table &&
                     select.from_table->type == TableReferenceType::BASE_TABLE &&
-                    projection->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
-                    projection->Cast<ColumnRefExpression>().ColumnNames().size() == 2 &&
-                    projection->Cast<ColumnRefExpression>().ColumnNames()[0] ==
-                        select.from_table->Cast<BaseTableRef>().Table()) {
-                    metadata.select_list[i] =
-                        make_uniq<ColumnRefExpression>(projection->Cast<ColumnRefExpression>().GetColumnName());
-                    metadata.select_list[i]->SetAlias(projection->GetAlias());
+                    !metadata.select_list[i]->HasSubquery()) {
+                    auto &input = *select.from_table;
+                    auto owner = input.alias.empty() ? input.Cast<BaseTableRef>().Table() : input.alias;
+                    auto &dimension = metadata.select_list[i];
+                    VisitDeclarationCaptures(dimension, &input, [&](ParsedExpression &reference) {
+                        auto &names = reference.Cast<ColumnRefExpression>().ColumnNamesMutable();
+                        if (names.size() > 1 && names.front() == owner) names.erase(names.begin());
+                    }, false);
+                    if (dimension->GetName() != projection->GetName()) dimension->SetAlias(projection->GetName());
                 }
                 if (i >= view.aliases.size()) continue;
                 auto &alias = view.aliases[i];

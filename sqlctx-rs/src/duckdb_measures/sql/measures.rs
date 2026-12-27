@@ -9689,9 +9689,9 @@ fn effective_at_where_filter_identifiers(
     let mut effective_where: Option<&str> = None;
     for modifier in modifiers {
         match modifier {
-            ContextModifier::AllGlobal => {
-                effective_where = None;
-            }
+            // Global ALL discards the outer filter. A separate AT WHERE can
+            // recompute the same rows but does not preserve the caller's filter.
+            ContextModifier::AllGlobal => return Vec::new(),
             ContextModifier::Where(condition) => {
                 effective_where.get_or_insert(condition.as_str());
             }
@@ -11426,7 +11426,13 @@ fn expand_aggregate_query_impl(
         } else {
             &[ContextModifier::Visible]
         };
-        let expanded = if is_window_measure {
+        // A native declaration projects its window at the view's row grain.
+        // Plain reads aggregate those projected values. Replaying the window
+        // after applying group correlations would restart it in each group.
+        // Explicit AT calls above and decorated calls still need their own
+        // evaluation context. Legacy text lowering lacks bound input columns.
+        let projected_window = native_scope && is_window_measure && decorated_call.is_none();
+        let expanded = if is_window_measure && !projected_window {
             let measure_lookup_name = strip_measure_qualifier(&measure_name);
             let scalar_eval_sql = expand_non_decomposable_to_sql(
                 &expression_for_eval,
@@ -11457,7 +11463,7 @@ fn expand_aggregate_query_impl(
             } else {
                 eval_sql
             }
-        } else if !expression_for_eval.is_empty() {
+        } else if !projected_window && !expression_for_eval.is_empty() {
             let eval_sql = evaluate_measure_formula(
                 &expression_for_eval,
                 FormulaInput {
@@ -15982,23 +15988,29 @@ GROUP BY s.year";
             strip_grouping_markers(with_lit),
             "SELECT '__yardstick_grouping_context(keep)', (a)"
         );
+    }
 
-        // M9: ordered AT warnings
+    #[test]
+    fn test_at_all_warns_when_a_separate_where_repeats_the_outer_filter() {
         let source_dims = HashSet::from([
             normalize_identifier_name("year"),
             normalize_identifier_name("region"),
         ]);
-        assert!(warning_for_at_all_ungrouped_where(
-            "rev",
-            &[
-                ContextModifier::AllGlobal,
-                ContextModifier::Where("year = 2024".to_string()),
-            ],
-            Some("year = 2024"),
-            &["region".to_string()],
-            &source_dims,
-        )
-        .is_none());
+        let predicate = ContextModifier::Where("year = 2024".to_string());
+        for modifiers in [
+            [ContextModifier::AllGlobal, predicate.clone()],
+            [predicate, ContextModifier::AllGlobal],
+        ] {
+            let warning = warning_for_at_all_ungrouped_where(
+                "rev",
+                &modifiers,
+                Some("year = 2024"),
+                &["region".to_string()],
+                &source_dims,
+            )
+            .unwrap();
+            assert!(warning.contains("year"));
+        }
         assert!(warning_for_at_all_ungrouped_where(
             "rev",
             &[

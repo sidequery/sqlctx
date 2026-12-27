@@ -55,6 +55,20 @@ def test_global_measure_decorations_follow_candidate_alias(alias):
     assert rows == [{"filtered": 20, "shifted": 20}]
 
 
+def test_global_all_warns_without_rejecting_chained_where():
+    query = """
+        select region, aggregate(revenue) at (where id > 1) at (all) as grand_total
+        from sales where id > 1 group by region order by region;
+    """
+    (rows,) = execute(query, setup=SETUP + "set enable_logging = false;")
+    assert rows == [{"region": "a", "grand_total": 60}, {"region": "b", "grand_total": 60}]
+    execute(
+        query,
+        setup=SETUP + "set enable_logging = true; set warnings_as_errors = true;",
+        error="does not preserve outer WHERE",
+    )
+
+
 @pytest.mark.parametrize("source", ["ranked", "main.ranked", "memory.main.ranked"])
 def test_qualified_measure_decorations_keep_struct_fields(source):
     (rows,) = execute(
@@ -73,6 +87,25 @@ def test_qualified_measure_decorations_keep_struct_fields(source):
         """,
     )
     assert rows == [{"filtered": 20, "by_field": 20, "latest": 40}]
+
+
+@pytest.mark.parametrize("source", ["facts", "facts as f"])
+def test_star_replace_dimension_binds_to_recomputed_rows(source):
+    (rows,) = execute(
+        """
+        select aggregate(a_sales) as declared,
+               aggregate(total) filter(where region = 'A') as filtered
+        from replaced;
+        """,
+        setup=SETUP
+        + f"""
+        create view replaced as
+        select * replace(upper(region) as region), sum(amount) as measure total,
+               aggregate(total) filter(where region = 'A') as measure a_sales
+        from {source};
+        """,
+    )
+    assert rows == [{"declared": 30, "filtered": 30}]
 
 
 def test_scan_alias_preserves_correlated_and_shadowed_filters():
