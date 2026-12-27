@@ -82,15 +82,15 @@ fn lock_measure_views() -> MutexGuard<'static, HashMap<String, Arc<MeasureView>>
     MEASURE_VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Canonical `(schema, name)` catalog key (lowercased) so `schema_a.v` and `schema_b.v`
-/// never collide, while unqualified lookups remain case-insensitive.
-fn canonical_view_key(name: &str) -> (Option<String>, String) {
-    let trimmed = name.trim();
-    if let Some((schema, view)) = split_qualified_view_parts(trimmed) {
-        (Some(schema.to_ascii_lowercase()), view.to_ascii_lowercase())
-    } else {
-        (None, trimmed.to_ascii_lowercase())
-    }
+// Keep decoded components separate, including a literal dot in a quoted name.
+fn canonical_view_key(name: &str) -> Vec<String> {
+    qualified_identifier_parts(name)
+        .map(|parts| parts.into_iter().map(normalize_identifier_name).collect())
+        .unwrap_or_else(|| vec![name.trim().to_ascii_lowercase()])
+}
+
+fn same_view_key(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right) || canonical_view_key(left) == canonical_view_key(right)
 }
 
 /// Split a potentially qualified SQL identifier (`a.b` or `a.b.c`, including `"..."` / `[...]`)
@@ -182,49 +182,31 @@ fn split_qualified_identifier_parts(name: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Split a `schema.view` or `"schema"."view"` string into `(schema, view)` if qualified.
-/// A quoted single identifier containing a dot (e.g. `"foo.bar"`) is NOT split.
-fn split_qualified_view_parts(name: &str) -> Option<(String, String)> {
-    let mut parts = split_qualified_identifier_parts(name)?;
-    if parts.len() >= 2 {
-        let view = parts.pop()?;
-        let schema = parts.join(".");
-        Some((schema, view))
-    } else {
-        None
+// Catalog mutations can only address an exact canonical name. The unique
+// suffix fallback is solely for unqualified reads in the compatibility API.
+fn exact_view_key<V>(map: &HashMap<String, V>, target: &str) -> Option<String> {
+    if let Some(key) = map.keys().find(|key| key.eq_ignore_ascii_case(target)) {
+        return Some(key.clone());
     }
+    let target = canonical_view_key(target);
+    map.keys()
+        .find(|key| canonical_view_key(key) == target)
+        .cloned()
 }
 
 fn find_view_key_in_map<V>(map: &HashMap<String, V>, target: &str) -> Option<String> {
-    if let Some((k, _)) = map.iter().find(|(k, _)| k.eq_ignore_ascii_case(target)) {
-        return Some(k.clone());
+    if let Some(key) = exact_view_key(map, target) {
+        return Some(key);
     }
-    let (target_schema, target_name) = canonical_view_key(target);
-    if target_schema.is_some() {
-        map.keys()
-            .find(|k| canonical_view_key(k) == (target_schema.clone(), target_name.clone()))
-            .cloned()
-    } else {
-        // Unqualified lookup: prefer exact unqualified match first; fall back to a unique
-        // schema-qualified entry only if unambiguous so cross-schema views never silently collide.
-        let mut fallback: Option<String> = None;
-        let mut fallback_count = 0usize;
-        for k in map.keys() {
-            let (ks, kn) = canonical_view_key(k);
-            if kn == target_name {
-                if ks.is_none() {
-                    return Some(k.clone());
-                }
-                fallback = Some(k.clone());
-                fallback_count += 1;
-            }
-        }
-        if fallback_count == 1 {
-            fallback
-        } else {
-            None
-        }
+    let target = canonical_view_key(target);
+    if target.len() != 1 {
+        return None;
     }
+    let mut matching = map
+        .keys()
+        .filter(|key| canonical_view_key(key).last() == target.last());
+    let key = matching.next()?;
+    matching.next().is_none().then(|| key.clone())
 }
 
 #[derive(Clone)]
@@ -361,11 +343,11 @@ pub fn bypass_measure_view_overlay(name: &str) {
 }
 
 fn canonical_overlay_key(name: &str) -> String {
-    let (schema, view) = canonical_view_key(name);
-    match schema {
-        Some(s) => format!("{s}.{view}"),
-        None => view,
-    }
+    canonical_view_key(name)
+        .iter()
+        .map(|part| quote_sql_identifier_if_needed(part))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Atomically rename a measure view within its active scope (overlay, namespace, or global
@@ -410,7 +392,7 @@ pub fn rename_measure_view(old_name: &str, new_name: &str) {
         // Otherwise, if inside a Namespace, rename atomically inside that Namespace.
         if let Some(pos) = ns_pos {
             if let MeasureViewScope::Namespace(views) = &mut scopes[pos] {
-                if let Some(existing_key) = find_view_key_in_map(views, old_name) {
+                if let Some(existing_key) = exact_view_key(views, old_name) {
                     if let Some(existing) = views.remove(&existing_key) {
                         let mut renamed = (*existing).clone();
                         renamed.view_name = new_name.to_string();
@@ -430,7 +412,7 @@ pub fn rename_measure_view(old_name: &str, new_name: &str) {
 
     // Global catalog: single lock for remove + insert (atomic rename).
     let mut views = lock_measure_views();
-    if let Some(existing_key) = find_view_key_in_map(&views, old_name) {
+    if let Some(existing_key) = exact_view_key(&views, old_name) {
         if let Some(existing) = views.remove(&existing_key) {
             let mut renamed = (*existing).clone();
             renamed.view_name = new_name.to_string();
@@ -473,8 +455,9 @@ fn measure_views_snapshot() -> HashMap<String, Arc<MeasureView>> {
                 remove_measure_view_case_insensitive(&mut views, name);
                 let resolved = match entry {
                     MeasureOverlayEntry::Temporary(view) => view.clone(),
-                    MeasureOverlayEntry::Permanent => find_view_key_in_map(&base, name)
-                        .and_then(|key| base.get(&key).cloned()),
+                    MeasureOverlayEntry::Permanent => {
+                        exact_view_key(&base, name).and_then(|key| base.get(&key).cloned())
+                    }
                 };
                 if let Some(view) = resolved {
                     views.insert(view.view_name.clone(), view);
@@ -676,9 +659,7 @@ fn wrap_for_is_not_distinct_from(expr: &str) -> String {
         return trimmed.to_string();
     }
     // Already wrapped in a single outer pair of parens?
-    if trimmed.starts_with('(')
-        && find_matching_paren_sql(trimmed, 0) == Some(trimmed.len() - 1)
-    {
+    if trimmed.starts_with('(') && find_matching_paren_sql(trimmed, 0) == Some(trimmed.len() - 1) {
         return trimmed.to_string();
     }
     let needs_parens = has_top_level_low_precedence_bool_op(trimmed);
@@ -696,9 +677,7 @@ fn wrap_conjunct_for_and(cond: &str) -> String {
     if trimmed.is_empty() {
         return trimmed.to_string();
     }
-    if trimmed.starts_with('(')
-        && find_matching_paren_sql(trimmed, 0) == Some(trimmed.len() - 1)
-    {
+    if trimmed.starts_with('(') && find_matching_paren_sql(trimmed, 0) == Some(trimmed.len() - 1) {
         return trimmed.to_string();
     }
     if find_top_level_keyword(trimmed, "OR", 0).is_some() {
@@ -1133,10 +1112,9 @@ fn measure_columns_for_query_tables(
         if table.is_subquery {
             continue;
         }
-        let maybe_view = views
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&table.table_name));
-        let Some((_, view)) = maybe_view else {
+        let Some(view) =
+            find_view_key_in_map(&views, &table.table_name).and_then(|key| views.get(&key))
+        else {
             continue;
         };
 
@@ -1664,9 +1642,8 @@ fn row_measure_expression(
         export_state,
         &occurrence_order,
     );
-    let expression = strip_grouping_markers(&decorated_recomputation_alias(
-        evaluated, &rows, "_inner",
-    ));
+    let expression =
+        strip_grouping_markers(&decorated_recomputation_alias(evaluated, &rows, "_inner"));
     if dimensions.is_empty() {
         return Ok(Some(expression));
     }
@@ -2367,7 +2344,21 @@ fn prefix_looks_like_complete_expr(prefix: &str) -> bool {
     let last_byte = trimmed.as_bytes()[trimmed.len() - 1];
     if matches!(
         last_byte,
-        b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'!' | b'|' | b'&' | b',' | b'(' | b'.' | b'^' | b'~'
+        b'=' | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'<'
+            | b'>'
+            | b'!'
+            | b'|'
+            | b'&'
+            | b','
+            | b'('
+            | b'.'
+            | b'^'
+            | b'~'
     ) {
         return false;
     }
@@ -2898,19 +2889,24 @@ pub fn extract_view_name(sql: &str) -> Option<String> {
 
 /// Extract schema-qualified view name from CREATE VIEW when qualified, otherwise unqualified name.
 fn extract_qualified_view_name(sql: &str) -> Option<String> {
-    let raw = extract_create_view_name_span(sql)?;
-    if let Some(parts) = split_qualified_identifier_parts(raw) {
-        if parts.len() >= 2 {
-            return Some(
-                parts
-                    .iter()
-                    .map(|p| quote_sql_identifier_if_needed(p))
-                    .collect::<Vec<_>>()
-                    .join("."),
-            );
+    catalog_name_from_sql(extract_create_view_name_span(sql)?)
+}
+
+fn catalog_name_from_sql(raw: &str) -> Option<String> {
+    let parts = qualified_identifier_parts(raw)?;
+    if let [name] = parts.as_slice() {
+        let name = decode_identifier_name(name);
+        if !name.contains('.') {
+            return Some(name);
         }
     }
-    extract_last_qualified_identifier(raw)
+    Some(
+        parts
+            .into_iter()
+            .map(|part| quote_sql_identifier_if_needed(&decode_identifier_name(part)))
+            .collect::<Vec<_>>()
+            .join("."),
+    )
 }
 
 fn extract_drop_view_name_span(sql: &str) -> Option<&str> {
@@ -2954,22 +2950,6 @@ fn extract_drop_view_name_span(sql: &str) -> Option<&str> {
 /// Extract view name from DROP VIEW statement
 pub fn extract_drop_view_name(sql: &str) -> Option<String> {
     extract_last_qualified_identifier(extract_drop_view_name_span(sql)?)
-}
-
-fn extract_drop_qualified_view_name(sql: &str) -> Option<String> {
-    let raw = extract_drop_view_name_span(sql)?;
-    if let Some(parts) = split_qualified_identifier_parts(raw) {
-        if parts.len() >= 2 {
-            return Some(
-                parts
-                    .iter()
-                    .map(|p| quote_sql_identifier_if_needed(p))
-                    .collect::<Vec<_>>()
-                    .join("."),
-            );
-        }
-    }
-    extract_last_qualified_identifier(raw)
 }
 
 /// Extract table name from SQL FROM clause
@@ -4589,11 +4569,7 @@ fn filter_group_by_cols_for_measure(
 }
 
 fn source_dimension_names(source_view: &str) -> HashSet<String> {
-    let views = measure_views_snapshot();
-    let Some((_, view)) = views
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(source_view))
-    else {
+    let Some(view) = get_measure_view_arc(source_view) else {
         return HashSet::new();
     };
 
@@ -6143,8 +6119,9 @@ pub(crate) fn rewrite_percentile_within_group(sql: &str) -> String {
         }
         let args_trim = args.trim();
         let quantile_arg = if descending {
-            if args_trim.starts_with('[') {
-                // List fraction argument with DESC cannot be rewritten with scalar `1.0 - p`.
+            if func_name == "PERCENTILE_DISC" || args_trim.starts_with('[') {
+                // Reversing a discrete rank is not equivalent to complementing p
+                // when n*p is integral. Let DuckDB order those rows itself.
                 i = inner_end + 1;
                 continue;
             }
@@ -7002,8 +6979,7 @@ pub fn expand_aggregate(sql: &str) -> AggregateExpandResult {
 
     // Get measure view if this table has one
     let views = measure_views_snapshot();
-    let measure_view =
-        find_view_key_in_map(&views, &table_name).and_then(|key| views.get(&key));
+    let measure_view = find_view_key_in_map(&views, &table_name).and_then(|key| views.get(&key));
 
     // Extract all AGGREGATE() calls (without AT modifiers)
     let mut aggregate_calls = extract_all_aggregate_calls(&sql);
@@ -7327,8 +7303,9 @@ fn supplement_from_clause_info_from_sql(info: &mut FromClauseInfo, sql: &str) {
             continue;
         };
         let raw_table = sql[table_start..table_end].trim();
-        let table_name =
-            extract_last_qualified_identifier(raw_table).unwrap_or_else(|| raw_table.to_string());
+        let table_name = catalog_name_from_sql(raw_table).unwrap_or_else(|| raw_table.to_string());
+        let visible_name =
+            extract_last_qualified_identifier(raw_table).unwrap_or_else(|| table_name.clone());
 
         let alias_start = skip_ws_and_comments(sql, table_end);
         let (effective_name, has_alias, next_pos) =
@@ -7337,7 +7314,7 @@ fn supplement_from_clause_info_from_sql(info: &mut FromClauseInfo, sql: &str) {
                 // makes a single quoted source look like a two-relation join.
                 (decode_identifier_name(&alias), true, alias_end)
             } else {
-                (table_name.clone(), false, table_end)
+                (visible_name, false, table_end)
             };
 
         let table_info = TableInfo {
@@ -7419,9 +7396,8 @@ fn resolve_measure_source(measure_name: &str, default_table: &str) -> ResolvedMe
     };
 
     // First, check if the measure exists in the default table (query's primary table)
-    if let Some((view_name, v)) = views
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(default_table))
+    if let Some((view_name, v)) =
+        find_view_key_in_map(&views, default_table).and_then(|key| views.get_key_value(&key))
     {
         if let Some(m) = v
             .measures
@@ -7519,7 +7495,7 @@ fn resolve_query_measure_source(
         .map(|table| table.name.as_str())
         .or(qualifier.as_deref())
         .unwrap_or(default_table);
-    if matches!(lowering, MeasureLowering::Grouped(_)) && qualifier.is_some() && table.is_none() {
+    if !matches!(lowering, MeasureLowering::Window) && qualifier.is_some() && table.is_none() {
         // AT can generate a fresh FROM, so leaving a missing qualifier in
         // the rewritten SQL can accidentally read a same-named catalog view.
         FILTER_REWRITE_ERROR.with(|slot| {
@@ -7572,6 +7548,28 @@ fn resolve_query_measure_source(
     if let Some(resolved) = through_cte(relation, true) {
         return resolved;
     }
+    if matches!(lowering, MeasureLowering::Legacy) {
+        // An unqualified measure can belong to a joined input, but never to
+        // an unrelated catalog entry sharing the same measure name.
+        if qualifier.is_none() {
+            let mut candidates = from_info.tables.values().filter_map(|table| {
+                let view = get_measure_view_arc(&table.name)?;
+                view.measures
+                    .iter()
+                    .any(|m| m.column_name.eq_ignore_ascii_case(&column))
+                    .then_some(view)
+            });
+            if let Some(view) = candidates.next() {
+                if candidates.next().is_some() {
+                    FILTER_REWRITE_ERROR.with(|slot| {
+                        *slot.borrow_mut() = Some(format!("Ambiguous measure reference: {column}"));
+                    });
+                }
+                return resolve_measure_source(&column, &view.view_name);
+            }
+        }
+        return ordinary_aggregate_source(relation);
+    }
     let MeasureLowering::Grouped(from_relations) = lowering else {
         return resolve_measure_source(&column, relation);
     };
@@ -7607,7 +7605,7 @@ fn resolve_query_measure_source(
     // through a plain view or derived table whose filters and projection are
     // unknown here, so recomputing from the defining view could silently
     // return rows that relation removed.
-    if !resolved.source_view.eq_ignore_ascii_case(relation) {
+    if !same_view_key(&resolved.source_view, relation) {
         let through = if relation == "(subquery)" {
             "a derived table"
         } else {
@@ -7628,7 +7626,7 @@ fn find_alias_for_view<'a>(from_info: &'a FromClauseInfo, view_name: &str) -> Op
     from_info
         .tables
         .values()
-        .find(|t| t.name.eq_ignore_ascii_case(view_name))
+        .find(|t| same_view_key(&t.name, view_name))
         .map(|t| t.effective_name.as_str())
 }
 
@@ -7642,8 +7640,7 @@ fn measure_source_alias<'a>(
 ) -> Option<&'a str> {
     if let Some((Some(alias), _)) = parse_simple_measure_ref(reference) {
         if let Some(table) = from.tables.values().find(|table| {
-            table.name.eq_ignore_ascii_case(source)
-                && table.effective_name.eq_ignore_ascii_case(&alias)
+            same_view_key(&table.name, source) && table.effective_name.eq_ignore_ascii_case(&alias)
         }) {
             return Some(&table.effective_name);
         }
@@ -7652,7 +7649,7 @@ fn measure_source_alias<'a>(
         && from
             .primary_table
             .as_ref()
-            .is_some_and(|table| table.name.eq_ignore_ascii_case(source))
+            .is_some_and(|table| same_view_key(&table.name, source))
     {
         return primary_alias;
     }
@@ -8191,12 +8188,12 @@ fn expand_non_decomposable_default_context(
 ) -> String {
     let base_relation = base_relation_for_subquery(base_relation_sql);
 
+    let inner_alias = visible.inner_alias.unwrap_or("_inner");
+    let expression = rebind_inner_expression(expression.to_string(), inner_alias);
     if group_by_cols.is_empty() {
         return format!("(SELECT {expression} FROM {base_relation})");
     }
 
-    let inner_alias = visible.inner_alias.unwrap_or("_inner");
-    let expression = rebind_inner_expression(expression.to_string(), inner_alias);
     let where_clauses: Vec<_> = group_by_cols
         .iter()
         .map(|col| {
@@ -8888,6 +8885,7 @@ fn expand_non_decomposable_to_sql(
             }
         })
         .collect::<Vec<_>>();
+    let expression = rebind_inner_expression(expression.to_string(), inner_alias);
     if conditions.is_empty() {
         format!("(SELECT {expression} FROM {base_relation})")
     } else {
@@ -8916,7 +8914,6 @@ fn expand_non_decomposable_to_sql(
                 }
             }
         }
-        let expression = rebind_inner_expression(expression.to_string(), inner_alias);
         format!("(SELECT {expression} FROM {inputs}{base_relation} {inner_alias} WHERE {filter})")
     }
 }
@@ -8977,7 +8974,9 @@ pub fn expand_at_to_sql(
                         } else {
                             // Extract just the column name for _inner reference
                             let col_name = quote_sql_identifier_if_needed(dimension_sql_name(col));
-                            format!("_inner.{col_name} IS NOT DISTINCT FROM {outer_ref_sql}.{col_name}")
+                            format!(
+                                "_inner.{col_name} IS NOT DISTINCT FROM {outer_ref_sql}.{col_name}"
+                            )
                         }
                     })
                     .collect();
@@ -9098,7 +9097,9 @@ pub fn expand_at_to_sql(
                             )
                         } else {
                             let col_name = quote_sql_identifier_if_needed(dimension_sql_name(col));
-                            format!("_inner.{col_name} IS NOT DISTINCT FROM {outer_ref_sql}.{col_name}")
+                            format!(
+                                "_inner.{col_name} IS NOT DISTINCT FROM {outer_ref_sql}.{col_name}"
+                            )
                         }
                     })
                     .collect();
@@ -10508,8 +10509,8 @@ fn strip_grouping_markers(sql: &str) -> String {
             let mut matched = None;
             for marker in MARKERS {
                 if result[i..].starts_with(marker) {
-                    let prev_ok = i == 0
-                        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    let prev_ok =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
                     let open = i + marker.len();
                     if prev_ok && open < bytes.len() && bytes[open] == b'(' {
                         matched = Some((i, open));
@@ -11174,10 +11175,9 @@ fn expand_aggregate_query_impl(
             .base_relation_sql
             .clone()
             .or_else(|| {
-                resolved
-                    .base_table
-                    .clone()
-                    .map(|table| format!("SELECT * FROM {}", quote_qualified_sql_identifier(&table)))
+                resolved.base_table.clone().map(|table| {
+                    format!("SELECT * FROM {}", quote_qualified_sql_identifier(&table))
+                })
             })
             .unwrap_or_else(|| {
                 format!(
@@ -11384,10 +11384,9 @@ fn expand_aggregate_query_impl(
             .base_relation_sql
             .clone()
             .or_else(|| {
-                resolved
-                    .base_table
-                    .clone()
-                    .map(|table| format!("SELECT * FROM {}", quote_qualified_sql_identifier(&table)))
+                resolved.base_table.clone().map(|table| {
+                    format!("SELECT * FROM {}", quote_qualified_sql_identifier(&table))
+                })
             })
             .unwrap_or_else(|| {
                 format!(
@@ -11627,22 +11626,15 @@ pub fn clear_measure_views() {
 }
 
 pub fn drop_measure_view(view_name: &str) -> bool {
-    let existed = get_measure_view_arc(view_name).is_some();
+    let existed = exact_view_key(&measure_views_snapshot(), view_name).is_some();
     write_measure_view(view_name, None);
     existed
 }
 
 pub fn drop_measure_view_from_sql(sql: &str) -> bool {
-    if let Some(qualified) = extract_drop_qualified_view_name(sql) {
-        if drop_measure_view(&qualified) {
-            return true;
-        }
-    }
-    let name = match extract_drop_view_name(sql) {
-        Some(name) => name,
-        None => return false,
-    };
-    drop_measure_view(&name)
+    extract_drop_view_name_span(sql)
+        .and_then(catalog_name_from_sql)
+        .is_some_and(|name| drop_measure_view(&name))
 }
 
 pub fn get_measure_aggregation(column_name: &str) -> Option<(String, String)> {
@@ -11756,16 +11748,14 @@ fn group_by_columns(sql: &str, star_columns: bool) -> Vec<String> {
 /// or `E'...'` with `\'`/`''` escapes) covering the entire slice without trailing operators.
 fn is_single_sql_string_literal(s: &str) -> bool {
     let bytes = s.as_bytes();
-    let (start, escape_backslash) = if bytes.len() >= 3
-        && (bytes[0] == b'e' || bytes[0] == b'E')
-        && bytes[1] == b'\''
-    {
-        (2usize, true)
-    } else if bytes.len() >= 2 && bytes[0] == b'\'' {
-        (1usize, false)
-    } else {
-        return false;
-    };
+    let (start, escape_backslash) =
+        if bytes.len() >= 3 && (bytes[0] == b'e' || bytes[0] == b'E') && bytes[1] == b'\'' {
+            (2usize, true)
+        } else if bytes.len() >= 2 && bytes[0] == b'\'' {
+            (1usize, false)
+        } else {
+            return false;
+        };
     let mut i = start;
     while i < bytes.len() {
         if escape_backslash && bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -11850,7 +11840,7 @@ fn remove_measure_view_case_insensitive(
     views: &mut HashMap<String, Arc<MeasureView>>,
     view_name: &str,
 ) -> bool {
-    if let Some(key) = find_view_key_in_map(views, view_name) {
+    if let Some(key) = exact_view_key(views, view_name) {
         views.remove(&key);
         return true;
     }
@@ -15716,7 +15706,10 @@ GROUP BY s.year";
     #[test]
     fn test_unclosed_cte_parens_no_panic() {
         // C3: Unclosed CTE column lists and CTE bodies must not panic with OOB slice
-        assert_eq!(top_level_with_main_query_start("WITH c(a AS (SELECT 1"), None);
+        assert_eq!(
+            top_level_with_main_query_start("WITH c(a AS (SELECT 1"),
+            None
+        );
         assert_eq!(top_level_with_main_query_start("WITH c AS (SELECT 1"), None);
         let expanded = expand_cte_queries("WITH c AS (SELECT 1");
         assert_eq!(expanded.sql, "WITH c AS (SELECT 1");
@@ -15756,7 +15749,9 @@ GROUP BY s.year";
             &["region".to_string()],
         );
         assert!(
-            sql.contains("_inner.region IS NOT DISTINCT FROM s.region AND (_inner.a = 1 OR _inner.b = 2)"),
+            sql.contains(
+                "_inner.region IS NOT DISTINCT FROM s.region AND (_inner.a = 1 OR _inner.b = 2)"
+            ),
             "Unexpected VISIBLE SQL: {sql}"
         );
 
@@ -15774,6 +15769,34 @@ GROUP BY s.year";
             set_sql.contains("_inner.flag IS NOT DISTINCT FROM (a OR b)"),
             "Unexpected SET SQL: {set_sql}"
         );
+    }
+
+    #[test]
+    fn catalog_writes_and_drops_require_an_exact_name() {
+        let _catalog = TEST_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+        for names in [["a.v", "v"], ["v", "a.v"]] {
+            clear_measure_views();
+            for name in names {
+                restore_measure_view(overlay_test_view(name));
+            }
+            assert_eq!(get_measure_view("v").unwrap().view_name, "v");
+            assert_eq!(get_measure_view("a.v").unwrap().view_name, "a.v");
+            assert!(!drop_measure_view_from_sql("DROP VIEW IF EXISTS b.v"));
+            assert!(drop_measure_view_from_sql("DROP VIEW v"));
+            assert!(!drop_measure_view_from_sql("DROP VIEW IF EXISTS b.v"));
+            assert!(!drop_measure_view("v"));
+            rename_measure_view("v", "other");
+            assert!(get_measure_view("other").is_none());
+            assert_eq!(get_measure_view("v").unwrap().view_name, "a.v");
+            assert!(drop_measure_view_from_sql(r#"DROP VIEW "A"."V""#));
+            assert!(get_measure_view("a.v").is_none());
+        }
+        for name in [r#""a.v""#, "a.v"] {
+            restore_measure_view(overlay_test_view(name));
+        }
+        assert!(drop_measure_view_from_sql(r#"DROP VIEW "a.v""#));
+        assert!(get_measure_view("a.v").is_some());
+        clear_measure_views();
     }
 
     #[test]
@@ -15810,6 +15833,23 @@ GROUP BY s.year";
         );
         // Ambiguous unqualified lookup returns None rather than colliding silently
         assert!(get_measure_view("sales_v").is_none());
+        for (source, formula, table) in [
+            ("schema_a.sales_v", "SUM(a_amt)", "a_tbl"),
+            ("schema_b.sales_v", "SUM(b_amt)", "b_tbl"),
+        ] {
+            for query in [
+                format!("SELECT AGGREGATE(rev) FROM {source}"),
+                format!("SELECT AGGREGATE(s.rev) AT (ALL) FROM {source} AS s"),
+            ] {
+                let expanded = expand_aggregate_with_at(&query);
+                assert!(expanded.error.is_none(), "{expanded:?}");
+                assert!(expanded.expanded_sql.contains(formula), "{expanded:?}");
+                assert!(expanded.expanded_sql.contains(table), "{expanded:?}");
+            }
+        }
+        let other = expand_aggregate_with_at("SELECT AGGREGATE(rev) FROM schema_c.sales_v");
+        assert!(other.error.is_none(), "{other:?}");
+        assert!(!other.expanded_sql.contains("a_tbl") && !other.expanded_sql.contains("b_tbl"));
 
         // Identifier quoting for spaced/reserved qualified and unqualified names
         let quoted_qualified = expand_at_to_sql(
@@ -15867,7 +15907,9 @@ GROUP BY s.year";
             "SELECT day, SUM(amount) OVER (ORDER BY day) AS running_total FROM sales",
             Some("sales".to_string()),
         );
-        let res = expand_aggregate_with_at("SELECT day, AGGREGATE(running_total) FROM win_v GROUP BY day");
+        let res = expand_aggregate_with_at(
+            "SELECT day, AGGREGATE(running_total) FROM win_v GROUP BY day",
+        );
         assert!(res.error.is_none(), "error: {:?}", res.error);
         assert!(
             !res.expanded_sql.contains("SUM(running_total)"),
@@ -15898,7 +15940,9 @@ GROUP BY s.year";
         assert!(looks_like_sql_aggregate_expr("SUM(amount)"));
 
         // M5: DISTINCT and non-decomposable detection
-        assert!(has_distinct_modifier("COALESCE(COUNT(DISTINCT user_id), 0)"));
+        assert!(has_distinct_modifier(
+            "COALESCE(COUNT(DISTINCT user_id), 0)"
+        ));
         assert!(!has_distinct_modifier("SUM(distinct_flag)"));
         assert!(!is_non_decomposable("my_mode(x)"));
         assert!(is_non_decomposable("MODE(x)"));
@@ -15912,18 +15956,28 @@ GROUP BY s.year";
 
         // M4: PERCENTILE_CONT ORDER BY DESC / ASC / multiple spaces / NULLS LAST
         assert_eq!(
-            rewrite_percentile_within_group("SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER   BY x DESC)"),
+            rewrite_percentile_within_group(
+                "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER   BY x DESC)"
+            ),
             "SELECT QUANTILE_CONT(x, 1.0 - (0.25))"
         );
         assert_eq!(
-            rewrite_percentile_within_group("SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x ASC)"),
+            rewrite_percentile_within_group(
+                "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x ASC)"
+            ),
             "SELECT QUANTILE_DISC(x, 0.5)"
+        );
+        let discrete_desc = "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC)";
+        assert_eq!(
+            rewrite_percentile_within_group(discrete_desc),
+            discrete_desc
         );
         let nulls_sql = "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x DESC NULLS LAST)";
         assert_eq!(rewrite_percentile_within_group(nulls_sql), nulls_sql);
 
         // M10: strip_grouping_markers ignores string literals
-        let with_lit = "SELECT '__yardstick_grouping_context(keep)', __yardstick_grouping_context(a)";
+        let with_lit =
+            "SELECT '__yardstick_grouping_context(keep)', __yardstick_grouping_context(a)";
         assert_eq!(
             strip_grouping_markers(with_lit),
             "SELECT '__yardstick_grouping_context(keep)', (a)"

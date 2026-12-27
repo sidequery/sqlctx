@@ -125,8 +125,20 @@ public:
             if (names.empty()) return;
             auto first = StringUtil::Lower(names[0].GetIdentifierName());
             if (scope.lambda_parameters.count(first)) return;
-            bool qualified_local = names.size() >= 2 && local_qualifiers.count(first) &&
-                                   !scope.shadowed_qualifiers.count(first);
+            // Match the visible relation after optional catalog/schema names,
+            // before walking any fields of the projected struct dimension.
+            idx_t col_idx = 0;
+            for (idx_t i = 0; i + 1 < names.size() && i < 3; ++i) {
+                auto part = StringUtil::Lower(names[i].GetIdentifierName());
+                if (scope.shadowed_qualifiers.count(part)) break;
+                if (local_qualifiers.count(part)) {
+                    col_idx = i + 1;
+                    break;
+                }
+                if (dimension_expressions.count(part) || scope.shadowed_columns.count(part) ||
+                    scope.aliases.count(part)) break;
+            }
+            bool qualified_local = col_idx != 0;
             bool unqualified_local = names.size() == 1 && scope.unqualified_is_local &&
                                      !scope.aliases.count(first) && !scope.shadowed_columns.count(first);
             bool unqualified_struct_local = names.size() >= 2 && !qualified_local &&
@@ -140,7 +152,6 @@ public:
                     throw ParserException("Conflicting recomputation alias in AGGREGATE decoration");
                 }
                 auto alias = expression->GetAlias();
-                const idx_t col_idx = qualified_local ? 1 : 0;
                 auto entry = dimension_expressions.find(StringUtil::Lower(names[col_idx].GetIdentifierName()));
                 if (entry == dimension_expressions.end() && preserve_dimension_qualifiers && names.size() == 1) {
                     // The window's consumer may provide this input through a
@@ -158,10 +169,11 @@ public:
                             std::move(args));
                     }
                     expression = std::move(result);
-                } else if (qualified_local && names.size() > 2) {
+                } else if (qualified_local && names.size() > col_idx + 1) {
                     // Preserve all struct path components after the local table qualifier.
                     auto &mut_names = expression->Cast<ColumnRefExpression>().ColumnNamesMutable();
-                    mut_names[0] = Identifier("_inner");
+                    mut_names.erase(mut_names.begin(), mut_names.begin() + col_idx);
+                    mut_names.insert(mut_names.begin(), Identifier("_inner"));
                 } else {
                     expression = make_uniq<ColumnRefExpression>(names[col_idx], Identifier("_inner"));
                 }

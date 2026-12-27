@@ -42,6 +42,39 @@ def test_grouped_measure_alias(alias):
     ]
 
 
+@pytest.mark.parametrize("alias", ["_inner", '"_InNeR"'])
+def test_global_measure_decorations_follow_candidate_alias(alias):
+    (rows,) = execute(
+        f"""
+        select aggregate(revenue) filter(where {alias}.id = 2) as filtered,
+               aggregate(revenue) filter(where {alias}.id = 2) at (all) as shifted
+        from sales {alias};
+        """,
+        setup=SETUP,
+    )
+    assert rows == [{"filtered": 20, "shifted": 20}]
+
+
+@pytest.mark.parametrize("source", ["ranked", "main.ranked", "memory.main.ranked"])
+def test_qualified_measure_decorations_keep_struct_fields(source):
+    (rows,) = execute(
+        f"""
+        select aggregate(revenue) filter(where {source}.id = 2) as filtered,
+               aggregate(revenue) filter(where {source}.detail.position_id = 2) as by_field,
+               aggregate(first_amount order by {source}.detail.position_id desc) as latest
+        from {source};
+        """,
+        setup=SETUP
+        + """
+        create view ranked as
+        select id, struct_pack(position_id := id) as detail,
+               sum(amount) as measure revenue, first(amount) as measure first_amount
+        from facts;
+        """,
+    )
+    assert rows == [{"filtered": 20, "by_field": 20, "latest": 40}]
+
+
 def test_scan_alias_preserves_correlated_and_shadowed_filters():
     correlated, shadowed = execute(
         """

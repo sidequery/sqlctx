@@ -35,6 +35,21 @@ def test_measure_declaration_recomputes_average(native_grammar):
     assert any("aov" in row.values() for row in results[4])
 
 
+def test_descending_discrete_measure_preserves_rank_at_integral_boundary():
+    (rows,) = execute(
+        "select aggregate(middle_desc) as descending_value, aggregate(middle_asc) as ascending_value from ranks;",
+        setup=ORDERS
+        + """
+        insert into orders values (4, 'east', 100);
+        create view ranks as select
+            percentile_disc(0.5) within group (order by id desc) as measure middle_desc,
+            percentile_disc(0.5) within group (order by id asc) as measure middle_asc
+        from orders;
+        """,
+    )
+    assert rows == [{"descending_value": 3, "ascending_value": 2}]
+
+
 def test_measure_inputs_keep_join_qualifiers_and_filters():
     results = execute(
         """

@@ -402,7 +402,7 @@ struct ScopedTableRefs {
 };
 
 struct ScopedMeasureReferences {
-    std::vector<YardstickMeasureReference> items;
+    duckdb::vector<YardstickMeasureReference> items;
     ScopedMeasureReferences() = default;
     ScopedMeasureReferences(const ScopedMeasureReferences&) = delete;
     ScopedMeasureReferences& operator=(const ScopedMeasureReferences&) = delete;
@@ -453,7 +453,7 @@ struct ScopedSelectItems {
 };
 
 struct ScopedJoinEqualities {
-    std::vector<YardstickJoinEquality> items;
+    duckdb::vector<YardstickJoinEquality> items;
     ScopedJoinEqualities() = default;
     ScopedJoinEqualities(const ScopedJoinEqualities&) = delete;
     ScopedJoinEqualities& operator=(const ScopedJoinEqualities&) = delete;
@@ -1187,6 +1187,14 @@ static void CollectTablesFromTableRef(TableRef* ref, std::vector<YardstickTableR
             // Resolving a catalog name also imports its measure definitions.
             // A CTE that shadows the name must never import the hidden view.
             auto stored_name = t.is_subquery ? string() : duckdb::YardstickStoredRelationName(*base);
+#if !SQLCTX_NEW_EXPRESSION_API
+            // Without a catalog binding the compatibility parser must carry
+            // the same qualified key that CREATE VIEW registered in Rust.
+            if (stored_name.empty() && !base->schema_name.empty()) {
+                if (!base->catalog_name.empty()) stored_name = QuoteSqlIdentifier(base->catalog_name) + ".";
+                stored_name += QuoteSqlIdentifier(base->schema_name) + "." + QuoteSqlIdentifier(base->table_name);
+            }
+#endif
             t.table_name = safe_strdup(stored_name.empty() ? YsBaseTableName(*base) : stored_name);
             t.alias = base->alias.empty() ? nullptr : safe_strdup(YsName(base->alias));
             if (!stored_name.empty() && !t.alias) t.alias = safe_strdup(YsBaseTableName(*base));
@@ -5823,8 +5831,8 @@ struct VisibleFilterScope {
 
 class VisibleFilterRewriter {
 public:
-    VisibleFilterRewriter(string local_alias, const ParserOptions &options)
-        : local_alias(std::move(local_alias)), options(options) {
+    VisibleFilterRewriter(string local_alias, const ParserOptions &options, string inner_alias = "_inner")
+        : local_alias(std::move(local_alias)), options(options), inner_alias(std::move(inner_alias)) {
     }
 
     std::unordered_map<string, unique_ptr<ParsedExpression>> dimensions;
@@ -5875,7 +5883,7 @@ public:
                 auto alias = expression->GetAlias();
                 unique_ptr<ParsedExpression> replacement;
                 if (entry == dimensions.end()) {
-                    replacement = make_uniq<ColumnRefExpression>(names[root], YsIdent("_inner"));
+                    replacement = make_uniq<ColumnRefExpression>(names[root], YsIdent(inner_alias));
                 } else {
                     replacement = entry->second->Copy();
                 }
@@ -5922,10 +5930,10 @@ public:
             throw ParserException("Unsupported dimension in visible filter");
         }
         ParsedExpressionIterator::VisitExpressionClassMutable(*expressions[0], ExpressionClass::COLUMN_REF,
-            [](ParsedExpression &expression) {
+            [&](ParsedExpression &expression) {
                 auto &names = YsColumnNames(expression.Cast<ColumnRefExpression>());
                 auto column = names.back();
-                names = {YsIdent("_inner"), std::move(column)};
+                names = {YsIdent(inner_alias), std::move(column)};
             });
         dimensions.emplace(StringUtil::Lower(name), std::move(expressions[0]));
     }
@@ -5933,6 +5941,7 @@ public:
 private:
     string local_alias;
     const ParserOptions &options;
+    string inner_alias;
 
     void Qualifiers(const TableRef &table, TableQualifierSet &qualifiers) {
         CollectTableQualifiers(&table, qualifiers);
@@ -5955,7 +5964,7 @@ private:
         Qualifiers(table, qualifiers);
         scope.alias_is_local = scope.alias_is_local &&
             !qualifiers.count(NormalizeAliasName(local_alias));
-        scope.inner_alias_shadowed = scope.inner_alias_shadowed || qualifiers.count("_inner");
+        scope.inner_alias_shadowed = scope.inner_alias_shadowed || qualifiers.count(NormalizeAliasName(inner_alias));
         return scope;
     }
 
@@ -7224,16 +7233,41 @@ extern "C" char* yardstick_expand_aggregate_call(
             return nullptr;
         }
 
-        std::string outer_ref_name = (outer_alias && outer_alias[0] != '\0')
-                                         ? std::string(outer_alias)
-                                         : std::string(table_name);
+        auto options = YardstickParserOptions();
+        // A dotted path names several identifiers, while "a.b" is a
+        // single identifier. Keep accepting decoded single names as well.
+        string table_sql = TrimAsciiWhitespace(table_name);
+        string table_leaf = table_sql;
+        string quoted_table;
+        if (table_sql.find('.') != string::npos || (!table_sql.empty() && table_sql.front() == '"')) {
+            auto relation = YardstickParseExpressionList(table_sql, options);
+            if (relation.size() != 1 || relation[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+                relation[0]->HasAlias()) return nullptr;
+            auto &parts = YsColumnNames(relation[0]->Cast<ColumnRefExpression>());
+            if (parts.empty()) return nullptr;
+            for (auto &part : parts) {
+                if (!quoted_table.empty()) quoted_table += ".";
+                quoted_table += QuoteSqlIdentifier(YsName(part));
+            }
+            table_leaf = YsName(parts.back());
+        } else {
+            quoted_table = QuoteSqlIdentifier(table_leaf);
+        }
+        bool has_alias = outer_alias && outer_alias[0] != '\0';
+        string outer_ref_name = has_alias ? string(outer_alias) : table_leaf;
         std::string inner_alias = StringUtil::CIEquals(outer_ref_name, "_inner")
                                       ? "_ys_inner"
                                       : "_inner";
         std::string quoted_inner = QuoteSqlIdentifier(inner_alias);
-        std::string quoted_outer = QuoteSqlIdentifier(outer_ref_name);
-        std::string quoted_table = QuoteSqlIdentifier(table_name);
+        std::string quoted_outer = has_alias ? QuoteSqlIdentifier(outer_ref_name) : quoted_table;
         std::string quoted_measure = QuoteSqlIdentifier(measure_name);
+        VisibleFilterRewriter rewriter(outer_ref_name, options, inner_alias);
+        auto candidate_predicate = [&](const char *predicate) {
+            auto expressions = YardstickParseExpressionList(predicate, options);
+            if (expressions.size() != 1) throw ParserException("Expected one measure predicate");
+            rewriter.Expression(expressions[0], {});
+            return expressions[0]->ToString();
+        };
 
         // Build the subquery for the aggregate with a distinct inner alias
         // so outer_alias == nullptr never self-correlates tautologically.
@@ -7279,7 +7313,7 @@ extern "C" char* yardstick_expand_aggregate_call(
 
                 case YARDSTICK_AT_WHERE:
                     if (mod.value && mod.value[0] != '\0') {
-                        where_conditions.push_back(std::string(mod.value));
+                        where_conditions.push_back(candidate_predicate(mod.value));
                     }
                     break;
 
@@ -7295,7 +7329,7 @@ extern "C" char* yardstick_expand_aggregate_call(
 
                 case YARDSTICK_AT_VISIBLE:
                     if (outer_where && outer_where[0] != '\0') {
-                        where_conditions.push_back(std::string(outer_where));
+                        where_conditions.push_back(candidate_predicate(outer_where));
                     }
                     break;
 

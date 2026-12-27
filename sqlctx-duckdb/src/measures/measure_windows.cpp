@@ -1740,7 +1740,9 @@ private:
                     auto &sub = node.Cast<SubqueryExpression>();
                     if (sub.Subquery() && sub.Subquery()->node) {
                         ParsedExpressionIterator::EnumerateQueryNodeChildren(
-                            *sub.Subquery()->node, [&](const ParsedExpression &child) { inspect(child); });
+                            *sub.Subquery()->node, [&](unique_ptr<ParsedExpression> &child) {
+                                if (child) inspect(*child);
+                            });
                     }
                 }
                 ParsedExpressionIterator::EnumerateChildren(node, inspect);

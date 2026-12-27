@@ -762,8 +762,7 @@ pub fn rewrite_visible_filter(
     let excluded = match excluded_dimensions
         .iter()
         .map(|dimension| {
-            CString::new(dimension.as_str())
-                .map_err(|e| format!("Invalid excluded dimension: {e}"))
+            CString::new(dimension.as_str()).map_err(|e| format!("Invalid excluded dimension: {e}"))
         })
         .collect::<Result<Vec<_>, String>>()
     {
@@ -2112,8 +2111,7 @@ pub fn replace_range(sql: &str, start: u32, end: u32, replacement: &str) -> Resu
         CString::new(replacement).map_err(|e| format!("Invalid replacement string: {e}"))?;
 
     unsafe {
-        let result_ptr =
-            (ffi.replace_range)(c_sql.as_ptr(), start, end, c_replacement.as_ptr());
+        let result_ptr = (ffi.replace_range)(c_sql.as_ptr(), start, end, c_replacement.as_ptr());
         if result_ptr.is_null() {
             return Err("Failed to replace range".to_string());
         }
@@ -2306,13 +2304,17 @@ pub fn expand_aggregate_call(
         mod_dims.push(
             m.dimension
                 .as_ref()
-                .map(|s| CString::new(s.as_str()).map_err(|e| format!("Invalid modifier dimension: {e}")))
+                .map(|s| {
+                    CString::new(s.as_str()).map_err(|e| format!("Invalid modifier dimension: {e}"))
+                })
                 .transpose()?,
         );
         mod_vals.push(
             m.value
                 .as_ref()
-                .map(|s| CString::new(s.as_str()).map_err(|e| format!("Invalid modifier value: {e}")))
+                .map(|s| {
+                    CString::new(s.as_str()).map_err(|e| format!("Invalid modifier value: {e}"))
+                })
                 .transpose()?,
         );
     }
@@ -2569,5 +2571,65 @@ mod tests {
         assert!(result.contains("SUM"));
         assert!(result.contains("revenue"));
         assert!(result.contains("sales"));
+    }
+
+    #[test]
+    #[ignore = "requires C++ parser callbacks and SQLCTX_DUCKDB_BINARY"]
+    fn expand_aggregate_call_executes_qualified_predicates() {
+        let schema = expand_aggregate_call(
+            "amount",
+            "SUM",
+            &[AtModifier::visible()],
+            "analytics.sales",
+            None,
+            Some("sales.region = 'west' AND EXISTS (SELECT 1 FROM analytics.sales sales WHERE sales.region = 'east')"),
+            &[],
+        ).unwrap();
+        let dotted = expand_aggregate_call(
+            "amount",
+            "SUM",
+            &[AtModifier::where_clause("_inner.region = 'west'")],
+            r#""analytics.sales""#,
+            Some("_inner"),
+            None,
+            &[],
+        )
+        .unwrap();
+        let grouped = expand_aggregate_call(
+            "amount",
+            "SUM",
+            &[],
+            "analytics.sales",
+            None,
+            None,
+            &["region".into()],
+        )
+        .unwrap();
+        let sql = format!(
+            r#"create schema analytics;
+            create table analytics.sales as select * from (values ('west', 20), ('east', 30)) t(region, amount);
+            create table "analytics.sales" as select * from (values ('west', 50), ('east', 60)) t(region, amount);
+            select {schema}, {dotted}, {grouped}
+            from analytics.sales cross join "analytics.sales" _inner
+            where sales.region = 'east' and _inner.region = 'east';"#
+        );
+        let output = std::process::Command::new(std::env::var_os("SQLCTX_DUCKDB_BINARY").unwrap())
+            .args([
+                "-no-init",
+                "-csv",
+                "-noheader",
+                "-bail",
+                ":memory:",
+                "-c",
+                &sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "20,50,30");
     }
 }
