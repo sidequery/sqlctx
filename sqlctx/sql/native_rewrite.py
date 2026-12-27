@@ -10,6 +10,7 @@ from sqlctx.core.transport_security import (
     controls_are_active,
     has_declared_security,
     is_safe_constant_passthrough_sql,
+    is_semantic_source,
 )
 from sqlctx.rust_bridge import _call_semantic_entrypoint, rewrite_semantic_input
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
@@ -209,7 +210,7 @@ def explain_native_sql(
     unknown = set()
     for name, schema, catalog in statement["tables"]:
         model = models.get(name.lower())
-        if secured and (schema or catalog):
+        if secured and not is_semantic_source(name, schema, catalog, models=models, transport=transport):
             unknown.add(".".join(part for part in (catalog, schema, name) if part))
         elif name.lower() == "metrics":
             semantic = True

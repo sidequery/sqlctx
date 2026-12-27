@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from typing import Any
 
 from sqlctx.runtime import authoring_engine
@@ -208,7 +209,25 @@ def _reads_from_source(sql: str, dialect: str) -> bool:
     return any(isinstance(node, source_nodes) for node in parsed.walk())
 
 
-def _unrecognized_sources(sql: str, layer: Any) -> list[str]:
+def is_semantic_source(
+    name: str, schema: str | None, catalog: str | None, *, models: Collection[str], transport: str
+) -> bool:
+    """Match a declared model or the unqualified virtual metrics relation."""
+    name = name.lower()
+    if catalog:
+        return False
+    if not schema:
+        return name == "metrics" or name in models
+    if transport != "PostgreSQL" or name == "metrics" or name not in models:
+        return False
+    # Wire clients qualify discovered models with the advertised schema or
+    # DuckDB's default schema. Both planners bind these to the semantic model.
+    from sqlctx.server.pg_catalog import SEMANTIC_SCHEMA
+
+    return schema.lower() in {"main", SEMANTIC_SCHEMA}
+
+
+def _unrecognized_sources(sql: str, layer: Any, *, transport: str) -> list[str]:
     """Return source tables or table functions that are neither semantic models nor local CTEs."""
     import sqlglot
     from sqlglot import exp
@@ -221,7 +240,6 @@ def _unrecognized_sources(sql: str, layer: Any) -> list[str]:
         return ["<unparseable SQL>"]
 
     semantic_sources = {name.lower() for name in layer.graph.models}
-    semantic_sources.add("metrics")
     unrecognized: set[str] = set()
 
     # Reject any non-(Table, Subquery) FROM/JOIN sources (e.g. DuckDB read_csv,
@@ -241,13 +259,8 @@ def _unrecognized_sources(sql: str, layer: Any) -> list[str]:
                 # In-scope CTEs and derived tables resolve to another Scope.
                 # A Table source is a real database read in this exact scope.
                 if isinstance(source, exp.Table):
-                    # Under active controls, reject schema/catalog-qualified table
-                    # references, non-identifier table functions, and non-semantic tables.
-                    if (
-                        not isinstance(source.this, exp.Identifier)
-                        or source.db
-                        or source.catalog
-                        or source.name.lower() not in semantic_sources
+                    if not isinstance(source.this, exp.Identifier) or not is_semantic_source(
+                        source.name, source.db, source.catalog, models=semantic_sources, transport=transport
                     ):
                         unrecognized.add(source.sql(dialect=layer.dialect))
     except Exception:
@@ -577,7 +590,7 @@ def _plan_python_transport_sql(
                 "because that rewrite path cannot prove access gates, row filters, and column "
                 "restrictions were enforced. Use a structured query or standard semantic SQL."
             )
-        unrecognized = _unrecognized_sources(query, layer)
+        unrecognized = _unrecognized_sources(query, layer, transport=transport)
         if unrecognized:
             sources = ", ".join(unrecognized)
             raise SecurityError(
