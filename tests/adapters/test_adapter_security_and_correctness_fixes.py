@@ -873,9 +873,7 @@ def test_legacy_osi_rejects_distinct_graph_metric_collision(tmp_path, owner):
 
 @pytest.mark.parametrize("alias", ["region", "sales_region"])
 def test_yardstick_joined_at_removes_visible_region_and_preserves_inner_scope(tmp_path, alias):
-    import duckdb
-
-    from sqlctx.sql.query_rewriter import QueryRewriter
+    from sqlctx import SemanticLayer
 
     path = tmp_path / "sales.sql"
     path.write_text(f"""
@@ -886,18 +884,18 @@ select a.region as {alias},
        aggregate(revenue) at (all a.region) * (select max(a.rate) from rates a) as measure converted
 from orders a join shops b on a.shop = b.id
 """)
-    graph = YardstickAdapter().parse(path)
-    rewritten = QueryRewriter(graph).rewrite(
-        f"semantic select {alias}, aggregate(grand) as total, aggregate(converted) as adjusted "
-        f"from joined_view group by {alias} order by {alias}"
-    )
-    with duckdb.connect() as db:
-        db.execute(
+    with SemanticLayer(auto_register=False) as layer:
+        layer.graph = YardstickAdapter().parse(path)
+        layer.adapter.execute(
             "create table orders as select * from (values ('East', 2, 1), ('West', 3, 1)) t(region, amount, shop)"
         )
-        db.execute("create table shops as select 1 id")
-        db.execute("create table rates as select 4 rate")
-        assert db.execute(rewritten).fetchall() == [("East", 5, 20), ("West", 5, 20)]
+        layer.adapter.execute("create table shops as select 1 id")
+        layer.adapter.execute("create table rates as select 4 rate")
+        rows = layer.sql(
+            f"semantic select {alias}, aggregate(grand) as total, aggregate(converted) as adjusted "
+            f"from joined_view group by {alias} order by {alias}"
+        )
+        assert rows.fetchall() == [("East", 5, 20), ("West", 5, 20)]
 
 
 @pytest.mark.parametrize(("agg", "expr"), [("sum", "amount"), ("count", "*")])

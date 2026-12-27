@@ -28,13 +28,13 @@ tables:
     with duckdb.connect() as db:
         db.execute("create table orders as select * from (values (1,500), (2,1500)) t(id,amount)")
         for version in (graph, adapter.parse(exported)):
-            layer = SemanticLayer(auto_register=False, engine="python")
-            layer.graph = version
-            sql = layer.compile(dimensions=["orders.id"], segments=["orders.large"])
-            assert db.execute(sql).fetchall() == [(2,)]
-            # A semantic metric filter still applies to the total, not individual rows.
-            total = layer.compile(metrics=["orders.amount"], filters=["orders.amount > 18"])
-            assert db.execute(total).fetchone() == (20,)
+            with SemanticLayer(auto_register=False) as layer:
+                layer.graph = version
+                sql = layer.compile(dimensions=["orders.id"], segments=["orders.large"])
+                assert db.execute(sql).fetchall() == [(2,)]
+                # A semantic metric filter still applies to the total, not individual rows.
+                total = layer.compile(metrics=["orders.amount"], filters=["orders.amount > 18"])
+                assert db.execute(total).fetchone() == (20,)
 
     # A changed fact cannot safely bind an old reference to the same physical column.
     model = graph.models["orders"]
@@ -72,9 +72,9 @@ def test_snapshot_requires_one_local_dimension(tmp_path, section):
             "create table balances as select * from (values (date '2025-01-01',10), (date '2025-01-02',20)) t(as_of,amount)"
         )
         for version in (graph, adapter.parse(output)):
-            layer = SemanticLayer(auto_register=False, engine="python")
-            layer.graph = version
-            assert db.execute(layer.compile(metrics=["balances.ending"])).fetchone() == (20,)
+            with SemanticLayer(auto_register=False) as layer:
+                layer.graph = version
+                assert db.execute(layer.compile(metrics=["balances.ending"])).fetchone() == (20,)
 
     for declarations, error in [
         ([{"table": "calendar", "dimension": "as_of"}], "owning table"),
