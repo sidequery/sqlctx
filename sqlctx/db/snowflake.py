@@ -296,7 +296,7 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
         parsed = urlparse(url)
 
         # Parse path: /database/schema
-        path_parts = [p for p in parsed.path.split("/") if p]
+        path_parts = [unquote(p) for p in parsed.path.split("/") if p]
         database = path_parts[0] if len(path_parts) > 0 else None
         schema = path_parts[1] if len(path_parts) > 1 else None
 

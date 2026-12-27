@@ -10,6 +10,7 @@ available for examples and library experimentation.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,6 +120,12 @@ class DashboardDocument:
             ):
                 errors.append("defaults.interactions.scope must be one of: chart, dashboard, tab")
 
+        if "query_endpoint" in self.payload and self.payload.get("query_endpoint") is not None:
+            try:
+                _validate_query_endpoint(str(self.payload["query_endpoint"]))
+            except DashboardSpecError as exc:
+                errors.append(str(exc))
+
         tabs = self.payload.get("tabs")
         if not isinstance(tabs, list) or not tabs:
             errors.append("tabs must be a non-empty list")
@@ -200,11 +207,127 @@ class DashboardDocument:
                     source_record_count=_optional_int(_first_present(tab, "source_record_count", "sourceRecordCount")),
                 )
             )
+        query_endpoint = str(self.payload.get("query_endpoint") or "/crossfilter/query")
+        _validate_query_endpoint(query_endpoint)
         return CrossfilterDashboard(
             self.title,
             tabs,
-            query_endpoint=str(self.payload.get("query_endpoint") or "/crossfilter/query"),
+            query_endpoint=query_endpoint,
         )
+
+
+_TS_IDENTIFIER_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_TS_RESERVED_WORDS = frozenset(
+    {
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "new",
+        "null",
+        "return",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+        "let",
+        "static",
+        "implements",
+        "interface",
+        "package",
+        "private",
+        "protected",
+        "public",
+    }
+)
+
+
+def _validate_query_endpoint(endpoint: str) -> None:
+    if not isinstance(endpoint, str) or not endpoint.startswith("/") or endpoint.startswith("//"):
+        raise DashboardSpecError(
+            f"Dashboard query_endpoint must be a same-origin relative path starting with '/': {endpoint!r}"
+        )
+    if any(ch in endpoint for ch in ("\r", "\n", "\0")) or "\\" in endpoint:
+        raise DashboardSpecError(f"Dashboard query_endpoint contains invalid characters: {endpoint!r}")
+
+
+def _validate_source_watermark_sql(sql: str, layer) -> str | None:
+    """Validate that source_watermark_sql is a single read-only SELECT and allowed under active security controls."""
+    import sqlglot
+    from sqlglot import exp
+
+    from sqlctx.core.transport_security import controls_are_active
+
+    if not isinstance(sql, str) or not sql.strip():
+        return "source_watermark_sql must be a non-empty SQL string"
+    if layer is not None and controls_are_active(layer):
+        return "source_watermark_sql is not allowed when security controls are active"
+
+    dialect = getattr(layer, "dialect", None) or "duckdb"
+    try:
+        statements = sqlglot.parse(sql, read=dialect)
+    except Exception as exc:
+        return f"source_watermark_sql is invalid SQL: {exc}"
+    statements = [stmt for stmt in statements if stmt is not None]
+    if len(statements) != 1:
+        return "source_watermark_sql must be a single SELECT statement"
+    stmt = statements[0]
+    if not isinstance(stmt, (exp.Select, exp.Union)):
+        return "source_watermark_sql must be a read-only SELECT query"
+    disallowed = tuple(
+        cls
+        for name in (
+            "DML",
+            "DDL",
+            "Into",
+            "Command",
+            "Copy",
+            "Attach",
+            "Detach",
+            "Pragma",
+            "LoadData",
+            "Drop",
+            "Create",
+            "Insert",
+            "Update",
+            "Delete",
+            "Merge",
+            "Alter",
+            "TruncateTable",
+            "Set",
+            "Use",
+        )
+        if (cls := getattr(exp, name, None)) is not None
+    )
+    if any(True for _ in stmt.find_all(disallowed)):
+        return "source_watermark_sql must not contain write, DDL, or command statements"
+    return None
 
 
 def load_dashboard(path: str | Path) -> DashboardDocument:
@@ -273,6 +396,12 @@ def build_semantic_types_schema(layer) -> dict[str, Any]:
 
 def generate_dashboard_typescript(layer, *, schema_name: str = "sqlctxSchema") -> str:
     """Generate self-contained TypeScript types for dashboard authoring."""
+    if (
+        not isinstance(schema_name, str)
+        or not _TS_IDENTIFIER_RE.match(schema_name)
+        or schema_name in _TS_RESERVED_WORDS
+    ):
+        raise ValueError(f"Invalid TypeScript identifier for schema_name: {schema_name!r}")
     schema = build_semantic_types_schema(layer)
     value_map = "\n".join(
         f"  {json.dumps(field)}: {_ts_value_type(field_type)};"
@@ -420,8 +549,20 @@ def _validate_chart(
         if dimension not in dimensions:
             errors.append(f"{path}.query.dimensions contains unknown dimension {dimension!r}")
     source_watermark_sql = _configured_source_watermark_sql(dashboard_payload, chart)
-    if source_watermark_sql is not None and (not isinstance(source_watermark_sql, str) or not source_watermark_sql):
-        errors.append(f"{path}.source_watermark_sql must be a non-empty SQL string")
+    if source_watermark_sql is not None:
+        watermark_error = _validate_source_watermark_sql(source_watermark_sql, layer)
+        if watermark_error is not None:
+            errors.append(f"{path}.{watermark_error}")
+    query_filters = _as_list(query.get("filters"))
+    if query_filters:
+        from sqlctx.server.common import validate_filter_expression
+
+        dialect = getattr(layer, "dialect", None) or "duckdb"
+        for idx, flt in enumerate(query_filters):
+            try:
+                validate_filter_expression(str(flt), dialect=dialect)
+            except Exception as exc:
+                errors.append(f"{path}.query.filters[{idx}] is invalid: {exc}")
     ttl_seconds = _configured_freshness_ttl_seconds(dashboard_payload, chart)
     resolved_ttl_seconds: int | None = None
     if ttl_seconds is not None:

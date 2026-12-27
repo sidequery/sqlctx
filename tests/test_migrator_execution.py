@@ -2,7 +2,7 @@
 
 import pytest
 
-from sqlctx import Metric, Model, SemanticLayer
+from sqlctx import Dimension, Metric, Model, SemanticLayer
 from sqlctx.core.migrator import Migrator
 
 
@@ -160,3 +160,98 @@ def test_filtered_parameterized_aggregates_resolve_graph_references(layer):
     numerator = models["sales"]["metrics"][0]["name"]
     denominator = models["categories"]["metrics"][0]["name"]
     assert graph_metrics[0]["sql"] == f"sales.{numerator} / categories.{denominator}"
+
+
+def test_mixed_distinct_dimensions_keep_regions_in_same_month(layer):
+    layer.conn.execute("create table orders(region varchar, created date)")
+    layer.conn.execute("insert into orders values ('US', '2025-01-01'), ('UK', '2025-01-10'), ('US', '2025-01-20')")
+    query = "select distinct region, date_trunc('month', created) as m from orders order by region"
+    migrator = Migrator(layer)
+    report = migrator.analyze_queries([query])
+    layer.add_model(Model(**migrator.generate_models(report)["orders"]))
+    rewritten = migrator.generate_rewritten_queries(report)["query_1"]
+    # SQLCtx returns whole-day and coarser buckets as DATE, DuckDB returns TIMESTAMP.
+    expected = layer.conn.execute(f"select region, cast(m as date) from ({query}) order by region").fetchall()
+    assert layer.sql(rewritten).fetchall() == expected
+
+
+def test_unaliased_formulas_distinguished_by_expression_across_report(layer):
+    layer.conn.execute("create table orders as select 10 as a, 3 as b")
+    _, _, models = assert_migration_executes(
+        layer,
+        [
+            "select sum(a) + sum(b), sum(a) - sum(b) from orders",
+            "select sum(a) - sum(b) from orders",
+        ],
+    )
+    assert len([m for m in models["orders"]["metrics"] if m.get("type") == "derived"]) == 2
+
+
+def test_quoted_table_and_derived_aliases(layer):
+    assert_migration_executes(
+        layer,
+        [
+            """select coalesce(sum("order data".amount), 0) as "paid amount"
+               from sales as "order data" where "order data".status = 'paid' """
+        ],
+    )
+
+
+def test_graph_derived_names_and_quoted_aliases(layer):
+    import sqlglot
+
+    migrator = Migrator(layer, dialect="mysql")
+    report = migrator.analyze_queries(
+        [
+            "select sum(`order data`.amount) + sum(c.weight), sum(`order data`.amount) - sum(c.weight), "
+            "coalesce(sum(`order data`.amount) + sum(c.weight), 0) as `combined value` "
+            "from sales `order data` join categories c on `order data`.category_id = c.id "
+            "where `order data`.amount > 0"
+        ]
+    )
+    metrics = migrator.generate_graph_metrics(report, migrator.generate_models(report))
+    rewritten = migrator.generate_rewritten_queries(report)["query_1"]
+    assert len({m["name"] for m in metrics}) == 3
+    assert "`combined value`" in rewritten
+    assert "ON `order data`.category_id = c.id" in rewritten
+    assert "WHERE `order data`.amount > 0" in rewritten
+    assert sqlglot.parse_one(rewritten, read="mysql").named_selects == [m["name"] for m in metrics]
+
+
+def test_running_total_uses_report_wide_base_metric_name(layer):
+    layer.conn.execute("create table orders as select * from (values (1, 10), (2, 7)) as t(sequence_id, amount)")
+    assert_migration_executes(
+        layer,
+        [
+            "select sum(amount) as revenue from orders",
+            "select sequence_id, sum(amount) over (order by sequence_id) as total from orders order by sequence_id",
+        ],
+    )
+
+
+def test_time_coverage_matches_grain_type_and_semantic_name(layer):
+    layer.conn.execute("create table orders as select date '2025-01-01' as created")
+    layer.add_model(
+        Model(
+            name="purchases",
+            table="orders",
+            dimensions=[
+                Dimension(name="created", type="categorical"),
+                Dimension(
+                    name="purchased_at",
+                    sql="created",
+                    type="time",
+                    granularity="day",
+                    supported_granularities=["month"],
+                ),
+            ],
+        )
+    )
+    queries = [f"select distinct date_trunc('{grain}', created) from orders" for grain in ("day", "month")]
+    day, month = Migrator(layer).analyze_queries(queries).query_analyses
+    assert not day.can_rewrite and day.suggested_rewrite is None
+    assert day.missing_dimensions == {("purchases", "created")}
+    assert month.can_rewrite
+    assert month.suggested_rewrite == "layer.query(dimensions=['purchases.purchased_at__month'])"
+    expected = layer.conn.execute("select distinct cast(date_trunc('month', created) as date) from orders").fetchall()
+    assert layer.query(dimensions=["purchases.purchased_at__month"]).fetchall() == expected

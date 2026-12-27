@@ -1,7 +1,7 @@
 """DuckDB database adapter."""
 
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import duckdb
 
@@ -251,7 +251,7 @@ class DuckDBAdapter(BaseDatabaseAdapter):
         # duckdb:///tmp/app.db -> /tmp/app.db
         # duckdb://data/app.db -> data/app.db (relative to the working directory)
         # duckdb:/// -> :memory:
-        db_path = parsed.netloc + parsed.path
+        db_path = unquote(parsed.netloc + parsed.path)
 
         # Handle :memory: special case (may have leading slash from URI)
         if db_path in ("/:memory:", ":memory:", "", "/"):

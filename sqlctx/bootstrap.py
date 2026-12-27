@@ -256,7 +256,23 @@ def bootstrap_models(connection: str, init_sql: list[str] | None = None, *, prof
     return BootstrapResult(tables=tables, model_dicts=model_dicts, notes=notes)
 
 
-_SECRET_QUERY_MARKERS = ("password", "secret", "token", "key")
+_SECRET_QUERY_MARKERS = (
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "secret",
+    "token",
+    "key",
+    "auth",
+    "jwt",
+    "sig",
+    "signature",
+    "credential",
+    "bearer",
+    "cookie",
+    "session",
+)
 CONNECTION_PASSWORD_FILE = ".secrets/db-password"
 
 
@@ -309,12 +325,12 @@ def connection_config_example(connection: str) -> dict | None:
     credentials = {"password_file": CONNECTION_PASSWORD_FILE} if parts.password is not None else {}
 
     if scheme == "duckdb":
-        path = parts.netloc + parts.path
+        path = unquote(parts.netloc + parts.path)
         if path.startswith("md:") or path in {"", "/", ":memory:", "/:memory:"}:
             return None
         return {"type": "duckdb", "path": path}
     if scheme == "bigquery":
-        block = {"type": "bigquery", "project_id": parts.netloc}
+        block = {"type": "bigquery", "project_id": unquote(parts.netloc)}
         return {**block, "dataset_id": path_parts[0]} if path_parts else block
     if scheme == "snowflake":
         block = {"type": "snowflake", "account": parts.hostname, "username": username or "<username>"}

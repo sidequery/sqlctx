@@ -53,6 +53,25 @@ def entry_exists(path: Path) -> bool:
 def rename_exclusive(source: Path, target: Path) -> None:
     """Install without replacing another publisher. Caller holds directory_lock."""
     if not _rename(source, target, exchange=False):
+        if os.name == "posix" and not source.is_dir():
+            try:
+                os.link(source, target)
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EPERM,
+                    errno.EOPNOTSUPP,
+                    errno.ENOTSUP,
+                    errno.EXDEV,
+                    errno.ENOSYS,
+                    errno.EMLINK,
+                    errno.EACCES,
+                ):
+                    raise
+            else:
+                source.unlink()
+                return
         if entry_exists(target):
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), target)
         source.rename(target)

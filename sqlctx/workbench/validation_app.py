@@ -78,27 +78,29 @@ class ValidationApp(App):
 
     def _update_display(self) -> None:
         """Update the validation results display."""
+        from rich.markup import escape as markup_escape
+
         results = self.query_one("#validation-results", Static)
         content = []
 
-        content.append(f"[bold]Validation Results: {self.directory}[/bold]\n")
+        content.append(f"[bold]Validation Results: {markup_escape(str(self.directory))}[/bold]\n")
 
         if self.errors:
             content.append("[bold error]✗ Errors[/bold error]")
             for error in self.errors:
-                content.append(f"  [error]✗[/error] {error}")
+                content.append(f"  [error]✗[/error] {markup_escape(str(error))}")
             content.append("")
 
         if self.warnings:
             content.append("[bold warning]⚠ Warnings[/bold warning]")
             for warning in self.warnings:
-                content.append(f"  [warning]⚠[/warning] {warning}")
+                content.append(f"  [warning]⚠[/warning] {markup_escape(str(warning))}")
             content.append("")
 
         if self.verbose or not (self.errors or self.warnings):
             content.append("[bold info]ℹ Info[/bold info]")
             for i in self.info:
-                content.append(f"  [info]ℹ[/info] {i}")
+                content.append(f"  [info]ℹ[/info] {markup_escape(str(i))}")
             content.append("")
 
         if not self.errors:

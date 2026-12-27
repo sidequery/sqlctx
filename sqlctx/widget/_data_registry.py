@@ -63,12 +63,17 @@ def register_data(data: Any, conn, table_name: str = "widget_data") -> str:
     Returns:
         The table name
     """
+    import uuid
+
     arrow_table = to_arrow_table(data)
-    # Register as temp view, then create table from it to materialize data
-    # This avoids string_view and other Arrow type compatibility issues
-    conn.register("_temp_arrow_data", arrow_table)
-    conn.execute(f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM _temp_arrow_data')
-    conn.unregister("_temp_arrow_data")
+    # Register as unique temp view, then create table from it to materialize data.
+    temp_view = f"_temp_arrow_data_{uuid.uuid4().hex}"
+    escaped_table = table_name.replace('"', '""')
+    conn.register(temp_view, arrow_table)
+    try:
+        conn.execute(f'CREATE OR REPLACE TABLE "{escaped_table}" AS SELECT * FROM "{temp_view}"')
+    finally:
+        conn.unregister(temp_view)
     return table_name
 
 

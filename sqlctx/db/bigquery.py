@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from time import monotonic
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from sqlctx.db._deadline import cancel_after
 from sqlctx.db.base import BaseDatabaseAdapter, validate_identifier, validate_query_history_params
@@ -238,13 +239,14 @@ class BigQueryAdapter(BaseDatabaseAdapter):
         if not url.startswith("bigquery://"):
             raise ValueError(f"Invalid BigQuery URL: {url}")
 
-        # Parse URL: bigquery://project_id/dataset_id
-        path = url[len("bigquery://") :]
-        if not path:
+        parsed = urlparse(url)
+        project_id = unquote(parsed.netloc)
+        if not project_id:
             raise ValueError("BigQuery URL must include project_id: bigquery://project_id/dataset_id")
 
-        parts = path.split("/")
-        project_id = parts[0]
-        dataset_id = parts[1] if len(parts) > 1 else None
+        dataset_id: str | None = None
+        if parsed.path:
+            parts = parsed.path.lstrip("/").split("/")
+            dataset_id = unquote(parts[0])
 
         return cls(project_id=project_id, dataset_id=dataset_id)

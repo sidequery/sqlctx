@@ -7,6 +7,7 @@ name a file maps to, and which DuckDB reader loads it.
 
 from __future__ import annotations
 
+import glob as glob_module
 import re
 from pathlib import Path
 
@@ -42,8 +43,15 @@ def table_name_for(path: Path) -> str:
 def reader_sql(path: Path) -> str:
     """Return the DuckDB table function call that reads this file."""
 
+    if glob_module.has_magic(str(path)):
+        raise ValueError(f"Data file path contains glob metacharacters: {path}")
+    target = path
+    if path.exists() or path.is_symlink():
+        target = path.resolve()
+        if glob_module.has_magic(str(target)):
+            raise ValueError(f"Resolved data file path contains glob metacharacters: {target}")
     reader = _READERS[path.suffix.lower()]
-    escaped = str(path).replace("'", "''")
+    escaped = str(target).replace("'", "''")
     return f"{reader}('{escaped}')"
 
 
@@ -73,11 +81,19 @@ def discover_data_files(directory: Path, *, trusted_root: Path | None = None) ->
 
     if not directory.is_dir() or (trusted_root is not None and not is_within(directory, trusted_root)):
         return []
-    return sorted(
-        (
-            path
-            for path in directory.iterdir()
-            if path.is_file() and is_data_file(path) and (trusted_root is None or is_within(path, trusted_root))
-        ),
-        key=lambda path: path.name,
-    )
+    found: list[Path] = []
+    for path in directory.iterdir():
+        if glob_module.has_magic(str(path)):
+            continue
+        try:
+            resolved = path.resolve()
+        except (RuntimeError, OSError):
+            continue
+        if glob_module.has_magic(str(resolved)):
+            continue
+        if not resolved.is_file() or not is_data_file(path):
+            continue
+        if trusted_root is not None and not is_within(resolved, trusted_root):
+            continue
+        found.append(path)
+    return sorted(found, key=lambda path: path.name)

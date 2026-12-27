@@ -54,12 +54,18 @@ def _normalize_agg_name(node) -> str:
     return _AGG_NAME_MAP.get(type(node).__name__.lower(), type(node).__name__.lower())
 
 
-def split_sql_statements(content: str) -> list[str]:
+def split_sql_statements(content: str, dialect: str | None = None) -> list[str]:
     """Split SQL text on statement-separating semicolons.
 
     Semicolons inside string literals, quoted identifiers, and comments do not
     terminate a statement; a naive ``str.split(";")`` corrupts such queries.
     """
+    dialect_name = (dialect or "").strip().lower()
+    try:
+        tokenizer = sqlglot.Dialect.get_or_raise("mysql" if dialect_name == "mariadb" else dialect_name).tokenizer_class
+    except ValueError:
+        tokenizer = sqlglot.Dialect.tokenizer_class
+    escaped_quotes = tokenizer.QUOTES if "\\" in tokenizer.STRING_ESCAPES else ()
     statements: list[str] = []
     current: list[str] = []
     i = 0
@@ -68,10 +74,18 @@ def split_sql_statements(content: str) -> list[str]:
         ch = content[i]
         if ch in ("'", '"', "`"):
             quote = ch
+            # Double quotes may delimit strings (MySQL) or identifiers (Snowflake).
+            is_pg_escape_string = (
+                quote == "'"
+                and i > 0
+                and content[i - 1] in ("E", "e")
+                and (i == 1 or not (content[i - 2].isalnum() or content[i - 2] == "_"))
+            )
+            use_backslash_escape = quote in escaped_quotes or is_pg_escape_string
             current.append(ch)
             i += 1
             while i < n:
-                if content[i] == "\\" and i + 1 < n:
+                if use_backslash_escape and content[i] == "\\" and i + 1 < n:
                     current.append(content[i : i + 2])
                     i += 2
                     continue
@@ -90,10 +104,10 @@ def split_sql_statements(content: str) -> list[str]:
             end = content.find("\n", i)
             comment = content[i:] if end == -1 else content[i:end]
             stripped = comment.rstrip()
-            if stripped.endswith(";"):
+            is_sqlctx_marker = stripped[2:].lstrip().lower().startswith("sqlctx:")
+            if is_sqlctx_marker and stripped.endswith(";") and "".join(current).strip():
                 # Query logs join statements with ';' after a trailing
-                # instrumentation comment (markers are emitted as a suffix
-                # line); a comment-final ';' is a statement separator.
+                # sqlctx instrumentation marker comment.
                 current.append(stripped[:-1])
                 statements.append("".join(current))
                 current = []
@@ -142,20 +156,25 @@ class QueryAnalysis:
     derived_metrics: list[tuple[str, str, str]] = field(
         default_factory=list
     )  # (name/alias, sql_expression, table) for calculated metrics
+    derived_metric_specs: list[dict] = field(
+        default_factory=list
+    )  # Single-model derived metrics with AST/agg_parts for metric-ref rewriting
     cross_model_derived_metrics: list[dict] = field(
         default_factory=list
-    )  # Cross-model derived metrics: [{"name", "sql", "agg_parts": [{"sql", "agg_type", "col_name", "table_name"}]}]
+    )  # Cross-model derived metrics: [{"name", "sql", "expr", "agg_parts": [...]}]
     cumulative_metrics: list[dict] = field(default_factory=list)  # Cumulative/window function metrics with params
     aggregations_in_derived: set[tuple[str, str, str]] = field(
         default_factory=set
     )  # Aggregations that are part of derived metrics (exclude from SELECT)
     aggregations_in_cumulative: set[tuple[str, str, str]] = field(
         default_factory=set
-    )  # Aggregations that are part of cumulative metrics (exclude from base metrics)
-    group_by_columns: set[tuple[str, str]] = field(default_factory=set)  # (table, column)
+    )  # Aggregations that support cumulative metrics
+    group_by_columns: list[tuple[str, str]] = field(default_factory=list)  # ordered (table, column)
     time_dimensions: list[tuple[str, str, str]] = field(
         default_factory=list
     )  # (table, column, granularity) for DATE_TRUNC etc
+    time_dimension_aliases: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    distinct: bool = False
     joins: list[tuple[str, str, str, str]] = field(
         default_factory=list
     )  # (from_table, from_alias, to_table, to_alias, join_type, condition)
@@ -169,6 +188,7 @@ class QueryAnalysis:
     order_by: list[str] = field(default_factory=list)
     limit: int | None = None
     can_rewrite: bool = False
+    rewrite_blocker: str | None = None
     missing_models: set[str] = field(default_factory=set)
     missing_dimensions: set[tuple[str, str]] = field(default_factory=set)  # (model, dimension)
     missing_metrics: set[tuple[str, str, str]] = field(default_factory=set)  # (model, agg, column)
@@ -299,7 +319,28 @@ class Migrator:
             analysis = self._analyze_query(query)
             self.analyses.append(analysis)
 
+        self._name_derived_metrics()
         return self._generate_report()
+
+    def _name_derived_metrics(self) -> None:
+        """Disambiguate formulas across the report before generating definitions or references."""
+        names = defaultdict(dict)
+        for analysis in self.analyses:
+            for spec in [*analysis.derived_metric_specs, *analysis.cross_model_derived_metrics]:
+                # Model and graph metrics have separate namespaces. Include resolved
+                # owners because the same alias can denote different tables across queries.
+                used = names[spec.get("table")]
+                identity = (spec["sql"], tuple(part["table_name"] for part in spec["agg_parts"]))
+                base = name = spec["name"]
+                suffix = 2
+                while name in used and used[name] != identity:
+                    name = f"{base}_{suffix}"
+                    suffix += 1
+                used[name] = identity
+                spec["name"] = name
+            analysis.derived_metrics = [
+                (spec["name"], spec["sql"], spec["table"]) for spec in analysis.derived_metric_specs
+            ]
 
     def analyze_folder(self, folder_path: str, pattern: str = "*.sql") -> MigrationReport:
         """Analyze all SQL files in a folder.
@@ -316,9 +357,81 @@ class Migrator:
 
         for sql_file in folder.glob(pattern):
             content = sql_file.read_text()
-            queries.extend(split_sql_statements(content))
+            queries.extend(split_sql_statements(content, dialect=self.dialect))
 
         return self.analyze_queries(queries)
+
+    @staticmethod
+    def _root_query(parsed: exp.Expression) -> exp.Expression:
+        root = parsed
+        while isinstance(root, exp.Subquery) and root.this is not None:
+            root = root.this
+        return root
+
+    @staticmethod
+    def _unwrap_time_func(expr: exp.Expression) -> exp.TimestampTrunc | exp.Extract | None:
+        node = expr
+        while isinstance(node, (exp.Alias, exp.Paren, exp.Cast)):
+            node = node.this
+        if isinstance(node, (exp.TimestampTrunc, exp.Extract)):
+            return node
+        return None
+
+    @staticmethod
+    def _add_group_by_column(analysis: QueryAnalysis, pair: tuple[str, str]) -> None:
+        if pair not in analysis.group_by_columns:
+            analysis.group_by_columns.append(pair)
+
+    @staticmethod
+    def _collect_outer_aggs(inner_expr: exp.Expression) -> list[exp.AggFunc]:
+        """Collect top-level AggFunc nodes (including those wrapped in exp.Filter) outside subqueries."""
+        aggs: list[exp.AggFunc] = []
+        for node in inner_expr.walk(prune=lambda n: isinstance(n, (exp.AggFunc, exp.Filter, exp.Subquery))):
+            if isinstance(node, exp.Filter) and isinstance(node.this, exp.AggFunc):
+                aggs.append(node.this)
+            elif isinstance(node, exp.AggFunc):
+                aggs.append(node)
+        return aggs
+
+    @classmethod
+    def _is_derived_metric_expr(cls, inner_expr: exp.Expression) -> bool:
+        """Return True if inner_expr is a derived calculation over one or more aggregates."""
+        unwrapped = inner_expr
+        while isinstance(unwrapped, exp.Paren):
+            unwrapped = unwrapped.this
+        if isinstance(unwrapped, (exp.AggFunc, exp.Filter, exp.Window)):
+            return False
+        # Do not misclassify window-based percentage expressions (e.g. COUNT(*) / SUM(COUNT(*)) OVER())
+        if any(isinstance(node, exp.Window) for node in unwrapped.walk(prune=lambda n: isinstance(n, exp.Subquery))):
+            return False
+        return bool(cls._collect_outer_aggs(unwrapped))
+
+    def _rewrite_derived_ast(
+        self,
+        expr_node: exp.Expression,
+        resolve_agg,
+    ) -> tuple[str, bool]:
+        """Rewrite aggregate nodes inside a derived expression AST without substring replacement."""
+        all_resolved = True
+
+        def _transform(node: exp.Expression) -> exp.Expression:
+            nonlocal all_resolved
+            if isinstance(node, exp.Filter) and isinstance(node.this, exp.AggFunc):
+                replacement = resolve_agg(node)
+                if replacement is not None:
+                    return replacement
+                all_resolved = False
+                return node
+            if isinstance(node, exp.AggFunc) and not isinstance(node.parent, exp.Filter):
+                replacement = resolve_agg(node)
+                if replacement is not None:
+                    return replacement
+                all_resolved = False
+                return node
+            return node
+
+        rewritten = expr_node.copy().transform(_transform, copy=False)
+        return rewritten.sql(dialect=self.dialect), all_resolved
 
     def _analyze_query(self, query: str) -> QueryAnalysis:
         """Analyze a single SQL query.
@@ -341,14 +454,19 @@ class Migrator:
                 analysis.parse_error = "Not a SELECT query (skipped)"
                 return analysis
 
+            root = self._root_query(parsed)
+            if isinstance(root, exp.Select) and root.args.get("distinct"):
+                analysis.distinct = True
+            analysis.rewrite_blocker = self._flattening_blocker(root)
+
             # Extract components
             self._extract_tables(parsed, analysis)
             self._extract_columns(parsed, analysis)
             self._extract_aggregations(parsed, analysis)
             self._extract_derived_metrics(parsed, analysis)
+            self._extract_time_dimensions(parsed, analysis)
             self._extract_group_by(parsed, analysis)
             self._extract_select_dimensions(parsed, analysis)
-            self._extract_time_dimensions(parsed, analysis)
             self._extract_window_functions(parsed, analysis)
             self._extract_joins(parsed, analysis)
             self._extract_relationships(parsed, analysis)
@@ -364,6 +482,26 @@ class Migrator:
             analysis.parse_error = str(e)
 
         return analysis
+
+    @staticmethod
+    def _flattening_blocker(root: exp.Expression) -> str | None:
+        """Reject inputs whose scope the flat semantic SELECT cannot preserve."""
+        ctes = {cte.alias_or_name for cte in root.find_all(exp.CTE)}
+
+        def derived(source: exp.Expression) -> bool:
+            return isinstance(source, exp.Subquery) or (isinstance(source, exp.Table) and source.name in ctes)
+
+        for select in root.find_all(exp.Select):
+            if select is not root:
+                for clause in ("limit", "offset", "having", "qualify", "distinct"):
+                    if select.args.get(clause) is not None:
+                        return f"Nested {clause.upper()} must stay in its original scope"
+
+            joins = select.args.get("joins") or []
+            source = select.args.get("from_") or select.args.get("from")
+            if any(derived(join.this) for join in joins) or (joins and source and derived(source.this)):
+                return "A join with a derived input requires preserving its own query scope"
+        return None
 
     def _extract_tables(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
         """Extract table references and aliases, including subquery aliases."""
@@ -504,23 +642,12 @@ class Migrator:
                 # Find aggregations in this SELECT expression
                 aggs = list(inner_expr.find_all(exp.AggFunc))
 
-                # Check if this is a derived metric (has operators AND aggregations)
-                operators = (exp.Div, exp.Mul, exp.Add, exp.Sub)
-                is_derived = bool(aggs) and any(
-                    isinstance(node, operators)
-                    for node in inner_expr.walk(prune=lambda node: isinstance(node, (exp.AggFunc, exp.Filter)))
-                )
+                is_derived = self._is_derived_metric_expr(inner_expr)
 
                 # Handle aggregations (even if part of derived metrics - we need base metrics for model generation)
                 for agg in aggs:
                     agg_name = _normalize_agg_name(agg)
                     col = agg.this
-                    simple_count_distinct = (
-                        isinstance(agg, exp.Count)
-                        and isinstance(col, exp.Distinct)
-                        and len(col.expressions) == 1
-                        and isinstance(col.expressions[0], exp.Column)
-                    )
 
                     # Determine table
                     table_name = None
@@ -544,15 +671,24 @@ class Migrator:
                         else:
                             col_name = str(col)
                     else:
-                        # Complex expression - use alias if available, otherwise full SQL
-                        col_name = str(col)
-                        # Try to infer table from columns in expression
-                        columns = list(col.find_all(exp.Column))
+                        # Complex expression - infer table and strip same-table alias
+                        columns = list(col.find_all(exp.Column)) if col is not None else []
                         if columns:
                             first_col = columns[0]
                             table_name = first_col.table if first_col.table else None
                             if table_name and table_name in analysis.table_aliases:
                                 table_name = analysis.table_aliases[table_name]
+                        if col is not None:
+                            normalized_col = col.copy()
+                            for column in normalized_col.find_all(exp.Column):
+                                owner = analysis.table_aliases.get(column.table, column.table)
+                                if not owner or owner == table_name:
+                                    column.set("table", None)
+                                else:
+                                    column.set("table", exp.to_identifier(owner))
+                            col_name = normalized_col.sql(dialect=self.dialect)
+                        else:
+                            col_name = ""
 
                     # Infer table if not found
                     if not table_name:
@@ -592,146 +728,142 @@ class Migrator:
 
                     # Track alias if this SELECT expression has only one aggregation
                     # For derived metrics (multiple aggs with operators), the alias goes on the derived metric, not individual aggs
-                    if alias_name and len(aggs) == 1 and not is_derived:
+                    if alias_name and len(aggs) == 1 and not is_derived and not isinstance(inner_expr, exp.Window):
                         analysis.aggregation_aliases[agg_tuple] = alias_name
 
                     # Mark if part of a derived metric
                     if is_derived:
                         analysis.aggregations_in_derived.add(agg_tuple)
-
-                    # If this is a complex expression with an alias (not part of derived), also add as derived metric
-                    if (
-                        alias_name
-                        and not isinstance(col, (exp.Column, exp.Star))
-                        and not simple_count_distinct
-                        and not is_derived
-                        and not complete
-                    ):
-                        # This is a complex aggregation with an alias - treat as derived metric
-                        analysis.derived_metrics.append((alias_name, str(agg), table_name or ""))
-                        # Mark this aggregation as part of a derived metric
-                        analysis.aggregations_in_derived.add((agg_name, col_name, table_name or ""))
-                    elif not is_derived and not isinstance(inner_expr, exp.Window):
+                    elif not isinstance(inner_expr, exp.Window):
                         analysis.aggregation_projections.append((agg_tuple, alias_name))
 
     def _extract_derived_metrics(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
-        """Extract derived metrics from SELECT clause - expressions with operators and aggregations.
+        """Extract derived metrics from SELECT clause - expressions combining/wrapping aggregations.
 
         Also tracks which aggregations are part of derived metrics so they can be excluded
         from direct SELECT (they're only needed as base metrics for derived calculations).
         """
-        # Track aggregations that are part of derived metrics
-        derived_agg_sql = set()
+        derived_counter = 0
 
         for select_expr in parsed.find_all(exp.Select):
             for expr in select_expr.expressions:
-                # Skip simple columns (dimensions)
-                if isinstance(expr.this, exp.Column):
+                if isinstance(expr, exp.Alias):
+                    alias_name = expr.alias
+                    inner_expr = expr.this
+                else:
+                    alias_name = None
+                    inner_expr = expr
+
+                if not self._is_derived_metric_expr(inner_expr):
                     continue
 
-                # Skip simple aggregations (already handled)
-                if isinstance(expr.this, exp.AggFunc) and isinstance(expr, exp.Alias):
-                    # Check if it's a simple aggregation with no operators
-                    aggs = list(expr.find_all(exp.AggFunc))
-                    if len(aggs) == 1:
+                aggs = self._collect_outer_aggs(inner_expr)
+                if not aggs:
+                    continue
+
+                if alias_name:
+                    metric_name = alias_name
+                else:
+                    derived_counter += 1
+                    candidate = re.sub(r"[^a-zA-Z0-9_]+", "_", inner_expr.sql(dialect=self.dialect)).strip("_").lower()
+                    metric_name = candidate or f"derived_metric_{derived_counter}"
+
+                metric_sql = inner_expr.sql(dialect=self.dialect)
+
+                # Collect ALL tables referenced by aggregations
+                tables_in_expr = set()
+                agg_parts = []
+                for agg in aggs:
+                    aggregate_expr = agg.parent if isinstance(agg.parent, exp.Filter) else agg
+                    aggregate_sql = str(aggregate_expr)
+                    agg_key = analysis.aggregation_keys.get(aggregate_sql)
+                    if agg_key is None:
                         continue
+                    agg_type_name, agg_col, agg_table = agg_key
+                    analysis.aggregations_in_derived.add(agg_key)
+                    agg_parts.append(
+                        {
+                            "sql": aggregate_sql,
+                            "agg_type": agg_type_name,
+                            "col_name": agg_col,
+                            "table_name": agg_table,
+                        }
+                    )
+                    if agg_table:
+                        tables_in_expr.add(agg_table)
 
-                # Check for expressions with operators (Div, Mul, Add, Sub)
-                operators = (exp.Div, exp.Mul, exp.Add, exp.Sub)
-                if isinstance(expr.this, operators):
-                    # This is a derived metric
-                    metric_name = expr.alias_or_name
-                    metric_sql = str(expr.this)
+                if not agg_parts:
+                    continue
 
-                    # Find all aggregations in the expression
-                    aggs = list(expr.find_all(exp.AggFunc))
-
-                    # Track these aggregations so we don't include them separately
-                    for agg in aggs:
-                        derived_agg_sql.add(str(agg))
-
-                    # Collect ALL tables referenced by aggregations
-                    tables_in_expr = set()
-                    agg_parts = []
-                    for agg in aggs:
-                        aggregate_expr = agg.parent if isinstance(agg.parent, exp.Filter) else agg
-                        aggregate_sql = str(aggregate_expr)
-                        agg_type_name, agg_col, agg_table = analysis.aggregation_keys[aggregate_sql]
-                        agg_parts.append(
-                            {
-                                "sql": aggregate_sql,
-                                "agg_type": agg_type_name,
-                                "col_name": agg_col,
-                                "table_name": agg_table,
-                            }
-                        )
-                        if agg_table:
-                            tables_in_expr.add(agg_table)
-
-                    if len(tables_in_expr) > 1:
-                        # Cross-model derived metric: store for graph-level generation
-                        analysis.cross_model_derived_metrics.append(
-                            {
-                                "name": metric_name,
-                                "sql": metric_sql,
-                                "agg_parts": agg_parts,
-                            }
-                        )
-                    else:
-                        # Single-model: existing behavior
-                        table_name = tables_in_expr.pop() if tables_in_expr else ""
-                        if not table_name and len(analysis.tables) == 1:
-                            table_name = list(analysis.tables)[0]
-                        analysis.derived_metrics.append((metric_name, metric_sql, table_name))
-
-        # Mark which aggregations are part of derived metrics (for query rewriting)
-        # Store this info so we can filter during rewriting but keep for model generation
-        for agg_type, col_name, table_name in analysis.aggregations:
-            if agg_type == "count" and col_name == "*":
-                agg_sql = "COUNT(*)"
-            elif agg_type == "count_distinct":
-                agg_sql = f"COUNT(DISTINCT {col_name})"
-            else:
-                agg_sql = f"{agg_type.upper()}({col_name})"
-
-            if agg_sql in derived_agg_sql:
-                analysis.aggregations_in_derived.add((agg_type, col_name, table_name))
+                spec = {
+                    "name": metric_name,
+                    "alias": alias_name,
+                    "sql": metric_sql,
+                    "expr": inner_expr.copy(),
+                    "agg_parts": agg_parts,
+                }
+                if len(tables_in_expr) > 1:
+                    analysis.cross_model_derived_metrics.append(spec)
+                else:
+                    table_name = tables_in_expr.pop() if tables_in_expr else ""
+                    if not table_name and len(analysis.tables) == 1:
+                        table_name = list(analysis.tables)[0]
+                    spec["table"] = table_name
+                    analysis.derived_metric_specs.append(spec)
 
     def _extract_group_by(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
         """Extract GROUP BY columns, handling complex expressions and ordinals."""
-        for group in parsed.find_all(exp.Group):
+        root = self._root_query(parsed)
+        root_select = root if isinstance(root, exp.Select) else parsed.find(exp.Select)
+        select_alias_map: dict[str, exp.Expression] = {}
+        if root_select is not None:
+            for sel_expr in root_select.expressions:
+                if isinstance(sel_expr, exp.Alias) and sel_expr.alias:
+                    select_alias_map[sel_expr.alias] = sel_expr.this
+
+        groups = [root_select.args["group"]] if (root_select is not None and root_select.args.get("group")) else []
+        if not groups:
+            groups = list(parsed.find_all(exp.Group))
+
+        for group in groups:
             for expr in group.expressions:
+                if self._unwrap_time_func(expr) is not None:
+                    # Time-bucketed grouping (DATE_TRUNC / EXTRACT) is tracked in
+                    # analysis.time_dimensions; do not also emit the raw time column.
+                    continue
                 if isinstance(expr, exp.Column):
+                    # If GROUP BY references a SELECT alias of a DATE_TRUNC/EXTRACT, skip raw dim
+                    if not expr.table and expr.name in select_alias_map:
+                        if self._unwrap_time_func(select_alias_map[expr.name]) is not None:
+                            continue
                     # Simple column - resolve alias to real table name
                     table_name = expr.table if expr.table else ""
                     if table_name and table_name in analysis.table_aliases:
                         table_name = analysis.table_aliases[table_name]
                     col_name = expr.name
                     if col_name:
-                        analysis.group_by_columns.add((table_name, col_name))
+                        self._add_group_by_column(analysis, (table_name, col_name))
                 elif isinstance(expr, exp.Literal):
                     # GROUP BY ordinal position (e.g., GROUP BY 1, 2)
                     # Resolve ordinal to actual SELECT expression
                     try:
                         ordinal = int(str(expr))
-                        # Find the SELECT clause and get the expression at this position
-                        for select in parsed.find_all(exp.Select):
-                            if ordinal <= len(select.expressions):
-                                select_expr = select.expressions[ordinal - 1]
-                                # Extract columns from this expression
-                                for col in select_expr.find_all(exp.Column):
-                                    table_name = col.table if col.table else ""
-                                    if table_name and table_name in analysis.table_aliases:
-                                        table_name = analysis.table_aliases[table_name]
-                                    col_name = col.name
-                                    if col_name:
-                                        analysis.group_by_columns.add((table_name, col_name))
-                                break
+                        if root_select is not None and 1 <= ordinal <= len(root_select.expressions):
+                            select_expr = root_select.expressions[ordinal - 1]
+                            if self._unwrap_time_func(select_expr) is not None:
+                                continue
+                            for col in select_expr.find_all(exp.Column):
+                                table_name = col.table if col.table else ""
+                                if table_name and table_name in analysis.table_aliases:
+                                    table_name = analysis.table_aliases[table_name]
+                                col_name = col.name
+                                if col_name:
+                                    self._add_group_by_column(analysis, (table_name, col_name))
                     except (ValueError, AttributeError):
                         # Not a valid ordinal, skip
                         continue
                 else:
-                    # Complex expression (CASE, EXTRACT, COALESCE, etc.)
+                    # Complex expression (CASE, COALESCE, etc.)
                     # Extract all columns referenced in the expression
                     for col in expr.find_all(exp.Column):
                         table_name = col.table if col.table else ""
@@ -739,7 +871,7 @@ class Migrator:
                             table_name = analysis.table_aliases[table_name]
                         col_name = col.name
                         if col_name:
-                            analysis.group_by_columns.add((table_name, col_name))
+                            self._add_group_by_column(analysis, (table_name, col_name))
 
     def _extract_joins(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
         """Extract JOIN clauses with proper table and alias tracking."""
@@ -762,7 +894,7 @@ class Migrator:
                 join_type = " ".join(join_parts)
 
                 # Get ON condition
-                on_clause = str(join.args.get("on", "")) if join.args.get("on") else ""
+                on_clause = join.args["on"].sql(dialect=self.dialect) if join.args.get("on") else ""
 
                 # The from_table is the main FROM table
                 from_table = analysis.from_table or ""
@@ -842,12 +974,8 @@ class Migrator:
                     # correlation) is not evidence of a relationship.
                     return
 
-            # Infer primary key column if not from information_schema
-            if pk_column and not self.foreign_keys:
-                # If it ends with _id, the actual PK is probably "id"
-                pk_column = "id" if pk_column.endswith("_id") else pk_column
-
-            # Generate relationships for both directions
+            # Generate relationships for both directions. Keep the observed join
+            # column as primary_key rather than inventing a nonexistent "id" column.
             # FK table has many_to_one relationship to PK table
             analysis.relationships.append((fk_table, pk_table, "many_to_one", fk_column, pk_column))
 
@@ -874,25 +1002,27 @@ class Migrator:
                     left_table = analysis.table_aliases.get(left.table, left.table) if left.table else ""
                     right_table = analysis.table_aliases.get(right.table, right.table) if right.table else ""
 
-                    # If both columns end with _id, use join direction to determine FK
-                    if left.name.endswith("_id") and right.name.endswith("_id"):
-                        # The table being joined TO (to_table) usually has the FK
+                    # Respect information_schema FKs first; otherwise when both columns end with _id,
+                    # use join direction to determine FK while preserving the actual PK column name.
+                    has_schema_fk = (left_table, left.name) in self.foreign_keys or (
+                        right_table,
+                        right.name,
+                    ) in self.foreign_keys
+                    if not has_schema_fk and left.name.endswith("_id") and right.name.endswith("_id"):
                         if right_table == to_table:
-                            # Right table is being joined, so it has the FK
                             fk_table = right_table
                             fk_column = right.name
                             pk_table = left_table
-                            pk_column = "id" if right.name.endswith("_id") else right.name
+                            pk_column = left.name
 
                             analysis.relationships.append((fk_table, pk_table, "many_to_one", fk_column, pk_column))
                             analysis.relationships.append((pk_table, fk_table, "one_to_many", fk_column, pk_column))
                             continue
                         elif left_table == to_table:
-                            # Left table is being joined, so it has the FK
                             fk_table = left_table
                             fk_column = left.name
                             pk_table = right_table
-                            pk_column = "id" if left.name.endswith("_id") else left.name
+                            pk_column = right.name
 
                             analysis.relationships.append((fk_table, pk_table, "many_to_one", fk_column, pk_column))
                             analysis.relationships.append((pk_table, fk_table, "one_to_many", fk_column, pk_column))
@@ -912,11 +1042,14 @@ class Migrator:
         For queries like SELECT DISTINCT status, region FROM orders,
         treat the selected columns as dimensions.
         """
-        # Only extract if there's no GROUP BY and no aggregations
-        if analysis.group_by_columns or analysis.aggregations:
+        # Simple projections remain dimensions alongside time buckets and windows.
+        # Functions themselves are skipped below, so their arguments aren't added.
+        if analysis.group_by_columns:
             return
 
-        for select in parsed.find_all(exp.Select):
+        root = self._root_query(parsed)
+        selects = [root] if isinstance(root, exp.Select) else list(parsed.find_all(exp.Select))
+        for select in selects:
             for select_expr in select.expressions:
                 # Skip Star (SELECT *)
                 if isinstance(select_expr, exp.Star):
@@ -925,55 +1058,75 @@ class Migrator:
                 # Extract simple columns
                 if isinstance(select_expr, exp.Column):
                     table_name = select_expr.table if select_expr.table else ""
+                    if table_name and table_name in analysis.table_aliases:
+                        table_name = analysis.table_aliases[table_name]
                     col_name = select_expr.name
                     if col_name:
-                        analysis.group_by_columns.add((table_name, col_name))
+                        self._add_group_by_column(analysis, (table_name, col_name))
 
                 # Extract from aliased columns
                 elif isinstance(select_expr, exp.Alias) and isinstance(select_expr.this, exp.Column):
                     col = select_expr.this
                     table_name = col.table if col.table else ""
+                    if table_name and table_name in analysis.table_aliases:
+                        table_name = analysis.table_aliases[table_name]
                     col_name = col.name
                     if col_name:
-                        analysis.group_by_columns.add((table_name, col_name))
+                        self._add_group_by_column(analysis, (table_name, col_name))
 
     def _extract_time_dimensions(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
         """Extract time dimensions with granularity from DATE_TRUNC, TIMESTAMP_TRUNC, EXTRACT, etc."""
-        # Look for TIMESTAMP_TRUNC (sqlglot converts DATE_TRUNC to this)
-        for func in parsed.find_all(exp.TimestampTrunc):
-            # TIMESTAMP_TRUNC(column, granularity) in sqlglot format
-            column_expr = func.this
-            unit_expr = func.args.get("unit")
+        seen: set[tuple[str, str, str]] = set()
 
-            if isinstance(column_expr, exp.Column) and unit_expr:
-                col_name = column_expr.name
-                table_name = column_expr.table if column_expr.table else ""
-                if table_name and table_name in analysis.table_aliases:
-                    table_name = analysis.table_aliases[table_name]
+        def _record_time_func(func: exp.TimestampTrunc | exp.Extract, alias: str | None = None) -> None:
+            if isinstance(func, exp.TimestampTrunc):
+                column_expr = func.this
+                unit_expr = func.args.get("unit")
+                if not (isinstance(column_expr, exp.Column) and unit_expr):
+                    return
                 granularity = str(unit_expr).lower().strip("'\"")
-
-                if not table_name and len(analysis.tables) == 1:
-                    table_name = list(analysis.tables)[0]
-
-                analysis.time_dimensions.append((table_name, col_name, granularity))
-
-        # Look for EXTRACT(part FROM column)
-        for func in parsed.find_all(exp.Extract):
-            # In sqlglot's Extract: this=part (YEAR), expression=column (order_date)
-            part_expr = func.this  # The date part (YEAR, MONTH, etc.)
-            column_expr = func.expression  # The column being extracted from
-
-            if isinstance(column_expr, exp.Column):
-                col_name = column_expr.name
-                table_name = column_expr.table if column_expr.table else ""
-                if table_name and table_name in analysis.table_aliases:
-                    table_name = analysis.table_aliases[table_name]
+            else:
+                part_expr = func.this
+                column_expr = func.expression
+                if not isinstance(column_expr, exp.Column):
+                    return
                 granularity = str(part_expr).lower()
 
-                if not table_name and len(analysis.tables) == 1:
-                    table_name = list(analysis.tables)[0]
+            col_name = column_expr.name
+            table_name = column_expr.table if column_expr.table else ""
+            if table_name and table_name in analysis.table_aliases:
+                table_name = analysis.table_aliases[table_name]
+            if not table_name and len(analysis.tables) == 1:
+                table_name = list(analysis.tables)[0]
 
-                analysis.time_dimensions.append((table_name, col_name, granularity))
+            key = (table_name, col_name, granularity)
+            if key not in seen:
+                seen.add(key)
+                analysis.time_dimensions.append(key)
+            if alias and key not in analysis.time_dimension_aliases:
+                analysis.time_dimension_aliases[key] = alias
+
+        root = self._root_query(parsed)
+        root_select = root if isinstance(root, exp.Select) else parsed.find(exp.Select)
+        if root_select is not None:
+            for select_expr in root_select.expressions:
+                alias_name = select_expr.alias if isinstance(select_expr, exp.Alias) else None
+                inner = select_expr.this if isinstance(select_expr, exp.Alias) else select_expr
+                if isinstance(inner, exp.Window):
+                    continue
+                direct_func = self._unwrap_time_func(select_expr)
+                if direct_func is not None:
+                    _record_time_func(direct_func, alias=alias_name)
+                    continue
+                for node in inner.walk(prune=lambda n: isinstance(n, (exp.Window, exp.Subquery, exp.AggFunc))):
+                    if isinstance(node, (exp.TimestampTrunc, exp.Extract)):
+                        _record_time_func(node)
+            group = root_select.args.get("group")
+            if group is not None:
+                for expr in group.expressions:
+                    for node in expr.walk(prune=lambda n: isinstance(n, (exp.Window, exp.Subquery))):
+                        if isinstance(node, (exp.TimestampTrunc, exp.Extract)):
+                            _record_time_func(node)
 
     def _extract_window_functions(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
         """Extract window functions and generate cumulative metric definitions.
@@ -1004,36 +1157,12 @@ class Migrator:
                         # Skip non-aggregation window functions (ROW_NUMBER, RANK, etc.)
                         continue
 
-                    # Get aggregation type and column
-                    agg_type = _normalize_agg_name(agg_func)
-
-                    # Extract column from aggregation
-                    col_expr = agg_func.this
-                    if col_expr is None:
-                        # No column expression - skip this window function
+                    # Use the same key as the base metrics, including normalized
+                    # expressions, table aliases and DISTINCT aggregates.
+                    base_agg_tuple = analysis.aggregation_keys.get(str(agg_func))
+                    if not base_agg_tuple or agg_func.this is None:
                         continue
-                    elif isinstance(col_expr, exp.Column):
-                        col_name = col_expr.name
-                        table_name = col_expr.table if col_expr.table else ""
-                        if table_name and table_name in analysis.table_aliases:
-                            table_name = analysis.table_aliases[table_name]
-                    elif isinstance(col_expr, exp.Star):
-                        col_name = "*"
-                        table_name = ""
-                    else:
-                        # Complex expression
-                        col_name = str(col_expr)
-                        table_name = ""
-                        # Try to infer table
-                        columns = list(col_expr.find_all(exp.Column))
-                        if columns:
-                            table_name = columns[0].table if columns[0].table else ""
-                            if table_name and table_name in analysis.table_aliases:
-                                table_name = analysis.table_aliases[table_name]
-
-                    # Infer table if not found
-                    if not table_name and len(analysis.tables) == 1:
-                        table_name = list(analysis.tables)[0]
+                    agg_type, col_name, table_name = base_agg_tuple
 
                     # Generate base metric reference
                     if agg_type == "count" and col_name == "*":
@@ -1063,15 +1192,14 @@ class Migrator:
                     cumulative_metric = {
                         "name": metric_name,
                         "base_metric": base_metric_ref,
+                        "base_key": base_agg_tuple,
                         "table": table_name,
                         **cumulative_params,
                     }
 
                     analysis.cumulative_metrics.append(cumulative_metric)
 
-                    # Mark the base aggregation as being part of a cumulative metric
-                    # so it doesn't get added as a standalone metric
-                    base_agg_tuple = (agg_type, col_name, table_name)
+                    # Keep the base definition, but only project the window result.
                     analysis.aggregations_in_cumulative.add(base_agg_tuple)
         except (AttributeError, TypeError, KeyError):
             # If there are any issues extracting window functions, just skip them
@@ -1087,6 +1215,12 @@ class Migrator:
         params = {}
 
         try:
+            order = window_expr.args.get("order")
+            if order and len(order.expressions) == 1:
+                column = order.expressions[0].this
+                if isinstance(column, exp.Column):
+                    params["window_order"] = column.name
+
             # Check for PARTITION BY
             partition_by = window_expr.args.get("partition_by")
             if partition_by:
@@ -1147,14 +1281,12 @@ class Migrator:
     def _extract_filters(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
         """Extract WHERE clause filters that belong to the query pipeline.
 
-        Follows the FROM/JOIN chain through CTEs and derived tables, whose row
-        filters apply to the final result. Predicate subqueries (IN/EXISTS/...)
-        are excluded: re-applying their inner WHERE at the top level changes the
-        result set of a rewrite.
+        Follows INNER/CROSS FROM/JOIN chains through CTEs and derived tables, whose row
+        filters apply to the final result. Filters inside LEFT/RIGHT/FULL/SEMI/ANTI
+        join inputs and predicate subqueries (IN/EXISTS/...) are excluded: hoisting
+        them to the outer WHERE silently changes outer joins into inner joins.
         """
-        root = parsed
-        while isinstance(root, exp.Subquery):
-            root = root.this
+        root = self._root_query(parsed)
         if not isinstance(root, exp.Select):
             return
 
@@ -1164,16 +1296,23 @@ class Migrator:
         def add_pipeline_filters(select: exp.Select) -> None:
             where = select.args.get("where")
             if where is not None:
-                filter_expr = str(where.this)
+                filter_expr = where.this.sql(dialect=self.dialect)
                 if filter_expr:
                     analysis.filters.append(filter_expr)
+
+            joins = select.args.get("joins") or []
+            has_right_or_full_join = any((j.side or "").upper() in ("RIGHT", "FULL") for j in joins)
 
             sources = []
             # sqlglot >= 30 stores the FROM clause under "from_"
             from_clause = select.args.get("from_") or select.args.get("from")
-            if from_clause is not None:
+            if from_clause is not None and not has_right_or_full_join:
                 sources.append(from_clause.this)
-            for join in select.args.get("joins") or []:
+            for join in joins:
+                side = (join.side or "").upper()
+                kind = (join.kind or "").upper()
+                if side in ("LEFT", "RIGHT", "FULL") or kind in ("SEMI", "ANTI"):
+                    continue
                 sources.append(join.this)
 
             for source in sources:
@@ -1188,37 +1327,43 @@ class Migrator:
         add_pipeline_filters(root)
 
     def _extract_having(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
-        """Extract HAVING clause."""
-        for having in parsed.find_all(exp.Having):
-            having_expr = str(having.this)
+        """Extract root HAVING clause (ignoring subqueries/CTEs)."""
+        root = self._root_query(parsed)
+        having = root.args.get("having") if isinstance(root, exp.Select) else None
+        if having is not None:
+            having_expr = having.this.sql(dialect=self.dialect)
             if having_expr:
                 analysis.having_clauses.append(having_expr)
 
     def _extract_order_by(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
-        """Extract ORDER BY clause with direction (ASC/DESC)."""
-        for order in parsed.find_all(exp.Order):
-            for ordered_expr in order.expressions:
-                # Extract the column/expression and direction
-                if isinstance(ordered_expr, exp.Ordered):
-                    column_expr = str(ordered_expr.this)
-                    # desc attribute is True if DESC, False/None if ASC
-                    direction = "DESC" if ordered_expr.args.get("desc") else "ASC"
-                    order_expr = f"{column_expr} {direction}"
-                else:
-                    # Fallback for simple expressions without explicit ordering
-                    order_expr = str(ordered_expr)
+        """Extract root ORDER BY clause with direction (ASC/DESC), ignoring window/subquery ORDER BY."""
+        root = self._root_query(parsed)
+        order = root.args.get("order")
+        if order is None:
+            return
+        for ordered_expr in order.expressions:
+            # Extract the column/expression and direction
+            if isinstance(ordered_expr, exp.Ordered):
+                column_expr = ordered_expr.this.sql(dialect=self.dialect)
+                # desc attribute is True if DESC, False/None if ASC
+                direction = "DESC" if ordered_expr.args.get("desc") else "ASC"
+                order_expr = f"{column_expr} {direction}"
+            else:
+                # Fallback for simple expressions without explicit ordering
+                order_expr = ordered_expr.sql(dialect=self.dialect)
 
-                if order_expr:
-                    analysis.order_by.append(order_expr)
+            if order_expr:
+                analysis.order_by.append(order_expr)
 
     def _extract_limit(self, parsed: exp.Expression, analysis: QueryAnalysis) -> None:
-        """Extract LIMIT clause."""
-        for limit in parsed.find_all(exp.Limit):
-            if limit.expression:
-                try:
-                    analysis.limit = int(str(limit.expression))
-                except ValueError:
-                    pass
+        """Extract root LIMIT clause (ignoring subquery/CTE LIMITs and preserving LIMIT 0)."""
+        root = self._root_query(parsed)
+        limit = root.args.get("limit")
+        if limit is not None and limit.expression is not None:
+            try:
+                analysis.limit = int(str(limit.expression))
+            except ValueError:
+                pass
 
     @staticmethod
     def _metric_matches_column(metric, col_name: str) -> bool:
@@ -1264,8 +1409,11 @@ class Migrator:
                 if not metric_found:
                     analysis.missing_metrics.add((model_name, agg_type, col_name))
 
-        # For each GROUP BY column, check if we have a corresponding dimension
-        for table_name, col_name in analysis.group_by_columns:
+        # Keep the matched semantic names and check each requested grain separately.
+        dimensions = []
+        dim_checks = [(table, col, None) for table, col in analysis.group_by_columns]
+        dim_checks.extend(analysis.time_dimensions)
+        for table_name, col_name, grain in dim_checks:
             if not table_name and len(analysis.tables) == 1:
                 table_name = list(analysis.tables)[0]
 
@@ -1274,15 +1422,22 @@ class Migrator:
             if model_name:
                 model = self.layer.graph.models[model_name]
 
-                # Check if dimension exists
-                dim_found = False
                 for dim in model.dimensions:
-                    if dim.sql == col_name or dim.name == col_name:
-                        dim_found = True
-                        break
-
-                if not dim_found:
+                    if dim.sql_expr != col_name:
+                        continue
+                    if grain and (
+                        dim.type != "time"
+                        or grain not in _TIME_GRANULARITY_ORDER
+                        or (dim.supported_granularities is not None and grain not in dim.supported_granularities)
+                    ):
+                        continue
+                    suffix = f"__{grain}" if grain else ""
+                    dimensions.append(f"{model_name}.{dim.name}{suffix}")
+                    break
+                else:
                     analysis.missing_dimensions.add((model_name, col_name))
+            elif not table_name:
+                analysis.rewrite_blocker = f"Cannot resolve the source of dimension {col_name}"
 
         # Determine if query can be rewritten
         analysis.can_rewrite = (
@@ -1290,31 +1445,23 @@ class Migrator:
             and len(analysis.missing_metrics) == 0
             and len(analysis.missing_dimensions) == 0
             and analysis.parse_error is None
+            and analysis.rewrite_blocker is None
         )
 
         # Generate suggested rewrite if possible
         if analysis.can_rewrite:
-            analysis.suggested_rewrite = self._generate_rewrite(analysis)
+            analysis.suggested_rewrite = self._generate_rewrite(analysis, dimensions)
 
-    def _generate_rewrite(self, analysis: QueryAnalysis) -> str:
+    def _generate_rewrite(self, analysis: QueryAnalysis, dimensions: list[str]) -> str:
         """Generate suggested semantic layer query rewrite.
 
         Args:
             analysis: Query analysis
+            dimensions: Matched semantic dimensions including any requested grains
 
         Returns:
             Python code showing how to rewrite the query
         """
-        # Build dimension references
-        dimensions = []
-        for table_name, col_name in analysis.group_by_columns:
-            if not table_name and len(analysis.tables) == 1:
-                table_name = list(analysis.tables)[0]
-
-            # Get model name from table name
-            model_name = self.table_to_model.get(table_name, table_name)
-            dimensions.append(f"{model_name}.{col_name}")
-
         # Build metric references
         metrics = []
         for agg_type, col_name, table_name in analysis.aggregations:
@@ -1333,8 +1480,10 @@ class Migrator:
         # Build filter clause
         where_clause = None
         if analysis.filters:
-            # Simplification: just show first filter
-            where_clause = analysis.filters[0]
+            if len(analysis.filters) == 1:
+                where_clause = analysis.filters[0]
+            else:
+                where_clause = " AND ".join(f"({clause})" for clause in analysis.filters)
 
         # Generate code
         parts = []
@@ -1443,6 +1592,9 @@ class Migrator:
                     print(f"  Parse Error: {analysis.parse_error}")
                     continue
 
+                if analysis.rewrite_blocker:
+                    print(f"  Rewrite skipped: {analysis.rewrite_blocker}")
+
                 if analysis.tables:
                     print(f"  Tables: {', '.join(sorted(analysis.tables))}")
 
@@ -1524,26 +1676,36 @@ class Migrator:
                 if table_name:
                     table_time_dimensions[table_name].add((col_name, granularity))
 
-            # Track metrics from aggregations (but skip those in cumulative metrics)
+            # Include the base metrics referenced by cumulative calculations.
             for agg_type, col_name, table_name in analysis.aggregations:
                 if not table_name and len(analysis.tables) == 1:
                     table_name = list(analysis.tables)[0]
                 if table_name:
-                    # Skip if this aggregation is part of a cumulative metric
                     agg_tuple = (agg_type, col_name, table_name)
-                    if agg_tuple not in analysis.aggregations_in_cumulative:
-                        table_metrics[table_name].add((agg_type, col_name))
-                        # Track alias frequency (most common alias wins)
-                        if agg_tuple in analysis.aggregation_aliases:
-                            alias = analysis.aggregation_aliases[agg_tuple]
-                            metric_alias_counts[(table_name, agg_type, col_name)][alias] += 1
+                    table_metrics[table_name].add((agg_type, col_name))
+                    # Track alias frequency (most common alias wins)
+                    if agg_tuple in analysis.aggregation_aliases:
+                        alias = analysis.aggregation_aliases[agg_tuple]
+                        metric_alias_counts[(table_name, agg_type, col_name)][alias] += 1
 
             # Track derived metrics
-            for metric_name, metric_sql, table_name in analysis.derived_metrics:
-                if not table_name and len(analysis.tables) == 1:
-                    table_name = list(analysis.tables)[0]
-                if table_name:
-                    table_derived_metrics[table_name].append((metric_name, metric_sql))
+            if analysis.derived_metric_specs:
+                for spec in analysis.derived_metric_specs:
+                    table_name = spec.get("table") or ""
+                    if not table_name and len(analysis.tables) == 1:
+                        table_name = list(analysis.tables)[0]
+                    if table_name:
+                        table_derived_metrics[table_name].append(
+                            (spec["name"], spec["sql"], spec, analysis.aggregation_keys)
+                        )
+            else:
+                for metric_name, metric_sql, table_name in analysis.derived_metrics:
+                    if not table_name and len(analysis.tables) == 1:
+                        table_name = list(analysis.tables)[0]
+                    if table_name:
+                        table_derived_metrics[table_name].append(
+                            (metric_name, metric_sql, None, analysis.aggregation_keys)
+                        )
 
             # Track cumulative metrics
             for cumulative_metric in analysis.cumulative_metrics:
@@ -1627,7 +1789,7 @@ class Migrator:
                 seen_metrics = {dim["name"] for dim in dims}
                 # Derived/cumulative names are authored projection names. Reserve
                 # them before assigning names to their supporting base metrics.
-                reserved_names = {name for name, _ in table_derived_metrics[table]}
+                reserved_names = {entry[0] for entry in table_derived_metrics[table]}
                 reserved_names.update(m["name"] for m in table_cumulative_metrics[table])
 
                 # Add base metrics
@@ -1678,17 +1840,35 @@ class Migrator:
                             metric_def = {"name": metric_name, **definition}
                         metrics.append(metric_def)
 
-                # Add derived metrics
+                # Add derived metrics (rewritten to base metric references via AST)
                 if table in table_derived_metrics:
-                    for metric_name, metric_sql in table_derived_metrics[table]:
+                    for metric_name, metric_sql, spec, agg_keys in table_derived_metrics[table]:
                         # Avoid duplicates
                         if metric_name in seen_metrics:
                             continue
                         seen_metrics.add(metric_name)
 
+                        resolved_sql = metric_sql
+                        if spec is not None and spec.get("expr") is not None:
+
+                            def _resolve_local_agg(node: exp.Expression, _keys=agg_keys, _table=table):
+                                agg_key = _keys.get(str(node))
+                                if agg_key is None:
+                                    return None
+                                a_type, a_col, a_table = agg_key
+                                target_table = a_table or _table
+                                base_name = self._generated_metric_names.get((a_type, a_col, target_table))
+                                if base_name:
+                                    return exp.to_identifier(base_name)
+                                return None
+
+                            rewritten_sql, all_ok = self._rewrite_derived_ast(spec["expr"], _resolve_local_agg)
+                            if all_ok:
+                                resolved_sql = rewritten_sql
+
                         derived_metric_def = {
                             "name": metric_name,
-                            "sql": metric_sql,
+                            "sql": resolved_sql,
                             "type": "derived",
                         }
                         metrics.append(derived_metric_def)
@@ -1702,13 +1882,16 @@ class Migrator:
                             continue
                         seen_metrics.add(metric_name)
 
+                        base_name = self._generated_metric_names[cumulative_metric["base_key"]]
                         cumulative_metric_def = {
                             "name": metric_name,
                             "type": "cumulative",
-                            "sql": cumulative_metric["base_metric"],
+                            "sql": f"{table}.{base_name}",
                         }
 
                         # Add optional cumulative parameters
+                        if "window_order" in cumulative_metric:
+                            cumulative_metric_def["window_order"] = cumulative_metric["window_order"]
                         if "window" in cumulative_metric:
                             cumulative_metric_def["window"] = cumulative_metric["window"]
                         if "grain_to_date" in cumulative_metric:
@@ -1831,15 +2014,22 @@ class Migrator:
                     continue
                 seen.add(cm["name"])
 
-                sql_expr = cm["sql"]
-                all_resolved = True
-                for part in cm["agg_parts"]:
+                part_by_sql = {part["sql"]: part for part in cm["agg_parts"]}
+                expr_node = cm.get("expr")
+                if expr_node is None:
+                    expr_node = sqlglot.parse_one(cm["sql"], read=self.dialect)
+
+                def _resolve_graph_agg(node: exp.Expression, _parts=part_by_sql):
+                    part = _parts.get(str(node))
+                    if part is None:
+                        return None
                     key = (part["table_name"], part["agg_type"], part["col_name"])
                     resolved_name = metric_lookup.get(key)
-                    if resolved_name:
-                        sql_expr = sql_expr.replace(part["sql"], f"{part['table_name']}.{resolved_name}")
-                    else:
-                        all_resolved = False
+                    if not resolved_name:
+                        return None
+                    return exp.column(resolved_name, table=part["table_name"])
+
+                sql_expr, all_resolved = self._rewrite_derived_ast(expr_node, _resolve_graph_agg)
 
                 if all_resolved:
                     graph_metrics.append(
@@ -1920,8 +2110,17 @@ class Migrator:
         self.generate_models(report)
         rewritten = {}
 
+        def identifier(name: str) -> str:
+            return exp.to_identifier(name).sql(dialect=self.dialect)
+
+        def derived_reference(spec: dict) -> str:
+            reference = identifier(spec["name"])
+            if spec.get("alias") and spec["alias"] != spec["name"]:
+                reference += f" AS {identifier(spec['alias'])}"
+            return reference
+
         for i, analysis in enumerate(report.query_analyses, 1):
-            if analysis.parse_error:
+            if analysis.parse_error or analysis.rewrite_blocker:
                 continue
 
             # Helper to resolve table name from alias
@@ -1942,7 +2141,7 @@ class Migrator:
                 real_table = resolve_table(table_name)
                 if not real_table and len(analysis.tables) == 1:
                     real_table = list(analysis.tables)[0]
-                select_parts.append(f"{real_table}.{col_name}")
+                select_parts.append(f"{identifier(real_table)}.{identifier(col_name)}")
 
             # Add time dimensions with granularity
             for table_name, col_name, granularity in analysis.time_dimensions:
@@ -1950,7 +2149,11 @@ class Migrator:
                 if not real_table and len(analysis.tables) == 1:
                     real_table = list(analysis.tables)[0]
                 # Use semantic layer syntax: model.dimension__granularity
-                select_parts.append(f"{real_table}.{col_name}__{granularity}")
+                ref = f"{identifier(real_table)}.{identifier(f'{col_name}__{granularity}')}"
+                td_alias = analysis.time_dimension_aliases.get((table_name, col_name, granularity))
+                if td_alias:
+                    ref += f" AS {identifier(td_alias)}"
+                select_parts.append(ref)
 
             # Add metrics (but skip those that are only part of derived metrics)
             for agg_key, output_alias in analysis.aggregation_projections:
@@ -1962,17 +2165,17 @@ class Migrator:
                 metric_name = self._generated_metric_names.get((agg_type, col_name, real_table))
                 if metric_name is None:
                     continue
-                reference = f"{real_table}.{exp.to_identifier(metric_name).sql()}"
+                reference = f"{identifier(real_table)}.{identifier(metric_name)}"
                 if output_alias:
-                    reference += f" AS {exp.to_identifier(output_alias).sql()}"
+                    reference += f" AS {identifier(output_alias)}"
                 select_parts.append(reference)
 
             # Add derived metrics
-            for metric_name, _metric_sql, table_name in analysis.derived_metrics:
-                real_table = resolve_table(table_name)
+            for spec in analysis.derived_metric_specs:
+                real_table = resolve_table(spec["table"])
                 if not real_table and len(analysis.tables) == 1:
                     real_table = list(analysis.tables)[0]
-                select_parts.append(f"{real_table}.{metric_name}")
+                select_parts.append(f"{identifier(real_table)}.{derived_reference(spec)}")
 
             # Add cross-model derived metrics (graph-level, no model prefix)
             # Only include if all aggregation parts have a resolved table,
@@ -1981,54 +2184,72 @@ class Migrator:
             # doesn't exist.
             for cm in analysis.cross_model_derived_metrics:
                 if all(part["table_name"] for part in cm["agg_parts"]):
-                    select_parts.append(cm["name"])
+                    select_parts.append(derived_reference(cm))
+
+            # Add cumulative metrics (window functions)
+            for cm in analysis.cumulative_metrics:
+                real_table = resolve_table(cm.get("table") or "")
+                if not real_table and len(analysis.tables) == 1:
+                    real_table = list(analysis.tables)[0]
+                metric_ref = identifier(cm["name"])
+                if real_table:
+                    metric_ref = f"{identifier(real_table)}.{metric_ref}"
+                select_parts.append(metric_ref)
 
             if not select_parts:
                 continue
 
             # Build SQL query
-            sql = "SELECT\n"
+            sql = "SELECT DISTINCT\n" if analysis.distinct else "SELECT\n"
             sql += "    " + ",\n    ".join(select_parts)
 
             # Add FROM clause with JOINs preserved
             if analysis.joins:
                 # Multi-table query with JOINs
-                from_table = analysis.from_table or ""
+                from_table = identifier(analysis.from_table or "")
                 from_alias = analysis.from_alias
 
                 if from_alias:
-                    sql += f"\nFROM {from_table} {from_alias}"
+                    sql += f"\nFROM {from_table} {identifier(from_alias)}"
                 else:
                     sql += f"\nFROM {from_table}"
 
                 # Add each JOIN
                 for _from_table, _from_alias, to_table, to_alias, join_type, on_clause in analysis.joins:
                     if to_alias:
-                        sql += f"\n{join_type} {to_table} {to_alias}"
+                        sql += f"\n{join_type} {identifier(to_table)} {identifier(to_alias)}"
                     else:
-                        sql += f"\n{join_type} {to_table}"
+                        sql += f"\n{join_type} {identifier(to_table)}"
 
                     if on_clause:
                         sql += f" ON {on_clause}"
 
             elif len(analysis.tables) == 1:
-                # Single table query
+                # Single table query (preserve table alias if WHERE/HAVING/ORDER BY may reference it)
                 main_table = list(analysis.tables)[0]
-                sql += f"\nFROM {main_table}"
+                if analysis.from_alias and analysis.from_table == main_table:
+                    sql += f"\nFROM {identifier(main_table)} {identifier(analysis.from_alias)}"
+                else:
+                    sql += f"\nFROM {identifier(main_table)}"
             else:
                 # Multi-table query without explicit JOINs
-                tables_str = ", ".join(sorted(analysis.tables))
+                tables_str = ", ".join(identifier(table) for table in sorted(analysis.tables))
                 sql += f"\nFROM {tables_str}"
 
-            # Add WHERE clause
+            # Add WHERE clause (parenthesize conjuncts to preserve OR precedence)
             if analysis.filters:
-                # Combine all filters
-                where_clause = " AND ".join(analysis.filters)
+                if len(analysis.filters) == 1:
+                    where_clause = analysis.filters[0]
+                else:
+                    where_clause = " AND ".join(f"({clause})" for clause in analysis.filters)
                 sql += f"\nWHERE {where_clause}"
 
-            # Add HAVING clause
+            # Add HAVING clause (parenthesize conjuncts to preserve OR precedence)
             if analysis.having_clauses:
-                having_clause = " AND ".join(analysis.having_clauses)
+                if len(analysis.having_clauses) == 1:
+                    having_clause = analysis.having_clauses[0]
+                else:
+                    having_clause = " AND ".join(f"({clause})" for clause in analysis.having_clauses)
                 sql += f"\nHAVING {having_clause}"
 
             # Add ORDER BY clause
@@ -2036,8 +2257,8 @@ class Migrator:
                 order_clause = ", ".join(analysis.order_by)
                 sql += f"\nORDER BY {order_clause}"
 
-            # Add LIMIT clause
-            if analysis.limit:
+            # Add LIMIT clause (preserve LIMIT 0)
+            if analysis.limit is not None:
                 sql += f"\nLIMIT {analysis.limit}"
 
             query_name = f"query_{i}"

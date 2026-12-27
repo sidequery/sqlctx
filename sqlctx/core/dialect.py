@@ -134,10 +134,11 @@ def TableBlockSegmentDef(this, sql):  # noqa: N802
     return node
 
 
-def TableBlockJoinDef(this, relationship_type, local_keys, target_keys):  # noqa: N802
+def TableBlockJoinDef(this, relationship_type, local_keys, target_keys, alias=None):  # noqa: N802
     node = exp.Anonymous(this=this, expressions=[])
     node.set("sqlctx_def_type", TABLEBLOCKJOINDEF)
     node.set("target", this)
+    node.set("alias", alias)
     node.set("relationship_type", relationship_type)
     node.set("local_keys", local_keys)
     node.set("target_keys", target_keys)
@@ -544,8 +545,6 @@ def _split_table_block_body_statements(self, body_tokens: list[Token]) -> list[l
 
 def _has_statement_separator_between(self, statement_tokens: list[Token], left: Token, right: Token) -> bool:
     gap = self.sql[left.end + 1 : right.start]
-    if ";" in gap:
-        return True
     if "\n" not in gap:
         return False
     return _table_block_statement_can_end(self, statement_tokens) and not _token_continues_statement(self, right)
@@ -743,6 +742,7 @@ def _parse_table_block_join(
         relationship_type=relationship_type,
         local_keys=local_keys,
         target_keys=target_keys,
+        alias=alias,
     )
 
 
@@ -991,13 +991,19 @@ def _validate_time_grain(self, model_name: str, field_name: str, grain: str) -> 
 
 
 def _has_table_block_model(raw_tokens: list[Token]) -> bool:
+    at_statement_start = True
     for idx, token in enumerate(raw_tokens):
-        if token.text.upper() != "MODEL":
+        if token.token_type == TokenType.SEMICOLON:
+            at_statement_start = True
             continue
-        if idx + 1 >= len(raw_tokens):
-            continue
-        if raw_tokens[idx + 1].token_type != TokenType.L_PAREN:
-            return True
+        if at_statement_start:
+            at_statement_start = False
+            if token.text.upper() != "MODEL":
+                continue
+            if idx + 1 >= len(raw_tokens):
+                continue
+            if raw_tokens[idx + 1].token_type != TokenType.L_PAREN:
+                return True
     return False
 
 
@@ -1008,7 +1014,9 @@ def _parse_property(self) -> exp.Expression | None:
 
     key = self._prev.text.lower()
     depth = 0
-    value_parts = []
+    value_parts: list[str] = []
+    start_tok: Token | None = None
+    end_tok: Token | None = None
 
     while self._curr:
         if self._curr.token_type in (
@@ -1016,6 +1024,9 @@ def _parse_property(self) -> exp.Expression | None:
             tokens.TokenType.L_BRACKET,
             tokens.TokenType.L_BRACE,
         ):
+            if start_tok is None:
+                start_tok = self._curr
+            end_tok = self._curr
             depth += 1
             value_parts.append(self._curr.text)
             self._advance()
@@ -1026,6 +1037,9 @@ def _parse_property(self) -> exp.Expression | None:
         ):
             if self._curr.token_type == tokens.TokenType.R_PAREN and depth == 0:
                 break
+            if start_tok is None:
+                start_tok = self._curr
+            end_tok = self._curr
             if depth > 0:
                 depth -= 1
             value_parts.append(self._curr.text)
@@ -1033,17 +1047,24 @@ def _parse_property(self) -> exp.Expression | None:
         elif self._curr.token_type == tokens.TokenType.COMMA and depth == 0:
             break
         elif self._curr.token_type == tokens.TokenType.STRING:
-            if value_parts and value_parts[-1] not in ("(", ",", "=", " "):
+            if start_tok is None:
+                start_tok = self._curr
+            end_tok = self._curr
+            if value_parts and value_parts[-1] not in ("(", ",", "=", " ", "."):
                 value_parts.append(" ")
-            value_parts.append(f"'{self._curr.text}'")
+            escaped_str = self._curr.text.replace("'", "''")
+            value_parts.append(f"'{escaped_str}'")
             self._advance()
         else:
+            if start_tok is None:
+                start_tok = self._curr
+            end_tok = self._curr
             curr_text = self._curr.text
-            needs_space_before = value_parts and value_parts[-1] not in ("(", ",", " ")
+            needs_space_before = value_parts and value_parts[-1] not in ("(", ",", " ", ".")
             needs_space_after_prev = value_parts and value_parts[-1] in (" ",)
 
             if needs_space_before and not needs_space_after_prev:
-                if curr_text not in (")", ","):
+                if curr_text not in (")", ",", "."):
                     value_parts.append(" ")
 
             value_parts.append(curr_text)
@@ -1053,7 +1074,15 @@ def _parse_property(self) -> exp.Expression | None:
 
             self._advance()
 
-    value = "".join(value_parts).strip()
+    if (
+        start_tok is not None
+        and end_tok is not None
+        and self.sql
+        and 0 <= start_tok.start <= end_tok.end < len(self.sql)
+    ):
+        value = self.sql[start_tok.start : end_tok.end + 1].strip()
+    else:
+        value = "".join(value_parts).strip()
     if not value:
         return None
 
@@ -1072,11 +1101,16 @@ def _parse_table_block_statements(self, raw_tokens: list[Token], sql: str):
     while self._curr:
         if self._match(TokenType.SEMICOLON):
             continue
+        prev_index = self._index
         statement = _parse_sqlctx_statement(self)
         if statement:
             expressions.append(statement)
+            if self._index == prev_index:
+                self._advance()
             continue
         self.raise_error("Expected sqlctx SQL statement")
+        if self._index == prev_index:
+            self._advance()
 
     self.check_errors()
     return expressions
