@@ -701,7 +701,11 @@ fn drop_sql_dependency(
         fn source(&self, node: &Value, scope: &mut Scope, ctes: &HashSet<String>) -> bool {
             if let Some(table) = node.get("table") {
                 let name = table["name"]["name"].as_str().unwrap_or("");
-                let target = table["schema"].is_null()
+                let schema_is_semantic = table["schema"].is_null()
+                    || table["schema"]["name"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("semantic"));
+                let target = schema_is_semantic
                     && table["catalog"].is_null()
                     && name.eq_ignore_ascii_case(&self.model.name)
                     && !ctes.contains(&name.to_ascii_lowercase());
@@ -1001,10 +1005,15 @@ fn apply_item(state: &mut FfiState, content: &str, replace: bool) -> CatalogResu
             // file, it has no later declarations that could supply a missing
             // semantic dependency. Aggregate inputs remain physical columns.
             for reference in &references {
-                if !reference.aggregate_input
-                    && reference.model.as_deref() == Some(model.name.as_str())
-                    && model.get_metric(&reference.field).is_none()
-                {
+                let same_model = reference
+                    .model
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&model.name));
+                let has_metric = model
+                    .metrics
+                    .iter()
+                    .any(|existing| existing.name.eq_ignore_ascii_case(&reference.field));
+                if !reference.aggregate_input && same_model && !has_metric {
                     return Err(format!(
                         "Unknown metric '{}' in derived metric '{}.{}'",
                         reference.name(),
@@ -1018,8 +1027,14 @@ fn apply_item(state: &mut FfiState, content: &str, replace: bool) -> CatalogResu
             && !references.is_empty()
             && references.iter().all(|reference| {
                 !reference.aggregate_input
-                    && reference.model.as_deref() == Some(model.name.as_str())
-                    && model.get_metric(&reference.field).is_some()
+                    && reference
+                        .model
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&model.name))
+                    && model
+                        .metrics
+                        .iter()
+                        .any(|existing| existing.name.eq_ignore_ascii_case(&reference.field))
             })
         {
             metric.r#type = crate::core::MetricType::Derived;
@@ -1230,9 +1245,11 @@ pub extern "C" fn sqlctx_snapshot_apply(
 
 #[no_mangle]
 pub extern "C" fn sqlctx_free_snapshot_result(result: SqlctxSnapshotResult) {
-    sqlctx_free(result.snapshot);
-    sqlctx_free(result.active_model);
-    sqlctx_free(result.error);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        sqlctx_free(result.snapshot);
+        sqlctx_free(result.active_model);
+        sqlctx_free(result.error);
+    }));
 }
 
 #[no_mangle]
@@ -1370,21 +1387,33 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
     match result {
         Ok(models) => {
             // Convert ownership only after every name has passed validation.
-            let models: Box<[_]> = models
+            let models: Vec<_> = models
                 .into_iter()
                 .map(|(name, fields, is_measure_view)| {
-                    let fields: Box<[_]> = fields.into_iter().map(CString::into_raw).collect();
+                    let field_count = fields.len();
+                    let fields_ptr = if field_count == 0 {
+                        ptr::null_mut()
+                    } else {
+                        let fields: Box<[_]> = fields.into_iter().map(CString::into_raw).collect();
+                        Box::into_raw(fields).cast()
+                    };
                     SqlctxModelInfo {
                         name: name.into_raw(),
-                        field_count: fields.len(),
-                        fields: Box::into_raw(fields).cast(),
+                        field_count,
+                        fields: fields_ptr,
                         is_measure_view,
                     }
                 })
                 .collect();
+            let count = models.len();
+            let models_ptr = if count == 0 {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(models.into_boxed_slice()).cast()
+            };
             SqlctxModelList {
-                count: models.len(),
-                models: Box::into_raw(models).cast(),
+                count,
+                models: models_ptr,
                 error: ptr::null_mut(),
             }
         }
@@ -1398,23 +1427,28 @@ pub extern "C" fn sqlctx_snapshot_list_models(snapshot: *const c_char) -> Sqlctx
 
 #[no_mangle]
 pub extern "C" fn sqlctx_free_model_list(result: SqlctxModelList) {
-    if !result.models.is_null() {
-        let models =
-            unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(result.models, result.count)) };
-        for model in models {
-            sqlctx_free(model.name);
-            let fields = unsafe {
-                Box::from_raw(ptr::slice_from_raw_parts_mut(
-                    model.fields,
-                    model.field_count,
-                ))
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !result.models.is_null() && result.count > 0 {
+            let models = unsafe {
+                Box::from_raw(ptr::slice_from_raw_parts_mut(result.models, result.count))
             };
-            for field in fields {
-                sqlctx_free(field);
+            for model in models {
+                sqlctx_free(model.name);
+                if !model.fields.is_null() && model.field_count > 0 {
+                    let fields = unsafe {
+                        Box::from_raw(ptr::slice_from_raw_parts_mut(
+                            model.fields,
+                            model.field_count,
+                        ))
+                    };
+                    for field in fields {
+                        sqlctx_free(field);
+                    }
+                }
             }
         }
-    }
-    sqlctx_free(result.error);
+        sqlctx_free(result.error);
+    }));
 }
 
 #[cfg(test)]

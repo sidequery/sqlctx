@@ -177,6 +177,8 @@ class PreAggregationMatcher:
         # All filter columns must be available in the pre-agg
         if filters:
             filter_columns = self._extract_filter_columns(filters)
+            if filter_columns is None:
+                return False
             available_columns = self._available_filter_columns(preagg)
 
             for col in filter_columns:
@@ -269,14 +271,17 @@ class PreAggregationMatcher:
                 return False
         return True
 
-    def _extract_filter_columns(self, filters: list[str]) -> set[str]:
+    def _extract_filter_columns(self, filters: list[str]) -> set[str] | None:
         """Extract column names referenced in filter expressions.
+
+        A simple IN lookup can run against the stored outer dimension.
+        A native analysis error disqualifies the rollup.
 
         Args:
             filters: List of filter expressions (e.g., ["status = 'completed'", "created_at >= '2024-01-01'"])
 
         Returns:
-            Set of column names (without model prefix)
+            Set of column names (without model prefix), or None if unsafe/unparseable
         """
         import re
 
@@ -286,11 +291,17 @@ class PreAggregationMatcher:
             from sqlctx_rs import rollup_filter_columns
 
         for filter_expr in filters:
-            try:
-                if native:
+            if not isinstance(filter_expr, str) or not filter_expr.strip():
+                return None
+            if native:
+                try:
                     columns.update(rollup_filter_columns(filter_expr))
-                    continue
+                except ValueError:
+                    # A rejected predicate cannot safely be approximated with a regex.
+                    return None
+                continue
 
+            try:
                 import sqlglot
                 from sqlglot import exp
 
@@ -747,10 +758,11 @@ class PreAggregationMatcher:
             filter_columns = self._extract_filter_columns(filters)
             available_columns = self._available_filter_columns(preagg)
 
-            missing_cols = {col for col in filter_columns if col not in available_columns}
+            missing_cols = (filter_columns or set()) - available_columns
             filters_ok = len(missing_cols) == 0
-            buckets_ok = self._time_filters_preserve_buckets(preagg, filters)
-            if filters_ok and not buckets_ok:
+            if filter_columns is None:
+                checks.append(PreaggCheck("filters", False, "predicate cannot be matched to the rollup"))
+            elif filters_ok and not self._time_filters_preserve_buckets(preagg, filters):
                 checks.append(PreaggCheck("filters", False, "time predicate may split materialized buckets"))
             elif filters_ok:
                 checks.append(

@@ -501,6 +501,35 @@ models:
 }
 
 #[test]
+fn cli_query_incomplete_output_before_dry_run_does_not_execute() {
+    let dir = unique_temp_dir("sqlctx_missing_output_value");
+    let models = write_retail_fixture(&dir);
+    let output = Command::new(env!("CARGO_BIN_EXE_sqlctx"))
+        .current_dir(&dir)
+        .args(["query", "--models"])
+        .arg(models)
+        .args([
+            "--db",
+            "data.db",
+            "--sql",
+            "select 1",
+            "--output",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("option '--output' requires a value"),
+        "{stderr}"
+    );
+    assert!(!dir.join("data.db").exists());
+    assert!(!dir.join("--dry-run").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_query_dry_run_rewrites_sql() {
     let dir = unique_temp_dir("sqlctx_cli_query_dry_run");
     let models_path = dir.join("models.yml");

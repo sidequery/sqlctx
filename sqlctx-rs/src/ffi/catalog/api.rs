@@ -353,10 +353,15 @@ pub extern "C" fn sqlctx_snapshot_catalog(
     });
     match result {
         Ok(entries) => {
-            let entries = entries.into_boxed_slice();
+            let count = entries.len();
+            let entries_ptr = if count == 0 {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(entries.into_boxed_slice()).cast()
+            };
             SqlctxCatalogEntries {
-                count: entries.len(),
-                entries: Box::into_raw(entries).cast(),
+                count,
+                entries: entries_ptr,
                 error: ptr::null_mut(),
             }
         }
@@ -370,15 +375,17 @@ pub extern "C" fn sqlctx_snapshot_catalog(
 
 #[no_mangle]
 pub extern "C" fn sqlctx_free_catalog_entries(result: SqlctxCatalogEntries) {
-    if !result.entries.is_null() {
-        unsafe {
-            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                result.entries,
-                result.count,
-            )));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !result.entries.is_null() && result.count > 0 {
+            unsafe {
+                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                    result.entries,
+                    result.count,
+                )));
+            }
         }
-    }
-    sqlctx_free(result.error);
+        sqlctx_free(result.error);
+    }));
 }
 
 #[cfg(test)]

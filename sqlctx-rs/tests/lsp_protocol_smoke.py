@@ -193,6 +193,17 @@ def check_lifecycle(binary, *, versions, document_changes):
         assert not diagnostics(1)
         symbols = client.request(5, "textDocument/documentSymbol", {"textDocument": doc})
         assert [s["name"] for s in symbols["result"]] == ["reopened"], symbols
+        if versions and document_changes:
+            change(3, "x" * (4 * 1024 * 1024 + 1))
+            assert not diagnostics(3)
+            change(2, "MODEL (name stale, table orders);")
+            options = {"textDocument": doc, "options": {"tabSize": 4, "insertSpaces": True}}
+            assert client.request(22, "textDocument/formatting", options)["result"] is None
+            assert client.request(23, "textDocument/documentSymbol", {"textDocument": doc})["result"] == []
+            change(4, "MODEL (name recovered, table orders);")
+            assert not diagnostics(4)
+            edits = client.request(24, "textDocument/formatting", options)["result"]
+            assert "name recovered" in edits[0]["newText"]
         client.request(6, "shutdown", None)
         client.notify("exit", None)
     finally:

@@ -430,40 +430,7 @@ fn mcp_server_exercises_tool_protocol_and_errors() {
         .unwrap_or("")
         .contains("failed to interpolate query parameters"));
 
-    let resources = client.request(15, "resources/list", json!({}));
-    let resource_items = resources["result"]["resources"]
-        .as_array()
-        .expect("resources/list should return resources");
-    let catalog_resource = resource_items
-        .iter()
-        .find(|resource| resource["uri"] == "semantic://catalog")
-        .expect("resources/list should include the semantic catalog");
-    assert_eq!(catalog_resource["name"], "catalog");
-    assert_eq!(catalog_resource["title"], "sqlctx Catalog Metadata");
-    assert_eq!(catalog_resource["mimeType"], "application/json");
-    assert_eq!(
-        catalog_resource["description"],
-        "Postgres-compatible catalog metadata for the semantic layer."
-    );
-
-    let catalog = client.request(16, "resources/read", json!({ "uri": "semantic://catalog" }));
-    let catalog_text = catalog["result"]["contents"][0]["text"]
-        .as_str()
-        .expect("catalog resource should return text");
-    let catalog_payload: Value =
-        serde_json::from_str(catalog_text).expect("catalog text should be JSON");
-    assert!(catalog_payload
-        .get("tables")
-        .and_then(Value::as_array)
-        .expect("catalog should include table metadata")
-        .iter()
-        .any(|table| table["table_name"] == "orders"));
-    assert!(catalog_payload
-        .get("columns")
-        .and_then(Value::as_array)
-        .expect("catalog should include column metadata")
-        .iter()
-        .any(|column| column["table_name"] == "orders" && column["column_name"] == "revenue"));
+    assert_catalog_resource(&mut client);
 
     let missing_resource =
         client.request(17, "resources/read", json!({ "uri": "semantic://missing" }));
@@ -528,4 +495,155 @@ fn mcp_selected_segments_receive_parameter_values() {
     }
     client.shutdown();
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn assert_catalog_resource(client: &mut McpClient) -> Value {
+    let resources = client.request(15, "resources/list", json!({}));
+    let resource_items = resources["result"]["resources"]
+        .as_array()
+        .expect("resources/list should return resources");
+    let catalog_resource = resource_items
+        .iter()
+        .find(|resource| resource["uri"] == "semantic://catalog")
+        .expect("resources/list should include the semantic catalog");
+    assert_eq!(catalog_resource["name"], "catalog");
+    assert_eq!(catalog_resource["title"], "sqlctx Catalog Metadata");
+    assert_eq!(catalog_resource["mimeType"], "application/json");
+    assert_eq!(
+        catalog_resource["description"],
+        "Postgres-compatible catalog metadata for the semantic layer."
+    );
+
+    let catalog = client.request(16, "resources/read", json!({ "uri": "semantic://catalog" }));
+    let catalog_text = catalog["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("catalog resource should return text");
+    let catalog_payload: Value =
+        serde_json::from_str(catalog_text).expect("catalog text should be JSON");
+    assert!(catalog_payload
+        .get("tables")
+        .and_then(Value::as_array)
+        .expect("catalog should include table metadata")
+        .iter()
+        .any(|table| table["table_name"] == "orders"));
+    assert!(catalog_payload
+        .get("columns")
+        .and_then(Value::as_array)
+        .expect("catalog should include column metadata")
+        .iter()
+        .any(|column| column["table_name"] == "orders" && column["column_name"] == "revenue"));
+
+    catalog_payload
+}
+
+#[test]
+fn mcp_catalog_preserves_filtered_columns_constraints_and_role_details() {
+    let dir = unique_temp_dir("sqlctx_mcp_filtered_catalog");
+    let path = dir.join("models.yml");
+    let attrs = dir.join("attrs.json");
+    fs::write(&attrs, "{}").unwrap();
+    let roles = include_str!("../../tests/semantic_conformance/fixtures/native/roles.yml");
+    fs::write(
+        &path,
+        format!(
+            r#"{roles}
+- name: orders
+  table: orders
+  primary_key: id
+  dimensions:
+  - {{name: customer_id, type: numeric}}
+  - {{name: internal_code, type: categorical, public: false}}
+  metrics:
+  - {{name: revenue, agg: sum, sql: amount}}
+  - {{name: internal_count, agg: count, public: false}}
+  relationships:
+  - {{name: customers, type: many_to_one, foreign_key: customer_id}}
+- name: customers
+  table: customers
+  primary_key: id
+  security: {{access: false}}
+"#
+        ),
+    )
+    .unwrap();
+
+    for (visibility, attributes) in [(false, true), (true, false), (true, true)] {
+        let mut command = command_with_clean_sqlctx_env(env!("CARGO_BIN_EXE_sqlctx-mcp"));
+        command
+            .arg("--models")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if visibility {
+            command.arg("--enforce-visibility");
+        }
+        if attributes {
+            command.arg("--user-attrs-file").arg(&attrs);
+        }
+        let mut client = McpClient::spawn_command(command);
+        let init = client.request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "sqlctx-test", "version": "0.0.0" }
+            }),
+        );
+        assert!(init.get("error").is_none(), "{init}");
+        client.notify("notifications/initialized", json!({}));
+        let response = client.request(
+            2,
+            "tools/call",
+            json!({
+                "name": "get_models", "arguments": {"model_names": ["flights"]}
+            }),
+        );
+        let payload = structured_content(&response);
+        let roles = payload["models"][0]["relationships"].as_array().unwrap();
+        assert_eq!(roles.len(), 2);
+        let catalog = assert_catalog_resource(&mut client);
+        let keys = catalog["key_column_usage"].as_array().unwrap();
+        for role in ["origin", "destination"] {
+            let details = roles.iter().find(|r| r["name"] == role).unwrap();
+            assert_eq!(
+                details["join_condition"],
+                format!("flights.{role}_id = airports.id")
+            );
+            assert!(keys.iter().any(|k| k["column_name"] == format!("{role}_id")
+                && k["referenced_table_name"] == "airports"
+                && k["referenced_column_name"] == "id"));
+        }
+        assert!(!catalog["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["table_name"] == "customers"));
+        assert!(!catalog["constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["table_name"] == "customers"
+                || c["constraint_name"] == "orders_customer_id_fkey"));
+        assert!(!keys
+            .iter()
+            .any(|k| k["referenced_table_name"] == "customers" || k["table_name"] == "customers"));
+        let columns = catalog["columns"].as_array().unwrap();
+        assert!(!columns.iter().any(|c| c["table_name"] == "customers"));
+        assert_eq!(
+            columns
+                .iter()
+                .find(|c| c["column_name"] == "customer_id")
+                .unwrap()["is_foreign_key"],
+            false
+        );
+        for column in ["internal_code", "internal_count"] {
+            assert_eq!(
+                columns.iter().any(|c| c["column_name"] == column),
+                !visibility
+            );
+        }
+        client.shutdown();
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }

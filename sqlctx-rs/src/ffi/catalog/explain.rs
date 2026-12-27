@@ -34,27 +34,34 @@ fn snapshot_plan_explanation(
     sql: *const c_char,
     native_measure_helpers: bool,
 ) -> SqlctxPlanExplanation {
-    let snapshot = optional_arg(snapshot, "snapshot");
-    let sql = required_arg(sql, "sql");
-    let operation = || {
-        let graph = Snapshot::parse(&snapshot?)?.into_graph()?;
-        let views = views::PreparedViews::new(&graph)?;
-        let report = explain_prepared_graph(&graph, &views, &sql?, native_measure_helpers)?;
-        let value: serde_json::Value = serde_json::from_str(&report).map_err(|e| e.to_string())?;
-        let sql = value["sql"]
-            .as_str()
-            .ok_or("explanation has no SQL")?
-            .to_owned();
-        Ok((sql, report))
-    };
     let result = guard(|| {
-        crate::semantic_input::with_semantic_stack(|| Ok(operation()))
-            .map_err(|error| error.to_string())?
+        let snapshot = optional_arg(snapshot, "snapshot")?;
+        let sql = required_arg(sql, "sql")?;
+        let (sql_out, report_out) = crate::semantic_input::with_semantic_stack(|| {
+            Ok((|| -> CatalogResult<(String, String)> {
+                let graph = Snapshot::parse(&snapshot)?.into_graph()?;
+                let views = views::PreparedViews::new(&graph)?;
+                let report = explain_prepared_graph(&graph, &views, &sql, native_measure_helpers)?;
+                let value: serde_json::Value =
+                    serde_json::from_str(&report).map_err(|e| e.to_string())?;
+                let sql = value["sql"]
+                    .as_str()
+                    .ok_or("explanation has no SQL")?
+                    .to_owned();
+                Ok((sql, report))
+            })())
+        })
+        .map_err(|error| error.to_string())??;
+        let sql_c =
+            CString::new(sql_out).map_err(|_| "generated SQL contains a NUL byte".to_owned())?;
+        let report_c = CString::new(report_out)
+            .map_err(|_| "explanation report contains a NUL byte".to_owned())?;
+        Ok((sql_c, report_c))
     });
     match result {
         Ok((sql, report)) => SqlctxPlanExplanation {
-            sql: super::super::to_c_string(&sql),
-            report: super::super::to_c_string(&report),
+            sql: sql.into_raw(),
+            report: report.into_raw(),
             error: ptr::null_mut(),
         },
         Err(error) => SqlctxPlanExplanation {
@@ -67,9 +74,11 @@ fn snapshot_plan_explanation(
 
 #[no_mangle]
 pub extern "C" fn sqlctx_free_plan_explanation(result: SqlctxPlanExplanation) {
-    sqlctx_free(result.sql);
-    sqlctx_free(result.report);
-    sqlctx_free(result.error);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        sqlctx_free(result.sql);
+        sqlctx_free(result.report);
+        sqlctx_free(result.error);
+    }));
 }
 
 fn combine_reports(sql: &str, reports: &str) -> CatalogResult<String> {

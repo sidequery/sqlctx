@@ -144,6 +144,56 @@ int main(void) {
     }
     sqlctx_free_result(null_sql);
 
+    /* Empty snapshot model list and catalog entries must expose NULL slice pointers. */
+    SqlctxModelList empty_models = sqlctx_snapshot_list_models("");
+    if (empty_models.error != NULL || empty_models.count != 0 || empty_models.models != NULL) {
+        sqlctx_free_model_list(empty_models);
+        fail("expected empty model list to have NULL models pointer and count 0");
+    }
+    sqlctx_free_model_list(empty_models);
+
+    SqlctxCatalogEntries empty_catalog = sqlctx_snapshot_catalog("", "", "", NULL);
+    if (empty_catalog.error != NULL || empty_catalog.count != 0 || empty_catalog.entries != NULL) {
+        sqlctx_free_catalog_entries(empty_catalog);
+        fail("expected empty catalog to have NULL entries pointer and count 0");
+    }
+    sqlctx_free_catalog_entries(empty_catalog);
+
+    /* Model with zero fields must expose NULL fields pointer and field_count 0. */
+    SqlctxSnapshotResult bare_model = sqlctx_snapshot_apply(
+        "", "", "model", "MODEL (name bare, table raw_bare, primary_key id);", false);
+    if (bare_model.error != NULL || bare_model.snapshot == NULL) {
+        sqlctx_free_snapshot_result(bare_model);
+        fail("expected bare model snapshot creation to succeed");
+    }
+    SqlctxModelList bare_list = sqlctx_snapshot_list_models(bare_model.snapshot);
+    if (bare_list.error != NULL || bare_list.count != 1 || bare_list.models == NULL ||
+        bare_list.models[0].field_count != 0 || bare_list.models[0].fields != NULL) {
+        sqlctx_free_model_list(bare_list);
+        sqlctx_free_snapshot_result(bare_model);
+        fail("expected bare model to have NULL fields pointer and field_count 0");
+    }
+    sqlctx_free_model_list(bare_list);
+    sqlctx_free_snapshot_result(bare_model);
+
+    /* Multibyte UTF-8 / leading comments / AS newline must never panic across FFI. */
+    expect_error(sqlctx_define_for_context("c-abi:memory", "\xc3\xa9\xc3\xa9\xc3\xa9;", NULL, false),
+                 "Error");
+    expect_error(sqlctx_add_definition_for_context(
+                     "c-abi:memory", "METRIC events.x a\xc5\xbf 1", NULL, false),
+                 "Error");
+    expect_success(sqlctx_add_definition_for_context(
+        "c-abi:memory", "-- leading comment\nMETRIC events.event_sum AS\nSUM(amount)", NULL, false));
+
+    /* String literals and comments mentioning model names must stay passthrough. */
+    expect_passthrough(
+        sqlctx_rewrite_for_context("c-abi:memory", "SELECT 'from events' -- events.event_count"),
+        "SELECT 'from events' -- events.event_count");
+    /* Whitespace/newlines and quoted names must trigger rewriting. */
+    expect_rewrite_contains(
+        sqlctx_rewrite_for_context("c-abi:memory", "SELECT events.event_count\nFROM\n\"events\""),
+        "COUNT");
+
     sqlctx_clear_for_context(context_b);
     sqlctx_clear_for_context("c-abi:memory");
     sqlctx_clear();

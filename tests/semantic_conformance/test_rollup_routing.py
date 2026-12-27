@@ -192,8 +192,9 @@ def test_original_sql_build_does_not_accept_placeholder_inside_literal_as_source
     model = layer.graph.models["orders"]
     model.invariant_filters = ["tenant = 1"]
     model.pre_aggregations = [PreAggregation(name="daily", type="original_sql", sql="SELECT '{model}' FROM orders")]
-    with pytest.raises(sqlctx_rs.UnsupportedSemanticFeaturesError, match="unscoped_original_sql"):
+    with pytest.raises(sqlctx_rs.UnsupportedSemanticFeaturesError, match="unscoped_original_sql") as exc:
         materialize(layer, rust=True)
+    assert exc.value.capabilities == ["preaggregation.materialization.unscoped_original_sql"]
 
 
 def test_native_partition_build_applies_bucket_and_invariants_together(layer):
@@ -203,8 +204,9 @@ def test_native_partition_build_applies_bucket_and_invariants_together(layer):
     model.invariant_filters = ["{model}.tenant = 1"]
     rollup = model.pre_aggregations[0]
     rollup.partition_granularity = "day"
-    with pytest.raises(sqlctx_rs.UnsupportedSemanticFeaturesError, match="partition_or_build_range"):
+    with pytest.raises(sqlctx_rs.UnsupportedSemanticFeaturesError, match="partition_or_build_range") as exc:
         generate_preaggregation_materialization_sql_with_rust(model, rollup)
+    assert exc.value.capabilities == ["preaggregation.materialization.partition_or_build_range"]
     bucket = "CAST(DATE_TRUNC('day', {model}.created) AS TIMESTAMP) = TIMESTAMP '2026-01-02'"
     for sql in [
         rollup.generate_materialization_sql(model, partition_filter=bucket),
@@ -300,8 +302,10 @@ def test_colliding_state_and_dimension_aliases_cannot_materialize_or_route(layer
     import sqlctx_rs
 
     error = sqlctx_rs.UnsupportedSemanticFeaturesError if rust_build else ValueError
-    with pytest.raises(error, match="colliding|output_alias_collision"):
+    with pytest.raises(error, match="colliding|output_alias_collision") as exc:
         materialize(layer, rust=rust_build)
+    if rust_build:
+        assert exc.value.capabilities == ["preaggregation.materialization.output_alias_collision"]
     # Poison an external table with the colliding dimension value; it must not
     # become aggregate state even if someone created it outside either builder.
     layer.adapter.execute("create table orders_preagg_daily as select 99999 as revenue_raw")
