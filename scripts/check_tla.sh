@@ -4,15 +4,13 @@ set -euo pipefail
 formal=$(cd "$(dirname "$0")/../formal" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-jar=${TLA2TOOLS_JAR:-"$scratch/tla2tools.jar"}
-if [[ $jar != /* ]]; then jar="$PWD/$jar"; fi
-cd "$formal"
 
 # Reject orphan .cfg files that have no matching .tla module.
-for cfg in *.cfg; do
+for cfg in "$formal"/*.cfg; do
     [[ -f $cfg ]] || continue
-    owner=${cfg%%.*}
-    if [[ ! -f "$owner.tla" ]]; then
+    owner=${cfg##*/}
+    owner=${owner%%.*}
+    if [[ ! -f "$formal/$owner.tla" ]]; then
         echo "Orphan config without matching module: $cfg" >&2
         exit 1
     fi
@@ -35,11 +33,15 @@ for cfg in *.cfg; do
     fi
 done
 
+jar=${TLA2TOOLS_JAR:-"$scratch/tla2tools.jar"}
+if [[ $jar != /* ]]; then jar="$PWD/$jar"; fi
 if [[ -z ${TLA2TOOLS_JAR:-} ]]; then
-    curl -fsSL --retry 3 -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+    # Upstream replaces the v1.8.0 asset on master builds. Use the fixed v1.7.4 release.
+    curl -fsSL --retry 3 -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 fi
-echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | shasum -a 256 -c -
+echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | shasum -a 256 -c -
 image=eclipse-temurin@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
+cd "$formal"
 
 check() {
     local config=$1 module=${1%%.*} expected_inv expected_prop status=0 distinct
