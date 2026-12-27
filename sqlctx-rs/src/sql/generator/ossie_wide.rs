@@ -318,14 +318,7 @@ impl SqlGenerator<'_> {
         })
     }
     pub(super) fn uses_latest_ossie(&self) -> bool {
-        self.graph.models().next().is_some()
-            && self.graph.models().all(|m| {
-                crate::adapters::ossie::supports_dataset_metrics(
-                    m.metadata
-                        .as_ref()
-                        .and_then(|v| v["ossie_schema_revision"].as_str()),
-                )
-            })
+        self.graph.uses_ossie_wide_planner()
     }
     pub(super) fn generate_latest_ossie(&self, query: &SemanticQuery) -> Result<String> {
         // Sorting/pagination are explicit native API extensions. Population

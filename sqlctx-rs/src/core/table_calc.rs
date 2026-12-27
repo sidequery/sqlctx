@@ -385,13 +385,11 @@ mod tests {
 
     #[test]
     fn test_negative_lead_lag_offset_rejected() {
-        let mut lead = TableCalculation::new("bad_lead", TableCalcType::Lead)
-            .with_field("revenue");
+        let mut lead = TableCalculation::new("bad_lead", TableCalcType::Lead).with_field("revenue");
         lead.offset = Some(-1);
         assert!(lead.to_sql().is_err());
 
-        let mut lag = TableCalculation::new("bad_lag", TableCalcType::Lag)
-            .with_field("revenue");
+        let mut lag = TableCalculation::new("bad_lag", TableCalcType::Lag).with_field("revenue");
         lag.offset = Some(-2);
         assert!(lag.to_sql().is_err());
     }

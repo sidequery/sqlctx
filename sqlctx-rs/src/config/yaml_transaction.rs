@@ -76,7 +76,10 @@ fn read_bytes_nofollow(path: &Path) -> Result<Vec<u8>> {
     let mut file = open_read_nofollow(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(Validation(format!("Not a regular file: {}", path.display())));
+        return Err(Validation(format!(
+            "Not a regular file: {}",
+            path.display()
+        )));
     }
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
@@ -192,11 +195,11 @@ fn pending(paths: &BTreeSet<PathBuf>, root: Option<&Path>) -> Result<BTreeMap<Pa
     let euid = current_euid();
     for path in paths {
         for dir in path.ancestors().skip(1) {
-            if let Some(boundary) = root {
-                if !dir.starts_with(boundary) {
-                    break;
-                }
-            } else {
+            // Writers must detect a parent transaction involving any of their
+            // files, but a journal outside the requested root is never theirs
+            // to finish. Readers may overlay just the requested subset.
+            let outside_root = root.is_some_and(|boundary| !dir.starts_with(boundary));
+            if root.is_none() || outside_root {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -247,12 +250,24 @@ fn pending(paths: &BTreeSet<PathBuf>, root: Option<&Path>) -> Result<BTreeMap<Pa
             }
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
-            let data: Journal = serde_json::from_slice(&bytes).map_err(|e| {
-                Validation(format!(
-                    "Invalid pending journal {}: {e}",
-                    journal.display()
-                ))
-            })?;
+            let data: Journal = match serde_json::from_slice(&bytes) {
+                Ok(data) => data,
+                Err(_) if outside_root => continue,
+                Err(e) => {
+                    return Err(Validation(format!(
+                        "Invalid pending journal {}: {e}",
+                        journal.display()
+                    )))
+                }
+            };
+            if outside_root
+                && !data
+                    .files
+                    .iter()
+                    .any(|change| paths.contains(&dir.join(&change.path)))
+            {
+                continue;
+            }
             if data.version != 1 || data.files.is_empty() {
                 return Err(Validation(format!(
                     "Invalid pending journal {}",
@@ -385,11 +400,7 @@ impl YamlBatch {
                 "Model files changed while waiting, retry apply".into(),
             ));
         }
-        // Bound directory opens at the chosen project root; single-file opens still
-        // check same-owner ancestor directories so a nested file cannot silently
-        // overwrite an active multi-file project journal.
-        let boundary = (!dry_run && path.is_dir()).then_some(root);
-        let pending = pending(&paths, boundary)?;
+        let pending = pending(&paths, (!dry_run).then_some(root))?;
         let mut files = BTreeMap::new();
         for file in paths {
             // Only a retrying writer may use the physical, partially
@@ -627,7 +638,15 @@ fn try_atomic_exchange(a: &Path, b: &Path) -> io::Result<bool> {
         let ca = path_to_cstring(a)?;
         let cb = path_to_cstring(b)?;
         // SAFETY: ca and cb are valid NUL-terminated C strings.
-        let rc = unsafe { renameat2(AT_FDCWD, ca.as_ptr(), AT_FDCWD, cb.as_ptr(), RENAME_EXCHANGE) };
+        let rc = unsafe {
+            renameat2(
+                AT_FDCWD,
+                ca.as_ptr(),
+                AT_FDCWD,
+                cb.as_ptr(),
+                RENAME_EXCHANGE,
+            )
+        };
         if rc == 0 {
             return Ok(true);
         }
@@ -688,7 +707,15 @@ fn try_rename_noreplace(stage: &Path, file: &Path) -> io::Result<bool> {
         let cs = path_to_cstring(stage)?;
         let cf = path_to_cstring(file)?;
         // SAFETY: cs and cf are valid NUL-terminated C strings.
-        let rc = unsafe { renameat2(AT_FDCWD, cs.as_ptr(), AT_FDCWD, cf.as_ptr(), RENAME_NOREPLACE) };
+        let rc = unsafe {
+            renameat2(
+                AT_FDCWD,
+                cs.as_ptr(),
+                AT_FDCWD,
+                cf.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
         if rc == 0 {
             return Ok(true);
         }
@@ -729,6 +756,26 @@ fn try_rename_noreplace(stage: &Path, file: &Path) -> io::Result<bool> {
 }
 
 fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
+    replace_with(file, bytes, original, try_atomic_exchange, install_marker)
+}
+
+fn install_marker(stage: &Path, file: &Path) -> io::Result<()> {
+    if !try_rename_noreplace(stage, file)? {
+        // Hard linking is also exclusive and atomically exposes complete bytes.
+        // On unsupported storage fail before publishing any model changes.
+        fs::hard_link(stage, file)?;
+        fs::remove_file(stage)?;
+    }
+    Ok(())
+}
+
+fn replace_with(
+    file: &Path,
+    bytes: &[u8],
+    original: Option<&str>,
+    mut exchange: impl FnMut(&Path, &Path) -> io::Result<bool>,
+    install: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = file.parent().unwrap();
     let mut options = OpenOptions::new();
@@ -751,6 +798,7 @@ fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
+    let mut preserve_stage = false;
     let result = (|| -> Result<()> {
         handle.write_all(bytes)?;
         if original.is_some() {
@@ -760,14 +808,20 @@ fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
         handle.sync_all()?;
         drop(handle);
         if let Some(expected) = original {
-            if try_atomic_exchange(&stage, file)? {
+            if exchange(&stage, file)? {
                 // `stage` now points to the previous inode of `file`.
                 let previous = read_string_nofollow(&stage);
                 if previous.as_deref().ok() != Some(expected) {
                     // Concurrent external edit landed; swap back atomically so
                     // the user's edit survives (TLA+ EditSurvives).
-                    let _ = try_atomic_exchange(&stage, file);
-                    let _ = fs::remove_file(&stage);
+                    if !matches!(exchange(&stage, file), Ok(true)) {
+                        preserve_stage = true;
+                        return Err(Validation(format!(
+                            "Could not restore concurrent edit to {}. Recovery file: {}",
+                            file.display(),
+                            stage.display()
+                        )));
+                    }
                     return Err(Validation(format!(
                         "Model file changed, review and retry: {}",
                         file.display()
@@ -778,38 +832,12 @@ fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
                 check_file(file, expected)?;
                 fs::rename(&stage, file)?;
             }
-        } else if !try_rename_noreplace(&stage, file)? {
-            // Install the completed journal without replacing a marker
-            // that appeared after planning. Fall back to create_new when
-            // hard links are unsupported (e.g. FUSE/VirtioFS/FAT).
-            match fs::hard_link(&stage, file) {
-                Ok(()) => {
-                    fs::remove_file(&stage)?;
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-                    ) =>
-                {
-                    let mut opts = OpenOptions::new();
-                    opts.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        opts.mode(0o600);
-                    }
-                    let mut direct = opts.open(file)?;
-                    direct.write_all(bytes)?;
-                    direct.sync_all()?;
-                    let _ = fs::remove_file(&stage);
-                }
-                Err(e) => return Err(e.into()),
-            }
+        } else {
+            install(&stage, file)?;
         }
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && !preserve_stage {
         let _ = fs::remove_file(stage);
     }
     result?;
@@ -883,5 +911,64 @@ mod tests {
         assert_eq!(batch.files().len(), 1);
 
         let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn failed_restore_preserves_displaced_editor_file() {
+        let dir = temp_dir("restore");
+        let file = dir.join("a.yml");
+        fs::write(&file, "editor save").unwrap();
+        let mut displaced = None;
+        let result = replace_with(
+            &file,
+            b"generated",
+            Some("original"),
+            |stage, dest| {
+                if displaced.is_some() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                // Exercise the real filesystem even on targets without exchange.
+                let tmp = dir.join("swap");
+                fs::rename(dest, &tmp)?;
+                fs::rename(stage, dest)?;
+                fs::rename(tmp, stage)?;
+                displaced = Some(stage.to_path_buf());
+                Ok(true)
+            },
+            install_marker,
+        );
+        let recovery = displaced.unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains(recovery.to_str().unwrap()));
+        assert_eq!(fs::read_to_string(recovery).unwrap(), "editor save");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unsupported_marker_install_keeps_original_snapshot() {
+        let dir = temp_dir("unsupported");
+        let file = dir.join("a.yml");
+        let marker = dir.join(JOURNAL);
+        fs::write(&file, "models: []").unwrap();
+        let result = replace_with(
+            &marker,
+            b"complete journal",
+            None,
+            try_atomic_exchange,
+            |stage, destination| {
+                assert_eq!(fs::read(stage)?, b"complete journal");
+                assert!(!destination.exists());
+                Err(io::ErrorKind::Unsupported.into())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!marker.exists());
+        assert_eq!(
+            snapshot(std::slice::from_ref(&file)).unwrap()[&file],
+            "models: []"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

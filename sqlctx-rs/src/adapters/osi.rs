@@ -169,7 +169,7 @@ impl Adapter for OsiAdapter {
         let mut models: Vec<&Model> = graph.models().collect();
         models.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let semantic_model = export_semantic_model(&models, graph, &dialects);
+        let semantic_model = export_semantic_model(&models, graph, &dialects)?;
 
         let mut root = YamlMap::new();
         put(&mut root, "version", Yaml::String(export_version(graph)));
@@ -291,13 +291,14 @@ fn check_unsupported_runtime_extensions(obj: &JsonMap<String, Json>) -> Result<(
                 None => None,
             };
             if let Some(Json::Object(payload)) = parsed_data {
-                let is_runtime_bundle = payload
-                    .get("format")
-                    .and_then(Json::as_str)
-                    .is_some_and(|fmt| {
-                        fmt.eq_ignore_ascii_case("sqlctx.runtime")
-                            || fmt.eq_ignore_ascii_case("sidemantic.runtime")
-                    });
+                let is_runtime_bundle =
+                    payload
+                        .get("format")
+                        .and_then(Json::as_str)
+                        .is_some_and(|fmt| {
+                            fmt.eq_ignore_ascii_case("sqlctx.runtime")
+                                || fmt.eq_ignore_ascii_case("sidemantic.runtime")
+                        });
                 let has_security = payload.contains_key("security")
                     || payload.contains_key("required_filters")
                     || payload.contains_key("invariant_filters");
@@ -650,7 +651,11 @@ fn export_version(graph: &SemanticGraph) -> String {
     }
 }
 
-fn export_semantic_model(models: &[&Model], graph: &SemanticGraph, dialects: &[String]) -> Yaml {
+fn export_semantic_model(
+    models: &[&Model],
+    graph: &SemanticGraph,
+    dialects: &[String],
+) -> Result<Yaml> {
     let mut sm = YamlMap::new();
     put(&mut sm, "name", Yaml::String("semantic_model".to_string()));
     put(
@@ -718,20 +723,27 @@ fn export_semantic_model(models: &[&Model], graph: &SemanticGraph, dialects: &[S
     let mut graph_metrics: Vec<&Metric> = graph.metrics().collect();
     graph_metrics.sort_by(|a, b| a.name.cmp(&b.name));
     for metric in graph_metrics {
-        if model_owned.contains(metric.name.as_str()) || !exported_names.insert(metric.name.clone())
-        {
+        if model_owned.contains(metric.name.as_str()) {
             continue;
         }
         if let Some(metric_def) = export_metric(metric, None, dialects) {
-            metrics.push(metric_def);
+            if exported_names.insert(metric.name.clone()) {
+                metrics.push(metric_def);
+            }
         }
     }
+    // OSI has one metric namespace. Renaming an owner without rewriting
+    // derived expressions would bind references to the wrong measure.
+    let mut owners = std::collections::HashMap::new();
     for model in models {
         for metric in &model.metrics {
-            if !exported_names.insert(metric.name.clone()) {
-                continue;
-            }
             if let Some(metric_def) = export_metric(metric, Some(&model.name), dialects) {
+                if let Some(previous) = owners.insert(metric.name.as_str(), model.name.as_str()) {
+                    return Err(SqlctxError::Validation(format!(
+                        "OSI metric name conflict between '{previous}.{}' and '{}.{}'. Rename one of these measures before export.",
+                        metric.name, model.name, metric.name
+                    )));
+                }
                 metrics.push(metric_def);
             }
         }
@@ -740,7 +752,7 @@ fn export_semantic_model(models: &[&Model], graph: &SemanticGraph, dialects: &[S
         put(&mut sm, "metrics", Yaml::Sequence(metrics));
     }
 
-    Yaml::Mapping(sm)
+    Ok(Yaml::Mapping(sm))
 }
 
 fn export_dataset(model: &Model, dialects: &[String]) -> Yaml {
@@ -1689,5 +1701,27 @@ semantic_model:
 "#;
         let err = OsiAdapter::new().parse_str(yaml).unwrap_err();
         assert!(err.to_string().contains("runtime/security"), "{err}");
+    }
+
+    #[test]
+    fn export_reports_both_conflicting_model_metrics() {
+        let mut graph = SemanticGraph::new();
+        for name in ["orders", "returns"] {
+            graph
+                .add_model(
+                    Model::new(name, "id")
+                        .with_table(name)
+                        .with_metric(Metric::sum("total", "amount")),
+                )
+                .unwrap();
+        }
+        let error = OsiAdapter::new()
+            .export_string(&graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("orders.total") && error.contains("returns.total"),
+            "{error}"
+        );
     }
 }

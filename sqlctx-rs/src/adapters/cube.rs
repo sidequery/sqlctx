@@ -219,6 +219,32 @@ pub struct CubePreAggregation {
     #[serde(alias = "refreshKey")]
     pub refresh_key: Option<serde_yaml::Value>,
     pub sql: Option<String>,
+    #[serde(default)]
+    pub rollups: Vec<String>,
+    #[serde(default, alias = "unionWithSourceData")]
+    pub union_with_source_data: bool,
+    #[serde(alias = "buildRangeStart")]
+    pub build_range_start: Option<CubeBuildRange>,
+    #[serde(alias = "buildRangeEnd")]
+    pub build_range_end: Option<CubeBuildRange>,
+    #[serde(alias = "partitionGranularity")]
+    pub partition_granularity: Option<String>,
+    #[serde(default = "default_public", alias = "scheduledRefresh")]
+    pub scheduled_refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CubeBuildRange {
+    Query { sql: String },
+    Sql(String),
+}
+
+impl CubeBuildRange {
+    fn into_sql(self, cube_name: &str) -> String {
+        let (Self::Query { sql } | Self::Sql(sql)) = self;
+        rewrite_cube_qualifier(&sql, cube_name, Some("{model}"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,7 +480,12 @@ impl CubeDefinition {
             .collect();
         let mut dim_sql_map: std::collections::HashMap<String, String> = dimensions
             .iter()
-            .map(|d| (d.name.clone(), d.sql.clone().unwrap_or_else(|| d.name.clone())))
+            .map(|d| {
+                (
+                    d.name.clone(),
+                    d.sql.clone().unwrap_or_else(|| d.name.clone()),
+                )
+            })
             .collect();
 
         // Resolve dimension-to-dimension `${dim}` references (bounded to avoid cycles).
@@ -515,7 +546,7 @@ impl CubeDefinition {
             .pre_aggregations
             .into_iter()
             .map(|p| p.into_pre_aggregation(&self_name))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(Model {
             name: self.name,
@@ -547,12 +578,18 @@ impl CubeDefinition {
 }
 
 impl CubePreAggregation {
-    fn into_pre_aggregation(self, cube_name: &str) -> crate::core::PreAggregation {
+    fn into_pre_aggregation(self, cube_name: &str) -> Result<crate::core::PreAggregation> {
         use crate::core::{PreAggregation, PreAggregationType, RefreshKey};
         let preagg_type = match self.preagg_type.as_deref() {
             Some("originalSql" | "original_sql") => PreAggregationType::OriginalSql,
             Some("rollupLambda" | "rollup_lambda" | "lambda") => PreAggregationType::Lambda,
-            _ => PreAggregationType::Rollup,
+            Some("rollupJoin" | "rollup_join") => PreAggregationType::RollupJoin,
+            None | Some("rollup") => PreAggregationType::Rollup,
+            Some(kind) => {
+                return Err(SqlctxError::Validation(format!(
+                    "Unsupported Cube pre-aggregation type '{kind}'"
+                )))
+            }
         };
         let measures = (!self.measures.is_empty()).then(|| {
             self.measures
@@ -592,24 +629,34 @@ impl CubePreAggregation {
         let sql = self
             .sql
             .map(|s| rewrite_cube_qualifier(&s, cube_name, Some("{model}")));
-        PreAggregation {
+        let rollups = (!self.rollups.is_empty()).then(|| {
+            self.rollups
+                .iter()
+                .map(|r| strip_cube_member_prefix(r, cube_name))
+                .collect()
+        });
+        Ok(PreAggregation {
             name: self.name,
             preagg_type,
             sql,
-            rollups: None,
-            union_with_source_data: false,
+            rollups,
+            union_with_source_data: self.union_with_source_data,
             measures,
             dimensions,
             time_dimension,
             granularity: self.granularity,
-            partition_granularity: None,
-            build_range_start: None,
-            build_range_end: None,
-            scheduled_refresh: true,
+            partition_granularity: self.partition_granularity,
+            build_range_start: self
+                .build_range_start
+                .map(|bound| bound.into_sql(cube_name)),
+            build_range_end: self.build_range_end.map(|bound| bound.into_sql(cube_name)),
+            scheduled_refresh: self.scheduled_refresh,
             refresh_key,
             indexes: None,
-            meta: None,
-        }
+            // Preserve provenance per declaration, including when a native
+            // model inherits pre-aggregations from a Cube definition.
+            meta: Some(serde_json::json!({"cube": {"imported": true}})),
+        })
     }
 }
 
@@ -702,9 +749,8 @@ impl CubeMeasure {
             }
             (None, _) => None,
         };
-        let sql = raw_sql.map(|s| {
-            rewrite_cube_member_refs(&s, cube_name, dim_sql, measure_names, None)
-        });
+        let sql =
+            raw_sql.map(|s| rewrite_cube_member_refs(&s, cube_name, dim_sql, measure_names, None));
 
         // Convert filters
         let filters = self
@@ -1479,7 +1525,10 @@ cubes:
 "#;
         let models = CubeAdapter.parse_models(yaml).unwrap();
         let orders = &models[0];
-        assert_eq!(orders.get_dimension("id").unwrap().sql.as_deref(), Some("order_id"));
+        assert_eq!(
+            orders.get_dimension("id").unwrap().sql.as_deref(),
+            Some("order_id")
+        );
         assert_eq!(
             orders.get_dimension("taxed_amount").unwrap().sql.as_deref(),
             Some("(gross_amount - discount) * 1.1")
@@ -1507,8 +1556,14 @@ cubes:
         assert_eq!(orders.pre_aggregations.len(), 1);
         let preagg = &orders.pre_aggregations[0];
         assert_eq!(preagg.name, "main_rollup");
-        assert_eq!(preagg.measures.as_deref(), Some(&["total_revenue".to_string()][..]));
-        assert_eq!(preagg.dimensions.as_deref(), Some(&["country".to_string()][..]));
+        assert_eq!(
+            preagg.measures.as_deref(),
+            Some(&["total_revenue".to_string()][..])
+        );
+        assert_eq!(
+            preagg.dimensions.as_deref(),
+            Some(&["country".to_string()][..])
+        );
         assert_eq!(preagg.time_dimension.as_deref(), Some("created_at"));
         assert_eq!(preagg.granularity.as_deref(), Some("day"));
         assert_eq!(
@@ -1517,6 +1572,76 @@ cubes:
                 .as_ref()
                 .and_then(|rk| rk.every.as_deref()),
             Some("1 hour")
+        );
+    }
+
+    #[test]
+    fn cube_lambda_retains_live_rows_and_composed_rollups() {
+        let yaml = r#"
+cubes:
+  - name: orders
+    sql_table: raw_orders
+    dimensions:
+      - {name: id, sql: id, primary_key: true}
+      - {name: created, sql: created, type: time}
+    measures:
+      - {name: revenue, type: sum, sql: amount}
+    preAggregations:
+      - name: joined
+        type: rollupJoin
+        rollups: [CUBE.history, customers.names]
+        measures: [CUBE.revenue]
+      - name: live
+        type: rollupLambda
+        measures: [CUBE.revenue]
+        timeDimension: CUBE.created
+        granularity: day
+        rollups: [CUBE.history]
+        unionWithSourceData: true
+        scheduled_refresh: false
+        build_range_start: {sql: "'2025-01-01'"}
+        buildRangeEnd: {sql: "'2026-01-02 12:00:00'"}
+"#;
+        let graph = crate::config::load_from_string(yaml).unwrap();
+        let model = graph.get_model("orders").unwrap();
+        let joined = &model.pre_aggregations[0];
+        assert_eq!(
+            joined.preagg_type,
+            crate::core::PreAggregationType::RollupJoin
+        );
+        assert_eq!(
+            joined.rollups.as_ref().unwrap(),
+            &["history", "customers.names"]
+        );
+        let live = &model.pre_aggregations[1];
+        assert!(live.union_with_source_data && !live.scheduled_refresh);
+        assert_eq!(live.build_range_start.as_deref(), Some("'2025-01-01'"));
+        assert_eq!(live.rollups.as_ref().unwrap(), &["history"]);
+        let query = crate::SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_use_preaggregations(true);
+        let sql = crate::SqlGenerator::new(&graph).generate(&query).unwrap();
+        assert!(
+            sql.contains("orders_preagg_live") && !sql.contains("orders_preagg_joined"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("UNION ALL") && sql.contains("raw_orders"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(">= DATE_TRUNC") && sql.contains("2026-01-02"),
+            "{sql}"
+        );
+        let unbounded = yaml.replace(
+            "        buildRangeEnd: {sql: \"'2026-01-02 12:00:00'\"}",
+            "",
+        );
+        let graph = crate::config::load_from_string(&unbounded).unwrap();
+        let sql = crate::SqlGenerator::new(&graph).generate(&query).unwrap();
+        assert!(
+            sql.contains("raw_orders") && !sql.contains("used_preagg=true"),
+            "{sql}"
         );
     }
 }

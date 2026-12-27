@@ -205,8 +205,7 @@ mod tests {
             DialectType::Redshift,
             DialectType::BigQuery,
         ] {
-            let normalized =
-                normalize_transpiled(generated, source, DialectType::DuckDB).unwrap();
+            let normalized = normalize_transpiled(generated, source, DialectType::DuckDB).unwrap();
             let expression = projection(&normalized);
             let arguments = date_function(&expression, "DATE_DIFF", "day");
             assert_eq!(arguments.len(), 2);

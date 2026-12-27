@@ -625,7 +625,8 @@ fn load_sources_with_metadata(
     let mut explicit_rel_models: HashSet<String> = HashSet::new();
     let mut merged_graph_metadata: Option<serde_json::Value> = None;
     let mut all_metric_scopes: HashMap<String, String> = HashMap::new();
-    let mut any_strict_metric_scope = false;
+    let mut scoped_models = HashSet::new();
+    let mut scoped_metrics = HashSet::new();
 
     for (path, content) in sources {
         let ext = Path::new(&path)
@@ -667,6 +668,9 @@ fn load_sources_with_metadata(
                             model.name
                         )));
                     }
+                    if strict_metric_scope {
+                        scoped_models.insert(model.name.clone());
+                    }
                     if explicit_relationships {
                         explicit_rel_models.insert(model.name.clone());
                     }
@@ -686,9 +690,11 @@ fn load_sources_with_metadata(
                 all_table_calculations.extend(table_calculations);
                 all_explores.extend(explores);
                 all_saved_queries.extend(saved_queries);
+                if strict_metric_scope {
+                    scoped_metrics.extend(graph_metrics.iter().map(|metric| metric.name.clone()));
+                }
                 all_graph_metrics.extend(graph_metrics);
                 all_metric_scopes.extend(metric_scopes);
-                any_strict_metric_scope |= strict_metric_scope;
                 merge_graph_metadata(&mut merged_graph_metadata, graph_metadata);
             }
             Some("sql") => {
@@ -770,8 +776,15 @@ fn load_sources_with_metadata(
         }
     }
     register_graph_metrics(&mut graph, &all_graph_metrics)?;
-    if any_strict_metric_scope || !all_metric_scopes.is_empty() {
-        graph.set_metric_scopes(all_metric_scopes)?;
+    if !scoped_models.is_empty() || !scoped_metrics.is_empty() {
+        if scoped_models.len() == model_order.len()
+            && all_top_level_metrics.is_empty()
+            && scoped_metrics.len() == all_graph_metrics.len()
+        {
+            graph.set_metric_scopes(all_metric_scopes)?;
+        } else {
+            graph.set_mixed_metric_scopes(all_metric_scopes, scoped_models, scoped_metrics)?;
+        }
     }
     for parameter in all_top_level_parameters {
         graph.add_parameter(parameter)?;
@@ -849,36 +862,34 @@ fn detect_format(content: &str) -> Result<ConfigFormat> {
         }
     };
     let version = root.get("version").and_then(serde_yaml::Value::as_str);
-    Ok(
-        if version == Some("0.3.0.dev0") {
-            ConfigFormat::Ossie
-        } else if root.contains_key("cubes")
-            || root
-                .get("views")
-                .and_then(serde_yaml::Value::as_sequence)
-                .is_some_and(|views| {
-                    views.iter().any(|view| {
-                        view.get("cubes").is_some()
-                            || view.get("includes").is_some()
-                            || view.get("extends").is_some()
-                    })
+    Ok(if version == Some("0.3.0.dev0") {
+        ConfigFormat::Ossie
+    } else if root.contains_key("cubes")
+        || root
+            .get("views")
+            .and_then(serde_yaml::Value::as_sequence)
+            .is_some_and(|views| {
+                views.iter().any(|view| {
+                    view.get("cubes").is_some()
+                        || view.get("includes").is_some()
+                        || view.get("extends").is_some()
                 })
-        {
-            ConfigFormat::Cube
-        } else if root.contains_key("ontology_mappings") {
-            ConfigFormat::Osi
-        } else if root.contains_key("semantic_model") {
-            if matches!(version, Some("0.1.1" | "0.2.0.dev0")) {
-                ConfigFormat::Ossie
-            } else {
-                ConfigFormat::Osi
-            }
-        } else if root.contains_key("datasets") {
+            })
+    {
+        ConfigFormat::Cube
+    } else if root.contains_key("ontology_mappings") {
+        ConfigFormat::Osi
+    } else if root.contains_key("semantic_model") {
+        if matches!(version, Some("0.1.1" | "0.2.0.dev0")) {
             ConfigFormat::Ossie
         } else {
-            ConfigFormat::Sqlctx
-        },
-    )
+            ConfigFormat::Osi
+        }
+    } else if root.contains_key("datasets") {
+        ConfigFormat::Ossie
+    } else {
+        ConfigFormat::Sqlctx
+    })
 }
 
 /// Parse content based on detected format
@@ -1000,24 +1011,67 @@ fn substitute_env_vars(content: &str) -> String {
         .into_owned()
 }
 
-fn substitute_env_vars_in_yaml_value(value: &mut serde_yaml::Value) {
+fn substitute_env_vars_in_yaml_value(value: &mut serde_yaml::Value, field: Option<&str>) {
+    use serde_yaml::Value;
     match value {
-        serde_yaml::Value::String(text) => {
-            *text = substitute_env_vars(text);
+        Value::String(text) if text.contains('$') => {
+            let expanded = substitute_env_vars(text);
+            if expanded == *text {
+                return;
+            }
+            // Only convert scalar slots with a declared non-string type.
+            // Never parse an environment value as a YAML document.
+            let typed = match field {
+                Some(
+                    "active"
+                    | "public"
+                    | "default_to_today"
+                    | "auto_dimensions"
+                    | "declared_is_time"
+                    | "union_with_source_data"
+                    | "scheduled_refresh"
+                    | "incremental"
+                    | "access",
+                ) => expanded
+                    .trim()
+                    .to_ascii_lowercase()
+                    .parse::<bool>()
+                    .ok()
+                    .map(Value::Bool),
+                Some(
+                    "version" | "periods" | "ttl_seconds" | "ttlSeconds" | "limit" | "offset"
+                    | "window_size",
+                ) => expanded.trim().parse::<i64>().ok().map(Value::from),
+                Some("percentile") => expanded
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|number| number.is_finite())
+                    .map(Value::from),
+                _ => None,
+            };
+            *value = typed.unwrap_or(Value::String(expanded));
         }
-        serde_yaml::Value::Sequence(items) => {
+        Value::Sequence(items) => {
             for item in items {
-                substitute_env_vars_in_yaml_value(item);
+                substitute_env_vars_in_yaml_value(item, field);
             }
         }
-        serde_yaml::Value::Mapping(mapping) => {
-            for (_, v) in mapping.iter_mut() {
-                substitute_env_vars_in_yaml_value(v);
+        Value::Mapping(mapping) => {
+            for (key, v) in mapping.iter_mut() {
+                let child = match field {
+                    // Arbitrary metadata and parameter maps can contain names
+                    // identical to schema fields and must remain literal.
+                    Some(
+                        "metadata" | "meta" | "parameter_values" | "default_value"
+                        | "allowed_values",
+                    ) => field,
+                    _ => key.as_str(),
+                };
+                substitute_env_vars_in_yaml_value(v, child);
             }
         }
-        serde_yaml::Value::Tagged(tagged) => {
-            substitute_env_vars_in_yaml_value(&mut tagged.value);
-        }
+        Value::Tagged(tagged) => substitute_env_vars_in_yaml_value(&mut tagged.value, field),
         _ => {}
     }
 }
@@ -1033,7 +1087,7 @@ fn parse_content_with_extends(content: &str, format: ConfigFormat) -> Result<Par
         ConfigFormat::Sqlctx => {
             let mut root: serde_yaml::Value = serde_yaml::from_str(content)
                 .map_err(|e| SqlctxError::Validation(format!("YAML parse error: {e}")))?;
-            substitute_env_vars_in_yaml_value(&mut root);
+            substitute_env_vars_in_yaml_value(&mut root, None);
             let serialized = serde_yaml::to_string(&root)
                 .map_err(|e| SqlctxError::Validation(format!("YAML serialize error: {e}")))?;
             parse_literal_content_with_extends(&serialized, format)
@@ -1585,6 +1639,16 @@ fn walkdir_within(
         } else if kind.is_file() {
             files.push(path);
         } else if kind.is_symlink() {
+            // Only source links participate in loading. Do not follow an
+            // unrelated linked directory, README or dangling log file.
+            if !super::yaml_transaction::is_yaml(&path)
+                && !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+            {
+                continue;
+            }
             let canonical_target = fs::canonicalize(&path).map_err(|e| {
                 SqlctxError::Validation(format!(
                     "Refusing unresolved symlink {}: {e}",
@@ -2730,6 +2794,18 @@ sql_segments: |
         let outside = base.join("secret.yml");
         fs::create_dir_all(&root).unwrap();
         fs::write(&outside, "secret: true\n").unwrap();
+        fs::write(
+            root.join("orders.yml"),
+            "models: [{name: orders, table: orders, primary_key: id}]",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("README")).unwrap();
+        std::os::unix::fs::symlink(base.join("missing"), root.join("old.log")).unwrap();
+        std::os::unix::fs::symlink(&base, root.join("shared")).unwrap();
+        assert!(load_from_directory(&root)
+            .unwrap()
+            .get_model("orders")
+            .is_some());
         std::os::unix::fs::symlink(&outside, root.join("leak.yml")).unwrap();
 
         let err = walkdir(&root).unwrap_err();
@@ -2775,5 +2851,91 @@ models:
             "newline content should stay inside the description string scalar"
         );
         std::env::remove_var("SQLCTX_TEST_INJECT_NEWLINE");
+    }
+
+    #[test]
+    fn native_env_substitution_preserves_declared_scalar_types() {
+        std::env::set_var("SQLCTX_RS_TYPED_FALSE", "false");
+        let yaml = r#"
+version: ${SQLCTX_RS_MISSING_VERSION:-1}
+models:
+  - name: orders
+    table: orders
+    description: $SQLCTX_RS_TYPED_FALSE
+    metadata: {active: $SQLCTX_RS_TYPED_FALSE}
+    dimensions:
+      - name: region
+        public: $SQLCTX_RS_TYPED_FALSE
+    relationships:
+      - name: customers
+        active: ${SQLCTX_RS_MISSING_ACTIVE:-true}
+        type: many_to_one
+        foreign_key: customer_id
+  - name: customers
+    table: customers
+    primary_key: id
+parameters:
+  - name: start_date
+    type: date
+    default_to_today: ${SQLCTX_RS_MISSING_TODAY:-false}
+"#;
+        let loaded = load_from_string(yaml);
+        std::env::remove_var("SQLCTX_RS_TYPED_FALSE");
+        let graph = loaded.unwrap();
+        let orders = graph.get_model("orders").unwrap();
+        assert_eq!(orders.description.as_deref(), Some("false"));
+        assert_eq!(orders.metadata.as_ref().unwrap()["active"], "false");
+        assert!(!orders.get_dimension("region").unwrap().public);
+        assert!(orders.get_relationship("customers").unwrap().active);
+        assert!(!graph.get_parameter("start_date").unwrap().default_to_today);
+    }
+
+    #[test]
+    fn mixed_imports_preserve_native_composite_fanout_and_metric_ownership() {
+        let native = r#"
+models:
+  - name: orders
+    table: raw_orders
+    primary_key: [store_id, order_id]
+    metrics:
+      - {name: revenue, agg: sum, sql: amount}
+    relationships:
+      - {name: items, type: one_to_many, foreign_key: [store_id, order_id]}
+  - name: items
+    table: raw_items
+    primary_key: id
+    dimensions:
+      - {name: category, type: categorical}
+"#;
+        let imported = r#"
+version: 0.3.0.dev0
+name: reporting
+datasets:
+  - name: expenses
+    source: raw_expenses
+    fields:
+      - {name: amount, expression: {sql: amount}}
+    metrics:
+      - {name: total, expression: {sql: "SUM(amount)"}}
+"#;
+        let mut sources = vec![("native.yml".to_owned(), native.to_owned())];
+        let before = load_literal_sources_with_metadata(sources.clone())
+            .unwrap()
+            .graph;
+        sources.push(("report.yml".to_owned(), imported.to_owned()));
+        let mixed = load_literal_sources_with_metadata(sources).unwrap().graph;
+        let query = crate::SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_dimensions(vec!["items.category".into()]);
+        let sql = crate::SqlGenerator::new(&before).generate(&query).unwrap();
+        assert!(sql.contains("__fanout_rank"), "{sql}");
+        let mixed_sql = crate::SqlGenerator::new(&mixed).generate(&query).unwrap();
+        assert!(
+            mixed_sql.contains("__fanout_rank") && !mixed_sql.contains("expenses"),
+            "{mixed_sql}"
+        );
+        assert_eq!(mixed.metric_owner("expenses.total"), Some("expenses"));
+        assert!(mixed.strict_metric("expenses.total"));
+        assert!(!mixed.strict_model("orders"));
     }
 }

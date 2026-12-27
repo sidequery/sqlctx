@@ -846,16 +846,14 @@ pub(super) fn try_generate(
     generator: &SqlGenerator<'_>,
     query: &SemanticQuery,
 ) -> Result<Option<String>> {
-    let has_osi_calculation = query.metrics.iter().any(|reference| {
-        generator
-            .graph
-            .get_metric(reference)
-            .is_some_and(is_osi_model_calculation)
+    let scoped_calculation = query.metrics.iter().any(|reference| {
+        generator.graph.strict_metric(reference)
+            || generator
+                .graph
+                .get_metric(reference)
+                .is_some_and(is_osi_model_calculation)
     });
-    if query.metrics.is_empty()
-        || (!generator.graph.has_strict_metric_scope() && !has_osi_calculation)
-        || local_aggregates(generator.graph, query)
-    {
+    if !scoped_calculation || local_aggregates(generator.graph, query) {
         return Ok(None);
     }
     generate_populations(generator, query, false)

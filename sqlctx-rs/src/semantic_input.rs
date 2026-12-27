@@ -1710,9 +1710,11 @@ fn prepare_query_expressions(
             // planners and table calculations bind these names before rendering
             // SQL identifiers; quoting here changes the lookup key.
             let render_reference = |reference: &str| {
-                // A selected name bypasses dialect parsing. Carry PostgreSQL's
-                // default NULL ordering through the DuckDB intermediate plan.
+                // Selected names bypass transpilation. Pin source defaults
+                // before any specialized planner consumes this order.
                 let suffix = match (dialect, suffix.as_str()) {
+                    (source, "DESC") if dialects::sorts_nulls_low(source) => "DESC NULLS LAST",
+                    (source, "" | "ASC") if dialects::sorts_nulls_low(source) => "ASC NULLS FIRST",
                     (DialectType::PostgreSQL, "DESC") => "DESC NULLS FIRST",
                     (DialectType::PostgreSQL, "" | "ASC") => "ASC NULLS LAST",
                     (_, other) => other,

@@ -796,9 +796,12 @@ fn format_parameter_value_in_dialect(
     }
 
     match parameter.parameter_type {
-        ParameterType::String | ParameterType::Date => Ok(
-            crate::semantic_input::dialects::string_literal(&yaml_value_to_python_str(value), dialect),
-        ),
+        ParameterType::String | ParameterType::Date => {
+            Ok(crate::semantic_input::dialects::string_literal(
+                &yaml_value_to_python_str(value),
+                dialect,
+            ))
+        }
         ParameterType::Number => match value {
             serde_yaml::Value::Number(v) => {
                 if let Some(f) = v.as_f64() {
@@ -935,8 +938,7 @@ fn build_runtime_context(
 }
 
 fn rewrite_items_in_jinja_tags(template_str: &str) -> String {
-    let tag_re =
-        Regex::new(r"(\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\})").expect("valid jinja tag regex");
+    let tag_re = Regex::new(r"(\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\})").expect("valid jinja tag regex");
     let items_re = Regex::new(r"([A-Za-z_][A-Za-z0-9_\.]*)\.items\(\)")
         .expect("valid template items() compatibility regex");
     tag_re
@@ -5484,14 +5486,13 @@ impl SqlctxRuntime {
                 }
 
                 let foreign_key_columns = relationship.foreign_key_columns();
-                let referenced_table = relationship.related_model().to_string();
-                let referenced_model =
-                    self.graph.get_model(&referenced_table).ok_or_else(|| {
-                        SqlctxError::Validation(format!(
-                            "referenced model '{}' not found while generating catalog metadata",
-                            referenced_table
-                        ))
-                    })?;
+                let referenced_table = relationship.related_model();
+                let referenced_model = self.graph.get_model(referenced_table).ok_or_else(|| {
+                    SqlctxError::Validation(format!(
+                        "referenced model '{}' not found while generating catalog metadata",
+                        referenced_table
+                    ))
+                })?;
                 let referenced_columns = if relationship.primary_key.is_some()
                     || relationship.primary_key_columns.is_some()
                 {
@@ -5638,7 +5639,11 @@ fn collect_metric_models(
                 }
             }
             for col in extract_column_references_from_expr(sql) {
-                refs.push(col);
+                // Bare inputs of a simple aggregation belong to its physical
+                // source. A namesake measure elsewhere is not a dependency.
+                if metric.r#type != MetricType::Simple || col.contains('.') {
+                    refs.push(col);
+                }
             }
         }
         for dep in extract_dependencies_with_context(metric, Some(graph), None) {
@@ -6023,7 +6028,12 @@ pub fn validate_query_references(
     for dim_ref in dimensions {
         let mut dim_ref_for_lookup = dim_ref.clone();
         let mut valid_grain = None;
-        if let Some((base_ref, granularity)) = dim_ref.rsplit_once("__") {
+        let exact = dim_ref.split_once('.').is_some_and(|(model, name)| {
+            graph
+                .get_model(model)
+                .is_some_and(|model| model.get_dimension(name).is_some())
+        });
+        if let Some((base_ref, granularity)) = dim_ref.rsplit_once("__").filter(|_| !exact) {
             if !matches!(
                 granularity,
                 "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year"
@@ -6083,6 +6093,24 @@ pub fn validate_query_references(
         }
     }
 
+    // Latest Ossie plans a population for each measure home. Only dimensions
+    // shared by those populations need to be reachable from every home.
+    if !metrics.is_empty()
+        && graph.uses_ossie_wide_planner()
+        && !crate::semantic_input::policies::active(graph)
+        && !crate::semantic_input::required_filters::active(graph)
+    {
+        if errors.is_empty() {
+            let query = SemanticQuery::new()
+                .with_metrics(metrics.to_vec())
+                .with_dimensions(dimensions.to_vec());
+            if let Err(error) = SqlGenerator::new(graph).generate(&query) {
+                errors.push(error.to_string());
+            }
+        }
+        return errors;
+    }
+
     let mut model_names: BTreeSet<String> = BTreeSet::new();
     let mut visited = HashSet::new();
     for metric_ref in metrics {
@@ -6114,11 +6142,7 @@ pub fn validate_query_references(
         }
     }
     for dim_ref in dimensions {
-        let dim_ref_base = dim_ref
-            .rsplit_once("__")
-            .map(|(value, _)| value)
-            .unwrap_or(dim_ref);
-        if let Some((model_name, _)) = dim_ref_base.split_once('.') {
+        if let Some((model_name, _)) = dim_ref.split_once('.') {
             model_names.insert(model_name.to_string());
         }
     }
@@ -7428,7 +7452,7 @@ FROM orders
             "duckdb",
         )
         .unwrap();
-        assert!(sql.contains("SUM(DISTINCT"));
+        assert!(sql.contains("LIST(DISTINCT"));
         assert!(sql.contains("orders_cte.order_id"));
     }
 
@@ -9278,7 +9302,12 @@ models:
         // from_yaml must NOT expand process env vars
         let runtime = SqlctxRuntime::from_yaml(yaml).unwrap();
         assert_eq!(
-            runtime.graph().get_model("orders").unwrap().table.as_deref(),
+            runtime
+                .graph()
+                .get_model("orders")
+                .unwrap()
+                .table
+                .as_deref(),
             Some("${HOME}")
         );
 
@@ -9440,5 +9469,65 @@ models:
             errs.iter().any(|e| e.contains("No join path")),
             "expected join path error, got {errs:?}"
         );
+    }
+
+    #[test]
+    fn simple_measure_physical_inputs_do_not_pull_in_namesake_metrics() {
+        let source = r#"
+models:
+  - name: orders
+    table: orders
+    primary_key: id
+  - name: returns
+    table: returns
+    primary_key: id
+    metrics:
+      - {name: discount, agg: sum, sql: amount}
+metrics:
+  - {name: net_sales, agg: sum, sql: "orders.gross - discount"}
+"#;
+        let runtime = SqlctxRuntime::from_yaml(source).unwrap();
+        let metrics = vec!["net_sales".to_string()];
+        assert_eq!(
+            runtime.find_models_for_query(&[], &metrics),
+            BTreeSet::from(["orders".to_string()])
+        );
+        assert!(runtime.validate_query_references(&metrics, &[]).is_empty());
+        let sql = compile_with_yaml_query(source, "metrics: [net_sales]").unwrap();
+        assert!(!sql.contains("returns"), "{sql}");
+    }
+
+    #[test]
+    fn independent_ossie_totals_agree_with_wide_planner() {
+        let source = r#"
+version: 0.3.0.dev0
+name: sales
+datasets:
+  - name: orders
+    source: raw_orders
+    fields:
+      - {name: amount, expression: {sql: amount}}
+    metrics:
+      - {name: total, expression: {sql: "SUM(amount)"}}
+  - name: returns
+    source: raw_returns
+    fields:
+      - {name: amount, expression: {sql: amount}}
+    metrics:
+      - {name: total, expression: {sql: "SUM(amount)"}}
+"#;
+        let query = "metrics: [orders.total, returns.total]";
+        let sql = compile_with_yaml_query(source, query).unwrap();
+        assert!(
+            sql.contains("raw_orders") && sql.contains("raw_returns"),
+            "{sql}"
+        );
+        let errors = validate_query_with_yaml(source, query).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let invalid = "metrics: [orders.total, returns.total]\ndimensions: [orders.amount]";
+        assert!(compile_with_yaml_query(source, invalid).is_err());
+        assert!(!validate_query_with_yaml(source, invalid)
+            .unwrap()
+            .is_empty());
     }
 }

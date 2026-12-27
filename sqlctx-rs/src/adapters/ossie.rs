@@ -890,8 +890,10 @@ impl OssieForwardAdapter {
                 }
             }
             if let Some(revision) = profile.schema_revision.as_deref() {
-                profile.identifier =
-                    format!("{}:{}@{revision}", profile.consumer_profile, profile.schema_version);
+                profile.identifier = format!(
+                    "{}:{}@{revision}",
+                    profile.consumer_profile, profile.schema_version
+                );
             }
         }
         if kind == Some(DocumentKind::Logical) {
@@ -1365,12 +1367,28 @@ fn validate_latest_variants(root: &Value, draft: bool, diagnostics: &mut Vec<Oss
         match value {
             Value::Object(object) => {
                 for child in object.values() {
-                    check(child, label, owner, fields, metrics, draft, from_nonportable)?;
+                    check(
+                        child,
+                        label,
+                        owner,
+                        fields,
+                        metrics,
+                        draft,
+                        from_nonportable,
+                    )?;
                 }
             }
             Value::Array(values) => {
                 for child in values {
-                    check(child, label, owner, fields, metrics, draft, from_nonportable)?;
+                    check(
+                        child,
+                        label,
+                        owner,
+                        fields,
+                        metrics,
+                        draft,
+                        from_nonportable,
+                    )?;
                 }
             }
             _ => {}

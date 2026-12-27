@@ -3007,7 +3007,11 @@ model orders from orders (
             SEGMENT has_semi AS label = 'a;b' AND path = 'C:\';
         "#;
         let model = parse_sql_model(sql).unwrap();
-        let seg = model.segments.iter().find(|s| s.name == "has_semi").unwrap();
+        let seg = model
+            .segments
+            .iter()
+            .find(|s| s.name == "has_semi")
+            .unwrap();
         assert_eq!(seg.sql, "label = 'a;b' AND path = 'C:\\'");
 
         // Quote-aware strip_line_comment keeps `--` inside string literals.

@@ -216,7 +216,10 @@ fn render_row_filter_in_dialect(
             }
         };
         let mut captured = formatter_outputs.lock().map_err(|_| {
-            Error::new(ErrorKind::InvalidOperation, "policy rendering state poisoned")
+            Error::new(
+                ErrorKind::InvalidOperation,
+                "policy rendering state poisoned",
+            )
         })?;
         let marker = format!("{formatter_prefix}val_{}_end", captured.len());
         captured.push(CapturedPolicyOutput {
@@ -271,7 +274,9 @@ fn replace_policy_markers(
             let start = *offsets
                 .get(token.span.start)
                 .ok_or("Invalid SQL token span")?;
-            let end = *offsets.get(token.span.end).ok_or("Invalid SQL token span")?;
+            let end = *offsets
+                .get(token.span.end)
+                .ok_or("Invalid SQL token span")?;
             Ok((start, end))
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
@@ -309,6 +314,17 @@ fn replace_policy_markers(
                 | TokenType::EscapeString
         ) {
             let raw = sql.get(start..end).ok_or("Invalid SQL token span")?;
+            // A complete placeholder owns its SQL type, including NULL.
+            // Interpolated fragments still share a single escaped string.
+            if token.token_type == TokenType::String
+                && raw
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .is_some_and(|s| s.trim() == output.marker)
+            {
+                replacements.insert((start, end), output.sql.clone());
+                continue;
+            }
             if matches!(
                 token.token_type,
                 TokenType::ByteString | TokenType::EscapeString
@@ -612,5 +628,16 @@ mod tests {
             evaluate_access(&AccessRule::Expression(huge_list), Some(&user)),
             Err(PolicyError::AccessExpression { detail, .. }) if detail.contains("fuel")
         ));
+    }
+
+    #[test]
+    fn quoted_complete_placeholders_preserve_sql_types() {
+        let user =
+            attributes(json!({"cutoff": null, "enabled": true, "id": 7, "region": "O'Brien"}));
+        let sql = render_row_filter(
+            "closed_at IS '{{ user.cutoff }}' AND enabled = '{{ user.enabled }}' AND id = '{{ user.id }}' AND region = ' {{ user.region }} ' AND code LIKE '{{ user.id }}%'",
+            &user,
+        ).unwrap();
+        assert_eq!(sql, "closed_at IS NULL AND enabled = TRUE AND id = 7 AND region = 'O''Brien' AND code LIKE '7%'");
     }
 }

@@ -25,7 +25,7 @@ impl SqlGenerator<'_> {
             // queries already lower complete filters in the aggregate planner.
             if metric.sql_is_complete
                 && !metric.filters.is_empty()
-                && !self.graph.has_strict_metric_scope()
+                && !self.graph.strict_model(model_name)
                 && matches!(parse_semantic_expression(metric.sql_expr())?,
                     Expression::Sum(aggregate)
                         | Expression::Avg(aggregate)

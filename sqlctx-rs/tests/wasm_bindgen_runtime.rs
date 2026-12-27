@@ -623,7 +623,7 @@ sql: revenue / cost
         "duckdb",
     )
     .unwrap();
-    assert!(symmetric_sql.contains("SUM(DISTINCT"));
+    assert!(symmetric_sql.contains("LIST(DISTINCT ROW(orders_cte.order_id, orders_cte.amount)"));
     assert!(symmetric_sql.contains("orders_cte.order_id"));
     assert!(wasm_needs_symmetric_aggregate("one_to_many", true));
     assert!(!wasm_needs_symmetric_aggregate("many_to_one", true));

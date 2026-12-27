@@ -50,6 +50,38 @@ impl JoinStep {
         Ok(chars.into_iter().collect())
     }
 
+    // Limit commutation to two qualified columns. In particular never
+    // normalize whitespace or swap operands inside SQL strings/comments.
+    fn same_condition(left: Option<&str>, right: Option<&str>) -> bool {
+        let (Some(left), Some(right)) = (left, right) else {
+            return left.is_none() && right.is_none();
+        };
+        if left.trim() == right.trim() {
+            return true;
+        }
+        static EQUALITY: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+            let column = r#"\{(?:from|to)\}\s*\.\s*(?:[a-zA-Z_][a-zA-Z_0-9]*|"(?:[^"]|"")+")"#;
+            regex::Regex::new(&format!(r"^\s*({column})\s*=\s*({column})\s*$")).unwrap()
+        });
+        let (Some(a), Some(b)) = (EQUALITY.captures(left), EQUALITY.captures(right)) else {
+            return false;
+        };
+        (a[1] == b[2] && a[2] == b[1]) || (a[1] == b[1] && a[2] == b[2])
+    }
+
+    fn equivalent(&self, other: &Self) -> bool {
+        self.from_model == other.from_model
+            && self.to_model == other.to_model
+            && self.relationship_type == other.relationship_type
+            && self.edge_id == other.edge_id
+            && Self::same_condition(
+                self.custom_condition.as_deref(),
+                other.custom_condition.as_deref(),
+            )
+            && (self.custom_condition.is_some()
+                || (self.from_keys == other.from_keys && self.to_keys == other.to_keys))
+    }
+
     /// Check if this join step causes fan-out (row multiplication)
     /// Fan-out occurs when joining from "one" side to "many" side
     pub fn causes_fan_out(&self) -> bool {
@@ -127,6 +159,10 @@ pub struct SemanticGraph {
     /// Explicit scope supplied by a semantic handoff, independent of SQL references.
     metric_owners: HashMap<String, String>,
     strict_metric_scope: bool,
+    // Mixed directories retain each imported declaration's original scope
+    // without changing native models in the same graph.
+    scoped_models: HashSet<String>,
+    scoped_metrics: HashSet<String>,
 }
 
 impl SemanticGraph {
@@ -147,8 +183,32 @@ impl SemanticGraph {
         Ok(())
     }
 
+    pub(crate) fn set_mixed_metric_scopes(
+        &mut self,
+        owners: HashMap<String, String>,
+        models: HashSet<String>,
+        metrics: HashSet<String>,
+    ) -> Result<()> {
+        self.set_metric_scopes(owners)?;
+        self.strict_metric_scope = false;
+        self.scoped_models = models;
+        self.scoped_metrics = metrics;
+        Ok(())
+    }
+
+    pub(crate) fn strict_model(&self, model: &str) -> bool {
+        self.strict_metric_scope
+            || self
+                .scoped_models
+                .contains(self.role_models.get(model).map_or(model, String::as_str))
+    }
+
+    pub(crate) fn strict_metric(&self, metric: &str) -> bool {
+        self.strict_metric_scope || self.scoped_metrics.contains(metric)
+    }
+
     pub fn metric_owner(&self, metric: &str) -> Option<&str> {
-        if self.strict_metric_scope {
+        if self.strict_metric(metric) {
             return self.metric_owners.get(metric).map(String::as_str);
         }
         // File imports and persisted catalogs retain dataset ownership on the declaration.
@@ -196,6 +256,18 @@ impl SemanticGraph {
                 models: owners.join(", "),
             }),
         }
+    }
+
+    pub(crate) fn uses_ossie_wide_planner(&self) -> bool {
+        !self.models.is_empty()
+            && self.models().all(|model| {
+                crate::adapters::ossie::supports_dataset_metrics(
+                    model
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata["ossie_schema_revision"].as_str()),
+                )
+            })
     }
 
     pub fn has_strict_metric_scope(&self) -> bool {
@@ -796,9 +868,6 @@ impl SemanticGraph {
                     continue;
                 }
                 let is_role = depth > 0 || rel.target_model.is_some();
-                if is_role && depth > 0 && path_models.contains(rel.related_model()) {
-                    continue;
-                }
                 let target = if depth > 0 || (rel.target_model.is_some() && counts[&rel.name] > 1) {
                     format!("{instance}${}", rel.name)
                 } else if rel.target_model.is_some() {
@@ -837,14 +906,18 @@ impl SemanticGraph {
                         }
                     }
                     instances.push((target.clone(), rel.related_model().to_string()));
+                    // A repeated canonical model still denotes a new relationship
+                    // instance (e.g. sales_rep$manager). Register its incoming
+                    // edge, but stop expanding that branch of the cycle.
                     let mut next_path = path_models.clone();
-                    next_path.insert(rel.related_model().to_string());
-                    pending.push_back((
-                        target.clone(),
-                        rel.related_model().to_string(),
-                        depth + 1,
-                        next_path,
-                    ));
+                    if next_path.insert(rel.related_model().to_string()) || depth == 0 {
+                        pending.push_back((
+                            target.clone(),
+                            rel.related_model().to_string(),
+                            depth + 1,
+                            next_path,
+                        ));
+                    }
                 }
                 relationships.insert((instance.clone(), rel.name.clone()), target);
             }
@@ -1108,8 +1181,10 @@ impl SemanticGraph {
                                 .filter(|_| reverse.r#type != RelationshipType::Cross)
                                 .filter(|sql| sql.contains("{from}") || sql.contains("{to}"));
                             if reverse_sql.is_some() || rev_custom.is_some() {
-                                return reverse_sql.as_deref().map(str::trim)
-                                    == rev_custom.map(|s| s.trim());
+                                return JoinStep::same_condition(
+                                    reverse_sql.as_deref(),
+                                    rev_custom.map(String::as_str),
+                                );
                             }
                             let rev_fk = reverse.foreign_key_columns();
                             let rev_pk = if reverse.primary_key.is_some()
@@ -1222,11 +1297,9 @@ impl SemanticGraph {
                 }
                 for &to in &names {
                     match self.find_join_path_with_context(from, to, Some(required)) {
-                        Err(SqlctxError::NoJoinPath { .. } | SqlctxError::AmbiguousJoinPath { .. })
-                            if from != root =>
-                        {
-                            continue
-                        }
+                        Err(
+                            SqlctxError::NoJoinPath { .. } | SqlctxError::AmbiguousJoinPath { .. },
+                        ) if from != root => continue,
                         path => paths.push(path?),
                     }
                 }
@@ -1262,40 +1335,49 @@ impl SemanticGraph {
             return Ok(JoinPath { steps: Vec::new() });
         }
 
-        let mut queue = VecDeque::from([(
-            from.to_string(),
-            Vec::<JoinStep>::new(),
-            HashSet::from([from.to_string()]),
+        // All parents at distance d are processed before any child at
+        // d+1. Each child needs only the best context score at its shortest
+        // distance, one predecessor and whether that optimum is ambiguous.
+        struct Route {
+            distance: usize,
+            penalty: usize,
+            incoming: Option<JoinStep>,
+            ambiguous: bool,
+        }
+        let mut routes = HashMap::from([(
+            from.to_owned(),
+            Route {
+                distance: 0,
+                penalty: 0,
+                incoming: None,
+                ambiguous: false,
+            },
         )]);
-        let mut best_dist: HashMap<String, usize> = HashMap::from([(from.to_string(), 0)]);
-        let mut shortest = None;
-        let mut candidates = Vec::<Vec<JoinStep>>::new();
-        while let Some((current, path, visited)) = queue.pop_front() {
-            if shortest.is_some_and(|length| path.len() >= length) {
-                continue;
+        let mut queue = VecDeque::from([from.to_owned()]);
+        while let Some(current) = queue.pop_front() {
+            if current == to {
+                break;
             }
-            if best_dist
-                .get(&current)
-                .is_some_and(|&best| path.len() > best)
-            {
-                continue;
-            }
+            let parent = &routes[&current];
+            let distance = parent.distance + 1;
+            let parent_penalty = parent.penalty;
+            let ambiguous = parent.ambiguous;
             for (target, from_keys, to_keys, rel_type, custom_sql, edge_id) in
                 self.adjacency.get(&current).into_iter().flatten()
             {
-                if visited.contains(target) {
-                    continue;
-                }
-                let next_len = path.len() + 1;
-                if target != to
-                    && best_dist
-                        .get(target)
-                        .is_some_and(|&best| next_len > best)
+                let penalty = parent_penalty
+                    + usize::from(
+                        target != to
+                            && query_models.is_some_and(|context| !context.contains(target)),
+                    );
+                let existing = routes.get_mut(target);
+                if existing
+                    .as_ref()
+                    .is_some_and(|route| (route.distance, route.penalty) < (distance, penalty))
                 {
                     continue;
                 }
-                let mut next_path = path.clone();
-                next_path.push(JoinStep {
+                let step = JoinStep {
                     from_model: current.clone(),
                     to_model: target.clone(),
                     from_key: from_keys.first().cloned().unwrap_or_default(),
@@ -1305,58 +1387,53 @@ impl SemanticGraph {
                     relationship_type: rel_type.clone(),
                     edge_id: edge_id.clone(),
                     custom_condition: custom_sql.clone(),
-                });
-                if target == to {
-                    shortest = Some(next_path.len());
-                    let equivalent = |candidate: &Vec<JoinStep>| {
-                        candidate.len() == next_path.len()
-                            && candidate.iter().zip(&next_path).all(|(left, right)| {
-                                left.from_model == right.from_model
-                                    && left.to_model == right.to_model
-                                    && left.relationship_type == right.relationship_type
-                                    && left.edge_id == right.edge_id
-                                    && left.custom_condition.as_deref().map(str::trim)
-                                        == right.custom_condition.as_deref().map(str::trim)
-                                    && (left.custom_condition.is_some()
-                                        || (left.from_keys == right.from_keys
-                                            && left.to_keys == right.to_keys))
-                            })
-                    };
-                    if !candidates.iter().any(equivalent) {
-                        candidates.push(next_path);
+                };
+                if let Some(route) = existing {
+                    if route.penalty == penalty {
+                        route.ambiguous |= ambiguous
+                            || route
+                                .incoming
+                                .as_ref()
+                                .is_none_or(|prior| !step.equivalent(prior));
+                    } else {
+                        route.penalty = penalty;
+                        route.incoming = Some(step);
+                        route.ambiguous = ambiguous;
                     }
                 } else {
-                    best_dist.entry(target.clone()).or_insert(next_len);
-                    let mut next_visited = visited.clone();
-                    next_visited.insert(target.clone());
-                    queue.push_back((target.clone(), next_path, next_visited));
+                    routes.insert(
+                        target.clone(),
+                        Route {
+                            distance,
+                            penalty,
+                            incoming: Some(step),
+                            ambiguous,
+                        },
+                    );
+                    queue.push_back(target.clone());
                 }
             }
         }
-        if let Some(context) = query_models {
-            let score = |path: &Vec<JoinStep>| {
-                path.iter()
-                    .take(path.len().saturating_sub(1))
-                    .filter(|step| !context.contains(&step.to_model))
-                    .count()
-            };
-            if let Some(best) = candidates.iter().map(score).min() {
-                candidates.retain(|path| score(path) == best);
-            }
-        }
-        match candidates.len() {
-            0 => Err(SqlctxError::NoJoinPath {
+        let Some(route) = routes.get(to) else {
+            return Err(SqlctxError::NoJoinPath {
                 from: from.into(),
                 to: to.into(),
-            }),
-            1 => Ok(JoinPath {
-                steps: candidates.remove(0),
-            }),
-            _ => Err(SqlctxError::AmbiguousJoinPath {
+            });
+        };
+        if route.ambiguous {
+            return Err(SqlctxError::AmbiguousJoinPath {
                 from: from.into(),
                 to: to.into(),
-            }),
+            });
         }
+        let mut steps = Vec::with_capacity(route.distance);
+        let mut cursor = to;
+        while let Some(step) = &routes[cursor].incoming {
+            steps.push(step.clone());
+            cursor = &step.from_model;
+        }
+        steps.reverse();
+        Ok(JoinPath { steps })
     }
 
     /// Parse a qualified reference (model.field) and return (model_name, field_name, granularity)
@@ -2543,5 +2620,116 @@ mod tests {
         let required = HashSet::from(["root".into(), "left".into(), "right".into()]);
         let paths = graph.population_paths(&required, Some("root")).unwrap();
         assert!(!paths.is_empty());
+    }
+
+    #[test]
+    fn repeated_employee_role_keeps_terminal_manager_edge() {
+        let mut graph = SemanticGraph::new();
+        graph
+            .add_model(
+                Model::new("employees", "id")
+                    .with_table("staff")
+                    .with_relationship(role("manager", "employees", "manager_id")),
+            )
+            .unwrap();
+        graph
+            .add_model(
+                Model::new("orders", "id")
+                    .with_table("orders")
+                    .with_relationship(role("sales_rep", "employees", "rep_id")),
+            )
+            .unwrap();
+        let path = graph.find_join_path("orders", "sales_rep$manager").unwrap();
+        assert_eq!(path.steps.len(), 2);
+        assert_eq!(path.steps[0].from_key, "rep_id");
+        assert_eq!(path.steps[1].from_key, "manager_id");
+        assert!(graph.get_model("sales_rep$manager$manager").is_none());
+    }
+
+    #[test]
+    fn reciprocal_equality_joins_deduplicate_only_matching_columns() {
+        for field in ["customer_id", "buyer_id"] {
+            let mut graph = SemanticGraph::new();
+            graph
+                .add_model(
+                    Model::new("orders", "id")
+                        .with_table("orders")
+                        .with_relationship(
+                            Relationship::many_to_one("customers")
+                                .with_condition("{from}.customer_id = {to}.id"),
+                        ),
+                )
+                .unwrap();
+            graph
+                .add_model(
+                    Model::new("customers", "id")
+                        .with_table("customers")
+                        .with_relationship(
+                            Relationship::one_to_many("orders")
+                                .with_condition(format!("{{from}}.id={{to}}.{field}")),
+                        ),
+                )
+                .unwrap();
+            for (a, b) in [("orders", "customers"), ("customers", "orders")] {
+                let path = graph.find_join_path(a, b);
+                if field == "customer_id" {
+                    assert_eq!(path.unwrap().steps.len(), 1);
+                } else {
+                    assert!(matches!(path, Err(SqlctxError::AmbiguousJoinPath { .. })));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layered_diamonds_propagate_ties_and_preferred_routes() {
+        let mut graph = SemanticGraph::new();
+        let mut context = HashSet::new();
+        // Many equally short paths, but only two alternatives per layer.
+        for i in 0..24 {
+            let next = format!("hub{}", i + 1);
+            let left = format!("left{i}");
+            let right = format!("right{i}");
+            context.insert(left.clone());
+            for branch in [&left, &right] {
+                graph
+                    .add_model(
+                        Model::new(branch.clone(), "id")
+                            .with_table(branch.clone())
+                            .with_relationship(Relationship::many_to_one(next.clone())),
+                    )
+                    .unwrap();
+            }
+            let hub = format!("hub{i}");
+            graph
+                .add_model(
+                    Model::new(hub.clone(), "id")
+                        .with_table(hub)
+                        .with_relationship(Relationship::many_to_one(left))
+                        .with_relationship(Relationship::many_to_one(right)),
+                )
+                .unwrap();
+        }
+        graph
+            .add_model(Model::new("hub24", "id").with_table("end_table"))
+            .unwrap();
+        assert!(matches!(
+            graph.find_join_path("hub0", "hub24"),
+            Err(SqlctxError::AmbiguousJoinPath { .. })
+        ));
+        let preferred = graph
+            .find_join_path_with_context("hub0", "hub24", Some(&context))
+            .unwrap();
+        assert_eq!(preferred.steps.len(), 48);
+        assert!(preferred
+            .steps
+            .iter()
+            .step_by(2)
+            .all(|s| context.contains(&s.to_model)));
+        context.remove("left0");
+        assert!(matches!(
+            graph.find_join_path_with_context("hub0", "hub24", Some(&context)),
+            Err(SqlctxError::AmbiguousJoinPath { .. })
+        ));
     }
 }

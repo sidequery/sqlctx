@@ -202,15 +202,7 @@ pub(super) fn resolve_population<'a>(
         && policies
             .values()
             .all(|policy| policy.security.is_none() && policy.invariant_filters.is_empty())
-        && graph.models().next().is_some()
-        && graph.models().all(|model| {
-            crate::adapters::ossie::supports_dataset_metrics(
-                model
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata["ossie_schema_revision"].as_str()),
-            )
-        });
+        && graph.uses_ossie_wide_planner();
     if !independent_ossie_populations {
         for path in
             graph.population_paths(&query_models, query.consumption_base_model.as_deref())?
@@ -492,7 +484,11 @@ impl<'a> Population<'a> {
                 if let Some(reference) = metric.base_metric.as_deref() {
                     self.metric(reference, owner.as_deref())?;
                 }
-                if let Some(sql) = metric.window_expression.as_deref().filter(|sql| *sql != "*") {
+                if let Some(sql) = metric
+                    .window_expression
+                    .as_deref()
+                    .filter(|sql| *sql != "*")
+                {
                     self.expression(sql, owner.as_deref())?;
                 }
                 if let Some(sql) = metric.sql.as_deref().filter(|sql| *sql != "*") {
@@ -531,11 +527,14 @@ impl<'a> Population<'a> {
         if let Some((model, name)) = reference.split_once('.') {
             let model = canonical_qualifier(self.graph, model);
             self.add_model(model);
-            let name = base_field(name);
             if let Some(sql) = self
                 .graph
                 .get_model(model)
-                .and_then(|definition| definition.get_dimension(name))
+                .and_then(|definition| {
+                    definition
+                        .get_dimension(name)
+                        .or_else(|| definition.get_dimension(base_field(name)))
+                })
                 .and_then(|dimension| dimension.sql.clone())
             {
                 self.expression(&sql, Some(model))?;
@@ -665,12 +664,23 @@ fn check_visibility(
             }
         }
     }
+    let check_dimension = |model: &str, name: &str| -> Result<()> {
+        check(model, name)?;
+        // A real time projection must also honor the base dimension's
+        // visibility. An exact public name does not invent a missing base.
+        let base = base_field(name);
+        if base != name
+            && graph
+                .get_model(canonical_qualifier(graph, model))
+                .is_some_and(|definition| definition.get_dimension(base).is_some())
+        {
+            check(model, base)?;
+        }
+        Ok(())
+    };
     for reference in &query.dimensions {
         if let Some((model, name)) = reference.split_once('.') {
-            check(model, name)?;
-            if name.contains("__") {
-                check(model, base_field(name))?;
-            }
+            check_dimension(model, name)?;
         } else {
             let matching_models: Vec<&String> = candidates
                 .iter()
@@ -687,10 +697,7 @@ fn check_visibility(
                 }
             } else {
                 for model in matching_models {
-                    check(model, reference)?;
-                    if reference.contains("__") {
-                        check(model, base_field(reference))?;
-                    }
+                    check_dimension(model, reference)?;
                 }
             }
         }
@@ -1128,12 +1135,10 @@ fn source_predicate(
             }
             if postgres && matches!(kind, Some("date_diff" | "function")) {
                 let is_date_diff = kind == Some("date_diff")
-                    || fields["function"]["name"]
-                        .as_str()
-                        .is_some_and(|name| {
-                            name.eq_ignore_ascii_case("date_diff")
-                                || name.eq_ignore_ascii_case("datediff")
-                        });
+                    || fields["function"]["name"].as_str().is_some_and(|name| {
+                        name.eq_ignore_ascii_case("date_diff")
+                            || name.eq_ignore_ascii_case("datediff")
+                    });
                 if is_date_diff {
                     let expression = serde_json::from_value(value.clone())
                         .map_err(|error| SqlctxError::SqlParse(error.to_string()))?;
@@ -1623,10 +1628,7 @@ mod tests {
         })])
         .unwrap();
         let query = SemanticQuery::new().with_metrics(vec!["orders.revenue".into()]);
-        let user = json!({"tenant": "{model}"})
-            .as_object()
-            .unwrap()
-            .clone();
+        let user = json!({"tenant": "{model}"}).as_object().unwrap().clone();
         let prepared = prepare(
             &graph,
             &policies,
@@ -1651,20 +1653,25 @@ mod tests {
         cum.base_metric = Some("orders.revenue".into());
         graph.add_metric(cum).unwrap();
 
-        let policies = decode(&[
-            json!({
-                "name": "orders",
-                "invariant_filters": null,
-                "security": {
-                    "row_filters": ["region = current_setting('app.tenant')"]
-                }
-            }),
-        ])
+        let policies = decode(&[json!({
+            "name": "orders",
+            "invariant_filters": null,
+            "security": {
+                "row_filters": ["region = current_setting('app.tenant')"]
+            }
+        })])
         .unwrap();
         let query = SemanticQuery::new().with_metrics(vec!["running_rev".into()]);
         // Missing attributes must fail closed because cumulative metric discovers `orders`.
         assert!(matches!(
-            prepare(&graph, &policies, &query, None, false, DialectType::PostgreSQL),
+            prepare(
+                &graph,
+                &policies,
+                &query,
+                None,
+                false,
+                DialectType::PostgreSQL
+            ),
             Err(SqlctxError::Security(_))
         ));
         // With user attributes, generic PG function current_setting must succeed.
@@ -1679,5 +1686,25 @@ mod tests {
         )
         .unwrap();
         assert!(prepared.row_filters.contains_key("orders"));
+    }
+
+    #[test]
+    fn exact_public_double_underscore_dimension_needs_no_base() {
+        let source = r#"
+models:
+  - name: orders
+    table: raw_orders
+    primary_key: id
+    dimensions:
+      - {name: literal__month, type: categorical, sql: category}
+    metrics:
+      - {name: total, agg: count}
+"#;
+        let query = "metrics: [orders.total]\ndimensions: [orders.literal__month]\nenforce_visibility: true";
+        let sql = crate::runtime::compile_with_yaml_query(source, query).unwrap();
+        assert!(sql.contains("category"), "{sql}");
+        assert!(crate::runtime::validate_query_with_yaml(source, query)
+            .unwrap()
+            .is_empty());
     }
 }

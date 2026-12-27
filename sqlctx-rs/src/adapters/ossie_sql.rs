@@ -177,9 +177,7 @@ fn ansi_value_frames(sql: &str) -> Result<String, String> {
                 if matches!(text_upper.as_str(), "ROWS" | "RANGE" | "GROUPS") {
                     has_frame = true;
                 }
-                if current.token_type == TokenType::OrderBy
-                    || text_upper == "ORDER"
-                {
+                if current.token_type == TokenType::OrderBy || text_upper == "ORDER" {
                     ordered = true;
                 }
             }
@@ -804,9 +802,7 @@ fn week_trunc_ast(date: Expression, target: DialectType) -> Expression {
         Expression::Function(Box::new(Function::new(
             "DATEADD",
             vec![
-                Expression::Var(Box::new(Var {
-                    this: "day".into(),
-                })),
+                Expression::Var(Box::new(Var { this: "day".into() })),
                 Expression::Sub(Box::new(BinaryOp::new(
                     Expression::number(1),
                     Expression::Function(Box::new(Function::new(

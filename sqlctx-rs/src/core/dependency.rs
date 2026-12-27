@@ -739,7 +739,10 @@ pub fn check_circular_dependencies(
     use std::collections::HashMap;
 
     // Build adjacency list with owned strings, preserving model context and normalizing keys.
-    let known_keys: HashSet<String> = metrics.iter().map(|(name, _)| (*name).to_string()).collect();
+    let known_keys: HashSet<String> = metrics
+        .iter()
+        .map(|(name, _)| (*name).to_string())
+        .collect();
     let mut adj: HashMap<String, HashSet<String>> = HashMap::new();
 
     for (name, metric) in metrics {

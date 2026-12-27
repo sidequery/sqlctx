@@ -392,7 +392,12 @@ mod tests {
 
     #[test]
     fn snowflake_rejects_non_ascii_octal_and_hex_escapes() {
-        for sql in [r"SELECT '\200'", r"SELECT '\377'", r"SELECT '\x80'", r"SELECT '\xFF'"] {
+        for sql in [
+            r"SELECT '\200'",
+            r"SELECT '\377'",
+            r"SELECT '\x80'",
+            r"SELECT '\xFF'",
+        ] {
             assert!(source_sql(sql, DialectType::Snowflake).is_err(), "{sql}");
         }
         for (sql, expected) in [(r"SELECT '\177'", "\x7f"), (r"SELECT '\x7f'", "\x7f")] {

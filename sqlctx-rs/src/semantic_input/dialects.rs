@@ -384,6 +384,13 @@ pub(crate) fn generate_preserving_null_order(
         .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
 }
 
+pub(super) fn sorts_nulls_low(dialect: DialectType) -> bool {
+    matches!(
+        dialect,
+        DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL
+    )
+}
+
 fn collect_source_null_order_defaults(value: &Value, defaults: &mut Vec<bool>) {
     match value {
         Value::Object(fields) => {
@@ -451,10 +458,7 @@ fn transpile(sql: &str, source: DialectType, target: DialectType) -> Result<Stri
     // those defaults after Dialect::transpile so all dialect-specific
     // normalizations (such as BigQuery DATE_DIFF) remain intact.
     if target == DialectType::DuckDB
-        && matches!(
-            source,
-            DialectType::BigQuery | DialectType::MySQL | DialectType::TSQL
-        )
+        && sorts_nulls_low(source)
         && sql.to_ascii_uppercase().contains("ORDER")
     {
         if let Ok(source_ast) = parse(&sql, source) {
@@ -921,17 +925,8 @@ pub(crate) fn duckdb_table(table: &str) -> String {
         {
             return format!("{} AS {}", quote_dotted_table_parts(words[0]), words[2]);
         }
-        // Preserve space-separated table aliases like `orders o` or `analytics.orders o`
-        // (and quote hyphenated table parts like `my-proj.orders o`).
-        if words.len() == 2
-            && is_bare_sql_identifier(words[1])
-            && (words[0].contains('.')
-                || words[0].contains('-')
-                || (is_bare_sql_identifier(words[0])
-                    && words[1].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')))
-        {
-            return format!("{} AS {}", quote_dotted_table_parts(words[0]), words[1]);
-        }
+        // A bare physical name can include spaces. Only an explicit AS
+        // distinguishes a table alias from the last word of its name.
         quote_dotted_table_parts(table)
     } else {
         table.to_owned()
@@ -1402,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn ossie_adjust_sql_preserves_model_placeholder_and_duckdb_table_preserves_space_alias() {
+    fn ossie_adjust_sql_preserves_model_placeholder_and_duckdb_table_preserves_explicit_alias() {
         let adjusted = ossie_adjust_sql(
             "{model}.xs[0]",
             DialectType::Snowflake,
@@ -1410,7 +1405,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(adjusted, "{model}.xs[1]", "{adjusted}");
-        assert_eq!(duckdb_table("my-proj.orders o"), "\"my-proj\".orders AS o");
-        assert_eq!(duckdb_table("orders o"), "orders AS o");
+        assert_eq!(
+            duckdb_table("my-proj.orders AS o"),
+            "\"my-proj\".orders AS o"
+        );
+        assert_eq!(duckdb_table("orders as o"), "orders AS o");
+        assert_eq!(duckdb_table("sales history"), "\"sales history\"");
+        assert_eq!(
+            duckdb_table("warehouse.sales history"),
+            "warehouse.\"sales history\""
+        );
+        assert_eq!(duckdb_table("my-proj.orders o"), "\"my-proj\".\"orders o\"");
+        assert_eq!(duckdb_table("orders o"), "\"orders o\"");
     }
 }

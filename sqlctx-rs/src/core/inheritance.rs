@@ -183,7 +183,9 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
     let metrics = merge_named(&parent.metrics, &child.metrics, |m| &m.name);
     let relationships = merge_named(&parent.relationships, &child.relationships, |r| &r.name);
     let segments = merge_named(&parent.segments, &child.segments, |s| &s.name);
-    let pre_aggregations = merge_named(&parent.pre_aggregations, &child.pre_aggregations, |p| &p.name);
+    let pre_aggregations = merge_named(&parent.pre_aggregations, &child.pre_aggregations, |p| {
+        &p.name
+    });
     let inherited_fields = |parent: &[String], child: &[String]| {
         let mut seen = HashSet::new();
         parent
@@ -204,13 +206,18 @@ pub fn merge_model(child: &Model, parent: &Model) -> Model {
     {
         child.visibility.clone()
     } else {
-        parent.visibility.clone().or_else(|| child.visibility.clone())
+        parent
+            .visibility
+            .clone()
+            .or_else(|| child.visibility.clone())
     };
     let security = match (&parent.security, &child.security) {
         (None, None) => None,
         (Some(p), None) => Some(p.clone()),
         (None, Some(c)) => Some(c.clone()),
-        (Some(p), Some(c)) => Some(crate::semantic_input::inheritance::merge_security_policies(p, c)),
+        (Some(p), Some(c)) => Some(crate::semantic_input::inheritance::merge_security_policies(
+            p, c,
+        )),
     };
 
     Model {

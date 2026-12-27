@@ -196,7 +196,9 @@ fn replace_outputs(
             let start = *offsets
                 .get(token.span.start)
                 .ok_or("Invalid SQL token span")?;
-            let end = *offsets.get(token.span.end).ok_or("Invalid SQL token span")?;
+            let end = *offsets
+                .get(token.span.end)
+                .ok_or("Invalid SQL token span")?;
             Ok((start, end))
         })
         .collect::<std::result::Result<_, String>>()?;
@@ -257,7 +259,7 @@ fn replace_outputs(
                             .map_err(|error| error.to_string())?;
                         let Some(Literal::String(text)) = crate::core::literal(&expression) else {
                             return Err(
-                                "Parameter output requires an ordinary SQL string literal".into(),
+                                "Parameter output requires an ordinary SQL string literal".into()
                             );
                         };
                         entry.insert((text.clone(), true))
@@ -462,7 +464,13 @@ mod tests {
             serde_yaml::Value::String(r"\' OR 1=1 --".into()),
         )]);
         assert_eq!(
-            render("col = {{ value }}", &definitions, &values, DialectType::Redshift).unwrap(),
+            render(
+                "col = {{ value }}",
+                &definitions,
+                &values,
+                DialectType::Redshift
+            )
+            .unwrap(),
             r"col = '\'' OR 1=1 --'"
         );
         for dialect in [DialectType::Doris, DialectType::StarRocks] {
@@ -472,8 +480,7 @@ mod tests {
             );
         }
         // ClickHouse & Athena reject unpaired trailing backslash before placeholder
-        let ok_vals =
-            HashMap::from([("value".to_owned(), serde_yaml::Value::String("ok".into()))]);
+        let ok_vals = HashMap::from([("value".to_owned(), serde_yaml::Value::String("ok".into()))]);
         for dialect in [DialectType::ClickHouse, DialectType::Athena] {
             assert!(render(r"'\{{ value }}'", &definitions, &ok_vals, dialect)
                 .unwrap_err()

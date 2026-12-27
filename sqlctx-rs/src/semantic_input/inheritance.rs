@@ -106,7 +106,11 @@ fn strip_mustache(expr: &str) -> &str {
     }
 }
 
-fn merge_security_json(parent: Option<Value>, child: Option<Value>, name: &str) -> Result<Option<Value>> {
+fn merge_security_json(
+    parent: Option<Value>,
+    child: Option<Value>,
+    name: &str,
+) -> Result<Option<Value>> {
     let parent = parent.filter(|v| !v.is_null());
     let child = child.filter(|v| !v.is_null());
     match (parent, child) {

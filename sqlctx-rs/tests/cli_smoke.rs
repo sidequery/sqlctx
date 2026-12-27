@@ -821,6 +821,19 @@ fn cli_preagg_apply_resumes_one_generation_across_nested_files() {
         .unwrap()
         .pre_aggregations
         .is_empty());
+    assert!(sqlctx::config::YamlBatch::open(&root.join("nested"), false).is_err());
+    // A single file beside the marker cannot complete a batch on its own,
+    // even if its physical changes were already published.
+    fs::write(&returns, &after_returns).unwrap();
+    assert!(sqlctx::config::YamlBatch::open(&returns, false).is_err());
+    assert!(marker.exists());
+    assert!(sqlctx::load_from_file(&returns)
+        .unwrap()
+        .get_model("returns")
+        .unwrap()
+        .pre_aggregations
+        .is_empty());
+    fs::write(&returns, model("returns")).unwrap();
     assert!(!apply(&orders).status.success());
     let dry_run = Command::new(env!("CARGO_BIN_EXE_sqlctx"))
         .args(["preagg", "apply", "--models"])
