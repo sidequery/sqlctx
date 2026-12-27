@@ -20,3 +20,11 @@ def output_child(directory: Path, name: str) -> Path:
     if not is_within(path, directory):
         raise ValueError(f"Output path escapes destination: {path}")
     return path
+
+
+def duckdb_file_url(path: str | Path) -> str:
+    """Encode a raw file path, including literal percent escapes, exactly once."""
+    from urllib.parse import quote
+
+    encoded = quote(str(path), safe="/:\\")
+    return f"duckdb:///{encoded}"

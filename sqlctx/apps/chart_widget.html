@@ -44,6 +44,14 @@ html, body {
 const root = document.getElementById('chart-root')
 const specEl = document.getElementById('vega-spec')
 
+function showError(prefix, err) {
+  const div = document.createElement('div')
+  div.className = 'error'
+  const message = err && typeof err === 'object' && 'message' in err ? err.message : String(err)
+  div.textContent = `${prefix}: ${message}`
+  root.replaceChildren(div)
+}
+
 try {
   const spec = JSON.parse(specEl.textContent)
   spec.width = 'container'
@@ -54,11 +62,17 @@ try {
   const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches
   const theme = prefersDark ? 'dark' : undefined
 
-  vegaEmbed(root, spec, {
+  const embedOptions = {
     actions: { export: true, source: false, compiled: false, editor: false },
     theme,
-  }).catch(err => {
-    root.innerHTML = `<div class="error">Chart render error: ${err.message}</div>`
+    ast: true,
+  }
+  if (window.vegaInterpreter?.expressionInterpreter) {
+    embedOptions.expr = window.vegaInterpreter.expressionInterpreter
+  }
+
+  vegaEmbed(root, spec, embedOptions).catch(err => {
+    showError('Chart render error', err)
   })
 
   // Resize on container changes
@@ -68,6 +82,6 @@ try {
   })
   ro.observe(root)
 } catch (err) {
-  root.innerHTML = `<div class="error">Invalid chart data: ${err.message}</div>`
+  showError('Invalid chart data', err)
 }
 </script>

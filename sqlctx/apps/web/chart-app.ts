@@ -21,11 +21,18 @@ function cleanupChart() {
   }
 }
 
+function showStatus(className: string, message: string) {
+  const el = document.createElement("div");
+  el.className = className;
+  el.textContent = message;
+  container.replaceChildren(el);
+}
+
 function renderChart(vegaSpec: Record<string, unknown>) {
   cleanupChart();
   const generation = ++renderGeneration;
 
-  container.innerHTML = "";
+  container.replaceChildren();
   const isFullscreen = currentDisplayMode === "fullscreen";
   document.documentElement.classList.toggle("fullscreen", isFullscreen);
 
@@ -70,7 +77,8 @@ function renderChart(vegaSpec: Record<string, unknown>) {
     .catch((error: Error) => {
       if (generation !== renderGeneration) return;
       lastSpec = null;
-      container.innerHTML = `<div class="error">Chart render error: ${error.message}</div>`;
+      const message = error instanceof Error ? error.message : String(error);
+      showStatus("error", `Chart render error: ${message}`);
     });
 }
 
@@ -127,7 +135,7 @@ app.ontoolresult = (result: CallToolResult) => {
   } else {
     cleanupChart();
     lastSpec = null;
-    container.innerHTML = '<div class="error">No chart data in tool result</div>';
+    showStatus("error", "No chart data in tool result");
   }
 };
 
@@ -135,7 +143,7 @@ app.ontoolinput = () => {
   cleanupChart();
   lastSpec = null;
   ++renderGeneration;
-  container.innerHTML = '<div class="loading">Running query...</div>';
+  showStatus("loading", "Running query...");
 };
 
 app.onhostcontextchanged = (context: McpUiHostContext) => {

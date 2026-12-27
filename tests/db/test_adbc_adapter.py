@@ -69,10 +69,7 @@ def sqlite_adapter():
 
     adapter = ADBCAdapter(driver=SQLITE_DRIVER_NAME, uri=":memory:")
     yield adapter
-    try:
-        adapter.close()
-    except RuntimeError:
-        pass  # Ignore close errors from open statements
+    adapter.close()
 
 
 def test_adbc_adapter_init():
@@ -162,6 +159,18 @@ def test_adbc_adapter_close(sqlite_adapter):
     # After close, new queries should fail
     with pytest.raises(Exception):
         sqlite_adapter.execute("SELECT 1")
+
+
+def test_adbc_close_releases_partially_consumed_statements(sqlite_adapter):
+    first = sqlite_adapter.execute("select 1 union all select 2 union all select 3")
+    assert first.fetchone() == (1,)
+    assert first.fetchone() == (2,)
+    second = sqlite_adapter.execute("select 4 union all select 5")
+    assert second.fetchone() == (4,)
+    sqlite_adapter.close()
+    # Closing a result again after its adapter shuts down is harmless.
+    first.close()
+    second.close()
 
 
 def test_adbc_adapter_fetch_record_batch(sqlite_adapter):
@@ -450,10 +459,12 @@ class _FakeCursor:
         self.closed = False
 
     def fetchone(self):
-        return self.rows[0] if self.rows else None
+        return self.rows.pop(0) if self.rows else None
 
     def fetchall(self):
-        return list(self.rows)
+        rows = list(self.rows)
+        self.rows.clear()
+        return rows
 
     def close(self):
         self.closed = True
@@ -469,10 +480,14 @@ def test_adbc_result_fetch_helpers_close_cursor():
 
     from sqlctx.db.adbc import ADBCResult
 
-    cursor = _FakeCursor(rows=[(1,)], description=[("x",)], arrow_table=pa.table({"x": [1]}))
+    cursor = _FakeCursor(rows=[(1,), (2,)], description=[("x",)], arrow_table=pa.table({"x": [1, 2]}))
     result = ADBCResult(cursor)
     assert result.description == [("x",)]
     assert result.fetchone() == (1,)
+    assert cursor.closed is False
+    assert result.fetchone() == (2,)
+    assert cursor.closed is False
+    assert result.fetchone() is None
     assert cursor.closed is True
 
     cursor2 = _FakeCursor(rows=[(1,), (2,)])

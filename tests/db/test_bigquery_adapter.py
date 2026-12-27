@@ -290,7 +290,16 @@ def test_bigquery_fetch_record_batch():
     assert isinstance(reader, pa.RecordBatchReader)
 
 
-def test_bigquery_executemany_passes_parameter_sets():
+def test_bigquery_executemany_passes_parameter_sets(monkeypatch):
+    class FakeQueryJobConfig:
+        def __init__(self, *, query_parameters=None):
+            self.query_parameters = query_parameters
+
+    fake_bq = SimpleNamespace(QueryJobConfig=FakeQueryJobConfig)
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(cloud=SimpleNamespace(bigquery=fake_bq)))
+    monkeypatch.setitem(sys.modules, "google.cloud", SimpleNamespace(bigquery=fake_bq))
+    monkeypatch.setitem(sys.modules, "google.cloud.bigquery", fake_bq)
+
     adapter = BigQueryAdapter.__new__(BigQueryAdapter)
     calls = []
 
@@ -317,8 +326,10 @@ def test_bigquery_executemany_passes_parameter_sets():
     params = [[{"name": "a", "parameterType": "INT64", "parameterValue": 1}], [{"name": "a", "parameterValue": 2}]]
     adapter.executemany("SELECT @a", params)
 
-    assert calls[0]["query_parameters"] == params[0]
-    assert calls[1]["query_parameters"] == params[1]
+    assert isinstance(calls[0], FakeQueryJobConfig)
+    assert calls[0].query_parameters == params[0]
+    assert isinstance(calls[1], FakeQueryJobConfig)
+    assert calls[1].query_parameters == params[1]
 
 
 def test_bigquery_dialect():

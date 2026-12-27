@@ -74,59 +74,33 @@ class TestSemanticLayerAdapterInterface:
 class TestServerConnectionAdapterIntegration:
     """Tests for server connection handler using adapter."""
 
-    def test_connection_handler_uses_adapter_for_dml(self):
-        """Test that SemanticLayerConnection uses layer.adapter.execute for DML."""
+    def test_connection_handler_uses_adapter_for_dml(self, monkeypatch):
+        """Acknowledge SET locally, refuse writes, and submit only the read."""
         pytest.importorskip("riffq")
         pytest.importorskip("pyarrow")
 
-        from sqlctx.server.connection import SemanticLayerConnection
+        from sqlctx.server.connection import ReadOnlyError, SemanticLayerConnection
 
-        adapter_calls = []
+        with SemanticLayer(auto_register=False) as layer:
+            layer.adapter.execute("create table items (id integer)")
+            cursor = MagicMock(wraps=layer.adapter.cursor)
+            execute = MagicMock(wraps=layer.adapter.execute)
+            monkeypatch.setattr(layer.adapter, "cursor", cursor)
+            monkeypatch.setattr(layer.adapter, "execute", execute)
+            conn = SemanticLayerConnection(1, None, layer)
+            responses = []
+            conn.send_reader = lambda reader, callback: responses.append(reader.read_all().to_pydict())
 
-        # Create a mock layer with tracking adapter
-        class MockResult:
-            def fetch_record_batch(self):
-                import pyarrow as pa
+            conn._handle_query("SET client_encoding = 'UTF8'", lambda *_: None)
+            assert responses == [{"ok": []}]
+            with pytest.raises(ReadOnlyError):
+                conn._handle_query("insert into items values (1)", lambda *_: None)
+            cursor.assert_not_called()
+            execute.assert_not_called()
 
-                return pa.RecordBatchReader.from_batches(pa.schema([("ok", pa.int64())]), [])
-
-        class MockAdapter:
-            dialect = "duckdb"
-
-            def cursor(self):
-                # Each query runs on a per-request cursor; the mock delegates to itself
-                # so adapter_calls still records the SQL the handler executes.
-                return self
-
-            def execute(self, sql):
-                adapter_calls.append(sql)
-                return MockResult()
-
-        class MockGraph:
-            models = {}
-            metrics = []
-
-        class MockLayer:
-            adapter = MockAdapter()
-            graph = MockGraph()
-            dialect = "duckdb"
-
-        # Create connection handler
-        conn = SemanticLayerConnection(
-            connection_id=1,
-            executor=MagicMock(),
-            layer=MockLayer(),
-        )
-
-        # Mock send_reader
-        conn.send_reader = lambda reader, callback: callback(True)
-
-        # Test _handle_query directly for SET command
-        conn._handle_query("SET client_encoding = 'UTF8'", lambda x: None)
-
-        # Should have called adapter.execute
-        assert len(adapter_calls) > 0
-        assert "SELECT 1" in adapter_calls[0]
+            conn._handle_query("select count(*) as n from items", lambda *_: None)
+            cursor.assert_called_once_with()
+            assert responses == [{"ok": []}, {"n": [0]}]
 
     def test_connection_handler_uses_adapter_for_system_queries(self):
         """Test that system query handlers use layer.adapter.execute."""
@@ -244,65 +218,48 @@ class TestServerCatalogAdapterIntegration:
 
         from sqlctx.server.server import start_server
 
-        adapter_calls = []
-
-        class TrackingResult:
-            def __init__(self, rows):
-                self._rows = rows
-
-            def fetchall(self):
-                return self._rows
-
-        class TrackingAdapter:
-            dialect = "duckdb"
-
-            def execute(self, sql):
-                adapter_calls.append(sql)
-                if "information_schema.tables" in sql:
-                    return TrackingResult([("main", "test_table")])
-                if "information_schema.columns" in sql:
-                    return TrackingResult([("id", "INTEGER", "NO")])
-                return TrackingResult([])
-
-            @property
-            def raw_connection(self):
-                return MagicMock()
-
-        class FakeInnerServer:
-            def register_database(self, name):
-                pass
-
-            def register_schema(self, db, schema):
-                pass
-
-            def register_table(self, db, schema, table, columns):
-                pass
-
-        class FakeServer:
-            def __init__(self, *args, **kwargs):
-                self._server = FakeInnerServer()
-
-            def start(self, *args, **kwargs):
-                pass
-
-        monkeypatch.setattr("riffq.RiffqServer", FakeServer)
-
-        layer = SemanticLayer(connection="duckdb:///:memory:")
-        layer._adapter = TrackingAdapter()
-        layer.add_model(
-            Model(
-                name="orders",
-                table="test_table",
-                dimensions=[Dimension(name="id", sql="id", type="categorical")],
-                metrics=[Metric(name="count", agg="count")],
+        server = MagicMock()
+        monkeypatch.setattr("riffq.RiffqServer", lambda *args, **kwargs: server)
+        with SemanticLayer(auto_register=False) as layer:
+            layer.adapter.execute("create table test_table (id integer not null, label varchar)")
+            layer.adapter.execute("create table other_table (amount bigint)")
+            layer.add_model(
+                Model(
+                    name="orders",
+                    table="test_table",
+                    dimensions=[Dimension(name="id", sql="id", type="categorical")],
+                    metrics=[Metric(name="count", agg="count")],
+                )
             )
-        )
+            execute = MagicMock(wraps=layer.adapter.execute)
+            monkeypatch.setattr(layer.adapter, "execute", execute)
+            start_server(layer, port=5445)
 
-        start_server(layer, port=5445)
-
-        # Verify adapter was used for catalog queries
-        assert any("information_schema.tables" in sql for sql in adapter_calls)
-        assert any("information_schema.columns" in sql for sql in adapter_calls)
+            execute.assert_called_once()
+            assert "information_schema.columns" in execute.call_args.args[0]
+            register = server._server.register_table
+            register.assert_any_call(
+                "sqlctx",
+                "main",
+                "test_table",
+                [
+                    {"id": {"type": "integer", "nullable": False}},
+                    {"label": {"type": "text", "nullable": True}},
+                ],
+            )
+            register.assert_any_call(
+                "sqlctx", "main", "other_table", [{"amount": {"type": "bigint", "nullable": True}}]
+            )
+            register.assert_any_call(
+                "sqlctx",
+                "semantic_layer",
+                "orders",
+                [
+                    {"id": {"type": "text", "nullable": True}},
+                    {"count": {"type": "numeric", "nullable": True}},
+                ],
+            )
+            server.start.assert_called_once_with(catalog_emulation=False)
 
 
 class TestMCPServerAdapterIntegration:

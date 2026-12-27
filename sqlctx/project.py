@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from sqlctx.config import SqlctxConfig, build_connection_string, find_config, get_init_sql, load_config
-from sqlctx.paths import is_within
+from sqlctx.paths import duckdb_file_url, is_within
 
 
 class ProjectResolutionError(ValueError):
@@ -28,6 +28,23 @@ class ResolvedConnection:
     source: str
     database: Path | None = None
     init_sql: list[str] | None = None
+    duckdb_config: dict[str, str | bool | int | float] | None = None
+
+    def for_layer(self, *, init_sql: list[str] | None = None):
+        """Keep explicit project settings separate from untrusted connection URLs."""
+        if not self.duckdb_config:
+            return self.connection
+
+        from sqlctx.db.duckdb import DuckDBAdapter
+
+        config = dict(self.duckdb_config)
+        read_only = str(config.pop("read_only", False)).lower() in ("true", "1")
+        return DuckDBAdapter(
+            str(self.database) if self.database is not None else ":memory:",
+            read_only=read_only,
+            config=config or None,
+            init_sql=self.init_sql if init_sql is None else init_sql,
+        )
 
 
 def ensure_mutually_exclusive(
@@ -236,9 +253,11 @@ class ProjectContext:
                     init_sql=file_views,
                     source="--db",
                 )
-            return ResolvedConnection(connection=f"duckdb:///{path}", database=path, source="--db")
+            return ResolvedConnection(connection=duckdb_file_url(path), database=path, source="--db")
 
         if self.config is not None and self.config.connection is not None:
+            from sqlctx.config import DuckDBConnection
+
             database_path = None
             connection_string = build_connection_string(self.config)
             if connection_string.startswith("duckdb:///"):
@@ -251,6 +270,9 @@ class ProjectContext:
                 database=database_path,
                 init_sql=get_init_sql(self.config),
                 source="config",
+                duckdb_config=self.config.connection.config
+                if isinstance(self.config.connection, DuckDBConnection)
+                else None,
             )
 
         data_dirs = {self.root / "data": self.root}
@@ -278,7 +300,7 @@ class ProjectContext:
             raise ProjectResolutionError(f"Multiple databases found: {choices}; pass --db or --connection")
         if matches:
             path = matches[0]
-            return ResolvedConnection(connection=f"duckdb:///{path}", database=path, source="project data")
+            return ResolvedConnection(connection=duckdb_file_url(path), database=path, source="project data")
 
         # No database file: raw data files in data/ still make a queryable project.
         from sqlctx.datafiles import discover_data_files

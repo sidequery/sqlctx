@@ -65,7 +65,14 @@ def get_postgres_type_for_metric(agg: str) -> str:
         return "NUMERIC"  # Safe default
 
 
-def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_visibility: bool = False) -> dict:
+def get_catalog_metadata(
+    graph: SemanticGraph,
+    schema: str = "public",
+    enforce_visibility: bool = False,
+    *,
+    user_attributes: dict | None = None,
+    check_access: bool = False,
+) -> dict:
     """Export semantic layer as Postgres-compatible catalog metadata.
 
     This generates metadata that can be used to populate information_schema
@@ -80,8 +87,11 @@ def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_v
     Args:
         graph: Semantic graph to export
         schema: Schema name to use (default: 'public')
-        enforce_visibility: When True, omit dimensions/metrics whose ``public=False`` from
-            the exported columns (default: False)
+        enforce_visibility: When True, omit dimensions/metrics/keys whose ``public=False`` from
+            the exported catalog (default: False)
+        user_attributes: Caller attributes for evaluating ``SecurityPolicy.access`` gates
+        check_access: When True (or when ``user_attributes`` is provided), exclude models whose
+            ``SecurityPolicy.access`` denies access
 
     Returns:
         Dictionary containing:
@@ -97,12 +107,20 @@ def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_v
         >>> for col in catalog['columns']:
         ...     print(f"{col['table_name']}.{col['column_name']}: {col['data_type']}")
     """
+    from sqlctx.core.introspection import accessible_model_names, visible_key_value
+
+    should_check_access = check_access or user_attributes is not None
+    accessible = accessible_model_names(graph, user_attributes) if should_check_access else None
+
     tables = []
     columns = []
     constraints = []
     key_column_usage = []
 
     for model_name, model in graph.models.items():
+        if accessible is not None and model_name not in accessible:
+            continue
+
         # Add table entry
         tables.append(
             {
@@ -117,14 +135,15 @@ def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_v
 
         ordinal = 1
 
-        # Add primary key column first
-        if model.primary_key:
+        # Add primary key column first unless visibility hides it
+        pk_columns = visible_key_value(model, model.primary_key_columns, enforce_visibility) or []
+        for pk_column in pk_columns:
             columns.append(
                 {
                     "table_catalog": "sqlctx",
                     "table_schema": schema,
                     "table_name": model.name,
-                    "column_name": model.primary_key,
+                    "column_name": pk_column,
                     "ordinal_position": ordinal,
                     "column_default": None,
                     "is_nullable": "NO",
@@ -139,6 +158,7 @@ def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_v
             )
             ordinal += 1
 
+        if pk_columns:
             # Add primary key constraint
             constraints.append(
                 {
@@ -154,23 +174,24 @@ def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_v
                 }
             )
 
-            key_column_usage.append(
-                {
-                    "constraint_catalog": "sqlctx",
-                    "constraint_schema": schema,
-                    "constraint_name": f"{model.name}_pkey",
-                    "table_catalog": "sqlctx",
-                    "table_schema": schema,
-                    "table_name": model.name,
-                    "column_name": model.primary_key,
-                    "ordinal_position": 1,
-                }
-            )
+            for position, pk_column in enumerate(pk_columns, start=1):
+                key_column_usage.append(
+                    {
+                        "constraint_catalog": "sqlctx",
+                        "constraint_schema": schema,
+                        "constraint_name": f"{model.name}_pkey",
+                        "table_catalog": "sqlctx",
+                        "table_schema": schema,
+                        "table_name": model.name,
+                        "column_name": pk_column,
+                        "ordinal_position": position,
+                    }
+                )
 
         # Add dimension columns
         for dim in model.dimensions:
             # Skip primary key if already added
-            if dim.name == model.primary_key:
+            if dim.name in pk_columns:
                 continue
 
             # Omit non-public dimensions when visibility enforcement is on.
@@ -245,12 +266,26 @@ def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_v
         # Add foreign key constraints from relationships
         for rel in model.relationships:
             if rel.type in ("many_to_one", "one_to_one"):
-                # This model has a foreign key to another model
-                fk_column = rel.foreign_key
                 referenced_table = rel.related_model
-                referenced_column = graph.get_model(referenced_table).primary_key
+                if accessible is not None and referenced_table not in accessible:
+                    continue
+                referenced_model = graph.models.get(referenced_table)
+                if referenced_model is None:
+                    try:
+                        referenced_model = graph.get_model(referenced_table)
+                    except KeyError:
+                        continue
+                fk_owner, pk_owner = (
+                    (model, referenced_model) if rel.type == "many_to_one" else (referenced_model, model)
+                )
+                fk_columns = visible_key_value(fk_owner, rel.foreign_key_columns, enforce_visibility)
+                referenced_columns = visible_key_value(
+                    pk_owner, rel.primary_key_columns or pk_owner.primary_key_columns, enforce_visibility
+                )
+                if not fk_columns or not referenced_columns or len(fk_columns) != len(referenced_columns):
+                    continue
 
-                constraint_name = f"{model.name}_{fk_column}_fkey"
+                constraint_name = f"{fk_owner.name}_{'_'.join(fk_columns)}_fkey"
 
                 constraints.append(
                     {
@@ -259,35 +294,39 @@ def get_catalog_metadata(graph: SemanticGraph, schema: str = "public", enforce_v
                         "constraint_name": constraint_name,
                         "table_catalog": "sqlctx",
                         "table_schema": schema,
-                        "table_name": model.name,
+                        "table_name": fk_owner.name,
                         "constraint_type": "FOREIGN KEY",
                         "is_deferrable": "NO",
                         "initially_deferred": "NO",
                     }
                 )
 
-                key_column_usage.append(
-                    {
-                        "constraint_catalog": "sqlctx",
-                        "constraint_schema": schema,
-                        "constraint_name": constraint_name,
-                        "table_catalog": "sqlctx",
-                        "table_schema": schema,
-                        "table_name": model.name,
-                        "column_name": fk_column,
-                        "ordinal_position": 1,
-                        "position_in_unique_constraint": 1,
-                        "referenced_table_schema": schema,
-                        "referenced_table_name": referenced_table,
-                        "referenced_column_name": referenced_column,
-                    }
-                )
+                for position, (fk_column, referenced_column) in enumerate(
+                    zip(fk_columns, referenced_columns, strict=True), start=1
+                ):
+                    key_column_usage.append(
+                        {
+                            "constraint_catalog": "sqlctx",
+                            "constraint_schema": schema,
+                            "constraint_name": constraint_name,
+                            "table_catalog": "sqlctx",
+                            "table_schema": schema,
+                            "table_name": fk_owner.name,
+                            "column_name": fk_column,
+                            "ordinal_position": position,
+                            "position_in_unique_constraint": position,
+                            "referenced_table_schema": schema,
+                            "referenced_table_name": pk_owner.name,
+                            "referenced_column_name": referenced_column,
+                        }
+                    )
 
-                # Mark foreign key column
-                for col in columns:
-                    if col["table_name"] == model.name and col["column_name"] == fk_column:
-                        col["is_foreign_key"] = True
-                        break
+    foreign_keys = {
+        (item["table_name"], item["column_name"]) for item in key_column_usage if "referenced_table_name" in item
+    }
+    for col in columns:
+        if (col["table_name"], col["column_name"]) in foreign_keys:
+            col["is_foreign_key"] = True
 
     return {
         "tables": tables,

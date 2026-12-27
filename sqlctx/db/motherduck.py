@@ -2,12 +2,13 @@
 
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import duckdb
 
 from sqlctx.db._deadline import cancel_after
 from sqlctx.db._duckdb_compat import fetch_arrow_reader
-from sqlctx.db.base import BaseDatabaseAdapter
+from sqlctx.db.base import BaseDatabaseAdapter, redact_url
 
 
 class MotherDuckAdapter(BaseDatabaseAdapter):
@@ -29,29 +30,34 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
             token: MotherDuck service token (optional, uses environment if not provided)
             **kwargs: Additional connection parameters
         """
-        # Build MotherDuck connection string
-        # Format: md:database_name or md:database_name?motherduck_token=...
         conn_str = f"md:{database}"
+        if options := kwargs.pop("connection_options", None):
+            conn_str += "?" + urlencode(options, doseq=True)
 
-        # DuckDB will use MOTHERDUCK_TOKEN env var if token not in connection string
+        # Pass token via DuckDB config dict so it is never embedded in connection
+        # strings or leaked in exception/diagnostic messages.
         if token:
-            conn_str = f"{conn_str}?motherduck_token={token}"
+            config = dict(kwargs.pop("config", None) or {})
+            config["motherduck_token"] = token
+            kwargs["config"] = config
 
         self.conn = duckdb.connect(conn_str, **kwargs)
         self.database = database
 
     def execute(self, sql: str) -> Any:
         """Execute SQL and return DuckDB relation."""
-        return self.conn.execute(sql)
+        with self._connection_lock():
+            return self.conn.execute(sql)
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
-        with cancel_after(timeout_seconds, self.conn.interrupt):
-            yield self.execute(sql)
+        with self._connection_lock(), cancel_after(timeout_seconds, self.conn.interrupt):
+            yield self.conn.execute(sql)
 
     def executemany(self, sql: str, params: list) -> Any:
         """Execute SQL with multiple parameter sets."""
-        return self.conn.executemany(sql, params)
+        with self._connection_lock():
+            return self.conn.executemany(sql, params)
 
     def fetchone(self, result: Any) -> tuple | None:
         """Fetch one row from result."""
@@ -61,40 +67,24 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
         """Fetch result as Arrow RecordBatch."""
         return fetch_arrow_reader(result)
 
+    supports_catalog_schema = True
+
     def get_tables(self) -> list[dict]:
-        """Get list of tables in database."""
-        result = self.conn.execute(
-            """
-            SELECT table_name, schema_name as schema
-            FROM duckdb_tables()
-            WHERE schema_name NOT IN ('information_schema', 'pg_catalog')
-        """
-        )
-        rows = result.fetchall()
-        return [{"table_name": row[0], "schema": row[1]} for row in rows]
+        from sqlctx.db._duckdb_compat import list_tables
+
+        with self._connection_lock():
+            return list_tables(self.conn)
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
-        """Get columns for a table."""
-        import re
+        from sqlctx.db._duckdb_compat import table_columns
 
-        if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_.]*$", table_name):
-            raise ValueError(f"Invalid table name: {table_name}")
-        if schema and not re.match(r"^[a-zA-Z_][a-zA-Z0-9_.]*$", schema):
-            raise ValueError(f"Invalid schema name: {schema}")
-        schema_filter = f"AND table_schema = '{schema}'" if schema else ""
-        result = self.conn.execute(
-            f"""
-            SELECT column_name, data_type
-            FROM duckdb_columns()
-            WHERE table_name = '{table_name}' {schema_filter}
-        """
-        )
-        rows = result.fetchall()
-        return [{"column_name": row[0], "data_type": row[1]} for row in rows]
+        with self._connection_lock():
+            return table_columns(self.conn, table_name, schema)
 
     def close(self) -> None:
         """Close database connection."""
-        self.conn.close()
+        with self._connection_lock():
+            self.conn.close()
 
     @property
     def dialect(self) -> str:
@@ -122,17 +112,21 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
             MotherDuckAdapter instance
         """
         if not url.startswith("duckdb://md:"):
-            raise ValueError(f"Invalid MotherDuck URL: {url} (expected format: duckdb://md:database_name)")
+            raise ValueError(f"Invalid MotherDuck URL: {redact_url(url)} (expected format: duckdb://md:database_name)")
 
-        # Extract everything after duckdb://
-        # duckdb://md:my_db -> md:my_db
-        conn_part = url[len("duckdb://") :]
+        parsed = urlparse(url)
+        # Strip query parameters from the database portion so ?motherduck_token=...
+        # never becomes part of self.database.
+        raw_after_scheme = url[len("duckdb://") :]
+        conn_part = raw_after_scheme.split("?", 1)[0].split("#", 1)[0]
 
-        # Extract database name from md:database_name
-        if conn_part == "md:" or conn_part == "md":
+        if conn_part in ("md:", "md"):
             database = "my_db"
         else:
-            database = conn_part[3:]  # Remove "md:" prefix
+            database = unquote(conn_part[3:]) or "my_db"
 
-        # Token should come from MOTHERDUCK_TOKEN environment variable
-        return cls(database=database, token=None)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        token = query.pop("motherduck_token", [None])[-1]
+        # Keep driver-specific non-secret options in the MotherDuck URI and
+        # let the installed extension validate names and values for its version.
+        return cls(database=database, token=token, connection_options=query)
