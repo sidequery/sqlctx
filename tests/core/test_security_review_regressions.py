@@ -464,8 +464,12 @@ class TestSecurityPolicyAndVisibility:
         # 5. Complete candidate_models for graph-level metrics + __<granularity> base check
         with pytest.raises(SecurityError, match="margin"):
             enforce_field_visibility(g, ["gross_revenue"], None, filters=["margin > 10"])
-        with pytest.raises(SecurityError, match="created_at"):
-            enforce_field_visibility(g, ["orders.cnt"], None, filters=["orders.created_at__day = '2024-01-01'"])
+        # Predicates bind declared dimensions exactly. An undeclared grain
+        # still reads its private timestamp, as do grain projections and sorts.
+        for prefix in ("orders.", ""):
+            enforce_field_visibility(g, ["orders.cnt"], None, filters=[f"{prefix}created_at__day = 'public'"])
+            with pytest.raises(SecurityError, match="created_at"):
+                enforce_field_visibility(g, ["orders.cnt"], None, filters=[f"{prefix}created_at__month = '2024-01-01'"])
         with pytest.raises(SecurityError, match="created_at"):
             enforce_field_visibility(g, ["orders.cnt"], None, order_by=["orders.created_at__day DESC"])
         with pytest.raises(SecurityError, match="created_at"):

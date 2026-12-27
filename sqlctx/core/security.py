@@ -163,8 +163,14 @@ def enforce_field_visibility(
             return table_lookup.get(lowered)
         return None
 
-    def find_declared_field(model: Any, field_name: str) -> tuple[Any | None, Any | None, bool]:
+    def find_declared_field(
+        model: Any, field_name: str, *, is_filter: bool = False
+    ) -> tuple[Any | None, Any | None, bool]:
         """Return (exact_field, base_time_dim, granularity_matched)."""
+        # Match SQLGenerator._rewrite_filter_for_model_source. Only a literal
+        # dimension match takes precedence over the grain in a predicate.
+        if is_filter and (dimension := model.get_dimension(field_name)) is not None:
+            return dimension, None, False
         exact = _find_case_insensitive_field(model.dimensions, field_name) or _find_case_insensitive_field(
             model.metrics, field_name
         )
@@ -181,12 +187,14 @@ def enforce_field_visibility(
                     pass
         return exact, base_dim if granularity_matched else None, granularity_matched
 
-    def check_field_visibility(model_name: str, field_name: str, *, require_declared: bool = True) -> None:
+    def check_field_visibility(
+        model_name: str, field_name: str, *, require_declared: bool = True, is_filter: bool = False
+    ) -> None:
         resolved = resolve_model(model_name)
         if resolved is None:
             return
         canonical_model_name, model = resolved
-        exact, base_dim, granularity_matched = find_declared_field(model, field_name)
+        exact, base_dim, granularity_matched = find_declared_field(model, field_name, is_filter=is_filter)
         if exact is not None and not getattr(exact, "public", True):
             raise SecurityError(f"Field '{canonical_model_name}.{exact.name}' is not public")
         # Projection parsing treats a trailing __<granularity> as a grain even
@@ -197,12 +205,12 @@ def enforce_field_visibility(
         if require_declared and exact is None and not granularity_matched:
             raise SecurityError(f"Field '{canonical_model_name}.{field_name}' is not public (undeclared)")
 
-    def is_declared_public_on_model(model_name: str, field_name: str) -> bool:
+    def is_declared_public_on_model(model_name: str, field_name: str, *, is_filter: bool) -> bool:
         resolved = resolve_model(model_name)
         if resolved is None:
             return False
         _canonical_name, model = resolved
-        exact, base_dim, granularity_matched = find_declared_field(model, field_name)
+        exact, base_dim, granularity_matched = find_declared_field(model, field_name, is_filter=is_filter)
         if exact is not None:
             if not getattr(exact, "public", True):
                 return False
@@ -387,7 +395,7 @@ def enforce_field_visibility(
             if table_name:
                 resolved = resolve_model(table_name, allow_physical_table=True)
                 if resolved is not None:
-                    check_field_visibility(resolved[0], field_name, require_declared=True)
+                    check_field_visibility(resolved[0], field_name, is_filter=not is_order)
                     continue
                 local_tables = local_subquery_tables(column, wrapper_select)
                 if table_name.lower() in local_tables:
@@ -410,13 +418,16 @@ def enforce_field_visibility(
             # Always check non-public fields across candidate models first so a
             # private model dimension cannot hide behind a public graph metric.
             for model_name in sorted(candidate_models):
-                check_field_visibility(model_name, field_name, require_declared=False)
+                check_field_visibility(model_name, field_name, require_declared=False, is_filter=not is_order)
 
             if gm_entry is not None:
                 continue
             if is_order and (field_name.lower() in selected_order_aliases or field_name.lower() in table_calc_names):
                 continue
-            if any(is_declared_public_on_model(model_name, field_name) for model_name in candidate_models):
+            if any(
+                is_declared_public_on_model(model_name, field_name, is_filter=not is_order)
+                for model_name in candidate_models
+            ):
                 continue
             raise SecurityError(f"Field '{field_name}' is not public (undeclared)")
 
