@@ -762,9 +762,8 @@ class GoodDataAdapter(BaseAdapter):
             if gd_meta.get("kind") in ("date_instance", "date_dimension"):
                 continue
             if model.security is not None:
-                is_preserved_wdf = (
-                    gd_meta.get("wdf_imported_security") is True
-                    and model.security == SecurityPolicy(access=False)
+                is_preserved_wdf = gd_meta.get("wdf_imported_security") is True and model.security == SecurityPolicy(
+                    access=False
                 )
                 if not is_preserved_wdf:
                     problems.append(

@@ -259,7 +259,11 @@ def lower_ossie_sql(expression: str, target_dialect: str | None, *, draft: bool 
             part = _part(node.args["unit"])
             if part in {"DAYOFWEEK", "DAYOFYEAR"}:
                 raise ValueError(f"Unsupported OSSIE_SQL_2026 DATEDIFF part {part!r}")
-        if isinstance(node, exp.DateDiff) and _part(node.args["unit"]) == "WEEK" and (draft or target in {"postgres", "databricks"}):
+        if (
+            isinstance(node, exp.DateDiff)
+            and _part(node.args["unit"]) == "WEEK"
+            and (draft or target in {"postgres", "databricks"})
+        ):
             start, end = node.expression.copy(), node.this.copy()
             if target == "bigquery":
                 return _call("DATE_DIFF", end, start, _call("WEEK", exp.Var(this="MONDAY")))
@@ -334,9 +338,7 @@ def lower_ossie_sql(expression: str, target_dialect: str | None, *, draft: bool 
                 )
                 if part == "MILLISECOND":
                     return exp.Cast(
-                        this=exp.Round(
-                            this=exp.Mul(this=seconds, expression=exp.Literal.number(1000))
-                        ),
+                        this=exp.Round(this=exp.Mul(this=seconds, expression=exp.Literal.number(1000))),
                         to=exp.DataType.build("BIGINT"),
                     )
                 return exp.Paren(

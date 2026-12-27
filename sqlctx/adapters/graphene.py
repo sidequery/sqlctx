@@ -393,9 +393,15 @@ class GrapheneAdapter(BaseAdapter):
             targets = alias_targets.get(alias, set())
             collides = len(targets) > 1 or (alias in graph.models and alias != target)
             if collides:
+                # Reserve declared names and original aliases before assigning
+                # generated names, regardless of declaration order.
                 scoped_alias = f"{model.name}__{alias}"
-                relationship.name = scoped_alias
                 alias_name = scoped_alias
+                suffix = 2
+                while alias_name in graph.models or alias_name in alias_targets or alias_name in created:
+                    alias_name = f"{scoped_alias}_{suffix}"
+                    suffix += 1
+                relationship.name = alias_name
             else:
                 alias_name = alias
             if alias_name in graph.models or alias_name in created:

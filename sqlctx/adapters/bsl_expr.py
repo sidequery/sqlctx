@@ -131,6 +131,12 @@ _CMP_OP_MAP: dict[type, str] = {
 }
 
 
+def _negate_sql(node: ast.AST, operand: str) -> str:
+    if isinstance(node, (ast.BinOp, ast.BoolOp, ast.Compare, ast.UnaryOp)):
+        return f"-({operand})"
+    return f"-{operand}"
+
+
 def _expr_to_sql(node: ast.AST) -> str | None:
     """Convert an AST expression node to SQL.
 
@@ -175,7 +181,7 @@ def _expr_to_sql(node: ast.AST) -> str | None:
         operand = _expr_to_sql(node.operand)
         if operand is not None:
             if isinstance(node.op, ast.USub):
-                return f"-{operand}"
+                return _negate_sql(node.operand, operand)
             if isinstance(node.op, ast.Invert):
                 return f"NOT ({operand})"
 
@@ -357,7 +363,7 @@ def _filter_node_to_sql(node: ast.AST) -> str | None:
             if isinstance(node.op, ast.Invert):
                 return f"NOT ({operand})"
             if isinstance(node.op, ast.USub):
-                return f"-{operand}"
+                return _negate_sql(node.operand, operand)
             if isinstance(node.op, ast.UAdd):
                 return operand
         return None
@@ -739,6 +745,11 @@ def sql_predicate_to_bsl(sql: str) -> str | None:
     return rendered
 
 
+def _has_deferred_reference(tree: ast.AST) -> bool:
+    """Recognize both _.field and getattr(_, 'field') at any nesting depth."""
+    return any(isinstance(node, ast.Name) and node.id == "_" for node in ast.walk(tree))
+
+
 def parse_bsl_expr(expr: str) -> ParsedExpr:
     """Parse BSL expression like '_.column.sum()' into components.
 
@@ -764,16 +775,14 @@ def parse_bsl_expr(expr: str) -> ParsedExpr:
     """
     expr = expr.strip()
 
-    if "_." not in expr and not expr.startswith("getattr("):
-        # Not a BSL expression, might be a calc measure reference
-        return ParsedExpr(column=expr)
-
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError:
         # Fall back to treating as plain column reference
         return ParsedExpr(column=expr[2:] if expr.startswith("_.") else expr)
 
+    if not _has_deferred_reference(tree):
+        return ParsedExpr(column=expr)
     node = tree.body
 
     # Case 1: Method call like _.count() or _.column.sum()
@@ -917,13 +926,11 @@ def is_calc_measure_expr(expr: str) -> bool:
     """
     expr = expr.strip()
 
-    # If it contains _. references or getattr(_, ...), it's a BSL expression
-    if "_." in expr or expr.startswith("getattr("):
-        return False
-
     # Try to parse as Python and check for binary operations
     try:
         tree = ast.parse(expr, mode="eval")
+        if _has_deferred_reference(tree):
+            return False
         # Walk the tree looking for BinOp nodes (arithmetic operations)
         for node in ast.walk(tree):
             if isinstance(node, ast.BinOp):
@@ -931,6 +938,8 @@ def is_calc_measure_expr(expr: str) -> bool:
         return False
     except SyntaxError:
         # If it doesn't parse as Python, check for operators as fallback
+        if "_." in expr or "getattr(" in expr:
+            return False
         return any(op in expr for op in ["/", "+", "-", "*"])
 
 

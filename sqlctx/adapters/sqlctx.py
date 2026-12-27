@@ -21,6 +21,7 @@ from sqlctx.core.semantic_graph import SemanticGraph
 from sqlctx.core.table_calculation import TableCalculation
 from sqlctx.runtime import native_authoring
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
+from sqlctx.yaml_compat import split_sql_frontmatter as _split_sql_frontmatter
 
 NATIVE_FORMAT_VERSION = 1
 ROOT_FIELDS = {
@@ -226,37 +227,16 @@ PARAMETER_FIELDS = {
 }
 
 
-_ENV_VAR_RE = re.compile(
-    r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_$])"
-)
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_$])")
 _SECRET_ENV_VAR_RE = re.compile(
     r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|KEY|APIKEY|CREDENTIAL|CREDENTIALS|AUTH|PRIVATE|COOKIE|SESSION|CERT|PEM)(?:$|_)"
     r"|^(?:AWS|GCP|GOOGLE|AZURE|GITHUB|GITLAB|OPENAI|ANTHROPIC|STRIPE|SLACK|TWILIO|DATABASE_URL|DB_URL|PGPASSWORD|MYSQL_PWD|SNOWFLAKE_PASSWORD)(?:$|_)",
     re.IGNORECASE,
 )
-_SQL_FRONTMATTER_RE = re.compile(
-    r"\A\ufeff?(?:[ \t]*\r?\n)*---[ \t]*\r?\n(?:(.*?)\r?\n)?---[ \t]*(?:\r?\n|\Z)",
-    re.DOTALL,
-)
 
 
 def _is_secret_env_var(var_name: str) -> bool:
     return bool(_SECRET_ENV_VAR_RE.search(var_name))
-
-
-def _split_sql_frontmatter(content: str) -> tuple[str | None, str]:
-    """Split line-anchored YAML frontmatter from a `.sql` file.
-
-    Returns ``(header_text, sql_body)``. When the file does not start with a
-    standalone ``---`` fence line (for example, a ``--- comment`` SQL header),
-    returns ``(None, content)``.
-    """
-    match = _SQL_FRONTMATTER_RE.match(content)
-    if match is None:
-        return None, content
-    header = match.group(1) if match.group(1) is not None else ""
-    body = content[match.end() :]
-    return header, body
 
 
 def substitute_env_vars(
@@ -355,7 +335,7 @@ def substitute_env_vars_in_data(
 
 def validate_native_format_version(data: dict) -> None:
     version = data.get("version")
-    if version in (None, NATIVE_FORMAT_VERSION):
+    if version in (None, NATIVE_FORMAT_VERSION, str(NATIVE_FORMAT_VERSION)):
         return
     raise ValueError(
         f"Unsupported native sqlctx format version {version}; supported version is {NATIVE_FORMAT_VERSION}"
@@ -451,125 +431,97 @@ class SqlctxAdapter(BaseAdapter):
 
         # Handle .sql files
         if source_path.suffix == ".sql":
-            # Read file content to check if it's pure SQL or has frontmatter
-            with open(source_path) as f:
-                content = f.read()
-
-            header, body = _split_sql_frontmatter(content)
+            header, body = _split_sql_frontmatter(source_path.read_text())
+            try:
+                frontmatter = _yaml_safe_load(header) if header and header.strip() else {}
+                if frontmatter is None:
+                    frontmatter = {}
+                if not isinstance(frontmatter, dict):
+                    raise ValueError("SQL frontmatter must be a YAML mapping")
+            except (ValueError, yaml.YAMLError) as exc:
+                raise ValueError(f"{source_path}: invalid SQL definitions: {exc}") from exc
 
             # Keep YAML frontmatter on the same validation and inheritance
             # path as standalone YAML. Only SQL parsing depends on the engine.
+            frontmatter = substitute_env_vars_in_data(
+                frontmatter,
+                allow_secrets=self._allow_secret_env_vars,
+                allowed_vars=self._allowed_env_vars,
+            )
             native = native_authoring()
-            if native:
-                if header is None:
+            model_header = normalize_sql_frontmatter(frontmatter)
+            # A root-only (including empty) header may accompany complete SQL
+            # models. Parse the body exactly as we would a standalone SQL file.
+            try:
+                if native:
                     from sqlctx.rust_bridge import parse_sql_file_with_rust
 
-                    graph = parse_sql_file_with_rust(content)
-                    self._resolve_inheritance(graph)
-                    return graph
-                models = []
-            elif header is None:
-                from sqlctx.core.sql_definitions import parse_sql_models
-
-                models = parse_sql_models(content)
-            else:
-                models = []
-
-            if models:
-                from sqlctx.core.sql_definitions import parse_sql_graph_definitions
-
-                for model in models:
-                    graph.add_model(model)
-                try:
-                    sql_metrics, sql_segments, sql_parameters = parse_sql_graph_definitions(content)
-                except Exception as exc:
-                    raise ValueError(f"{source_path}: invalid SQL graph definitions: {exc}") from exc
-                model_metric_names = {metric.name for model in models for metric in model.metrics}
-                for metric in sql_metrics:
-                    if metric.name not in model_metric_names:
-                        graph.add_metric(metric)
-                for param in sql_parameters:
-                    graph.add_parameter(param)
-            else:
-                # YAML frontmatter + SQL metrics/segments
-                try:
-                    raw_frontmatter = _yaml_safe_load(header) if header and header.strip() else {}
-                    if raw_frontmatter is None:
-                        raw_frontmatter = {}
-                    if not isinstance(raw_frontmatter, dict):
-                        raise ValueError("SQL frontmatter must be a YAML mapping")
-                    frontmatter = substitute_env_vars_in_data(
-                        raw_frontmatter,
-                        allow_secrets=self._allow_secret_env_vars,
-                        allowed_vars=self._allowed_env_vars,
-                    )
-                    if native:
+                    graph = parse_sql_file_with_rust(body)
+                    if model_header and not graph.models:
                         from sqlctx.rust_bridge import parse_sql_graph_definitions_extended_with_rust
 
                         sql_metrics, sql_segments, sql_parameters, sql_preaggs = (
                             parse_sql_graph_definitions_extended_with_rust(body)
                         )
-                    else:
-                        from sqlctx.core.sql_definitions import _parse_sql_statements
-
-                        _, _, _, sql_metrics, sql_segments, sql_parameters, sql_preaggs = (
-                            _parse_sql_statements(body)
-                        )
-                except Exception as exc:
-                    raise ValueError(f"{source_path}: invalid SQL definitions: {exc}") from exc
-
-                self._parse_consumption_catalogs(frontmatter, graph, source_path)
-
-                for param_def in frontmatter.get("parameters") or []:
-                    parameter = self._parse_parameter(param_def, source_path=source_path, context="parameter")
-                    if parameter:
-                        graph.add_parameter(parameter)
-
-                for model_def in frontmatter.get("models") or []:
-                    fm_model = self._parse_model(model_def, source_path=source_path)
-                    if fm_model:
-                        graph.add_model(fm_model)
-
-                # Parse frontmatter as a model only when it still contains model fields
-                # after native contract metadata such as `version`/`metadata` is removed.
-                normalized_frontmatter = normalize_sql_frontmatter(frontmatter) if frontmatter else {}
-                if normalized_frontmatter:
-                    # ``metadata`` is a valid model field, so re-attach it when the
-                    # frontmatter is a model so the model keeps its own metadata.
-                    if frontmatter.get("metadata") is not None:
-                        normalized_frontmatter["metadata"] = frontmatter["metadata"]
-                    model = self._parse_model(normalized_frontmatter, source_path=source_path)
-                    if model:
-                        # Add SQL-defined metrics/segments to the model
-                        model.metrics.extend(sql_metrics)
-                        model.segments.extend(sql_segments)
-                        if sql_preaggs:
-                            model.pre_aggregations.extend(sql_preaggs)
-                        graph.add_model(model)
+                        graph = SemanticGraph()
                 else:
-                    # No model frontmatter - treat as graph-level metrics/segments.
-                    # Root-only ``metadata`` (e.g. Snowflake Cortex top-level
-                    # sections) is preserved on the graph here.
-                    graph_metadata = frontmatter.get("metadata") if frontmatter else None
-                    if isinstance(graph_metadata, dict):
-                        graph.metadata.update(graph_metadata)
-                    for metric_def in frontmatter.get("metrics") or []:
-                        metric = self._parse_metric(metric_def, source_path=source_path, context="metric")
-                        if metric:
-                            graph.add_metric(metric)
-                    for metric in sql_metrics:
-                        graph.add_metric(metric)
-                    # Segments need to be attached to models, skip if no model
+                    from sqlctx.core.sql_definitions import _parse_sql_statements, parse_sql_models
 
+                    for model in parse_sql_models(body):
+                        graph.add_model(model)
+                    _, _, _, sql_metrics, sql_segments, sql_parameters, sql_preaggs = _parse_sql_statements(body)
+                    if not model_header:
+                        model_metrics = {metric.name for model in graph.models.values() for metric in model.metrics}
+                        for metric in sql_metrics:
+                            if metric.name not in model_metrics:
+                                graph.add_metric(metric)
+                        for param in sql_parameters:
+                            graph.add_parameter(param)
+            except Exception as exc:
+                raise ValueError(f"{source_path}: invalid SQL definitions: {exc}") from exc
+
+            if model_header:
+                if graph.models:
+                    raise ValueError(
+                        f"{source_path}: cannot combine single-model frontmatter with SQL model declarations"
+                    )
+                if frontmatter.get("metadata") is not None:
+                    model_header["metadata"] = frontmatter["metadata"]
+                model = self._parse_model(model_header, source_path=source_path)
+                if model:
+                    model.metrics.extend(sql_metrics)
+                    model.segments.extend(sql_segments)
+                    model.pre_aggregations.extend(sql_preaggs)
+                    graph.add_model(model)
                 for param in sql_parameters:
                     graph.add_parameter(param)
+            else:
+                if isinstance(frontmatter.get("metadata"), dict):
+                    graph.metadata.update(frontmatter["metadata"])
+                for metric_def in frontmatter.get("metrics") or []:
+                    metric = self._parse_metric(metric_def, source_path=source_path, context="metric")
+                    if metric:
+                        graph.add_metric(metric)
 
+            for param_def in frontmatter.get("parameters") or []:
+                parameter = self._parse_parameter(param_def, source_path=source_path, context="parameter")
+                if parameter:
+                    graph.add_parameter(parameter)
+            for model_def in frontmatter.get("models") or []:
+                fm_model = self._parse_model(model_def, source_path=source_path)
+                if fm_model:
+                    graph.add_model(fm_model)
+            self._parse_consumption_catalogs(frontmatter, graph, source_path)
             self._resolve_inheritance(graph)
             return graph
 
-        # Handle YAML files
+        return self.parse_yaml_with_connection(source_path)[0]
+
+    def parse_yaml_with_connection(self, source_path: Path) -> tuple[SemanticGraph, str | dict | None]:
+        """Load the graph and connection from the same parsed YAML snapshot."""
         from sqlctx._yaml_snapshot import read_yaml_snapshot
 
+        graph = SemanticGraph()
         content = self._yaml_content
         if content is None:
             content = read_yaml_snapshot([source_path])[source_path].decode()
@@ -577,7 +529,7 @@ class SqlctxAdapter(BaseAdapter):
         data = _yaml_safe_load(content)
 
         if not data:
-            return graph
+            return graph, None
 
         if not isinstance(data, dict):
             raise ValueError(f"{source_path}: root must be a mapping")
@@ -633,7 +585,7 @@ class SqlctxAdapter(BaseAdapter):
         self._resolve_inheritance(graph)
         self._parse_consumption_catalogs(data, graph, source_path)
 
-        return graph
+        return graph, data.get("connection")
 
     def _parse_consumption_catalogs(self, data: dict, graph: SemanticGraph, source_path: Path) -> None:
         """Read canonical consumption objects without resolving cross-file references."""

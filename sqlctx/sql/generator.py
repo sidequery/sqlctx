@@ -2619,9 +2619,10 @@ class SQLGenerator:
                     if clean_name in all_models:
                         referenced_models.add(clean_name)
 
-                        # Check if this column is a metric
+                        # Segment references use the row-level CTE namespace.
+                        # A physical column there may share a metric's name.
                         model = self.graph.get_model(clean_name)
-                        if model and model.get_metric(column_name):
+                        if table_name == clean_name and model and model.get_metric(column_name):
                             references_metric = True
 
                         # Check if this column is a window dimension

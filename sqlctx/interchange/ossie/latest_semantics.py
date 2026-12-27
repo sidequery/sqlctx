@@ -165,9 +165,7 @@ def validate_latest_scope(validator, model, pointer, scope):
         for label, text in expression_variants(definition.get("expression")):
             if label != "OSSIE_SQL_2026":
                 if label in _DIALECTS:
-                    error = scalar_sql_expression_error(
-                        text, sqlglot_dialect=_DIALECTS[label], row_level=not metric
-                    )
+                    error = scalar_sql_expression_error(text, sqlglot_dialect=_DIALECTS[label], row_level=not metric)
                     if error:
                         emit(error, location, "ossie.semantic.expression.invalid_sql")
                 continue

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import duckdb
 import pytest
 
 from sqlctx import Dimension, Metric, Model
@@ -94,46 +95,104 @@ def test_portable_ignore_respect_nulls_and_datediff_alignment():
 def test_lowering_enforces_single_dataset_filter_scope():
     doc_yaml = b"""
 version: "0.3.0.dev0"
-semantic_model:
-  - name: sales
-    datasets:
-      - name: orders
-        source: public.orders
-        primary_key: [id]
-        fields:
-          - name: id
-            expression:
-              sql: id
-          - name: customer_id
-            expression:
-              sql: customer_id
-          - name: amount
-            expression:
-              sql: amount
-      - name: customers
-        source: public.customers
-        primary_key: [id]
-        fields:
-          - name: id
-            expression:
-              sql: id
-          - name: region
-            expression:
-              sql: region
-    relationships:
-      - name: order_customer
-        from: orders
-        to: customers
-        from_columns: [customer_id]
-        to_columns: [id]
-    metrics:
-      - name: cross_filtered_rev
+name: sales
+datasets:
+  - name: orders
+    source: public.orders
+    primary_key: [id]
+    fields:
+      - name: id
         expression:
-          sql: SUM(orders.amount) FILTER (WHERE customers.region = 'US')
+          sql: id
+      - name: customer_id
+        expression:
+          sql: customer_id
+      - name: amount
+        expression:
+          sql: amount
+  - name: customers
+    source: public.customers
+    primary_key: [id]
+    fields:
+      - name: id
+        expression:
+          sql: id
+      - name: region
+        expression:
+          sql: region
+relationships:
+  - name: order_customer
+    from: orders
+    to: customers
+    from_columns: [customer_id]
+    to_columns: [id]
+metrics:
+  - name: cross_filtered_rev
+    expression:
+      sql: SUM(orders.amount) FILTER (WHERE customers.region = 'US')
 """
     parsed = parse_ossie_document(doc_yaml, source_identifier="cross_filter.yaml", options=OssieParseOptions())
     semantics = validate_ossie_semantics(parsed.document, profile=parsed.profile)
     lowering: OssieLoweringResult = lower_ossie_document(parsed, target_dialect="duckdb")
-    # Either semantic validation or lowering must report an error for cross-dataset FILTER
-    all_errors = [d for d in (*semantics.diagnostics, *lowering.diagnostics) if d.severity.value == "error"]
-    assert all_errors
+    assert lowering.schema_validation.valid, lowering.diagnostics
+    errors = [d.code for d in semantics.diagnostics if d.severity.value == "error"]
+    assert errors == ["ossie.semantic.metric.filter_scope_invalid"]
+    assert not lowering.valid
+
+    # A legal predicate must bind and execute. Exercise the binder separately
+    # since strict lowering short-circuits when semantic validation has failed.
+    local = doc_yaml.replace(b"customers.region = 'US'", b"orders.amount > 0")
+    valid = lower_ossie_document(parse_ossie_document(local, options=OssieParseOptions()), target_dialect="duckdb")
+    assert valid.valid, valid.diagnostics
+    graph = valid.catalog["sales"].graph
+    assert "cross_filtered_rev" in graph.metrics
+    expression = graph.metrics["cross_filtered_rev"].sql
+    with duckdb.connect() as db:
+        assert db.execute(f"select {expression} from (values (-5), (3)) orders(amount)").fetchone() == (3,)
+
+    from sqlctx.interchange.ossie.lowering import _bind_metric_expression
+
+    kwargs = dict(
+        models={name.upper(): model for name, model in graph.models.items()},
+        metric_expressions={},
+        target_dialect="duckdb",
+        expression_dialect="OSSIE_SQL_2026",
+        active_metrics=(),
+        dataset_metrics={},
+    )
+    with pytest.raises(ValueError, match="must refer to the same dataset"):
+        _bind_metric_expression("SUM(orders.amount) FILTER (WHERE customers.region = 'US')", **kwargs)
+    assert _bind_metric_expression("SUM(orders.amount) FILTER (WHERE orders.amount > 0)", **kwargs)
+
+
+def test_runtime_portable_extension_lowers_warehouse_expressions():
+    graph = SemanticGraph()
+    graph.add_model(
+        Model(
+            name="orders",
+            table="orders",
+            dimensions=[
+                Dimension(name="weeks", type="numeric", sql="DATEDIFF('week', {model}.placed, {model}.shipped)")
+            ],
+            metrics=[Metric(name="days", agg="sum", sql="DATEDIFF('day', placed, shipped)")],
+            invariant_filters=["DATEDIFF('day', placed, shipped) > 0"],
+        )
+    )
+    scope = {
+        "version": "0.3.0.dev0",
+        "name": "native",
+        "datasets": [{"name": "runtime_required", "source": "SELECT NULL AS required WHERE 1 = 0"}],
+    }
+    scope["nonportable_extensions"] = [encode_runtime_extension(graph, scope, expression_dialect="OSSIE_SQL_2026")]
+    restored = decode_runtime_extension(scope, target_dialect="postgresql")
+    orders = restored.models["orders"]
+    weeks = orders.get_dimension("weeks").sql.replace("{model}", "orders")
+    days = orders.get_metric("days").to_sql()
+    (predicate,) = orders.invariant_filters
+    assert "DATEDIFF" not in (weeks + days + predicate).upper()
+    assert "orders.placed" in weeks
+    with duckdb.connect() as db:
+        db.execute("create table orders as select date '2026-01-04' placed, date '2026-01-05' shipped")
+        assert db.execute(f"select {weeks}, {days} from orders where {predicate} group by 1").fetchone() == (1, 1)
+    with pytest.raises(ValueError, match="Unsupported OSSIE_SQL_2026 target"):
+        decode_runtime_extension(scope, target_dialect="spark")

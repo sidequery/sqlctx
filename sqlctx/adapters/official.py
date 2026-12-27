@@ -757,7 +757,12 @@ class _OfficialAdapter(BaseAdapter):
         executable: str | Path | None = None,
         timeout: float = 60,
     ) -> None:
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ValueError("timeout must be a finite positive number")
         normalized_dialect = expression_dialect.strip().upper() if expression_dialect else None
         if normalized_dialect is not None and normalized_dialect not in _ALLOWED_EXPRESSION_DIALECTS:
@@ -933,7 +938,9 @@ class _OfficialAdapter(BaseAdapter):
                 _check_sigma_conversion(self._read(staged, root=directory), document, importing=True)
                 output.write_text(yaml.safe_dump(document, sort_keys=False))
             else:
-                _check_lightdash_conversion([self._read(file, root=directory) for file in staged.glob("*.yml")], document)
+                _check_lightdash_conversion(
+                    [self._read(file, root=directory) for file in staged.glob("*.yml")], document
+                )
             record_import_note(
                 "native_presentation",
                 "The official bridge imports executable core semantics. Native IDs and some presentation metadata are omitted.",
@@ -1039,7 +1046,11 @@ class _OfficialAdapter(BaseAdapter):
                 sum(len(item.get("relationships", [])) for item in items),
             )
         files = [path] if path.is_file() else sorted(path.rglob("*.yml"))
-        models = [self._read(file, root=path if path.is_dir() else None) for file in files if file.name != "lightdash.config.yml"]
+        models = [
+            self._read(file, root=path if path.is_dir() else None)
+            for file in files
+            if file.name != "lightdash.config.yml"
+        ]
         return (
             len(models),
             sum(len(item["dimensions"]) for item in models),

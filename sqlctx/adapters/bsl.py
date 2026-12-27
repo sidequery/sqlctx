@@ -580,7 +580,7 @@ class BSLAdapter(BaseAdapter):
     @staticmethod
     def _model_sql_matches_bsl_filter(model: Model) -> bool:
         if not model.sql:
-            return True
+            return False
         bsl_filter = (model.metadata or {}).get("bsl_filter")
         if not bsl_filter or not model.table:
             return False
@@ -602,7 +602,12 @@ class BSLAdapter(BaseAdapter):
                 expected = bsl_calc_to_sql(expr)
             except ValueError:
                 expected = expr
-            if metric.type == "derived" and metric.agg is None and not metric.filters and metric.sql in (expected, expr):
+            if (
+                metric.type == "derived"
+                and metric.agg is None
+                and not metric.filters
+                and metric.sql in (expected, expr)
+            ):
                 return expr
             return None
         try:

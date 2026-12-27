@@ -122,6 +122,53 @@ def _apply_formula_edits(item: exp.Expression) -> None:
     item.set("yardstick_formula", sql)
 
 
+def _bind_modifier_columns(
+    item: exp.Expression, dialect: str, owners: set[str], projected: dict[tuple[str, str], exp.Identifier]
+) -> None:
+    """Bind AT targets in the view's output namespace, outside nested queries."""
+    _, formula = item.meta["yardstick_source"]
+    tokens = sqlglot.tokenize(formula, read=dialect)
+    edits = item.meta["yardstick_edits"]
+    depth = 0
+    modifier_depth = query_depth = None
+    for index, token in enumerate(tokens):
+        if token.token_type == TokenType.L_PAREN:
+            depth += 1
+            if index and tokens[index - 1].text.upper() == "AT" and modifier_depth is None:
+                modifier_depth = depth
+            continue
+        if token.token_type == TokenType.R_PAREN:
+            if depth == modifier_depth:
+                modifier_depth = None
+            if depth == query_depth:
+                query_depth = None
+            depth -= 1
+            continue
+        if token.token_type in (TokenType.SELECT, TokenType.WITH) and query_depth is None:
+            query_depth = depth
+        if modifier_depth is None or query_depth is not None or index + 2 >= len(tokens):
+            continue
+        dot, field = tokens[index + 1 : index + 3]
+        if (
+            token.token_type not in (TokenType.VAR, TokenType.IDENTIFIER)
+            or token.text.lower() not in owners
+            or dot.token_type != TokenType.DOT
+            or field.token_type not in (TokenType.VAR, TokenType.IDENTIFIER)
+            or (index and tokens[index - 1].token_type == TokenType.DOT)
+            or (index + 3 < len(tokens) and tokens[index + 3].token_type in (TokenType.DOT, TokenType.L_PAREN))
+        ):
+            continue
+        # AT (ALL ...) removes a visible grouping key. An internal fact
+        # column such as __ys_input_0 would never match that grouping.
+        target = projected.get((token.text.lower(), field.text.lower()))
+        if target is None:
+            if len(owners) > 1:
+                raise ValueError(f"Yardstick AT target {token.text}.{field.text} has no visible projection")
+            target = exp.to_identifier(field.text, quoted=field.token_type == TokenType.IDENTIFIER)
+        edits.append((token.start, field.end + 1, target.sql(dialect=dialect)))
+    _apply_formula_edits(item)
+
+
 def _rename_formula(item: exp.Expression, aliases: dict[str, exp.Identifier], dialect: str) -> None:
     """Preserve aggregate inputs and subquery-local names in a raw AT expression."""
     offset, sql = item.meta["yardstick_source"]
@@ -425,6 +472,14 @@ class YardstickAdapter(BaseAdapter):
         source = select.args["from_"].this
         joins = select.args.get("joins") or []
         owners = {item.alias_or_name.lower() for item in (source, *(join.this for join in joins))}
+        projected: dict[tuple[str, str], exp.Identifier] = {}
+        for projection in select.expressions:
+            column = projection.unalias()
+            if projection.args.get("yardstick_measure") or not isinstance(column, exp.Column) or column.is_star:
+                continue
+            owner = column.table or (source.alias_or_name if not joins else "")
+            if owner:
+                projected[(owner.lower(), column.name.lower())] = projection.args.get("alias") or column.this
         bound = select.copy()
         captured: dict[exp.Column, str] = {}
         reserved = {item.name.lower() for item in select.find_all(exp.Identifier)}
@@ -459,55 +514,7 @@ class YardstickAdapter(BaseAdapter):
                     item.meta["yardstick_edits"].append((start, end, replacement.sql(dialect=self.dialect)))
                 column.replace(replacement)
             if item.args.get("yardstick_formula"):
-                # Columns inside stripped AT (...) clauses are absent from the parsed AST.
-                # Bind any remaining owner-qualified references in yardstick_source directly.
-                _, formula_sql = item.meta["yardstick_source"]
-                existing_edits = item.meta["yardstick_edits"]
-                formula_tokens = sqlglot.tokenize(formula_sql, read=self.dialect)
-                tok_idx = 0
-                while tok_idx + 2 < len(formula_tokens):
-                    tbl_tok = formula_tokens[tok_idx]
-                    dot_tok = formula_tokens[tok_idx + 1]
-                    col_tok = formula_tokens[tok_idx + 2]
-                    if (
-                        tbl_tok.token_type in {TokenType.VAR, TokenType.IDENTIFIER}
-                        and dot_tok.token_type == TokenType.DOT
-                        and col_tok.token_type in {TokenType.VAR, TokenType.IDENTIFIER}
-                        and tbl_tok.text.lower() in owners
-                        and (tok_idx == 0 or formula_tokens[tok_idx - 1].token_type != TokenType.DOT)
-                        and (
-                            tok_idx + 3 >= len(formula_tokens)
-                            or formula_tokens[tok_idx + 3].token_type not in {TokenType.DOT, TokenType.L_PAREN}
-                        )
-                    ):
-                        span_start = tbl_tok.start
-                        span_end = col_tok.end + 1
-                        overlaps = any(
-                            not (span_end <= edit_start or span_start >= edit_end)
-                            for edit_start, edit_end, _ in existing_edits
-                        )
-                        if not overlaps:
-                            col_ident = exp.Identifier(
-                                this=col_tok.text, quoted=col_tok.token_type == TokenType.IDENTIFIER
-                            )
-                            tbl_ident = exp.Identifier(
-                                this=tbl_tok.text, quoted=tbl_tok.token_type == TokenType.IDENTIFIER
-                            )
-                            col_node = exp.Column(this=col_ident, table=tbl_ident)
-                            if joins:
-                                label = f"__ys_input_{len(captured)}"
-                                while label in reserved:
-                                    label += "_"
-                                bound_name = exp.to_identifier(captured.setdefault(col_node, label))
-                            else:
-                                bound_name = col_ident.copy()
-                            existing_edits.append(
-                                (span_start, span_end, exp.Column(this=bound_name).sql(dialect=self.dialect))
-                            )
-                        tok_idx += 3
-                        continue
-                    tok_idx += 1
-                _apply_formula_edits(item)
+                _bind_modifier_columns(item, self.dialect, owners, projected)
 
         if captured and sql:
             base = sqlglot.parse_one(sql, read=self.dialect)

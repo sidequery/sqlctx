@@ -706,27 +706,30 @@ class LegacyOSIAdapter(BaseAdapter):
         if relationships:
             result["relationships"] = relationships
 
-        # Export model-level metrics first, then graph-only metrics (deduplicating
-        # model-owned metrics that are also registered in graph.metrics).
+        # Legacy OSI has one namespace for all metrics. Only a registration
+        # of the same model metric can share its name without losing a definition.
         metrics = []
-        owned_ids: set[int] = set()
-        exported_names: set[str] = set()
+        local_metrics: dict[str, tuple[str, Metric]] = {}
         for model in models.values():
             for metric in model.metrics:
-                owned_ids.add(id(metric))
+                if metric.name in local_metrics:
+                    raise ValueError(f"Conflicting OSI metric name {metric.name!r} across models")
+                local_metrics[metric.name] = (model.name, metric)
                 metric_def = self._export_metric(metric, models, model.name)
                 if metric_def:
-                    exported_names.add(metric_def["name"])
                     metrics.append(metric_def)
-        for model in graph.models.values():
-            for metric in model.metrics:
-                owned_ids.add(id(metric))
         for metric in graph.metrics.values():
-            if id(metric) in owned_ids or metric.name in exported_names:
-                continue
-            metric_def = self._export_metric(metric, models)
+            owner = graph.metric_owners.get(metric.name)
+            if metric.name in local_metrics:
+                model_name, local = local_metrics[metric.name]
+                original = graph.models[model_name].get_metric(metric.name)
+                if (owner in (None, model_name) and (metric is original or metric is local)) or (
+                    owner == model_name and metric == local
+                ):
+                    continue
+                raise ValueError(f"Conflicting OSI metric name {metric.name!r} on graph and model {model_name!r}")
+            metric_def = self._export_metric(metric, models, owner)
             if metric_def:
-                exported_names.add(metric_def["name"])
                 metrics.append(metric_def)
         if metrics:
             result["metrics"] = metrics

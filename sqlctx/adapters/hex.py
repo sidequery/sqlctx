@@ -1164,14 +1164,10 @@ class HexAdapter(BaseAdapter):
             # Semi-additive: prefer the preserved object-form config only when
             # dimension, pick, and groupings still match; otherwise emit from Metric fields.
             preserved_semi_additive = (metric.meta or {}).get("hex_semi_additive")
-            if (
-                preserved_semi_additive
-                and self._parse_semi_additive_details(preserved_semi_additive)
-                == (
-                    metric.non_additive_dimension,
-                    metric.non_additive_window or "max",
-                    metric.non_additive_window_groupings,
-                )
+            if preserved_semi_additive and self._parse_semi_additive_details(preserved_semi_additive) == (
+                metric.non_additive_dimension,
+                metric.non_additive_window or "max",
+                metric.non_additive_window_groupings,
             ):
                 measure_def["semi_additive"] = preserved_semi_additive
             elif metric.non_additive_dimension:

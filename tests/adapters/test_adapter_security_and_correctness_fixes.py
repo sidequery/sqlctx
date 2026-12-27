@@ -763,3 +763,196 @@ def test_non_sqlctx_exporters_refuse_silently_stripping_security(tmp_path, adapt
     graph = _secured_graph()
     with pytest.raises(ValueError, match="security"):
         adapter_cls().export(graph, tmp_path / out_name)
+
+
+@pytest.mark.parametrize("header", ["", "metadata: {owner: team}\n"])
+def test_frontmatter_preserves_sql_model_body(tmp_path, header):
+    path = tmp_path / "sales.sql"
+    path.write_text(f"""---
+{header}---
+model orders from orders (
+  primary key (id)
+  region
+  join one stores on store_id = stores.id
+  sum(amount) as revenue
+)
+model stores from stores (
+  primary key (id)
+  city
+)
+""")
+    graph = SqlctxAdapter().parse(path)
+    assert set(graph.models) == {"orders", "stores"}
+    orders = graph.models["orders"]
+    assert orders.get_dimension("region")
+    assert orders.get_metric("revenue").agg == "sum"
+    assert orders.relationships[0].name == "stores"
+    if header:
+        assert graph.metadata["owner"] == "team"
+
+
+def test_native_yaml_snapshot_connection_and_version(tmp_path, monkeypatch):
+    from sqlctx import SemanticLayer
+
+    path = tmp_path / "orders.yaml"
+    monkeypatch.delenv("MODEL_VERSION", raising=False)
+    monkeypatch.setenv("ORDER_NOTE", "Sales: online\nfrom checkout")
+    monkeypatch.setenv("DB_URL", "duckdb:///:memory:")
+    path.write_text("""version: ${MODEL_VERSION:-1}
+connection: ${DB_URL}
+models:
+  - name: orders
+    table: orders
+    description: ${ORDER_NOTE}
+""")
+    assert SqlctxAdapter().parse(path).models["orders"].description == "Sales: online\nfrom checkout"
+    with SemanticLayer.from_yaml(path) as layer:
+        assert layer.graph.models["orders"].description == "Sales: online\nfrom checkout"
+        assert layer.adapter.execute("select 1").fetchone() == (1,)
+    monkeypatch.setenv("MODEL_VERSION", "2")
+    with pytest.raises(ValueError, match="Unsupported native sqlctx format version 2"):
+        SemanticLayer.from_yaml(path)
+
+
+def test_cube_quoted_join_keeps_raw_shadowed_key_and_statistics(tmp_path):
+    from sqlctx import SemanticLayer
+
+    path = tmp_path / "sales.yml"
+    path.write_text("""
+cubes:
+  - name: orders
+    sql_table: orders
+    dimensions:
+      - {name: id, type: number, sql: id, primary_key: true}
+      - {name: buyer_fk, type: number, sql: fake_fk}
+    measures:
+      - {name: revenue, type: sum, sql: amount}
+      - {name: sd, type: stddev, sql: amount}
+      - {name: sd_pop, type: stddevPop, sql: amount}
+      - {name: variance_sample, type: varSamp, sql: amount}
+      - {name: variance_population, type: varPop, sql: amount}
+    joins:
+      - name: customers
+        relationship: many_to_one
+        sql: '{CUBE}."buyer_fk" = {customers}."id"'
+  - name: customers
+    sql_table: customers
+    dimensions:
+      - {name: id, type: number, sql: id, primary_key: true}
+      - {name: city, type: string, sql: city}
+""")
+    adapter = CubeAdapter()
+    adapter.export(adapter.parse(path), path)
+    graph = adapter.parse(path)
+    assert [m.agg for m in graph.models["orders"].metrics] == [
+        "sum",
+        "stddev",
+        "stddev_pop",
+        "variance",
+        "variance_pop",
+    ]
+    layer = SemanticLayer(auto_register=False)
+    layer.graph = graph
+    try:
+        layer.adapter.execute("create table orders as select 1 id, 1 buyer_fk, 2 fake_fk, 42 amount")
+        layer.adapter.execute("create table customers as select * from (values (1,'Paris'),(2,'Rome')) t(id, city)")
+        assert layer.query(metrics=["orders.revenue"], dimensions=["customers.city"]).fetchall() == [("Paris", 42)]
+    finally:
+        layer.adapter.close()
+
+
+@pytest.mark.parametrize("owner", [None, "orders"])
+def test_legacy_osi_rejects_distinct_graph_metric_collision(tmp_path, owner):
+    graph = SemanticGraph()
+    graph.add_model(Model(name="orders", table="orders", metrics=[Metric(name="rev", agg="sum", sql="amount")]))
+    graph.add_metric(Metric(name="rev", type="derived", sql="SUM(orders.amount) * 2"), model_name=owner)
+    with pytest.raises(ValueError, match="Conflicting OSI metric name 'rev'"):
+        LegacyOSIAdapter().export(graph, tmp_path / "conflict.yml")
+    assert not (tmp_path / "conflict.yml").exists()
+
+
+@pytest.mark.parametrize("alias", ["region", "sales_region"])
+def test_yardstick_joined_at_removes_visible_region_and_preserves_inner_scope(tmp_path, alias):
+    import duckdb
+
+    from sqlctx.sql.query_rewriter import QueryRewriter
+
+    path = tmp_path / "sales.sql"
+    path.write_text(f"""
+create view joined_view as
+select a.region as {alias},
+       sum(a.amount) as measure revenue,
+       aggregate(revenue) at (all a.region) as measure grand,
+       aggregate(revenue) at (all a.region) * (select max(a.rate) from rates a) as measure converted
+from orders a join shops b on a.shop = b.id
+""")
+    graph = YardstickAdapter().parse(path)
+    rewritten = QueryRewriter(graph).rewrite(
+        f"semantic select {alias}, aggregate(grand) as total, aggregate(converted) as adjusted "
+        f"from joined_view group by {alias} order by {alias}"
+    )
+    with duckdb.connect() as db:
+        db.execute(
+            "create table orders as select * from (values ('East', 2, 1), ('West', 3, 1)) t(region, amount, shop)"
+        )
+        db.execute("create table shops as select 1 id")
+        db.execute("create table rates as select 4 rate")
+        assert db.execute(rewritten).fetchall() == [("East", 5, 20), ("West", 5, 20)]
+
+
+@pytest.mark.parametrize(("agg", "expr"), [("sum", "amount"), ("count", "*")])
+def test_unbound_folded_metricflow_metrics_export_legacy_measures(tmp_path, agg, expr):
+    source = tmp_path / "orders.yml"
+    predicate = "{{ Dimension('other__region') }} = 'US'"
+    source.write_text(
+        yaml.safe_dump(
+            {
+                "models": [
+                    {
+                        "name": "orders",
+                        "semantic_model": {"enabled": True, "primary_entity": "order"},
+                        "metrics": [{"name": "filtered", "agg": agg, "expr": expr, "filter": predicate}],
+                    }
+                ]
+            }
+        )
+    )
+    adapter = MetricFlowAdapter()
+    graph = adapter.parse(source)
+    assert "filtered" not in graph.metrics
+    out = tmp_path / "legacy.yml"
+    adapter.export(graph, out)
+    data = yaml.safe_load(out.read_text())
+    (measure,) = data["semantic_models"][0]["measures"]
+    (metric,) = data["metrics"]
+    assert measure["expr"] == ("1" if expr == "*" else expr)
+    assert measure["agg"] == agg
+    assert metric["filter"] == predicate
+    assert metric["type_params"]["measure"]["name"] == measure["name"]
+    assert "agg" not in metric and "expr" not in metric
+    assert "filtered" not in adapter.parse(out).metrics
+
+
+@pytest.mark.parametrize("filters", [None, ["status = 'open'"]])
+def test_metricflow_cumulative_edits_replace_input_predicate(tmp_path, filters):
+    source = tmp_path / "orders.yml"
+    source.write_text("""
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    measures:
+      - {name: amount, agg: sum}
+metrics:
+  - name: rolling
+    type: cumulative
+    type_params:
+      measure: {name: amount, filter: "status = 'paid'"}
+      window: 7 days
+""")
+    adapter = MetricFlowAdapter()
+    graph = adapter.parse(source)
+    assert graph.metrics["rolling"].filters == ["status = 'paid'"]
+    graph.metrics["rolling"].filters = filters
+    output = tmp_path / "edited.yml"
+    adapter.export(graph, output)
+    assert (adapter.parse(output).metrics["rolling"].filters or []) == (filters or [])

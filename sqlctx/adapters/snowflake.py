@@ -153,24 +153,21 @@ def _resolve_row_definitions(model: Model) -> None:
     for field in [*model.dimensions, *model.metrics]:
         expand(field)
 
-    # Expand logical field references inside table filters (segments) so a
-    # filter referencing a computed dimension or fact binds to its expression.
-    for segment in model.segments:
-        if not segment.sql:
-            continue
-        unqualified = strip_model_qualifier(segment.sql, dialect="snowflake")
 
-        def resolve_segment(column: exp.Column, source: str) -> str | None:
-            if column.table and column.table.casefold() != model.name.casefold():
-                return None
-            dependency = _find_field(model, column)
-            if dependency is None or not dependency.sql or dependency.sql == dependency.name:
-                return None
-            return f"({dependency.sql})"
+def _expand_filter_sql(expr: str, model: Model) -> str:
+    """Bind a table filter to the current physical row expressions."""
 
-        expanded_seg = rewrite_sql_column_spans(unqualified, resolve_segment, dialect="snowflake")
-        if expanded_seg and expanded_seg != unqualified:
-            segment.sql = _qualify_columns(expanded_seg)
+    def resolve_segment(column: exp.Column, source: str) -> str | None:
+        if column.table and column.table.casefold() != model.name.casefold():
+            return None
+        dependency = _find_field(model, column)
+        if dependency is None or not dependency.sql or dependency.sql == dependency.name:
+            return None
+        if isinstance(dependency, Metric) and (dependency.metadata or {}).get("snowflake", {}).get("source_metric"):
+            return None
+        return f"({dependency.sql})"
+
+    return rewrite_sql_column_spans(expr, resolve_segment, dialect="snowflake") or expr
 
 
 def _simple_aggregate(sql_expr: str) -> tuple[str, str] | None:
@@ -407,7 +404,7 @@ class SnowflakeAdapter(BaseAdapter):
             table_name = metric_def.get("table")
             owner = _find_table(graph.models, table_name) if table_name else None
             # Only resolved table metrics can qualify bare references right away.
-            metric = self._parse_metric(metric_def, qualify=owner is not None)
+            metric = self._parse_metric(metric_def, qualify=owner is not None, table_name=table_name)
             if metric is None:
                 continue
             metric._source_file = str(path)
@@ -524,7 +521,7 @@ class SnowflakeAdapter(BaseAdapter):
         # accept both so current Cortex Analyst files import without silent data loss.
         metrics = []
         for fact_def in (table_def.get("facts") or []) + (table_def.get("measures") or []):
-            metric = self._parse_fact(fact_def)
+            metric = self._parse_fact(fact_def, table_name=name)
             if metric:
                 metrics.append(metric)
 
@@ -533,13 +530,6 @@ class SnowflakeAdapter(BaseAdapter):
             if metric.name.casefold() in seen_names:
                 raise ValueError(f"Duplicate Snowflake table metric {name}.{metric.name}")
             seen_names.add(metric.name.casefold())
-
-        # Parse filters as segments
-        segments = []
-        for filter_def in table_def.get("filters") or []:
-            segment = self._parse_filter(filter_def)
-            if segment:
-                segments.append(segment)
 
         metadata = self._collect_metadata(table_def, ("synonyms",)) or {"snowflake": {}}
         if base_table and not base_table.get("definition"):
@@ -561,11 +551,17 @@ class SnowflakeAdapter(BaseAdapter):
             unique_keys=unique_keys or None,
             dimensions=dimensions,
             metrics=metrics,
-            segments=segments,
         )
         _resolve_row_definitions(model)
+        for filter_def in table_def.get("filters") or []:
+            segment = self._parse_filter(filter_def, model)
+            if segment:
+                model.segments.append(segment)
+                # Segment has no metadata slot. Keep the authored SQL on its
+                # owner and verify the binding against current fields on export.
+                model.metadata["snowflake"].setdefault("filter_sources", {})[segment.name] = filter_def["expr"]
         for metric_def in table_def.get("metrics") or []:
-            metric = self._parse_metric(metric_def)
+            metric = self._parse_metric(metric_def, table_name=name)
             if metric:
                 self._add_table_metric(model, metric)
         return model
@@ -697,13 +693,14 @@ class SnowflakeAdapter(BaseAdapter):
             public=self._public_from_access_modifier(dim_def),
         )
 
-    def _parse_fact(self, fact_def: dict) -> Metric | None:
+    def _parse_fact(self, fact_def: dict, *, table_name: str | None = None) -> Metric | None:
         """Parse Snowflake fact into sqlctx metric.
 
         Facts are row-level numerical values with a default aggregation.
 
         Args:
             fact_def: Fact definition dictionary
+            table_name: Owning logical table
 
         Returns:
             Metric instance or None
@@ -727,7 +724,7 @@ class SnowflakeAdapter(BaseAdapter):
             metadata["snowflake"]["implicit_data_type"] = True
 
         non_add_dim, non_add_win, non_add_groupings = self._parse_non_additive_dimensions(
-            fact_def.get("non_additive_dimensions")
+            fact_def.get("non_additive_dimensions"), table_name
         )
 
         return Metric(
@@ -743,13 +740,14 @@ class SnowflakeAdapter(BaseAdapter):
             public=self._public_from_access_modifier(fact_def),
         )
 
-    def _parse_metric(self, metric_def: dict, qualify: bool = True) -> Metric | None:
+    def _parse_metric(self, metric_def: dict, qualify: bool = True, *, table_name: str | None = None) -> Metric | None:
         """Parse Snowflake metric into sqlctx metric.
 
         Metrics in Snowflake are table-scoped aggregations (already contain aggregate functions).
 
         Args:
             metric_def: Metric definition dictionary
+            table_name: Owning logical table, if known
             qualify: When True (table-scoped metrics), bare column references in
                 complex/derived expressions are qualified with the {model}
                 placeholder. When False (graph-level metrics), the expression is
@@ -765,7 +763,7 @@ class SnowflakeAdapter(BaseAdapter):
 
         expr = metric_def.get("expr", "")
         non_add_dim, non_add_win, non_add_groupings = self._parse_non_additive_dimensions(
-            metric_def.get("non_additive_dimensions")
+            metric_def.get("non_additive_dimensions"), table_name
         )
         if metric_def.get("using_relationships"):
             record_import_note(
@@ -811,21 +809,30 @@ class SnowflakeAdapter(BaseAdapter):
         )
 
     @staticmethod
-    def _parse_non_additive_dimensions(raw) -> tuple[str | None, str, list[str] | None]:
-        """Map Snowflake ``non_additive_dimensions`` onto sqlctx semi-additive Metric fields."""
-        if not raw or not isinstance(raw, list):
+    def _parse_non_additive_dimensions(raw, table_name: str | None) -> tuple[str | None, str, list[str] | None]:
+        """The runtime can snapshot on exactly one dimension of the owning table."""
+        if raw is None or raw == []:
             return None, "max", None
-        first = raw[0]
-        if isinstance(first, str) and first.strip():
-            return first.strip(), "max", None
-        if isinstance(first, dict):
-            dim_name = first.get("dimension") or first.get("name")
-            choice_raw = str(first.get("window_choice") or "max").strip().lower()
-            window_choice = "min" if choice_raw == "min" else "max"
-            groupings_raw = first.get("window_groupings") or first.get("groupings")
-            groupings = [str(g) for g in groupings_raw if g] if isinstance(groupings_raw, list) else None
-            return (str(dim_name) if dim_name else None), window_choice, (groupings or None)
-        return None, "max", None
+        if not isinstance(raw, list) or len(raw) != 1:
+            raise ValueError("Snowflake non_additive_dimensions requires exactly one dimension")
+        item = raw[0]
+        if isinstance(item, str):
+            item = {"dimension": item}
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Snowflake non_additive_dimensions entry")
+
+        owner = item.get("table")
+        if not table_name or (owner is not None and str(owner).casefold() != table_name.casefold()):
+            raise ValueError("Snowflake non_additive_dimensions requires a dimension on the owning table")
+        name = item.get("dimension") or item.get("name")
+        if not isinstance(name, str) or not name.strip() or "." in name:
+            raise ValueError("Snowflake non_additive_dimensions requires a local dimension name")
+        choice = str(item.get("window_choice") or "max").strip().lower()
+        if choice not in {"min", "max"}:
+            raise ValueError(f"Unsupported Snowflake non_additive_dimensions window_choice {choice!r}")
+        groupings_raw = item.get("window_groupings") or item.get("groupings")
+        groupings = [str(g) for g in groupings_raw if g] if isinstance(groupings_raw, list) else None
+        return name.strip(), choice, groupings or None
 
     @staticmethod
     def _cortex_search_service_name(dim_def: dict) -> str | None:
@@ -953,7 +960,7 @@ class SnowflakeAdapter(BaseAdapter):
         if graph.module_custom_instructions is not None:
             snowflake_meta["module_custom_instructions"] = graph.module_custom_instructions
 
-    def _parse_filter(self, filter_def: dict) -> Segment | None:
+    def _parse_filter(self, filter_def: dict, model: Model) -> Segment | None:
         """Parse Snowflake filter into sqlctx segment.
 
         Snowflake filters use bare column names (e.g., "status = 'delivered'").
@@ -961,6 +968,7 @@ class SnowflakeAdapter(BaseAdapter):
 
         Args:
             filter_def: Filter definition dictionary
+            model: Owning table
 
         Returns:
             Segment instance or None
@@ -972,7 +980,7 @@ class SnowflakeAdapter(BaseAdapter):
             return None
 
         # Qualify bare column references with {model} placeholder
-        qualified_expr = _qualify_columns(expr)
+        qualified_expr = _qualify_columns(_expand_filter_sql(expr, model))
 
         return Segment(
             name=name,
@@ -1341,7 +1349,7 @@ class SnowflakeAdapter(BaseAdapter):
         if model.segments:
             table["filters"] = []
             for segment in model.segments:
-                filter_def = self._export_filter(segment)
+                filter_def = self._export_filter(segment, model)
                 table["filters"].append(filter_def)
 
         return table
@@ -1573,11 +1581,12 @@ class SnowflakeAdapter(BaseAdapter):
 
         return metric_def
 
-    def _export_filter(self, segment: Segment) -> dict:
+    def _export_filter(self, segment: Segment, model: Model) -> dict:
         """Export segment as Snowflake filter.
 
         Args:
             segment: Segment to export
+            model: Owning table
 
         Returns:
             Filter definition dictionary
@@ -1588,7 +1597,14 @@ class SnowflakeAdapter(BaseAdapter):
             filter_def["description"] = segment.description
 
         if segment.sql:
-            filter_def["expr"] = strip_model_qualifier(segment.sql, dialect="snowflake")
+            source = (model.metadata or {}).get("snowflake", {}).get("filter_sources", {}).get(segment.name)
+            if source and _qualify_columns(_expand_filter_sql(source, model)) == segment.sql:
+                filter_def["expr"] = source
+            else:
+                current = strip_model_qualifier(segment.sql, dialect="snowflake")
+                if _expand_filter_sql(current, model) != current:
+                    raise ValueError(f"Snowflake filter {model.name}.{segment.name} would rebind a logical field")
+                filter_def["expr"] = current
 
         return filter_def
 

@@ -200,6 +200,20 @@ _CUBE_RELATIONSHIP_MAP = {
     "manytomany": "many_to_many",
 }
 
+_CUBE_AGG_TYPES = {
+    "count": "count",
+    "count_distinct": "count_distinct",
+    "approx_count_distinct": "count_distinct_approx",
+    "sum": "sum",
+    "avg": "avg",
+    "min": "min",
+    "max": "max",
+    "stddev": "stddev",
+    "stddev_pop": "stddev_pop",
+    "variance": "variance",
+    "variance_pop": "variance_pop",
+}
+
 # Directories pruned when scanning a Cube project root for .js files: a YAML-only adapter
 # only needs to warn that JS cubes exist, so it should not descend into dependency/build trees.
 _JS_SCAN_SKIP_DIRS = {"node_modules", "dist", "build", ".git", ".venv", "__pycache__"}
@@ -217,7 +231,7 @@ def _escape_jinja_literal(text: str) -> str:
         if idx == -1:
             chunks.append(f"{{% raw %}}{text[pos:]}{{% endraw %}}")
             break
-        chunks.append(f"{{% raw %}}{text[pos:idx + 3]}{{% endraw %}}")
+        chunks.append(f"{{% raw %}}{text[pos : idx + 3]}{{% endraw %}}")
         pos = idx + 3
     return "".join(chunks)
 
@@ -302,9 +316,7 @@ def _cube_filter_to_sql(
     elif isinstance(values, (list, tuple)):
         vals = list(values)
         for v in vals:
-            if isinstance(v, str) and (
-                "security_context" in v.lower() or "securitycontext" in v.lower()
-            ):
+            if isinstance(v, str) and ("security_context" in v.lower() or "securitycontext" in v.lower()):
                 return None, "security_context"
     else:
         return None, f"operator:{op}"
@@ -591,7 +603,10 @@ def _bind_join_members(model: Model, target: Model, relationship: Relationship) 
                 )
                 return f"({expr})"
         else:
-            field = physical_column(owner, field, field)
+            # A quoted trailing identifier still selects the physical column.
+            # Use its decoded name to detect a shadowing projected dimension.
+            name = field[1:-1] if field.startswith(('"', "`")) else field
+            field = physical_column(owner, name, field)
         return f"{alias}.{field}"
 
     resolved = _CUBE_MEMBER_OR_STRING_RE.sub(resolve, source)
@@ -1089,12 +1104,10 @@ class CubeAdapter(BaseAdapter):
         if is_simple_equality:
             from_col = next(col for side, col in refs if side == "from")
             to_col = next(col for side, col in refs if side == "to")
-            # Strip matching quote delimiters if the underlying identifier is plain;
-            # keep full native_sql when quoted identifiers contain spaces/special chars.
-            unquoted_from = from_col[1:-1] if len(from_col) >= 2 and from_col[0] == from_col[-1] and from_col[0] in ('"', "`") else from_col
-            unquoted_to = to_col[1:-1] if len(to_col) >= 2 and to_col[0] == to_col[-1] and to_col[0] in ('"', "`") else to_col
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", unquoted_from) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", unquoted_to):
-                return native_sql, unquoted_from, unquoted_to
+            # Keep delimited identifiers in the predicate. Structured keys
+            # cannot preserve case-sensitive physical names on export.
+            if from_col.isidentifier() and to_col.isidentifier():
+                return native_sql, from_col, to_col
         return native_sql, None, None
 
     def _relationship_from_join(self, join_def: dict, self_name: str) -> Relationship | None:
@@ -1105,9 +1118,7 @@ class CubeAdapter(BaseAdapter):
 
         raw_relationship = join_def.get("relationship", "many_to_one")
         rel_type = (
-            _CUBE_RELATIONSHIP_MAP.get(raw_relationship.strip().lower())
-            if isinstance(raw_relationship, str)
-            else None
+            _CUBE_RELATIONSHIP_MAP.get(raw_relationship.strip().lower()) if isinstance(raw_relationship, str) else None
         )
         metadata = {}
         if rel_type is None:
@@ -2540,15 +2551,7 @@ class CubeAdapter(BaseAdapter):
             elif measure.type == "cumulative":
                 # Cube rolling-window measures keep their aggregation type (sum/count/...),
                 # not type: number (which does not aggregate).
-                rolling_agg_mapping = {
-                    "count": "count",
-                    "count_distinct": "count_distinct",
-                    "sum": "sum",
-                    "avg": "avg",
-                    "min": "min",
-                    "max": "max",
-                }
-                measure_def["type"] = rolling_agg_mapping.get(measure.agg, "number")
+                measure_def["type"] = _CUBE_AGG_TYPES.get(measure.agg, "number")
                 if measure.sql:
                     measure_def["sql"] = self._model_sql_to_cube(measure.sql)
                 rolling_window = None
@@ -2574,15 +2577,6 @@ class CubeAdapter(BaseAdapter):
                     measure_def["description"] = (measure.description or "") + f" (Time comparison of {base_ref})"
             else:
                 # Regular aggregation measure
-                type_mapping = {
-                    "count": "count",
-                    "count_distinct": "count_distinct",
-                    "approx_count_distinct": "count_distinct_approx",
-                    "sum": "sum",
-                    "avg": "avg",
-                    "min": "min",
-                    "max": "max",
-                }
                 internal = _cube_internal(measure.meta)
                 cube_type = internal.get("cube_type")
                 if cube_type in ("rank", "number_agg", "string", "time", "boolean"):
@@ -2595,7 +2589,7 @@ class CubeAdapter(BaseAdapter):
                             if internal.get(rank_field) is not None:
                                 measure_def[rank_field] = internal[rank_field]
                 elif measure.agg is not None:
-                    measure_def["type"] = type_mapping.get(measure.agg, "count")
+                    measure_def["type"] = _CUBE_AGG_TYPES.get(measure.agg, "count")
                 else:
                     # agg=None with no recorded type is a complete SQL expression.
                     measure_def["type"] = "number"

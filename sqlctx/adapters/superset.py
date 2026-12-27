@@ -5,7 +5,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+import sqlglot
 import yaml
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 from sqlctx.adapters.base import (
     BaseAdapter,
@@ -197,7 +200,7 @@ class SupersetAdapter(BaseAdapter):
             else:
                 granularity = "hour"
         elif re.search(
-            r"\b(?:INT|INT2|INT4|INT8|INTEGER|BIGINT|SMALLINT|TINYINT|MEDIUMINT|NUMERIC|DECIMAL|FLOAT|FLOAT4|FLOAT8|DOUBLE|REAL|NUMBER)\b",
+            r"\b(?:U?INT(?:2|4|8|16|32|64|128|256)?|INTEGER|BIGINT|SMALLINT|TINYINT|MEDIUMINT|NUMERIC|DECIMAL|FLOAT(?:4|8|16|32|64|128)?|DOUBLE|REAL|NUMBER)\b",
             sql_type,
         ):
             dim_type = "numeric"
@@ -230,22 +233,13 @@ class SupersetAdapter(BaseAdapter):
         )
 
     @staticmethod
-    def _unwrap_simple_aggregate(expression: str, expected_agg: str) -> tuple[bool, str | None]:
+    def _unwrap_simple_aggregate(parsed: exp.Expression, expected_agg: str) -> tuple[bool, str | None]:
         """Unwrap a top-level aggregate AST node matching ``expected_agg``.
 
         Returns ``(matched, inner_sql)`` where ``matched`` is False for compound
         expressions like ``SUM(a) / COUNT(b)`` or ``SUM(a) + 1`` so callers keep
         them as derived expressions rather than double-wrapping or truncating.
         """
-        import sqlglot
-        from sqlglot import exp
-        from sqlglot.errors import SqlglotError
-
-        try:
-            parsed = sqlglot.parse_one(expression)
-        except SqlglotError:
-            return False, None
-
         if expected_agg == "count_distinct":
             if isinstance(parsed, exp.Count) and isinstance(parsed.this, exp.Distinct):
                 exprs = parsed.this.expressions
@@ -309,22 +303,18 @@ class SupersetAdapter(BaseAdapter):
         # like `SUM(a) / COUNT(b)` or `SUM(a) + 1` which must stay derived).
         sql = expression.strip() if isinstance(expression, str) else expression
         if agg and isinstance(sql, str) and sql:
-            matched, inner_sql = self._unwrap_simple_aggregate(sql, agg)
-            if matched:
-                sql = inner_sql
+            try:
+                parsed = sqlglot.parse_one(sql)
+            except SqlglotError:
+                # Superset expressions can use vendor-specific syntax. Preserve
+                # the complete SQL when we cannot prove the wrapper is absent.
+                agg = None
             else:
-                # If the expression already contains an aggregate (e.g. SUM(a) / COUNT(b)
-                # or SUM(a) + 1), keep it as a derived SQL expression instead of double-wrapping.
-                import sqlglot
-                from sqlglot import exp
-                from sqlglot.errors import SqlglotError
-
-                try:
-                    parsed = sqlglot.parse_one(sql)
-                    if parsed.find(exp.AggFunc) is not None:
-                        agg = None
-                except SqlglotError:
-                    pass
+                matched, inner_sql = self._unwrap_simple_aggregate(parsed, agg)
+                if matched:
+                    sql = inner_sql
+                elif parsed.find(exp.AggFunc) is not None:
+                    agg = None
 
         # If no standard aggregation, treat as derived metric
         metric_type = None

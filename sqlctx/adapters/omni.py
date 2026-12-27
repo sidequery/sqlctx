@@ -458,7 +458,8 @@ class OmniAdapter(BaseAdapter):
         project_model = project.get("model") or {}
         if isinstance(project_model, dict):
             model_sec_keys = [
-                k for k in ("access_filters", "required_access_grants", "access_grants", "always_where_sql")
+                k
+                for k in ("access_filters", "required_access_grants", "access_grants", "always_where_sql")
                 if project_model.get(k)
             ]
             if model_sec_keys:
@@ -610,9 +611,7 @@ class OmniAdapter(BaseAdapter):
         security: SecurityPolicy | None = None
         invariant_filters: list[str] = []
         sec_controls: list[str] = [
-            key
-            for key in ("access_filters", "required_access_grants", "access_grants")
-            if view.get(key)
+            key for key in ("access_filters", "required_access_grants", "access_grants") if view.get(key)
         ]
         for section_name, section in (("dimensions", fields), ("measures", view.get("measures") or {})):
             if not isinstance(section, dict):
