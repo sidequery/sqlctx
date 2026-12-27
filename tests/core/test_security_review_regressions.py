@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from sqlctx import Dimension, Metric, Model, Relationship, SchemaExposure, SecurityPolicy, SemanticLayer
 from sqlctx.core.consumption import (
     Explore,
+    SavedQuery,
     expression_field_references,
     qualify_order_by_fields,
 )
@@ -259,6 +260,55 @@ class TestSecurityPolicyAndVisibility:
             assert layer.adapter.execute(sqlglot.transpile(sql, read="mysql", write="duckdb")[0]).fetchall() == [
                 ("paid", 10)
             ]
+
+    @pytest.fixture
+    def sales_layer(self):
+        with SemanticLayer(engine="python", auto_register=False, enforce_visibility=True) as layer:
+            layer.add_model(
+                Model(
+                    name="sales",
+                    sql="""select * from (values
+                        (1, date '2024-01-01', 'US', 10),
+                        (2, date '2024-01-02', 'EU', 20)
+                    ) t(id, day, region, amount)""",
+                    primary_key="id",
+                    dimensions=[
+                        Dimension(name="day", type="time", granularity="day"),
+                        Dimension(name="region", type="categorical"),
+                    ],
+                    metrics=[
+                        Metric(name="revenue", agg="sum", sql="amount"),
+                        Metric(name="running", type="cumulative", sql="revenue"),
+                    ],
+                )
+            )
+            yield layer
+
+    def test_saved_queries_without_explore_interpolate_only_stored_filters(self, sales_layer):
+        layer = sales_layer
+        layer.graph.add_parameter(Parameter(name="area", type="string", allowed_values=["US", "EU"]))
+        layer.add_saved_query(SavedQuery(name="all_sales", metrics=["sales.revenue"]))
+        layer.add_saved_query(
+            SavedQuery(
+                name="local_sales",
+                metrics=["sales.revenue"],
+                filters=["sales.region = {{ area | upper }}"],
+                parameters={"area": "US"},
+            )
+        )
+        assert layer.query(saved_query="all_sales").fetchall() == [(30,)]
+        assert layer.query(saved_query="local_sales").fetchall() == [(10,)]
+
+    def test_order_by_selected_window_alias_with_visibility(self, sales_layer):
+        layer = sales_layer
+        sql = layer.compile(
+            metrics=["sales.running"],
+            dimensions=["sales.day"],
+            aliases={"sales.day": "d", "sales.running": "total"},
+            filters=["sales.running > 5"],
+            order_by=["total DESC"],
+        )
+        assert [row[-1] for row in layer.adapter.execute(sql).fetchall()] == [30, 10]
 
     @pytest.mark.parametrize("use_explore", [False, True])
     def test_query_filter_literal_stays_literal(self, use_explore):

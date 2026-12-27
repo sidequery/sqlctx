@@ -1193,7 +1193,7 @@ class SemanticLayer:
 
         parameter_set = ParameterSet(self.graph.parameters, parameters, dialect=dialect)
         if not explore_name:
-            if saved_query_name:
+            if saved_query_name and filters:
                 filters = [parameter_set.interpolate(expression) for expression in filters]
             return metrics, dimensions, filters, segments, order_by, limit, parameters, None
 
