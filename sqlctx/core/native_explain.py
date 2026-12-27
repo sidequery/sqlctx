@@ -59,7 +59,7 @@ def _query_plan(layer: Any, query: dict[str, Any], sql: str, events: list[dict[s
 
     # The matcher provides user-readable field diagnostics. Only the native
     # planner knows whether it could actually use a candidate and its score.
-    plan.candidates = PreAggregationMatcher(model).explain_matching(
+    plan.candidates = PreAggregationMatcher(model, dialect=query.get("dialect") or layer.dialect).explain_matching(
         metrics=metrics, dimensions=dimensions, filters=inputs.get("filters"), time_granularities=grains
     )
     evaluations = {

@@ -308,6 +308,8 @@ class Metric(GovernedObject):
                     im_agg = (raw_agg.strip() or "count").upper()
                 else:
                     raise ValueError(f"cohort metric inner_metrics[{i}] ('{im['name']}') 'agg' must be a string")
+                if "agg" in im:
+                    im["agg"] = im_agg.lower()
                 if im_agg != "COUNT" and not im.get("sql"):
                     raise ValueError(
                         f"cohort metric inner_metrics[{i}] ('{im['name']}') "

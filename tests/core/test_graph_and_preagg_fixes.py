@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +23,6 @@ from sqlctx.core.refresh_transaction import refresh_transaction, strict_watermar
 from sqlctx.core.security import SecurityPolicy
 from sqlctx.core.semantic_graph import SemanticGraph, _normalized_join_condition
 from sqlctx.core.semantic_layer import SemanticLayer
-
 
 # ---------------------------------------------------------------------------
 # Group 2: semantic_graph, model, metric, relationship, dependency_analyzer
@@ -55,7 +53,8 @@ def test_blank_and_whitespace_keys_normalize_to_empty():
     assert rel.junction_key_columns() == ([], [])
 
 
-def test_metric_approx_count_distinct_and_cohort_null_agg():
+@pytest.mark.parametrize("inner_agg", [None, "", " count "])
+def test_metric_approx_count_distinct_and_cohort_null_agg(inner_agg):
     m = Metric(name="approx_users", expr="APPROX_COUNT_DISTINCT(user_id)")
     assert m.agg == "approx_count_distinct"
     assert m.sql == "user_id"
@@ -67,9 +66,20 @@ def test_metric_approx_count_distinct_and_cohort_null_agg():
         entity="user_id",
         cohort_by="signup_month",
         having="cnt >= 1",
-        inner_metrics=[{"name": "cnt", "agg": None}],
+        inner_metrics=[{"name": "cnt", "agg": inner_agg}],
     )
-    assert cohort.inner_metrics == [{"name": "cnt", "agg": None}]
+    assert cohort.inner_metrics == [{"name": "cnt", "agg": "count"}]
+    with SemanticLayer(auto_register=False) as layer:
+        layer.add_model(
+            Model(
+                name="events",
+                table="events",
+                metrics=[cohort],
+                dimensions=[Dimension(name="user_id", type="categorical")],
+            )
+        )
+        layer.conn.execute("create table events as select * from (values (1), (1), (2)) t(user_id)")
+        assert layer.query(metrics=["events.retention"]).fetchall() == [(2,)]
 
     with pytest.raises(ValueError, match="agg"):
         Metric(
@@ -323,9 +333,7 @@ def test_semantic_layer_row_filters_forward_segments_and_base_model():
             primary_key="id",
             dimensions=[Dimension(name="status", type="categorical", sql="status")],
             metrics=[Metric(name="revenue", agg="sum", sql="amount")],
-            relationships=[
-                Relationship(name="customers", type="many_to_one", foreign_key="customer_id")
-            ],
+            relationships=[Relationship(name="customers", type="many_to_one", foreign_key="customer_id")],
         )
     )
     layer.add_model(
@@ -377,6 +385,7 @@ def test_preagg_matcher_hardening():
         pre_aggregations=[
             PreAggregation(
                 name="partial_window",
+                partition_granularity="month",
                 measures=["revenue"],
                 dimensions=["status"],
                 time_dimension="created_at",
@@ -385,6 +394,7 @@ def test_preagg_matcher_hardening():
             ),
             PreAggregation(
                 name="partial_end_non_lambda",
+                partition_granularity="month",
                 measures=["revenue"],
                 dimensions=["status"],
                 time_dimension="created_at",
@@ -394,6 +404,7 @@ def test_preagg_matcher_hardening():
             PreAggregation(
                 name="rollup_join_pa",
                 type="rollup_join",
+                rollups=["orders.by_status", "customers.by_status"],
                 measures=["revenue"],
                 dimensions=["status"],
             ),
@@ -406,6 +417,10 @@ def test_preagg_matcher_hardening():
             ),
         ],
     )
+    conn = duckdb.connect()
+    conn.execute("create table orders as select date '2025-03-01' as created_at, 'paid' as status, 5 as amount")
+    model.pre_aggregations[0].build_partitions(conn, model, build_range_start="2025-01-01")
+    model.pre_aggregations[1].build_partitions(conn, model, build_range_end="2025-12-31")
     matcher = PreAggregationMatcher(model, dialect="duckdb")
 
     # Partial windows and rollup_join must not match unbounded queries; full_daily does.
@@ -426,6 +441,7 @@ def test_preagg_matcher_hardening():
         pre_aggregations=[
             PreAggregation(
                 name="partial",
+                partition_granularity="month",
                 measures=["revenue"],
                 dimensions=["status"],
                 time_dimension="created_at",
@@ -435,6 +451,7 @@ def test_preagg_matcher_hardening():
             PreAggregation(
                 name="rj",
                 type="rollup_join",
+                rollups=["orders.by_status", "customers.by_status"],
                 measures=["revenue"],
                 dimensions=["status"],
             ),
@@ -446,14 +463,24 @@ def test_preagg_matcher_hardening():
             ),
         ],
     )
+    only_partial.pre_aggregations[0].build_partitions(conn, only_partial, build_range_start="2025-01-01")
     m_partial = PreAggregationMatcher(only_partial, dialect="duckdb")
-    assert m_partial.find_matching_preagg(metrics=["revenue"], dimensions=["created_at"], time_granularity="day") is None
+    assert (
+        m_partial.find_matching_preagg(metrics=["revenue"], dimensions=["created_at"], time_granularity="day") is None
+    )
     assert (
         m_partial.find_matching_preagg(
             metrics=["revenue"], dimensions=["status"], filters=["created_at >= '2025-01-01'"]
         )
         is None
     )
+
+    only_partial.pre_aggregations[0].build_partitions(conn, only_partial, full_rebuild=True)
+    assert (
+        m_partial.find_matching_preagg(metrics=["revenue"], dimensions=["created_at"], time_granularity="day")
+        is only_partial.pre_aggregations[0]
+    )
+    conn.close()
 
     # Live lambda WITH union_with_source_data=True and build_range_end IS allowed.
     lambda_model = Model(
@@ -537,16 +564,16 @@ def test_preagg_matcher_dialect_week_alignment():
         is None
     )
 
-    # BigQuery / ClickHouse use Sunday week start.
+    # SQLCtx emits WEEK(MONDAY) for BigQuery.
     assert (
         PreAggregationMatcher(model, dialect="bigquery").find_matching_preagg(
-            metrics=["revenue"], dimensions=["created_at"], time_granularity="week", filters=sunday_filter
+            metrics=["revenue"], dimensions=["created_at"], time_granularity="week", filters=monday_filter
         )
         is not None
     )
     assert (
         PreAggregationMatcher(model, dialect="bigquery").find_matching_preagg(
-            metrics=["revenue"], dimensions=["created_at"], time_granularity="week", filters=monday_filter
+            metrics=["revenue"], dimensions=["created_at"], time_granularity="week", filters=sunday_filter
         )
         is None
     )
@@ -705,7 +732,7 @@ def test_build_partitions_preserves_null_timestamps_and_strips_quotes():
 
 
 def test_strict_watermark_predicate_rejects_transformed_projection():
-    # Transformed watermark projection (DATE_TRUNC) must return False so we use >= instead of >
+    # A transformed projection cannot be classified as a strict output bound.
     sql_truncated = (
         "SELECT DATE_TRUNC('day', created_at) AS created_at, SUM(amount) "
         "FROM orders WHERE created_at > {WATERMARK} GROUP BY 1"
@@ -735,8 +762,8 @@ def test_non_duckdb_merge_applies_full_where_strict_predicate_and_transaction():
 
         def execute(self, sql: str):
             self.executed.append(sql)
-            if "information_schema.tables" in sql:
-                return _MockResult((1,))
+            if "pg_catalog.to_regclass" in sql:
+                return _MockResult(("public", "daily_rollup"))
             if "SELECT MAX(" in sql:
                 return _MockResult(("2025-01-10",))
             return _MockResult((1,))
@@ -760,13 +787,13 @@ def test_non_duckdb_merge_applies_full_where_strict_predicate_and_transaction():
     )
     assert mock_conn.committed == 1
     assert mock_conn.rolled_back == 0
-    assert any("information_schema.tables" in s for s in mock_conn.executed)
+    assert any("pg_catalog.to_regclass" in s for s in mock_conn.executed)
     delete_sql = next(s for s in mock_conn.executed if s.startswith("DELETE FROM"))
-    insert_sql = next(s for s in mock_conn.executed if s.startswith("INSERT INTO"))
+    insert_sql = next(s for s in mock_conn.executed if s.startswith('INSERT INTO "public"."daily_rollup" '))
     # Strict '>' evaluated on non-DuckDB AND full WHERE applied to merge INSERT.
-    assert '"dt" > \'2025-01-10\'' in delete_sql
-    assert '"dt" > \'2025-01-10\'' in insert_sql
-    assert '"dt" <= \'2025-01-15\'' in insert_sql
+    assert "\"dt\" > '2025-01-10'" in delete_sql
+    assert "\"dt\" > '2025-01-10'" in insert_sql
+    assert "\"dt\" <= '2025-01-15'" in insert_sql
 
     # Verify rollback on error inside refresh_transaction for non-DuckDB DB-API connections.
     mock_fail = _MockPostgresConn()
@@ -821,13 +848,17 @@ def test_preagg_management_handles_null_yaml_and_unlinks_journal_on_concurrent_e
     f2.write_text(orig2, encoding="utf-8")
 
     rec1 = PreAggRecommendation(
-        pattern=QueryPattern(model="orders", metrics=frozenset({"orders.rev"}), dimensions=frozenset(), granularities=frozenset()),
+        pattern=QueryPattern(
+            model="orders", metrics=frozenset({"orders.rev"}), dimensions=frozenset(), granularities=frozenset()
+        ),
         query_count=5,
         estimated_benefit_score=0.8,
         suggested_name="orders_rev",
     )
     rec2 = PreAggRecommendation(
-        pattern=QueryPattern(model="customers", metrics=frozenset({"customers.cnt"}), dimensions=frozenset(), granularities=frozenset()),
+        pattern=QueryPattern(
+            model="customers", metrics=frozenset({"customers.cnt"}), dimensions=frozenset(), granularities=frozenset()
+        ),
         query_count=5,
         estimated_benefit_score=0.8,
         suggested_name="customers_cnt",
@@ -876,3 +907,192 @@ def test_preagg_recommender_deterministic_order_and_sub_hour_grains():
     assert preagg.dimensions == ["a_dim", "z_dim"]
     assert preagg.time_dimension == "created_at"
     assert preagg.granularity == "second"
+
+
+def test_join_condition_grouping_survives_path_deduplication():
+    from sqlctx.core.semantic_graph import AmbiguousJoinPathError
+
+    graph = SemanticGraph()
+    graph.add_model(
+        Model(
+            name="a",
+            table="a",
+            relationships=[
+                Relationship(
+                    name="b", type="many_to_one", sql="({from}.left_flag OR {from}.right_flag) AND {to}.enabled"
+                )
+            ],
+        )
+    )
+    graph.add_model(
+        Model(
+            name="b",
+            table="b",
+            relationships=[
+                Relationship(name="a", type="one_to_many", sql="{to}.left_flag OR {to}.right_flag AND {from}.enabled")
+            ],
+        )
+    )
+    with pytest.raises(AmbiguousJoinPathError):
+        graph.find_relationship_path("a", "b")
+
+
+def test_nested_role_can_join_parent_in_same_table():
+    with SemanticLayer(auto_register=False) as layer:
+        layer.add_model(
+            Model(
+                name="items",
+                table="items",
+                primary_key="id",
+                dimensions=[Dimension(name="label", type="categorical")],
+                relationships=[
+                    Relationship(name="parent_item", target_model="items", type="many_to_one", foreign_key="parent_id")
+                ],
+            )
+        )
+        layer.add_model(
+            Model(
+                name="orders",
+                table="orders",
+                primary_key="id",
+                metrics=[Metric(name="rows", agg="count")],
+                relationships=[
+                    Relationship(name="primary_item", target_model="items", type="many_to_one", foreign_key="item_id")
+                ],
+            )
+        )
+        layer.conn.execute(
+            "create table items as select * from (values (1, null, 'parent'), (2, 1, 'child')) t(id,parent_id,label)"
+        )
+        layer.conn.execute("create table orders as select 1 as id, 2 as item_id")
+        assert layer.query(metrics=["orders.rows"], dimensions=["primary_item$parent_item.label"]).fetchall() == [
+            ("parent", 1)
+        ]
+
+
+def test_adding_model_during_adjacency_rebuild_publishes_complete_graph():
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    release = threading.Event()
+    adding = threading.Event()
+
+    class PausedRelationships(list):
+        def __iter__(self):
+            entered.set()
+            assert release.wait(timeout=5)
+            return super().__iter__()
+
+    graph = SemanticGraph()
+    model = Model(
+        name="orders",
+        table="orders",
+        relationships=[Relationship(name="items", type="many_to_one", foreign_key="item_id")],
+    )
+    model.relationships = PausedRelationships(model.relationships)
+    graph.add_model(model)
+
+    def add_items():
+        items = Model(name="items", table="items", primary_key="id")
+        adding.set()
+        graph.add_model(items)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        rebuild = workers.submit(graph.build_adjacency)
+        try:
+            assert entered.wait(timeout=5)
+            write = workers.submit(add_items)
+            assert adding.wait(timeout=5)
+            assert "items" not in graph.models
+        finally:
+            release.set()
+        rebuild.result(timeout=5)
+        write.result(timeout=5)
+    assert graph.find_relationship_path("orders", "items")[0].to_columns == ["id"]
+
+
+@pytest.mark.parametrize(
+    "dialect,day,expected",
+    [
+        ("bigquery", "2025-01-06", True),
+        ("bigquery", "2025-01-05", False),
+        ("snowflake", "2025-01-06", False),
+        ("snowflake", "2025-01-05", False),
+        ("duckdb", "2025-01-06", True),
+        ("duckdb", "2025-01-05", False),
+    ],
+)
+def test_week_boundary_routing_agrees_with_explain(dialect, day, expected):
+    with SemanticLayer(auto_register=False, use_preaggregations=True) as layer:
+        model = Model(
+            name="orders",
+            table="orders",
+            primary_key="id",
+            dimensions=[Dimension(name="created", type="time", granularity="day")],
+            metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+            pre_aggregations=[
+                PreAggregation(name="weekly", measures=["revenue"], time_dimension="created", granularity="week")
+            ],
+        )
+        layer.add_model(model)
+        query = dict(metrics=["orders.revenue"], filters=[f"orders.created >= '{day}'"], dialect=dialect)
+        sql = layer.compile(**query)
+        plan = layer.explain(**query)
+        assert ("orders_preagg_weekly" in sql) is expected
+        assert plan.used_preaggregation is expected
+        if dialect == "duckdb":
+            layer.conn.execute(
+                "create table orders as select * from (values (1,date '2025-01-05',2),(2,date '2025-01-06',5)) t(id,created,amount)"
+            )
+            layer.conn.execute(
+                "create table orders_preagg_weekly as " + model.pre_aggregations[0].generate_materialization_sql(model)
+            )
+            assert layer.conn.execute(sql).fetchall() == [(5 if expected else 7,)]
+
+
+@pytest.mark.parametrize(
+    "interval,minutes",
+    [("0.5 hours", 30), ("1.5 hours", 90), ("1 hour 15 minutes", 75), ("90 seconds", None), ("1 month", None)],
+)
+def test_bigquery_materialized_view_exact_refresh_minutes(interval, minutes):
+    statements = []
+
+    class CaptureDDL:
+        def execute(self, sql):
+            statements.append(sql)
+
+    rollup = PreAggregation(name="daily", refresh_key=RefreshKey(every=interval))
+
+    def refresh():
+        return rollup.refresh(
+            CaptureDDL(), "select count(*) as n from orders", "daily", mode="engine", dialect="bigquery"
+        )
+
+    if minutes is None:
+        with pytest.raises(ValueError, match="refresh_key.every"):
+            refresh()
+        assert not statements
+    else:
+        refresh()
+        assert len(statements) == 1
+        assert f"refresh_interval_minutes = {minutes}\n" in statements[0]
+
+
+@pytest.mark.parametrize(
+    "column,expected", [("created_at_day", "CREATED_AT_DAY"), ('"CreatedAt_day"', "CreatedAt_day")]
+)
+def test_snowflake_refresh_preserves_column_case(column, expected):
+    statements = []
+
+    class CaptureSQL:
+        def execute(self, sql):
+            statements.append(sql)
+            return self
+
+        def fetchone(self):
+            return (1,)
+
+    PreAggregation(name="daily").refresh(
+        CaptureSQL(), f"select 2 as {column}", "daily", mode="incremental", watermark_column=column, dialect="snowflake"
+    )
+    assert statements[-1] == f'SELECT MAX("{expected}") FROM daily'

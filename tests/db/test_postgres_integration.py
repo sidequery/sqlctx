@@ -849,3 +849,56 @@ def test_semantic_layer_postgres_authored_full_join_keeps_array_comparison(clean
         )
     finally:
         layer.adapter.close()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_refresh_preserves_explicit_postgres_transaction(postgres_adapter, fail):
+    import psycopg
+
+    from sqlctx.core.pre_aggregation import PreAggregation
+
+    db = postgres_adapter
+    db.execute("create temp table caller_writes(id int)")
+    db.execute("begin")
+    try:
+        db.execute("insert into caller_writes values (42)")
+        rollup = PreAggregation(name="daily")
+        if fail:
+            with pytest.raises(psycopg.errors.UndefinedTable):
+                rollup.refresh(db, "select * from absent_source_for_refresh", "pg_temp.rollup")
+        else:
+            rollup.refresh(db, "select 42 as amount", "pg_temp.rollup")
+            assert db.execute("select amount from pg_temp.rollup").fetchone() == (42,)
+        assert db.execute("select id from caller_writes").fetchone() == (42,)
+    finally:
+        db.execute("rollback")
+    assert db.execute("select id from caller_writes").fetchone() is None
+
+
+def test_refresh_resolves_postgres_search_path_and_case(postgres_adapter):
+    from sqlctx.core.pre_aggregation import PreAggregation
+
+    db = postgres_adapter
+    db.execute("begin")
+    try:
+        db.execute("create schema rollup_first")
+        db.execute("create schema rollup_second")
+        db.execute("set local search_path = rollup_first, rollup_second")
+        db.execute("create table rollup_second.daily as select 1 as CreatedAt_day")
+        db.execute('create table rollup_second."Daily" as select 10 as "CreatedAt_day"')
+        for name, column, initial in [("daily", "CreatedAt_day", 1), ('"Daily"', '"CreatedAt_day"', 10)]:
+            result = PreAggregation(name="daily").refresh(
+                db,
+                f"select {initial + 1} as {column}",
+                name,
+                mode="incremental",
+                watermark_column=column,
+                bootstrap_source_sql=f"select 99 as {column}",
+            )
+            assert result.new_watermark == initial + 1
+            assert db.execute(f"select * from rollup_second.{name} order by 1").fetchall() == [
+                (initial,),
+                (initial + 1,),
+            ]
+    finally:
+        db.execute("rollback")

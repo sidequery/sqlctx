@@ -56,7 +56,11 @@ def _is_memory_connection_string(connection_string: str | None) -> bool:
     if not connection_string:
         return False
     lowered = connection_string.strip().lower()
-    return ":memory:" in lowered or lowered.endswith("://memory")
+    return (
+        ":memory:" in lowered
+        or lowered.endswith("://memory")
+        or lowered.partition("?")[0] in {"duckdb://", "duckdb:///"}
+    )
 
 
 _UNFROZEN_TIME_HINT_RE = re.compile(
@@ -108,7 +112,7 @@ def _has_unfrozen_current_time(sql: str, dialect: str | None = None) -> bool:
         return True
 
 
-def notify_connection_mutated(connection: Any) -> None:
+def notify_connection_mutated(connection: Any, *, pending: Callable[[], bool] | None = None) -> None:
     """Bump result generation on any live SemanticLayer sharing ``connection`` (e.g. after preagg refresh)."""
     if connection is None:
         return
@@ -119,9 +123,11 @@ def notify_connection_mutated(connection: Any) -> None:
         adapter = getattr(layer, "_adapter", None)
         if adapter is None:
             continue
-        adapter_raw = getattr(adapter, "raw_connection", None)
+        adapter_raw = layer._registered_connection
         if adapter is connection or (adapter_raw is not None and (adapter_raw is connection or adapter_raw is raw)):
-            layer.bump_generation()
+            with layer._publication_lock:
+                layer._pending_publication = pending
+                layer.bump_generation()
 
 
 class PreaggregationStrictError(RuntimeError):
@@ -262,6 +268,9 @@ class SemanticLayer:
         )
         self._sql_rewrite_cache_limit = 256
         self._duckdb_tz_lock = threading.Lock()
+        self._publication_lock = threading.Lock()
+        self._pending_publication: Callable[[], bool] | None = None
+        self._retired_graph_versions = 0
         self._conn_revision = 0
         # Monotonic counter bumped whenever the model/metric graph or query-affecting
         # config mutates. Included in result-cache keys so cached Arrow results are
@@ -447,6 +456,8 @@ class SemanticLayer:
     @graph.setter
     def graph(self, value: SemanticGraph) -> None:
         replacing = hasattr(self, "_graph") and self._graph is not value
+        if replacing:
+            self._retired_graph_versions += getattr(self._graph, "_version", 0)
         self._graph = value
         if replacing:
             self._prepared_rust_input = None
@@ -511,7 +522,13 @@ class SemanticLayer:
     @adapter.setter
     def adapter(self, value):
         replacing = hasattr(self, "_adapter") and self._adapter is not value
-        self._adapter = value
+        self._adapter: Any = value
+        try:
+            self._registered_connection: Any = getattr(value, "raw_connection", None)
+        except (ModuleNotFoundError, NotImplementedError):
+            # Compile-only adapters expose no live database handle.
+            self._registered_connection = None
+        self._pending_publication = None
         if replacing:
             self.connection_string = None
             adapter_dialect = getattr(value, "dialect", None)
@@ -532,6 +549,8 @@ class SemanticLayer:
         Used by tests that directly assign connections.
         """
         self.adapter.conn = value
+        self._registered_connection = value
+        self._pending_publication = None
         self._conn_revision += 1
         self.bump_generation()
 
@@ -558,7 +577,7 @@ class SemanticLayer:
     @property
     def result_generation(self) -> int:
         """Capture before planning so a concurrent model change cannot rekey an older query."""
-        return self._generation + getattr(self.graph, "_version", 0)
+        return self._generation + self._retired_graph_versions + getattr(self.graph, "_version", 0)
 
     def build_result_key(
         self,
@@ -580,10 +599,20 @@ class SemanticLayer:
         if _has_unfrozen_current_time(compiled_sql, effective_dialect):
             return None
 
-        # Combine the layer-level generation with the graph's own mutation
-        # counter so any direct graph mutation also invalidates cached results.
-        if generation is None:
-            generation = self.result_generation
+        # Other cursors can still see the previous image until a caller-owned
+        # refresh transaction finishes. Never put that image under the new key.
+        with self._publication_lock:
+            if self._pending_publication is not None:
+                try:
+                    if self._pending_publication():
+                        return None
+                except Exception:
+                    return None
+                self._pending_publication = None
+
+            # Capture generation under the same lock as the pending check.
+            if generation is None:
+                generation = self.result_generation
         scope_key = self.compiled_scope.cache_key if self.compiled_scope is not None else None
         return build_result_key(
             compiled_sql=compiled_sql,
@@ -2816,6 +2845,8 @@ class SemanticLayer:
                             tuple(p.dimensions or ()),
                             p.time_dimension,
                             p.granularity,
+                            p._partial_build,
+                            tuple(p.rollups or ()),
                             p.build_range_start,
                             p.build_range_end,
                             p.union_with_source_data,

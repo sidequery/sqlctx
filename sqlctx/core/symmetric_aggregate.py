@@ -1,13 +1,4 @@
-"""Symmetric aggregate support for handling fan-out in joins.
-
-Symmetric aggregates prevent double-counting when joins create multiple rows
-for a single entity (fan-out). This is achieved using:
-
-    SUM(DISTINCT HASH(pk) * 1e12 + value) - SUM(DISTINCT HASH(pk) * 1e12)
-
-This ensures each row from the left side is counted exactly once, even when
-the join creates duplicates.
-"""
+"""Aggregate each entity once even when a join repeats its row."""
 
 import re
 from typing import Literal
@@ -138,49 +129,39 @@ def build_symmetric_aggregate_sql(
         # MIN/MAX are idempotent to fan-out: duplicated rows don't change the result
         return f"{agg_type.upper()}({measure_col})"
 
-    # Dialect-specific hash, multiplier, and exact decimal measure cast.
-    # Casting COALESCE(measure, 0) to exact decimal/numeric prevents float64
-    # promotion (53-bit significand) from wiping out small measures against
-    # the ~10^30 hash offset.
-    if normalized_dialect == "bigquery":
-        hash_term = f"(CAST(FARM_FINGERPRINT(CAST({pk_col} AS STRING)) AS BIGNUMERIC) * CAST(1000000000000 AS BIGNUMERIC))"
-        coalesced_measure = f"CAST(COALESCE({measure_col}, 0) AS BIGNUMERIC)"
-    elif normalized_dialect == "postgres":
-        # 64-bit hashtextextended avoids 32-bit hashtext() birthday collisions
-        hash_term = f"(hashtextextended({pk_col}::text, 0)::numeric * 1000000000000)"
-        coalesced_measure = f"CAST(COALESCE({measure_col}, 0) AS numeric)"
-    elif normalized_dialect == "snowflake":
-        # NUMBER(38, 0) hash * 1e12 stays exact; NUMBER(38, 4) measure avoids
-        # float64 wipeout and high-scale DECIMAL overflow
-        hash_term = f"(HASH({pk_col})::NUMBER(38, 0) * 1000000000000)"
-        coalesced_measure = f"CAST(COALESCE({measure_col}, 0) AS NUMBER(38, 4))"
-    elif normalized_dialect == "clickhouse":
-        # Cast UInt64 halfMD5 to Int256 before multiplying to avoid 64-bit wrap,
-        # then lift to exact Decimal(76, 6) so Float64 measures don't lose precision.
-        hash_term = (
-            f"CAST((CAST(halfMD5(CAST({pk_col} AS String)) AS Int256) * CAST(1000000000000 AS Int256)) "
-            f"AS Decimal(76, 6))"
+    # The measure is functionally dependent on the key. Distinct typed pairs
+    # preserve its scale and keep equal amounts from different entities.
+    if normalized_dialect == "duckdb":
+        return (
+            f"LIST_{agg_type.upper()}(LIST_TRANSFORM(LIST(DISTINCT ROW({pk_col}, {measure_col})) "
+            f"FILTER (WHERE {pk_col} IS NOT NULL), lambda entity: entity[2]))"
         )
-        coalesced_measure = f"CAST(COALESCE({measure_col}, 0) AS Decimal(76, 6))"
-    elif normalized_dialect in ("databricks", "spark"):
-        # Cast signed 64-bit xxhash64 to DECIMAL(38, 0) before multiplying to
-        # prevent 64-bit BIGINT overflow/wrap.
-        hash_term = f"(CAST(xxhash64(CAST({pk_col} AS STRING)) AS DECIMAL(38, 0)) * CAST(1000000000000 AS DECIMAL(38, 0)))"
-        coalesced_measure = f"CAST(COALESCE({measure_col}, 0) AS DECIMAL(38, 4))"
-    else:  # duckdb
-        # DuckDB HASH() returns unsigned UINT64; center around 0 in HUGEINT space
-        # so multi-million-row sums cancel instead of drifting monotonically to overflow.
-        hash_term = f"((HASH({pk_col})::HUGEINT - (1::HUGEINT << 63)) * (1::HUGEINT << 40))"
-        coalesced_measure = f"CAST(COALESCE({measure_col}, 0) AS DECIMAL(38, 4))"
+    if normalized_dialect == "clickhouse":
+        return (
+            f"arrayReduce('{agg_type}OrNull', arrayMap(entity -> entity.2, "
+            f"groupUniqArrayIf(tuple({pk_col}, {measure_col}), "
+            f"isNotNull({pk_col}) AND isNotNull({measure_col}))))"
+        )
 
-    # Gate on pk_col IS NOT NULL so NULL keys (which DuckDB HASH(NULL) maps to
-    # a non-null constant) are excluded, and return NULL when no non-NULL
-    # measure values exist (matching standard SQL SUM semantics).
-    sum_expr = (
-        f"CASE WHEN COUNT(CASE WHEN {pk_col} IS NOT NULL THEN {measure_col} END) = 0 THEN NULL "
-        f"ELSE (SUM(DISTINCT CASE WHEN {pk_col} IS NOT NULL THEN {hash_term} + {coalesced_measure} END) "
-        f"- SUM(DISTINCT CASE WHEN {pk_col} IS NOT NULL THEN {hash_term} END)) END"
-    )
+    if normalized_dialect in ("spark", "databricks", "snowflake"):
+        sum_expr = _sum_distinct_entities(pk_col, measure_col, normalized_dialect)
+    else:
+        # PostgreSQL numeric and BigQuery BIGNUMERIC have room for the
+        # hash offset without trimming the fractional part of the input.
+        if normalized_dialect == "bigquery":
+            hash_term = (
+                f"(CAST(FARM_FINGERPRINT(CAST({pk_col} AS STRING)) AS BIGNUMERIC) * CAST(1000000000000 AS BIGNUMERIC))"
+            )
+            numeric = "BIGNUMERIC"
+        else:
+            hash_term = f"(hashtextextended({pk_col}::text, 0)::numeric * 1000000000000)"
+            numeric = "numeric"
+        coalesced_measure = f"CAST(COALESCE({measure_col}, 0) AS {numeric})"
+        sum_expr = (
+            f"CASE WHEN COUNT(CASE WHEN {pk_col} IS NOT NULL THEN {measure_col} END) = 0 THEN NULL "
+            f"ELSE (SUM(DISTINCT CASE WHEN {pk_col} IS NOT NULL THEN {hash_term} + {coalesced_measure} END) "
+            f"- SUM(DISTINCT CASE WHEN {pk_col} IS NOT NULL THEN {hash_term} END)) END"
+        )
 
     if agg_type == "sum":
         return sum_expr
@@ -188,6 +169,31 @@ def build_symmetric_aggregate_sql(
     # agg_type == "avg"
     count_expr = f"COUNT(DISTINCT CASE WHEN {measure_col} IS NOT NULL THEN {pk_col} END)"
     return f"{sum_expr} / NULLIF({count_expr}, 0)"
+
+
+def _sum_distinct_entities(key: str, value: str, dialect: str) -> str:
+    """Reduce distinct pairs with an explicit precision check before fixed-scale arithmetic."""
+    valid = f"{key} IS NOT NULL AND {value} IS NOT NULL"
+    error = "Symmetric aggregate requires at most 18 fractional digits"
+    if dialect == "snowflake":
+        # ARRAY_AGG skips SQL NULLs. A nonnumeric VARIANT makes the NUMBER
+        # conversion fail with the diagnostic instead of rounding the input.
+        total = (
+            f"REDUCE(ARRAY_AGG(DISTINCT CASE WHEN {valid} THEN ARRAY_CONSTRUCT({key}, "
+            f"IFF({value} <> ROUND({value}, 18), TO_VARIANT('{error}'), TO_VARIANT({value}))) END), "
+            "0::NUMBER(38, 18), (acc, entity) -> acc + entity[1]::NUMBER(38, 18))"
+        )
+    else:
+        # Spark needs one spare precision digit for decimal addition. In
+        # non-ANSI mode an overflowing cast yields NULL, so check it explicitly.
+        total = (
+            f"AGGREGATE(COLLECT_SET(NAMED_STRUCT('k', {key}, 'v', {value})) FILTER (WHERE {valid}), "
+            "CAST(0 AS DECIMAL(37, 18)), (acc, entity) -> "
+            f"CASE WHEN entity.v <> ROUND(entity.v, 18) THEN RAISE_ERROR('{error}') "
+            "ELSE COALESCE(CAST(acc + CAST(entity.v AS DECIMAL(37, 18)) AS DECIMAL(37, 18)), "
+            "RAISE_ERROR('Symmetric aggregate decimal overflow')) END)"
+        )
+    return f"CASE WHEN COUNT(CASE WHEN {valid} THEN 1 END) = 0 THEN NULL ELSE {total} END"
 
 
 def needs_symmetric_aggregate(

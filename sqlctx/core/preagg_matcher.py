@@ -29,9 +29,44 @@ GRANULARITY_HIERARCHY = {
 # Week start day by dialect (Python datetime.weekday(): 0 = Monday, 6 = Sunday).
 # Dialects whose week start depends on session settings (e.g. Snowflake WEEK_START)
 # are omitted so week-grain filter alignment fails closed unless week_start is explicit.
-_MONDAY_WEEK_DIALECTS = frozenset({"duckdb", "postgres", "postgresql", "databricks", "spark"})
-_SUNDAY_WEEK_DIALECTS = frozenset({"bigquery", "clickhouse", "tsql"})
-_QUERYABLE_PREAGG_TYPES = frozenset({"rollup", "lambda"})
+_MONDAY_WEEK_DIALECTS = frozenset({"duckdb", "postgres", "postgresql", "databricks", "spark", "bigquery"})
+_SUNDAY_WEEK_DIALECTS = frozenset({"clickhouse", "tsql"})
+
+
+def _queryable_rollup(preagg: PreAggregation) -> bool:
+    # A rollup_join with no constituent rollups materializes as an ordinary
+    # single-model batch. SQLCtx cannot execute cross-source rollup joins.
+    return preagg.type in ("rollup", "lambda") or (preagg.type == "rollup_join" and not preagg.rollups)
+
+
+def _strip_lookup_subquery(parsed) -> bool:
+    """Keep only the outer filter of a simple, single-column IN lookup."""
+    from sqlglot import exp
+
+    for subquery in list(parsed.find_all(exp.Subquery)):
+        parent = subquery.parent
+        inner = subquery.this
+        if not isinstance(parent, exp.In) or parent is not parsed or parent.args.get("query") is not subquery:
+            return False
+        if not isinstance(parent.this, exp.Column):
+            return False
+        if not isinstance(inner, exp.Select) or len(inner.expressions) != 1:
+            return False
+        if any(value for key, value in inner.args.items() if key not in {"expressions", "from_"}):
+            return False
+        source = inner.args.get("from_")
+        projection = inner.expressions[0]
+        if not source or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier):
+            return False
+        if not isinstance(projection, exp.Column) or projection.is_star:
+            return False
+        if projection.table or projection.name != parent.this.name:
+            return False
+        # The inner lookup does not require another rollup column.
+        subquery.replace(exp.Null())
+    if parsed.find(exp.Query):
+        return False
+    return True
 
 
 class PreAggregationMatcher:
@@ -73,22 +108,6 @@ class PreAggregationMatcher:
     def _has_materialized_time_dimension(preagg: PreAggregation) -> bool:
         """A time_dimension is only materialized as a rollup column when granularity is set."""
         return bool(preagg.time_dimension and preagg.granularity)
-
-    @staticmethod
-    def _has_unbounded_partial_build_range(preagg: PreAggregation) -> bool:
-        """Return True when declared build_range_start/end restricts rollup coverage.
-
-        A ``type='lambda'`` pre-aggregation with ``union_with_source_data=True`` uses
-        ``build_range_end`` as the batch/fresh split boundary (not a dropped tail), so
-        only ``build_range_start`` restricts its coverage.
-        """
-        if preagg.build_range_start is not None:
-            return True
-        if preagg.build_range_end is not None:
-            is_live_lambda = preagg.type == "lambda" and bool(getattr(preagg, "union_with_source_data", False))
-            if not is_live_lambda:
-                return True
-        return False
 
     def find_matching_preagg(
         self,
@@ -166,14 +185,12 @@ class PreAggregationMatcher:
         Returns:
             True if pre-aggregation can satisfy the query
         """
-        # Only single-model rollup and lambda pre-aggregations can satisfy queries.
-        # original_sql and rollup_join are never directly queryable as single-model rollups.
-        if preagg.type not in _QUERYABLE_PREAGG_TYPES:
+        if not _queryable_rollup(preagg):
             return False
 
-        # Partial-window rollups (build_range_start/build_range_end without live lambda union)
-        # cannot safely serve unbounded queries.
-        if self._has_unbounded_partial_build_range(preagg):
+        # Declared ranges are metadata. Only explicit partition-build bounds
+        # restrict the rows published by the materializer.
+        if preagg._partial_build:
             return False
 
         has_time = self._has_materialized_time_dimension(preagg)
@@ -273,7 +290,11 @@ class PreAggregationMatcher:
 
         def aligned(value):
             if isinstance(value, exp.Cast):
-                if value.to.this not in {exp.DataType.Type.DATE, exp.DataType.Type.TIMESTAMP}:
+                if value.to.this not in {
+                    exp.DataType.Type.DATE,
+                    exp.DataType.Type.TIMESTAMP,
+                    exp.DataType.Type.TIMESTAMPNTZ,
+                }:
                     return False
                 value = value.this
             if not isinstance(value, exp.Literal) or not value.is_string:
@@ -314,7 +335,7 @@ class PreAggregationMatcher:
 
         for predicate in filters:
             try:
-                expression = sqlglot.parse_one(predicate)
+                expression = sqlglot.parse_one(predicate, read=self.dialect)
             except SqlglotError:
                 return False
             for column in expression.find_all(exp.Column):
@@ -337,8 +358,8 @@ class PreAggregationMatcher:
     def _extract_filter_columns(self, filters: list[str]) -> set[str] | None:
         """Extract column names referenced in filter expressions.
 
-        Returns ``None`` (fail closed) if any filter contains a subquery
-        (``SELECT``/``Subquery``/``Union``) or fails SQL parsing.
+        A simple IN lookup can run against the stored outer dimension.
+        A native analysis error disqualifies the rollup.
 
         Args:
             filters: List of filter expressions (e.g., ["status = 'completed'", "created_at >= '2024-01-01'"])
@@ -348,31 +369,28 @@ class PreAggregationMatcher:
         """
         columns: set[str] = set()
         native = native_authoring()
+        if native and not self._native_lookups_supported(filters):
+            return None
         if native:
             from sqlctx_rs import rollup_filter_columns
 
         for filter_expr in filters:
             if not isinstance(filter_expr, str) or not filter_expr.strip():
                 return None
-            try:
-                if native:
-                    # Also reject subqueries conservatively when native path is active.
-                    import re
-
-                    if re.search(r"\bselect\b", filter_expr, re.IGNORECASE):
-                        return None
+            if native:
+                try:
                     columns.update(rollup_filter_columns(filter_expr))
-                    continue
+                except ValueError:
+                    # A rejected predicate cannot safely be approximated with a regex.
+                    return None
+                continue
 
+            try:
                 import sqlglot
                 from sqlglot import exp
 
-                parsed = sqlglot.parse_one(filter_expr, read=self.dialect or "duckdb")
-                # Reject any filter containing a subquery (e.g. EXISTS (SELECT ...),
-                # col IN (SELECT ...), scalar subquery) because correlated outer
-                # references or non-materialized tables cannot be safely evaluated
-                # against a rollup table.
-                if parsed.find(exp.Select) or parsed.find(exp.Subquery) or parsed.find(exp.Query):
+                parsed = sqlglot.parse_one(filter_expr, read=self.dialect)
+                if not _strip_lookup_subquery(parsed):
                     return None
                 for column in parsed.find_all(exp.Column):
                     columns.add(column.name)
@@ -381,6 +399,23 @@ class PreAggregationMatcher:
                 return None
 
         return columns
+
+    def _native_lookups_supported(self, filters: list[str]) -> bool:
+        """Check subqueries when using a native extension that only reports outer columns."""
+        from importlib.util import find_spec
+
+        if find_spec("sqlglot") is None:
+            return True
+        for predicate in filters:
+            if isinstance(predicate, str) and "select" in predicate.lower():
+                try:
+                    import sqlglot
+
+                    if not _strip_lookup_subquery(sqlglot.parse_one(predicate, read=self.dialect)):
+                        return False
+                except Exception:
+                    return False
+        return True
 
     def _available_filter_columns(self, preagg: PreAggregation) -> set[str]:
         available_columns = set(preagg.dimensions or [])
@@ -630,11 +665,7 @@ class PreAggregationMatcher:
         if query_dims != preagg_dims:
             return False
         if has_time or query_granularity:
-            return (
-                has_time
-                and preagg.time_dimension in query_dimensions
-                and query_granularity == preagg.granularity
-            )
+            return has_time and preagg.time_dimension in query_dimensions and query_granularity == preagg.granularity
         return True
 
     def _is_granularity_compatible(
@@ -744,8 +775,7 @@ class PreAggregationMatcher:
         instead of a boolean.
         """
         query_granularity = self._effective_granularity(preagg, query_dimensions, query_granularity)
-        # Only single-model rollup and lambda pre-aggregations are directly queryable.
-        if preagg.type not in _QUERYABLE_PREAGG_TYPES:
+        if not _queryable_rollup(preagg):
             detail = (
                 "original_sql is a staged base table, not a queryable rollup"
                 if preagg.type == "original_sql"
@@ -759,7 +789,7 @@ class PreAggregationMatcher:
                 checks=[PreaggCheck("type", False, detail)],
             )
 
-        if self._has_unbounded_partial_build_range(preagg):
+        if preagg._partial_build:
             return PreaggCandidate(
                 name=preagg.name,
                 matched=False,
@@ -769,7 +799,7 @@ class PreAggregationMatcher:
                     PreaggCheck(
                         "build_range",
                         False,
-                        "partial build_range_start/build_range_end cannot safely serve unbounded queries",
+                        "partition build has partial coverage",
                     )
                 ],
             )
@@ -873,34 +903,30 @@ class PreAggregationMatcher:
         filters = filters or []
         if filters:
             filter_columns = self._extract_filter_columns(filters)
+            available_columns = self._available_filter_columns(preagg)
+
+            missing_cols = (filter_columns or set()) - available_columns
+            filters_ok = len(missing_cols) == 0
             if filter_columns is None:
+                checks.append(PreaggCheck("filters", False, "predicate cannot be matched to the rollup"))
+            elif filters_ok and not self._time_filters_preserve_buckets(preagg, filters):
+                checks.append(PreaggCheck("filters", False, "time predicate may split materialized buckets"))
+            elif filters_ok:
                 checks.append(
-                    PreaggCheck("filters", False, "filter contains subquery or unparseable expression")
+                    PreaggCheck(
+                        "filters",
+                        True,
+                        f"filter columns {{{', '.join(sorted(filter_columns))}}} all available",
+                    )
                 )
             else:
-                available_columns = self._available_filter_columns(preagg)
-
-                missing_cols = {col for col in filter_columns if col not in available_columns}
-                filters_ok = len(missing_cols) == 0
-                buckets_ok = self._time_filters_preserve_buckets(preagg, filters)
-                if filters_ok and not buckets_ok:
-                    checks.append(PreaggCheck("filters", False, "time predicate may split materialized buckets"))
-                elif filters_ok:
-                    checks.append(
-                        PreaggCheck(
-                            "filters",
-                            True,
-                            f"filter columns {{{', '.join(sorted(filter_columns))}}} all available",
-                        )
+                checks.append(
+                    PreaggCheck(
+                        "filters",
+                        False,
+                        f"filter columns {{{', '.join(sorted(missing_cols))}}} not in preagg",
                     )
-                else:
-                    checks.append(
-                        PreaggCheck(
-                            "filters",
-                            False,
-                            f"filter columns {{{', '.join(sorted(missing_cols))}}} not in preagg",
-                        )
-                    )
+                )
         else:
             checks.append(PreaggCheck("filters", True, "none"))
 

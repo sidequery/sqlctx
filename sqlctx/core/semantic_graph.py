@@ -77,11 +77,11 @@ def _normalized_join_condition(sql: str | None) -> str | None:
                 left_sql = inner.this.unnest().sql(dialect="duckdb")
                 right_sql = inner.expression.unnest().sql(dialect="duckdb")
                 sides = sorted((left_sql, right_sql))
-                return f"{sides[0]} = {sides[1]}"
+                return f"({sides[0]}) = ({sides[1]})"
             return inner.sql(dialect="duckdb")
 
         conjuncts = sorted(canonicalize_conjunct(c) for c in flatten_and(parsed))
-        normalized = " AND ".join(conjuncts)
+        normalized = " AND ".join(f"({part})" for part in conjuncts)
         normalized = replace_outside_sql_protected(normalized, from_marker, "{from}")
         normalized = replace_outside_sql_protected(normalized, to_marker, "{to}")
         return normalized
@@ -187,22 +187,23 @@ class SemanticGraph:
         Args:
             model: Model to add
         """
-        if model.name in self.models:
-            raise ValueError(f"Model {model.name} already exists")
+        with self._graph_lock:
+            if model.name in self.models:
+                raise ValueError(f"Model {model.name} already exists")
 
-        self.models[model.name] = model
+            self.models[model.name] = model
 
-        # Auto-register graph-level metrics from model
-        # Graph-level metric types: time_comparison, conversion
-        # These need to be accessible without model prefix
-        if model.metrics:
-            for metric in model.metrics:
-                if metric.type in ("time_comparison", "conversion"):
-                    # Register at graph level if not already there
-                    if metric.name not in self.metrics:
-                        self.metrics[metric.name] = metric
+            # Auto-register graph-level metrics from model
+            # Graph-level metric types: time_comparison, conversion
+            # These need to be accessible without model prefix
+            if model.metrics:
+                for metric in model.metrics:
+                    if metric.type in ("time_comparison", "conversion"):
+                        # Register at graph level if not already there
+                        if metric.name not in self.metrics:
+                            self.metrics[metric.name] = metric
 
-        self._mark_dirty()
+            self._mark_dirty()
 
     def add_metric(self, measure: Metric, model_name: str | None = None) -> None:
         """Add a measure to the graph.
@@ -211,15 +212,16 @@ class SemanticGraph:
             measure: Metric to add
             model_name: Optional owning model for a graph-addressable model metric
         """
-        if measure.name in self.metrics:
-            raise ValueError(f"Measure {measure.name} already exists")
-        if model_name is not None and model_name not in self.models:
-            raise ValueError(f"Model {model_name} not found for measure {measure.name}")
+        with self._graph_lock:
+            if measure.name in self.metrics:
+                raise ValueError(f"Measure {measure.name} already exists")
+            if model_name is not None and model_name not in self.models:
+                raise ValueError(f"Model {model_name} not found for measure {measure.name}")
 
-        self.metrics[measure.name] = measure
-        if model_name is not None:
-            self.metric_owners[measure.name] = model_name
-        self._mark_dirty()
+            self.metrics[measure.name] = measure
+            if model_name is not None:
+                self.metric_owners[measure.name] = model_name
+            self._mark_dirty()
 
     def add_table_calculation(self, calc: TableCalculation) -> None:
         """Add a table calculation to the graph.
@@ -629,15 +631,15 @@ class SemanticGraph:
                         )
 
             # Role instances inherit the canonical target's outgoing relationships.
-            # Track per-path visited canonical models to prevent cyclic/exponential blowup,
+            # Track relationship edges per path so distinct roles can revisit a model,
             # and defer unsupported nested many_to_many(through=...) errors until queried.
-            pending: deque[tuple[str, str, frozenset[str]]] = deque(
-                (instance, target, frozenset({new_role_owners[instance], target}))
+            pending: deque[tuple[str, str, frozenset[tuple[str, str]]]] = deque(
+                (instance, target, frozenset({(new_role_owners[instance], instance.split("$")[-1])}))
                 for instance, target in new_role_models.items()
             )
             expanded: set[str] = set()
             while pending:
-                source_instance, source_model_name, visited_models = pending.popleft()
+                source_instance, source_model_name, visited_edges = pending.popleft()
                 if source_instance in expanded:
                     continue
                 expanded.add(source_instance)
@@ -649,7 +651,15 @@ class SemanticGraph:
                     related_model = relationship.related_model
                     if related_model not in self.models:
                         continue
-                    if related_model in visited_models:
+                    edge = (source_model_name, relationship.name)
+                    if edge in visited_edges:
+                        continue
+                    # An unaliased backlink to an ancestor is already covered
+                    # by the canonical graph. Only explicit roles introduce a
+                    # new identity when revisiting that model.
+                    if not relationship.target_model and (
+                        related_model == source_model_name or any(owner == related_model for owner, _ in visited_edges)
+                    ):
                         continue
                     nested_instance = f"{source_instance}${relationship.name}"
                     if relationship.type == "many_to_many":
@@ -692,7 +702,7 @@ class SemanticGraph:
                                 _reverse_custom_join_condition(custom_condition),
                                 relationship.edge_id,
                             )
-                        pending.append((nested_instance, related_model, visited_models | {related_model}))
+                        pending.append((nested_instance, related_model, visited_edges | {edge}))
                         continue
 
                     register_role_instance(nested_instance, related_model, source_instance)
@@ -732,7 +742,7 @@ class SemanticGraph:
                                 _reverse_custom_join_condition(custom_condition),
                                 relationship.edge_id,
                             )
-                    pending.append((nested_instance, related_model, visited_models | {related_model}))
+                    pending.append((nested_instance, related_model, visited_edges | {edge}))
 
             # Atomically publish rebuilt structures and clear dirty flag LAST.
             self._adjacency = new_adjacency

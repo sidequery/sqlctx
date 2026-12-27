@@ -135,7 +135,9 @@ def test_null_only_initial_image_preserves_rows_in_append_and_replaces_in_merge(
     PreAggregation(name="daily").refresh(
         database, "select date '2026-01-01', 10", "daily", mode="incremental", watermark_column="dt"
     )
-    assert sorted(database.execute("select dt, amount from daily").fetchall(), key=lambda r: (r[0] is not None, r[1])) == [
+    assert sorted(
+        database.execute("select dt, amount from daily").fetchall(), key=lambda r: (r[0] is not None, r[1])
+    ) == [
         (None, 5),
         (date(2026, 1, 1), 10),
     ]
@@ -253,3 +255,93 @@ def test_concurrent_append_requires_fresh_watermark_on_retry(database, commit_fi
             database.commit()
         append(other)
         assert amounts(other) == [(10,), (20,), (30,)]
+
+
+def test_transformed_exclusive_watermark_preserves_complete_boundary(database):
+    database.execute("create table source(dt timestamp, amount integer)")
+    database.execute("insert into source values ('2026-01-02 00:00', 20), ('2026-01-02 12:00', 8)")
+    rollup = PreAggregation(name="daily")
+    template = "select date_trunc('day', dt) as dt, sum(amount) from source where dt > {WATERMARK} group by 1"
+    with pytest.raises(ValueError, match="inclusive"):
+        rollup.refresh(database, template, "daily", mode="merge", watermark_column="dt")
+    assert amounts(database) == [(10,), (20,)]
+    rollup.refresh(database, template.replace(" > ", " >= "), "daily", mode="merge", watermark_column="dt")
+    assert amounts(database) == [(10,), (28,)]
+
+
+def test_null_only_initial_image_does_not_accumulate_on_retry(database):
+    database.execute("delete from daily")
+    for _ in range(2):
+        PreAggregation(name="daily").refresh(
+            database, "select null::date, 10", "daily", mode="incremental", watermark_column="dt"
+        )
+    assert amounts(database) == [(10,)]
+
+
+@pytest.mark.parametrize("reject_begin", [False, True])
+def test_sqlite_atomic_refresh_keeps_original_on_error(reject_begin):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("create table daily as select 1 as amount")
+        if reject_begin:
+
+            def authorize(action, arg, *_):
+                if action == sqlite3.SQLITE_TRANSACTION and arg == "BEGIN":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            conn.set_authorizer(authorize)
+        sql = "select 5 as amount" if reject_begin else "select * from missing"
+        with pytest.raises(sqlite3.DatabaseError):
+            PreAggregation(name="daily").refresh(conn, sql, "daily")
+        assert conn.execute("select amount from daily").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("has_null", [False, True])
+def test_null_partition_never_claims_another_rollup(database, has_null):
+    from sqlctx import Dimension, Metric, Model
+
+    database.execute("create table orders(dt timestamp, amount integer)")
+    database.execute("insert into orders values ('2026-01-01', 5)")
+    if has_null:
+        database.execute("insert into orders values (null, 2)")
+    rollup = PreAggregation(
+        name="daily", measures=["revenue"], time_dimension="dt", granularity="day", partition_granularity="day"
+    )
+    neighbor = PreAggregation(name="daily_pnull", measures=["revenue"])
+    model = Model(
+        name="orders",
+        table="orders",
+        dimensions=[Dimension(name="dt", type="time")],
+        metrics=[Metric(name="revenue", agg="sum", sql="amount")],
+        pre_aggregations=[rollup, neighbor],
+    )
+    neighbor.refresh(database, "select 99 as revenue_raw", neighbor.get_table_name("orders"))
+    for full in [True, False]:
+        rollup.build_partitions(database, model, full_rebuild=full)
+        assert database.execute("select revenue_raw from orders_preagg_daily_pnull").fetchall() == [(99,)]
+        assert database.execute("select sum(revenue_raw) from orders_preagg_daily").fetchone() == (
+            7 if full and has_null else 5,
+        )
+        database.execute("delete from orders where dt is null")
+
+
+def test_sqlite_replayed_null_image_then_dated_append():
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("create table daily(dt date, amount int)")
+        for source in ["select null, 10", "select null, 10", "select '2026-01-01', 20"]:
+            PreAggregation(name="daily").refresh(conn, source, "daily", mode="incremental", watermark_column="dt")
+        assert conn.execute("select amount from daily order by amount").fetchall() == [(10,), (20,)]
+
+
+def test_direct_watermark_alias_keeps_exclusive_start(database):
+    source = (
+        "select source_dt as dt, 30 from (values (date '2026-01-03')) events(source_dt) where source_dt > {WATERMARK}"
+    )
+    PreAggregation(name="daily").refresh(database, source, "daily", mode="merge", watermark_column="dt")
+    assert amounts(database) == [(10,), (20,), (30,)]

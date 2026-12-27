@@ -1,6 +1,7 @@
 """Tests for symmetric aggregates (fan-out join handling)."""
 
 import duckdb
+import pytest
 
 from sqlctx.core.model import Dimension, Metric, Model, Relationship
 from sqlctx.core.semantic_graph import SemanticGraph
@@ -18,11 +19,9 @@ def test_build_symmetric_aggregate_sum():
         agg_type="sum",
     )
 
-    # Check key components are present
-    assert "SUM(DISTINCT" in sql
-    assert "HASH(order_id)" in sql
-    assert "HUGEINT" in sql
-    assert "+ CAST(COALESCE(amount, 0) AS DECIMAL(38, 4))" in sql
+    assert "LIST_SUM(LIST_TRANSFORM(LIST(DISTINCT ROW(order_id, amount))" in sql
+    assert "FILTER (WHERE order_id IS NOT NULL)" in sql
+    assert "CAST(" not in sql
 
 
 def test_build_symmetric_aggregate_sum_with_alias():
@@ -34,9 +33,8 @@ def test_build_symmetric_aggregate_sum_with_alias():
         model_alias="orders_cte",
     )
 
-    # Check key components with alias are present
-    assert "HASH(orders_cte.order_id)" in sql
-    assert "CAST(COALESCE(orders_cte.amount, 0) AS DECIMAL(38, 4))" in sql
+    assert "ROW(orders_cte.order_id, orders_cte.amount)" in sql
+    assert "FILTER (WHERE orders_cte.order_id IS NOT NULL)" in sql
 
 
 def test_build_symmetric_aggregate_avg():
@@ -47,11 +45,9 @@ def test_build_symmetric_aggregate_avg():
         agg_type="avg",
     )
 
-    # Average is sum divided by the count of entities with a non-NULL value
-    assert "SUM(DISTINCT" in sql
-    assert "HASH(order_id)" in sql
-    assert "COUNT(DISTINCT CASE WHEN amount IS NOT NULL THEN order_id END)" in sql
-    assert "NULLIF" in sql
+    assert "LIST_AVG(LIST_TRANSFORM(LIST(DISTINCT ROW(order_id, amount))" in sql
+    assert "FILTER (WHERE order_id IS NOT NULL)" in sql
+    assert "CAST(" not in sql
 
 
 def test_build_symmetric_aggregate_count():
@@ -791,3 +787,119 @@ def test_model_measure_null_fill_under_fanout():
 
     with duckdb.connect(":memory:") as conn:
         assert conn.execute(sql).fetchall() == [("X", 10)]
+
+
+class TestSymmetricAggregateHardeningRegressions:
+    """Regression tests for float64 precision, overflow, NULL PKs, dialect dispatch, and expression aliasing."""
+
+    def test_duckdb_double_measure_preserves_precision(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("""
+            CREATE TABLE orders AS
+            SELECT * FROM (VALUES (1, 10.25::DOUBLE), (2, 0.50::DOUBLE), (3, 100.125::DOUBLE)) AS t(order_id, amount)
+        """)
+        conn.execute("""
+            CREATE TABLE items AS
+            SELECT * FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, 3), (6, 3)) AS t(item_id, order_id)
+        """)
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", model_alias="o", dialect="duckdb")
+        val = conn.execute(f"SELECT {sql} FROM orders o JOIN items i ON o.order_id = i.order_id").fetchone()[0]
+        assert float(val) == pytest.approx(110.875)
+
+    @pytest.mark.parametrize("decimal", ["decimal(12,6)", "decimal(18,8)", "decimal(38,22)"])
+    def test_decimal_fanout_matches_source(self, decimal):
+        with duckdb.connect() as db:
+            db.execute(f"""
+                create table orders as
+                select order_id, cast(amount as {decimal}) as amount
+                from (values (1, 0.00004), (2, 0.00004), (3, -0.0000030100000000000001), (4, null)) t(order_id, amount)
+            """)
+            expected = db.execute("select sum(amount), avg(amount) from orders").fetchone()
+            total = build_symmetric_aggregate_sql("amount", "order_id", "sum", model_alias="o")
+            mean = build_symmetric_aggregate_sql("amount", "order_id", "avg", model_alias="o")
+            actual = db.execute(f"""
+                select {total}, {mean} from orders o
+                join (values (1), (1), (2), (3), (3), (3), (4)) items(order_id) using (order_id)
+            """).fetchone()
+            assert actual == expected
+
+    def test_duckdb_decimal_18_8_no_overflow(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("""
+            CREATE TABLE orders AS
+            SELECT i AS order_id, CAST(i * 1.25 AS DECIMAL(18, 8)) AS amount
+            FROM generate_series(1, 1000) AS t(i)
+        """)
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="duckdb")
+        val = conn.execute(f"SELECT {sql} FROM orders").fetchone()[0]
+        assert float(val) == pytest.approx(sum(i * 1.25 for i in range(1, 1001)), rel=1e-6)
+
+    def test_duckdb_null_primary_key_rows_excluded(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("""
+            CREATE TABLE orders AS
+            SELECT * FROM (VALUES (1, 100.0), (NULL, 999.0), (2, 50.0)) AS t(order_id, amount)
+        """)
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="duckdb")
+        val = conn.execute(f"SELECT {sql} FROM orders").fetchone()[0]
+        assert float(val) == pytest.approx(150.0)
+
+    def test_duckdb_zero_sum_not_null(self):
+        conn = duckdb.connect(":memory:")
+        conn.execute("CREATE TABLE orders AS SELECT * FROM (VALUES (1, 0.0), (2, NULL)) AS t(order_id, amount)")
+        sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="duckdb")
+        val = conn.execute(f"SELECT {sql} FROM orders").fetchone()[0]
+        assert val is not None
+        assert float(val) == pytest.approx(0.0)
+
+    def test_dialect_exact_casts_and_normalization(self):
+        db_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="  DATABRICKS ")
+        assert db_sql == build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="spark")
+        assert "COLLECT_SET(NAMED_STRUCT('k', order_id, 'v', amount))" in db_sql
+        assert "entity.v <> ROUND(entity.v, 18) THEN RAISE_ERROR(" in db_sql
+
+        ch_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="ClickHouse")
+        assert "groupUniqArrayIf(tuple(order_id, amount)" in ch_sql
+        assert "sumOrNull" in ch_sql
+
+        pg_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="POSTGRESQL")
+        assert "hashtextextended(order_id::text, 0)::numeric" in pg_sql
+        assert "CAST(COALESCE(amount, 0) AS numeric)" in pg_sql
+
+        sf_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="Snowflake")
+        assert "ARRAY_CONSTRUCT(order_id, IFF(amount <> ROUND(amount, 18)" in sf_sql
+        assert "at most 18 fractional digits" in sf_sql
+
+        bq_sql = build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="BigQuery")
+        assert "CAST(COALESCE(amount, 0) AS BIGNUMERIC)" in bq_sql
+
+    def test_unsupported_dialect_rejected(self):
+        with pytest.raises(ValueError, match="Unsupported dialect"):
+            build_symmetric_aggregate_sql("amount", "order_id", "sum", dialect="sqlite")
+
+    def test_approx_count_distinct_dialect_dispatch(self):
+        assert (
+            build_symmetric_aggregate_sql("user_id", "order_id", "approx_count_distinct", dialect="clickhouse")
+            == "uniq(user_id)"
+        )
+        assert (
+            build_symmetric_aggregate_sql("user_id", "order_id", "approx_count_distinct", dialect="duckdb")
+            == "APPROX_COUNT_DISTINCT(user_id)"
+        )
+        for bad_dialect in ("postgres", "postgresql", "mysql", "sqlite"):
+            with pytest.raises(ValueError, match="(?i)approx_count_distinct"):
+                build_symmetric_aggregate_sql("user_id", "order_id", "approx_count_distinct", dialect=bad_dialect)
+
+    def test_expression_measure_qualifies_columns_not_keywords(self):
+        sql = build_symmetric_aggregate_sql(
+            measure_expr="CASE WHEN status = 'paid' THEN price * quantity ELSE 0 END",
+            primary_key="order_id",
+            agg_type="sum",
+            dialect="duckdb",
+            model_alias="o",
+        )
+        assert "o.CASE" not in sql
+        assert "o.status" in sql
+        assert "o.price" in sql
+        assert "o.quantity" in sql
+        assert "o.order_id" in sql

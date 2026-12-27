@@ -8436,7 +8436,7 @@ FROM step_1{join_section}{final_group_by}{order_clause}{limit_clause}{offset_cla
             return None, "no_remote_dimensions"
 
         preaggregation_dimensions = [*local_preagg_dimensions, *join_keys]
-        matcher = PreAggregationMatcher(metric_model)
+        matcher = PreAggregationMatcher(metric_model, dialect=self.dialect)
         preagg = matcher.find_matching_preagg(
             metrics=metric_names,
             dimensions=preaggregation_dimensions,
@@ -8709,7 +8709,7 @@ LEFT JOIN (
                 if metric.type in {"ratio", "derived"} or metric.agg in FINALIZED_AGGREGATIONS | {"avg"}:
                     return None
 
-        matcher = PreAggregationMatcher(model)
+        matcher = PreAggregationMatcher(model, dialect=self.dialect)
         preagg = matcher.find_matching_preagg(
             metrics=metric_names,
             dimensions=dim_names,

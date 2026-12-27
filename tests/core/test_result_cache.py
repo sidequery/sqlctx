@@ -363,9 +363,7 @@ def test_zero_byte_arrow_tables_respect_min_entry_bytes_and_max_entries():
     assert cache_by_count.stats()["entries"] == 3
 
 
-@pytest.mark.parametrize(
-    "kwargs", [{"max_bytes": 0}, {"max_bytes": -10}, {"max_bytes": 1024, "max_entries": 0}]
-)
+@pytest.mark.parametrize("kwargs", [{"max_bytes": 0}, {"max_bytes": -10}, {"max_bytes": 1024, "max_entries": 0}])
 def test_non_positive_capacity_bypasses_caching(kwargs):
     cache = ResultCache(**kwargs)
     calls = {"n": 0}
@@ -496,6 +494,7 @@ def test_semantic_layer_build_result_key_dialect_scope_graph_and_unfrozen_time()
 
 def test_semantic_layer_sql_rewrite_cache_separates_preagg_and_security_options():
     import duckdb
+
     from sqlctx.core.model import Dimension
     from sqlctx.core.pre_aggregation import PreAggregation
 
@@ -536,3 +535,65 @@ def test_semantic_layer_sql_rewrite_cache_separates_preagg_and_security_options(
     )
     assert layer._generation > gen_before
 
+
+@pytest.mark.parametrize("url", ["duckdb:///", "duckdb://", "duckdb://:memory:", "duckdb:///:memory:"])
+def test_memory_connection_url_variants_are_isolated(url):
+    with (
+        SemanticLayer(connection=url, auto_register=False) as first,
+        SemanticLayer(connection=url, auto_register=False) as second,
+    ):
+        assert first.build_result_key("select 1") != second.build_result_key("select 1")
+
+
+def test_graph_replacement_cannot_reuse_retired_version_key():
+    from sqlctx.core.semantic_graph import SemanticGraph
+
+    with SemanticLayer(auto_register=False) as layer:
+        layer.add_model(Model(name="orders", table="orders"))
+        old = layer.build_result_key("select 1")
+        layer.graph = SemanticGraph()
+        assert old != layer.build_result_key("select 1")
+
+
+def test_refresh_alongside_compile_only_layer():
+    from sqlctx.core.pre_aggregation import PreAggregation
+    from sqlctx.db.unavailable import UnavailableDatabaseAdapter
+
+    unavailable = UnavailableDatabaseAdapter(dialect="duckdb", package="duckdb", install_hint="compile only")
+    with (
+        SemanticLayer(connection=unavailable, auto_register=False) as other,
+        SemanticLayer(auto_register=False) as layer,
+    ):
+        initial = other.result_generation
+        before = layer.result_generation
+        PreAggregation(name="daily").refresh(layer.conn, "select 1 as amount", "daily")
+        assert layer.conn.execute("select amount from daily").fetchone() == (1,)
+        assert layer.result_generation > before
+        assert other.result_generation == initial
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_cache_bypassed_until_rollup_transaction_finishes(commit):
+    from sqlctx.core.pre_aggregation import PreAggregation
+
+    cache = ResultCache(max_bytes=1024)
+    with SemanticLayer(auto_register=False) as layer, layer.conn.cursor() as reader:
+        layer.conn.execute("create table daily as select 1 as amount")
+        query = "select amount from daily"
+
+        def cached_amount():
+            return cache.get_or_compute(
+                layer.build_result_key(query), lambda: pa.table({"amount": [reader.execute(query).fetchone()[0]]})
+            )["amount"][0].as_py()
+
+        assert cached_amount() == 1
+        layer.conn.begin()
+        PreAggregation(name="daily").refresh(layer.conn, "select 2 as amount", "daily")
+        assert layer.build_result_key(query) is None
+        assert cached_amount() == 1
+        if commit:
+            layer.conn.commit()
+        else:
+            layer.conn.rollback()
+        assert layer.build_result_key(query) is not None
+        assert cached_amount() == (2 if commit else 1)
