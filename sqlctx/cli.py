@@ -50,6 +50,7 @@ from sqlctx.cli_polish import (
 )
 from sqlctx.click_compat import Context, ParameterSource
 from sqlctx.config import SqlctxConfig
+from sqlctx.paths import duckdb_file_url
 from sqlctx.project import ProjectContext, ProjectResolutionError
 
 
@@ -270,7 +271,7 @@ def _load_query_layer(
         "enforce_visibility": enforce_visibility,
     }
     if connection_str:
-        layer = SemanticLayer(connection=connection_str, init_sql=init_sql, **layer_kwargs)
+        layer = SemanticLayer(connection=resolved_connection.for_layer(), init_sql=init_sql, **layer_kwargs)
     else:
         layer = SemanticLayer(**layer_kwargs)
 
@@ -579,7 +580,11 @@ def _absolute_duckdb_url(connection: str) -> str:
     location, separator, query = connection.removeprefix("duckdb://").partition("?")
     if location in {"", ":memory:"}:
         return connection
-    return f"duckdb://{(Path.cwd() / Path(location).expanduser()).resolve()}{separator}{query}"
+    from urllib.parse import quote, unquote
+
+    absolute = (Path.cwd() / Path(unquote(location)).expanduser()).resolve()
+    encoded = quote(str(absolute), safe="/:\\")
+    return f"duckdb://{encoded}{separator}{query}"
 
 
 def _unsaved_connection_comment(connection: str, root: Path) -> str:
@@ -721,7 +726,7 @@ def init(
                 raise InvocationError("--from accepts at most one DuckDB database")
 
             if db_files:
-                connection_str = f"duckdb:///{db_files[0]}"
+                connection_str = duckdb_file_url(db_files[0])
                 init_sql = None
                 connection_config = {"type": "duckdb", "path": _portable_config_path(db_files[0], root)}
             else:
@@ -848,7 +853,7 @@ def demo(
             result = scaffold_demo_project(root, force=force)
 
         sample_sql = "SELECT orders.status, orders.revenue, orders.order_count FROM orders ORDER BY orders.status"
-        layer = SemanticLayer(connection=f"duckdb:///{root / 'data' / 'demo.duckdb'}")
+        layer = SemanticLayer(connection=duckdb_file_url(root / "data" / "demo.duckdb"))
         load_from_directory(layer, str(root / "models"))
         cursor = layer.sql(sample_sql)
         columns = [description[0] for description in cursor.description]
@@ -1253,7 +1258,7 @@ def migrate_generate(
     if history:
         selected = _resolve_connection(connection=connection, required=True)
         assert selected is not None
-        resolved_connection = selected.connection
+        resolved_connection = selected.for_layer()
     migrator(
         directory=None,
         queries=None if history else _migration_queries(queries),
@@ -1292,7 +1297,7 @@ def migrate_check(
     if history:
         selected = _resolve_connection(connection=connection, required=True)
         assert selected is not None
-        resolved_connection = selected.connection
+        resolved_connection = selected.for_layer()
     migrator(
         directory=_models_path(models),
         queries=None if history else _migration_queries(queries),
@@ -1461,6 +1466,7 @@ def mcp_serve(
 
     # Resolve connection from CLI args or config
     connection_str = None
+    resolved_connection = None
     effective_init_sql: list[str] | None = init_sql if init_sql else None
 
     if db_path == ":memory:":
@@ -1501,7 +1507,9 @@ def mcp_serve(
         with progress("Initializing MCP server"):
             initialize_layer(
                 str(directory),
-                connection=connection_str,
+                connection=resolved_connection.for_layer(init_sql=effective_init_sql)
+                if resolved_connection
+                else connection_str,
                 init_sql=effective_init_sql,
                 user_attributes=user_attributes,
                 enforce_visibility=enforce_visibility,
@@ -2575,7 +2583,9 @@ def pg_serve(
     preagg_db = _loaded_config.preagg_database if _loaded_config else None
     preagg_sch = _loaded_config.preagg_schema if _loaded_config else None
     if connection_str:
-        layer = SemanticLayer(connection=connection_str, preagg_database=preagg_db, preagg_schema=preagg_sch)
+        layer = SemanticLayer(
+            connection=resolved_connection.for_layer(), preagg_database=preagg_db, preagg_schema=preagg_sch
+        )
     else:
         layer = SemanticLayer(preagg_database=preagg_db, preagg_schema=preagg_sch)
 
@@ -2784,7 +2794,10 @@ def api_serve(
     preagg_sch = _loaded_config.preagg_schema if _loaded_config else None
     if connection_str:
         layer = SemanticLayer(
-            connection=connection_str, preagg_database=preagg_db, preagg_schema=preagg_sch, init_sql=init_sql
+            connection=resolved_connection.for_layer(),
+            preagg_database=preagg_db,
+            preagg_schema=preagg_sch,
+            init_sql=init_sql,
         )
     else:
         layer = SemanticLayer(preagg_database=preagg_db, preagg_schema=preagg_sch)
@@ -3266,7 +3279,7 @@ def workbench(
         # Only pass connection if it's not None
         try:
             if connection_str:
-                run_workbench(directory, connection=connection_str)
+                run_workbench(directory, connection=resolved_connection.for_layer())
             else:
                 run_workbench(directory)
         except WorkbenchDependencyError as e:
@@ -3327,10 +3340,11 @@ def preagg_recommend(
 
         # Fetch/parse queries (same as analyze command)
         if resolved_connection:
-            connection_str = resolved_connection.connection
             preagg_db = _loaded_config.preagg_database if _loaded_config else None
             preagg_sch = _loaded_config.preagg_schema if _loaded_config else None
-            layer = SemanticLayer(connection=connection_str, preagg_database=preagg_db, preagg_schema=preagg_sch)
+            layer = SemanticLayer(
+                connection=resolved_connection.for_layer(), preagg_database=preagg_db, preagg_schema=preagg_sch
+            )
             adapter = layer.adapter
             emit_diagnostic(f"Fetching query history from {adapter.dialect}...")
             with progress("Fetching and analyzing query history"):
@@ -3480,10 +3494,11 @@ def preagg_apply(
 
         # Fetch/parse queries
         if resolved_connection:
-            connection_str = resolved_connection.connection
             preagg_db = _loaded_config.preagg_database if _loaded_config else None
             preagg_sch = _loaded_config.preagg_schema if _loaded_config else None
-            layer = SemanticLayer(connection=connection_str, preagg_database=preagg_db, preagg_schema=preagg_sch)
+            layer = SemanticLayer(
+                connection=resolved_connection.for_layer(), preagg_database=preagg_db, preagg_schema=preagg_sch
+            )
             adapter = layer.adapter
             emit_diagnostic(f"Fetching query history from {adapter.dialect}...")
             with progress("Fetching and analyzing query history"):
@@ -3602,7 +3617,9 @@ def refresh(
         if connection_str.startswith("duckdb://"):
             from sqlctx.db.duckdb import DuckDBAdapter
 
-            duckdb_adapter = DuckDBAdapter.from_url(connection_str, init_sql=resolved_connection.init_sql)
+            duckdb_adapter = resolved_connection.for_layer()
+            if isinstance(duckdb_adapter, str):
+                duckdb_adapter = DuckDBAdapter.from_url(duckdb_adapter, init_sql=resolved_connection.init_sql)
             conn = duckdb_adapter.raw_connection
 
             # Create schema if it doesn't exist (DuckDB only)

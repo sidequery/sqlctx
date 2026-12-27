@@ -12,6 +12,7 @@ from textual.widgets import Tree as TreeWidget
 from textual_plotext import PlotextPlot
 
 from sqlctx import SemanticLayer, load_from_directory
+from sqlctx.paths import duckdb_file_url
 from sqlctx.workbench.examples import EXAMPLE_QUERIES
 
 
@@ -318,7 +319,7 @@ class SidequeryWorkbench(App):
                     if data_dir.exists():
                         db_files = list(data_dir.glob("*.db"))
                         if db_files:
-                            connection = f"duckdb:///{db_files[0].absolute()}"
+                            connection = duckdb_file_url(db_files[0].absolute())
 
                 # Only pass connection if it's not None (to use default parameter)
                 if connection:

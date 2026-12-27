@@ -118,9 +118,7 @@ def _normalize_allowed_driver(driver: str) -> tuple[str, str]:
     normalized = driver.strip().lower()
     if not normalized or normalized not in _ALLOWED_DRIVER_NAMES:
         allowed = ", ".join(sorted(DRIVER_DIALECT_MAP))
-        raise ValueError(
-            f"Unsupported or disallowed ADBC driver {driver!r}. Supported drivers: {allowed}"
-        )
+        raise ValueError(f"Unsupported or disallowed ADBC driver {driver!r}. Supported drivers: {allowed}")
     if normalized.startswith("adbc_driver_"):
         package_name = normalized
     else:
@@ -480,9 +478,7 @@ class ADBCAdapter(BaseDatabaseAdapter):
                 # Reject path-only adbc:///path/to/lib.so or extract first segment
                 stripped = raw_path.lstrip("/")
                 if "/" in stripped:
-                    raise ValueError(
-                        f"Unsupported or disallowed ADBC driver in URL: {redact_url(url)}"
-                    )
+                    raise ValueError(f"Unsupported or disallowed ADBC driver in URL: {redact_url(url)}")
                 raw_driver = stripped
                 raw_path = ""
             if not raw_driver:

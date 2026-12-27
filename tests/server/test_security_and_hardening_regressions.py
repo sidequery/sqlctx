@@ -3,18 +3,54 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
-import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
 from sqlctx import Dimension, Metric, Model, Relationship, SecurityPolicy, Segment, SemanticLayer
 from sqlctx.api_server import create_app
 from sqlctx.server import common
+from tests import optional_dep_stubs
+
+
+@contextmanager
+def _server_dependency(name: str):
+    """Keep optional modules and their importing server modules local to one test."""
+    scope = getattr(optional_dep_stubs, f"scoped_fake_{name}", None)
+    if scope is not None:
+        with scope():
+            yield
+        return
+
+    try:
+        __import__("mcp.server.fastmcp" if name == "mcp" else name)
+    except ImportError:
+        pass
+    else:
+        yield
+        return
+
+    # Older test helpers install missing modules globally. Track just the entries
+    # created for this test so other imports and existing real SDKs stay intact.
+    if name == "mcp":
+        modules = ("mcp", "mcp.server", "mcp.server.fastmcp", "sqlctx.mcp_server")
+    else:
+        modules = ("riffq", "sqlctx.server.connection", "sqlctx.server.server")
+    absent = [key for key in modules if key not in sys.modules]
+    try:
+        getattr(optional_dep_stubs, f"ensure_fake_{name}")()
+        yield
+    finally:
+        for key in reversed(absent):
+            loaded = sys.modules.pop(key, None)
+            parent, _, attr = key.rpartition(".")
+            package = sys.modules.get(parent)
+            if loaded is not None and package and vars(package).get(attr) is loaded:
+                delattr(package, attr)
 
 
 def _make_secure_layer(*, enforce_visibility: bool = True) -> SemanticLayer:
@@ -66,8 +102,10 @@ def _make_secure_layer(*, enforce_visibility: bool = True) -> SemanticLayer:
             Segment(name="public_seg_on_hidden", sql="secret_col = 's1'", public=True),
         ],
         relationships=[
-            Relationship(name="customer", to="customers", sql="orders.id = customers.id", type="many_to_one"),
-            Relationship(name="secret_rel", to="secret_model", sql="orders.id = secret_model.id", type="many_to_one"),
+            Relationship(name="customer", target_model="customers", sql="orders.id = customers.id", type="many_to_one"),
+            Relationship(
+                name="secret_rel", target_model="secret_model", sql="orders.id = secret_model.id", type="many_to_one"
+            ),
         ],
         security=SecurityPolicy(
             access="{{ user.role == 'analyst' }}",
@@ -213,6 +251,7 @@ def test_http_catalog_endpoints_enforce_access_visibility_and_strip_source_file(
     assert "hidden_base" not in str(orders_data)
     assert "secret_seg" not in str(orders_data)
     assert "secret_model" not in str(orders_data)
+    assert orders_data["relationships"] == 1
 
     # /graph: respects access and strips hidden fields
     graph_res = client.get("/graph", headers=analyst_headers)
@@ -222,6 +261,7 @@ def test_http_catalog_endpoints_enforce_access_visibility_and_strip_source_file(
     graph_models = raw_models if isinstance(raw_models, dict) else {m["name"]: m for m in raw_models}
     assert "secret_model" not in graph_models
     assert "orders" in graph_models
+    assert graph_models["orders"]["relationships"] == [{"name": "customer", "type": "many_to_one"}]
     assert "source_file" not in graph_models["orders"]
     assert "secret_col" not in str(graph_json)
 
@@ -232,6 +272,7 @@ def test_http_catalog_endpoints_enforce_access_visibility_and_strip_source_file(
     desc_models = desc["models"] if isinstance(desc["models"], dict) else {m["name"]: m for m in desc["models"]}
     assert "secret_model" not in desc_models
     assert "/srv/host/private" not in str(desc)
+    assert [r["name"] for r in desc_models["orders"]["relationships"]] == ["customer"]
     assert "source_file" not in desc_models["orders"]
     assert "secret_col" not in str(desc_models["orders"])
     assert "hidden_base" not in str(desc_models["orders"])
@@ -277,10 +318,8 @@ def test_api_cache_isolation_on_generation_change_during_compile_and_fallback(mo
 # ---------------------------------------------------------------------------
 
 
+@_server_dependency("mcp")
 def test_mcp_catalog_tools_enforce_access_visibility_bounds_and_strip_source_file(monkeypatch):
-    from tests.optional_dep_stubs import ensure_fake_mcp
-
-    ensure_fake_mcp()
     import sqlctx.mcp_server as mcp_mod
 
     layer = _make_secure_layer(enforce_visibility=True)
@@ -313,9 +352,14 @@ def test_mcp_catalog_tools_enforce_access_visibility_bounds_and_strip_source_fil
     token = mcp_mod._request_context.set((layer, {"role": "analyst", "tenant_id": 1}))
     try:
         models_out = mcp_mod.get_models(model_names=["orders", "customers", "secret_model"])
-        returned_models = models_out["models"] if isinstance(models_out["models"], dict) else {m["name"]: m for m in models_out["models"]}
+        returned_models = (
+            models_out["models"]
+            if isinstance(models_out["models"], dict)
+            else {m["name"]: m for m in models_out["models"]}
+        )
         assert "secret_model" not in returned_models
         assert "orders" in returned_models
+        assert [r["name"] for r in returned_models["orders"]["relationships"]] == ["customer"]
         assert "/srv/host/private" not in str(models_out)
         assert "secret_col" not in str(models_out)
 
@@ -324,9 +368,12 @@ def test_mcp_catalog_tools_enforce_access_visibility_bounds_and_strip_source_fil
 
         graph_out = mcp_mod.get_semantic_graph()
         graph_models = (
-            graph_out["models"] if isinstance(graph_out["models"], dict) else {m["name"]: m for m in graph_out["models"]}
+            graph_out["models"]
+            if isinstance(graph_out["models"], dict)
+            else {m["name"]: m for m in graph_out["models"]}
         )
         assert "secret_model" not in graph_models
+        assert graph_models["orders"]["relationships"] == [{"name": "customer", "type": "many_to_one"}]
         assert "/srv/host/private" not in str(graph_out)
 
         from sqlctx.core.semantic_layer import SecurityError
@@ -341,10 +388,8 @@ def test_mcp_catalog_tools_enforce_access_visibility_bounds_and_strip_source_fil
         mcp_mod._request_context.reset(token)
 
 
+@_server_dependency("mcp")
 def test_mcp_worker_tool_routes_through_run_query_in_worker(monkeypatch):
-    from tests.optional_dep_stubs import ensure_fake_mcp
-
-    ensure_fake_mcp()
     import sqlctx.mcp_server as mcp_mod
 
     called = []
@@ -374,10 +419,8 @@ def test_mcp_worker_tool_routes_through_run_query_in_worker(monkeypatch):
     assert called == ["sample_tool"]
 
 
+@_server_dependency("mcp")
 def test_mcp_run_sql_normalizes_and_uses_preagg_fallback(monkeypatch):
-    from tests.optional_dep_stubs import ensure_fake_mcp
-
-    ensure_fake_mcp()
     import sqlctx.mcp_server as mcp_mod
 
     layer = SemanticLayer()
@@ -408,15 +451,15 @@ def test_mcp_run_sql_normalizes_and_uses_preagg_fallback(monkeypatch):
         return orig_fallback(*args, **kwargs)
 
     monkeypatch.setattr(layer, "_execute_with_preagg_fallback", spy_fallback)
-    ok = mcp_mod.run_sql("SELECT total FROM orders")
+    query = "  SELECT total FROM orders;  "
+    ok = mcp_mod.run_sql(query)
+    assert ok["original_sql"] == query
     assert "rows" in ok
     assert fallback_called == [True]
 
 
+@_server_dependency("mcp")
 def test_mcp_create_chart_png_uses_run_bounded_task(monkeypatch):
-    from tests.optional_dep_stubs import ensure_fake_mcp
-
-    ensure_fake_mcp()
     import sqlctx.mcp_server as mcp_mod
 
     layer = SemanticLayer()
@@ -519,10 +562,8 @@ def test_common_bounded_sql_wraps_special_limits_and_clickhouse_set_ops(sql, dia
     assert "_sqlctx_result" in bounded
 
 
+@_server_dependency("riffq")
 def test_pg_connection_cursor_closed_on_success_and_error_and_respects_limits():
-    from tests.optional_dep_stubs import ensure_fake_riffq
-
-    ensure_fake_riffq()
     from sqlctx.server.connection import SemanticLayerConnection
 
     layer = SemanticLayer()
@@ -559,10 +600,8 @@ def test_pg_connection_cursor_closed_on_success_and_error_and_respects_limits():
     assert closed_count > prev
 
 
+@_server_dependency("riffq")
 def test_pg_connection_parameter_inlining_dialect_fail_closed_and_nonfinite_decimal():
-    from tests.optional_dep_stubs import ensure_fake_riffq
-
-    ensure_fake_riffq()
     from sqlctx.server.connection import ParameterError, inline_parameters
 
     # Target-dialect ClickHouse tokenization works
@@ -573,16 +612,26 @@ def test_pg_connection_parameter_inlining_dialect_fail_closed_and_nonfinite_deci
         inline_parameters("SELECT 'unterminated $1", [1], dialect="postgres", native=None)
 
     # Non-finite Decimal renders safely as CAST(... AS DOUBLE) without InvalidOperation or bare NaN/sNaN
-    assert "CAST('NAN' AS DOUBLE" in inline_parameters("SELECT $1", [Decimal("NaN")], dialect="postgres", native=None).upper()
-    assert "CAST('NAN' AS DOUBLE" in inline_parameters("SELECT $1", [Decimal("sNaN")], dialect="postgres", native=None).upper()
-    assert "CAST('INFINITY' AS DOUBLE" in inline_parameters("SELECT $1", [Decimal("Infinity")], dialect="postgres", native=None).upper()
-    assert "CAST('-INFINITY' AS DOUBLE" in inline_parameters("SELECT $1", [Decimal("-Infinity")], dialect="postgres", native=None).upper()
+    assert (
+        "CAST('NAN' AS DOUBLE"
+        in inline_parameters("SELECT $1", [Decimal("NaN")], dialect="postgres", native=None).upper()
+    )
+    assert (
+        "CAST('NAN' AS DOUBLE"
+        in inline_parameters("SELECT $1", [Decimal("sNaN")], dialect="postgres", native=None).upper()
+    )
+    assert (
+        "CAST('INFINITY' AS DOUBLE"
+        in inline_parameters("SELECT $1", [Decimal("Infinity")], dialect="postgres", native=None).upper()
+    )
+    assert (
+        "CAST('-INFINITY' AS DOUBLE"
+        in inline_parameters("SELECT $1", [Decimal("-Infinity")], dialect="postgres", native=None).upper()
+    )
 
 
+@_server_dependency("riffq")
 def test_pg_connection_auth_constant_time_and_defers_session_user():
-    from tests.optional_dep_stubs import ensure_fake_riffq
-
-    ensure_fake_riffq()
     from sqlctx.server.connection import SemanticLayerConnection
 
     conn = SemanticLayerConnection(1, None, SemanticLayer(), username="alice", password="secret123")
@@ -596,10 +645,8 @@ def test_pg_connection_auth_constant_time_and_defers_session_user():
     assert conn.session_user == "alice"
 
 
+@_server_dependency("riffq")
 def test_pg_connection_show_restricted_and_visible_models_catches_security_error():
-    from tests.optional_dep_stubs import ensure_fake_riffq
-
-    ensure_fake_riffq()
     from sqlctx.server.connection import ReadOnlyError, SemanticLayerConnection, require_read_only
 
     # Safe SHOW targets allowed; arbitrary SHOW targets rejected
@@ -672,3 +719,245 @@ def test_pg_catalog_disables_external_access_allowlists_types_and_keys_by_genera
     catalog.query("SELECT 1", visible_models=frozenset({"m1"}), include_sources=False)
     keys_after = set(catalog._databases.keys())
     assert keys_after != keys_before
+
+
+def test_api_schema_links_use_mount_prefix():
+    from fastapi import FastAPI
+
+    host = FastAPI()
+    host.mount("/analytics", create_app(SemanticLayer(), auth_token="key"))
+    client = TestClient(host, headers={"Authorization": "Bearer key"})
+    for path in ("/analytics/docs", "/analytics/redoc"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert "/analytics/openapi.json" in response.text
+    assert client.get("/analytics/openapi.json").json()["info"]["title"] == "sqlctx API"
+
+
+@pytest.mark.parametrize("public", [True, False])
+@_server_dependency("mcp")
+def test_http_and_mcp_composite_key_visibility(monkeypatch, public):
+    import json
+
+    import sqlctx.mcp_server as mcp
+
+    layer = SemanticLayer(enforce_visibility=True, auto_register=False)
+    layer.add_model(
+        Model(
+            name="orders",
+            table="orders",
+            primary_key=["tenant", "id"],
+            dimensions=[
+                Dimension(name="tenant", type="categorical", public=public),
+                Dimension(name="id", type="categorical"),
+            ],
+        )
+    )
+    layer.add_model(
+        Model(
+            name="lines",
+            table="lines",
+            dimensions=[
+                Dimension(name="tenant_id", type="categorical"),
+                Dimension(name="order_id", type="categorical"),
+            ],
+            relationships=[Relationship(name="orders", type="many_to_one", foreign_key=["tenant_id", "order_id"])],
+        )
+    )
+    monkeypatch.setattr(mcp, "_layer", layer)
+    description = TestClient(create_app(layer, enforce_visibility=True)).get("/describe").json()
+    expected = ["tenant", "id"] if public else None
+    for models in (
+        description["models"],
+        mcp.get_models(["orders", "lines"])["models"],
+        mcp.get_semantic_graph()["models"],
+    ):
+        assert next(m for m in models if m["name"] == "orders").get("primary_key") == expected
+    catalog = json.loads(mcp.catalog_resource())
+    assert [c["column_name"] for c in catalog["columns"] if c["table_name"] == "orders"] == (expected or ["id"])
+    assert [
+        (c["column_name"], c["ordinal_position"], c.get("referenced_column_name")) for c in catalog["key_column_usage"]
+    ] == ([("tenant", 1, None), ("id", 2, None), ("tenant_id", 1, "tenant"), ("order_id", 2, "id")] if public else [])
+
+
+@_server_dependency("mcp")
+def test_mcp_visible_role_metrics_and_scoped_role_metrics(monkeypatch):
+    import sqlctx.mcp_server as mcp
+    from sqlctx.core.semantic_layer import SecurityError
+
+    layer = SemanticLayer(auto_register=False)
+    layer.add_model(
+        Model(name="airports", table="airports", primary_key="id", metrics=[Metric(name="count_airports", agg="count")])
+    )
+    for name, roles in (("flights", ["origin", "destination"]), ("tickets", ["destination"])):
+        layer.add_model(
+            Model(
+                name=name,
+                table=name,
+                primary_key="id",
+                relationships=[
+                    Relationship(name=role, target_model="airports", type="many_to_one", foreign_key=f"{role}_id")
+                    for role in roles
+                ],
+            )
+        )
+    monkeypatch.setattr(mcp, "_layer", layer)
+    for ref in ("origin.count_airports", "flights$destination.count_airports"):
+        assert mcp.validate_query(metrics=[ref])["valid"]
+        assert mcp.explain_metric(ref)["metric"] == ref
+    layer.graph.models["airports"].security = SecurityPolicy(access=False)
+    with pytest.raises(SecurityError):
+        mcp.validate_query(metrics=["origin.count_airports"])
+
+
+def test_catalog_distinguishes_sql_literals_and_references():
+    layer = SemanticLayer(auto_register=False)
+    expression = "status = 'internal' /* internal */"
+    layer.add_model(
+        Model(
+            name="orders",
+            table="orders",
+            dimensions=[
+                Dimension(name="status", type="categorical"),
+                Dimension(name="internal", type="categorical", public=False),
+            ],
+            metrics=[Metric(name="count_orders", agg="count", filters=[expression, "internal = 'no'"])],
+        )
+    )
+    layer.add_model(Model(name="ledger", table="ledger", security=SecurityPolicy(access=False)))
+    layer.graph.add_metric(
+        Metric(
+            name="order_status",
+            type="derived",
+            sql="case when 'ledger.total' = 'ok' then orders.count_orders else 0 end",
+        )
+    )
+    description = TestClient(create_app(layer, enforce_visibility=True)).get("/describe").json()
+    assert description["models"][0]["metrics"][0]["filters"] == [expression]
+    assert [m["name"] for m in description["metrics"]] == ["order_status"]
+
+
+@_server_dependency("riffq")
+def test_pg_unicode_and_values_row_limit():
+    from sqlctx.server.connection import SemanticLayerConnection
+
+    connection = SemanticLayerConnection(
+        1, None, SemanticLayer(), username="Renée", password="mañana", server_limits=common.ServerLimits(max_rows=2)
+    )
+    results = []
+    connection.handle_auth("Renée", "mañana", "127.0.0.1", callback=results.append)
+    assert connection.session_user == "Renée"
+    connection.handle_auth("Renée", "mañaná", "127.0.0.1", callback=results.append)
+    assert connection.session_user is None
+    assert results == [True, False]
+    rows = []
+    connection.send_reader = lambda reader, callback: rows.extend(reader.read_all().column(0).to_pylist())
+    connection._handle_query("values (1), (2)", None)
+    assert rows == [1, 2]
+    with pytest.raises(ValueError, match="limit"):
+        connection._handle_query("values (1), (2), (3)", None)
+    assert rows == [1, 2]
+
+
+@pytest.mark.parametrize("kind", ["wire", "catalog"])
+@_server_dependency("riffq")
+def test_pg_deadline_covers_blocking_adapters_and_catalog_build(kind, monkeypatch):
+    import threading
+
+    from sqlctx.server.connection import SemanticLayerConnection
+    from sqlctx.server.pg_catalog import PgCatalog
+
+    limits = common.ServerLimits(max_concurrency=1, timeout_seconds=0.15, queue_timeout_seconds=0)
+    layer = SemanticLayer()
+    connection = SemanticLayerConnection(1, None, layer, server_limits=limits)
+    started, release = threading.Event(), threading.Event()
+    if kind == "wire":
+        sql = "show tables"
+        open_cursor = layer.adapter.cursor
+
+        def slow_open():
+            started.set()
+            assert release.wait(3)
+            return open_cursor()
+
+        monkeypatch.setattr(layer.adapter, "cursor", slow_open)
+    else:
+        sql = "select table_name from information_schema.tables"
+        catalog = connection.catalog = PgCatalog(layer)
+        build = catalog._build
+
+        def slow_build(*args):
+            started.set()
+            assert release.wait(3)
+            return build(*args)
+
+        monkeypatch.setattr(catalog, "_build", slow_build)
+
+    try:
+        with pytest.raises(ValueError, match="deadline"):
+            connection._handle_query(sql, None)
+        assert started.is_set()
+        with pytest.raises(common.QueryConcurrencyError):
+            connection._handle_query("select 1", None)
+    finally:
+        release.set()
+    assert limits.slots.acquire(timeout=3)
+    limits.slots.release()
+
+
+@_server_dependency("mcp")
+def test_mcp_protocol_widget_rendered_bundle():
+    """Load the actual resource in an MCP host and drive the tool lifecycle."""
+    from playwright.sync_api import expect, sync_playwright
+
+    from sqlctx.mcp_server import chart_widget_resource
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.set_content("""<iframe style="width: 900px; height: 550px"></iframe>
+                <script>
+                window.addEventListener('message', ({source, data}) => {
+                    if (data.method !== "ui/initialize") return;
+                    source.postMessage({jsonrpc: "2.0", id: data.id, result: {
+                        protocolVersion: data.params.protocolVersion,
+                        hostInfo: {name: "test-host", version: "1"},
+                        hostContext: {}, hostCapabilities: {}
+                    }}, "*");
+                });
+                </script>""")
+            page.locator("iframe").evaluate("(frame, html) => frame.srcdoc = html", chart_widget_resource())
+            widget = page.frame_locator("iframe")
+            expect(widget.locator("#chart .loading")).to_have_text("Waiting for chart data...")
+
+            def send(method, params):
+                page.locator("iframe").evaluate(
+                    "(frame, data) => frame.contentWindow.postMessage(data, '*')",
+                    {"jsonrpc": "2.0", "method": "ui/notifications/" + method, "params": params},
+                )
+
+            send("tool-input", {"arguments": {}})
+            expect(widget.locator("#chart .loading")).to_have_text("Running query...")
+            send("tool-result", {"content": []})
+            expect(widget.locator("#chart .error")).to_have_text("No chart data in tool result")
+            send(
+                "tool-result",
+                {
+                    "content": [],
+                    "structuredContent": {
+                        "vega_spec": {
+                            "mark": "bar",
+                            "data": {"values": [{"x": "A", "y": 7}]},
+                            "encoding": {
+                                "x": {"field": "x", "type": "nominal"},
+                                "y": {"field": "y", "type": "quantitative"},
+                            },
+                        }
+                    },
+                },
+            )
+            expect(widget.locator("#chart canvas, #chart svg").first).to_be_visible()
+            expect(widget.locator("#chart .error")).to_have_count(0)
+        finally:
+            browser.close()

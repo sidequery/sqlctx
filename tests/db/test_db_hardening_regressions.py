@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 import sys
 import threading
 import time
-from types import SimpleNamespace
 import uuid
+from decimal import Decimal
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
@@ -19,7 +19,6 @@ from sqlctx.db.base import (
     rows_to_arrow_reader,
     validate_identifier,
 )
-
 
 # ---------------------------------------------------------------------------
 # 1. base.py & _deadline.py
@@ -329,8 +328,9 @@ def test_motherduck_passes_token_via_config_strips_query_and_uses_schema_name(mo
 
     monkeypatch.setattr(duckdb, "connect", fake_connect)
 
-    adapter = MotherDuckAdapter.from_url("duckdb://md:analytics?motherduck_token=tok_secret_123")
+    adapter = MotherDuckAdapter.from_url("duckdb://md:analytics?motherduck_token=tok_secret_123&attach_mode=single")
     assert adapter.database == "analytics"
+    assert captured["conn_str"] == "md:analytics?attach_mode=single"
     assert "tok_secret_123" not in captured["conn_str"]
     assert captured["config"] == {"motherduck_token": "tok_secret_123"}
 
@@ -543,7 +543,9 @@ def test_adbc_driver_allowlist_url_parsing_db_schema_filter_and_dialect(monkeypa
 
     # sqlite:///abs/path preserves leading '/' and nested URI query params are preserved
     captured = []
-    monkeypatch.setattr(ADBCAdapter, "__init__", lambda self, driver, uri=None, **kw: captured.append((driver, uri, kw)))
+    monkeypatch.setattr(
+        ADBCAdapter, "__init__", lambda self, driver, uri=None, **kw: captured.append((driver, uri, kw))
+    )
     ADBCAdapter.from_url("sqlite:///tmp/test.db")
     assert captured[-1][:2] == ("sqlite", "/tmp/test.db")
     ADBCAdapter.from_url("sqlite:////tmp/test.db")
@@ -572,3 +574,137 @@ def test_adbc_driver_allowlist_url_parsing_db_schema_filter_and_dialect(monkeypa
     adapter._driver_name = "flightsql"
     assert adapter.dialect == ""
     assert isinstance(adapter.dialect, str)
+
+
+def test_motherduck_serialized_reads_keep_connection_open():
+    import duckdb
+
+    from sqlctx.db.motherduck import MotherDuckAdapter
+
+    adapter = MotherDuckAdapter.__new__(MotherDuckAdapter)
+    with duckdb.connect() as adapter.conn:
+        assert adapter.cursor().execute("select 1").fetchone() == (1,)
+        assert adapter.cursor().execute_bounded("select 2").fetchone() == (2,)
+        assert adapter.execute("select 3").fetchone() == (3,)
+
+
+def test_explicit_duckdb_config_reaches_layer_without_url_privileges(tmp_path):
+    from sqlctx import SemanticLayer
+    from sqlctx.project import ProjectContext
+
+    (tmp_path / "sqlctx.yaml").write_text("""
+connection:
+  type: duckdb
+  path: ":memory:"
+  config:
+    allow_unsigned_extensions: false
+    threads: 2
+  init_sql:
+    - create temporary table ready as select 42 as answer
+""")
+    project = ProjectContext.discover(tmp_path)
+    resolved = project.resolve_connection(required=True)
+    with SemanticLayer(connection=resolved.for_layer()) as layer:
+        assert layer.conn.execute("select answer, current_setting('threads') from ready").fetchone() == (42, 2)
+
+    override = project.resolve_connection(connection="duckdb:///:memory:?allow_unsigned_extensions=false")
+    with pytest.raises(ValueError, match="Disallowed DuckDB URL"):
+        SemanticLayer(connection=override.for_layer())
+
+
+def test_project_and_db_option_preserve_literal_path_escapes(tmp_path):
+    import duckdb
+
+    from sqlctx import SemanticLayer
+    from sqlctx.project import ProjectContext
+
+    for name, number in (("sales%20data.duckdb", 1), ("sales data.duckdb", 2)):
+        with duckdb.connect(str(tmp_path / name)) as db:
+            db.execute("create table marker as select ? as n", [number])
+    (tmp_path / "sqlctx.yaml").write_text("connection:\n  type: duckdb\n  path: sales%20data.duckdb\n")
+    project = ProjectContext.discover(tmp_path)
+    for resolved in (
+        project.resolve_connection(required=True),
+        project.resolve_connection(database="sales%20data.duckdb"),
+    ):
+        with SemanticLayer(connection=resolved.for_layer()) as layer:
+            assert layer.conn.execute("select n from marker").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("adapter_kind", ["duckdb", "motherduck"])
+def test_duckdb_discovery_honors_catalog_and_temp_shadowing(adapter_kind):
+    from sqlctx import Model, SemanticLayer
+    from sqlctx.db.duckdb import DuckDBAdapter
+    from sqlctx.db.motherduck import MotherDuckAdapter
+
+    db = DuckDBAdapter(
+        init_sql=[
+            "create table orders(local_id integer)",
+            "attach ':memory:' as analytics",
+            "create table analytics.main.orders(remote_id integer)",
+            "create temp table orders(temp_id integer)",
+        ]
+    )
+    adapter = db
+    if adapter_kind == "motherduck":
+        adapter = MotherDuckAdapter.__new__(MotherDuckAdapter)
+        adapter.conn = db.conn
+    with SemanticLayer(connection=adapter, auto_register=False) as layer:
+        assert {"table_name": "orders", "schema": "analytics.main"} in adapter.get_tables()
+        assert {"table_name": "orders", "schema": "temp.main"} in adapter.get_tables()
+        for table, column in (
+            ("orders", "temp_id"),
+            ("analytics.main.orders", "remote_id"),
+            ("memory.main.orders", "local_id"),
+        ):
+            model = Model(name=column, table=table, auto_dimensions=True)
+            layer.add_model(model)
+            assert [dim.name for dim in model.dimensions] == [column]
+
+
+@pytest.mark.parametrize("configured", [0.2, 1.25])
+def test_clickhouse_keeps_fractional_client_timeout(configured):
+    from sqlctx.db.clickhouse import ClickHouseAdapter
+
+    submitted = []
+    adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
+
+    def query(sql, *, settings):
+        submitted.append(settings["max_execution_time"])
+        return SimpleNamespace(result_rows=[(1,)], column_names=["n"], row_count=1)
+
+    adapter.client = SimpleNamespace(params={"max_execution_time": str(configured)}, query=query)
+    with adapter.bounded_execution("select 1", 5.0):
+        pass
+    assert submitted == [configured]
+
+
+@pytest.mark.parametrize("kind", ["spark", "databricks"])
+def test_describe_hash_prefixed_columns(kind):
+    from sqlctx.db.databricks import DatabricksAdapter
+    from sqlctx.db.spark import SparkAdapter
+
+    adapter_type = SparkAdapter if kind == "spark" else DatabricksAdapter
+    adapter = adapter_type.__new__(adapter_type)
+    adapter.schema = adapter.database = "sales"
+    rows = [
+        ("# orders", "int"),
+        ("# Partition Information", "string"),
+        ("region", "string"),
+        ("# Partition Information", ""),
+        ("# col_name", "data_type"),
+        ("region", "string"),
+    ]
+    adapter.conn = SimpleNamespace(
+        cursor=lambda: SimpleNamespace(
+            execute=lambda sql: None,
+            description=[("col_name",), ("data_type",)],
+            fetchall=lambda: rows,
+            close=lambda: None,
+        )
+    )
+    assert [item["column_name"] for item in adapter.get_columns("orders")] == [
+        "# orders",
+        "# Partition Information",
+        "region",
+    ]

@@ -1,7 +1,7 @@
 """ClickHouse database adapter."""
 
-from contextlib import contextmanager, nullcontext
 import math
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -43,8 +43,7 @@ class ClickHouseResult:
             if self._row_index >= self._arrow_table.num_rows:
                 return None
             row = tuple(
-                self._arrow_table.column(i)[self._row_index].as_py()
-                for i in range(self._arrow_table.num_columns)
+                self._arrow_table.column(i)[self._row_index].as_py() for i in range(self._arrow_table.num_columns)
             )
             self._row_index += 1
             return row
@@ -227,12 +226,14 @@ class ClickHouseAdapter(BaseDatabaseAdapter):
 
         options = {}
         if timeout_seconds is not None:
-            budget = submission_budget(timeout_seconds)
+            budget = max(1, math.ceil(submission_budget(timeout_seconds)))
             client_params = getattr(self.client, "params", None)
-            configured = float((client_params or {}).get("max_execution_time") or 0) if isinstance(client_params, dict) else 0.0
+            configured = (
+                float((client_params or {}).get("max_execution_time") or 0) if isinstance(client_params, dict) else 0.0
+            )
             if configured > 0:
                 budget = min(budget, configured)
-            options["settings"] = {"max_execution_time": max(1, math.ceil(budget))}
+            options["settings"] = {"max_execution_time": budget}
 
         # Only fall back before submitting SQL: a request or decode failure can
         # occur after a mutation has already committed on the server.

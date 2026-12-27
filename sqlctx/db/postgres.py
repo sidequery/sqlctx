@@ -257,12 +257,10 @@ class PostgreSQLAdapter(BaseDatabaseAdapter):
         if parsed.query:
             params = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()}
 
-        database = unquote(parsed.path.lstrip("/")) if parsed.path else "postgres"
-
         return cls(
             host=parsed.hostname or "localhost",
             port=parsed.port or 5432,
-            database=database,
+            database=unquote(parsed.path.lstrip("/")) if parsed.path else "postgres",
             user=unquote(parsed.username) if parsed.username is not None else None,
             password=unquote(parsed.password) if parsed.password is not None else None,
             **params,

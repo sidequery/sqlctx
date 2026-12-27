@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import duckdb
 
-from sqlctx.db.base import BaseDatabaseAdapter, redact_url, validate_identifier
+from sqlctx.db.base import BaseDatabaseAdapter, redact_url
 
 # Safe DuckDB configuration options permitted from untrusted connection URLs.
 # Dangerous extension/filesystem options (allow_unsigned_extensions,
@@ -236,47 +236,19 @@ class DuckDBAdapter(BaseDatabaseAdapter):
 
         return fetch_arrow_reader(result)
 
+    supports_catalog_schema = True
+
     def get_tables(self) -> list[dict]:
-        """Get list of tables in database."""
-        result = self.conn.execute(
-            """
-            SELECT table_name, schema_name as schema
-            FROM duckdb_tables()
-            WHERE database_name = current_database()
-              AND schema_name NOT IN ('information_schema', 'pg_catalog')
-        """
-        )
-        rows = result.fetchall()
-        return [{"table_name": row[0], "schema": row[1]} for row in rows]
+        from sqlctx.db._duckdb_compat import list_tables
+
+        with self._connection_lock():
+            return list_tables(self.conn)
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
-        """Get columns for a table."""
-        # Validate identifiers to prevent SQL injection
-        validate_identifier(table_name, "table name")
-        if schema:
-            validate_identifier(schema, "schema")
-            result = self.conn.execute(
-                """
-                SELECT column_name, data_type
-                FROM duckdb_columns()
-                WHERE database_name = current_database()
-                  AND table_name = ?
-                  AND schema_name = ?
-                """,
-                [table_name, schema],
-            )
-        else:
-            result = self.conn.execute(
-                """
-                SELECT column_name, data_type
-                FROM duckdb_columns()
-                WHERE database_name = current_database()
-                  AND table_name = ?
-                """,
-                [table_name],
-            )
-        rows = result.fetchall()
-        return [{"column_name": row[0], "data_type": row[1]} for row in rows]
+        from sqlctx.db._duckdb_compat import table_columns
+
+        with self._connection_lock():
+            return table_columns(self.conn, table_name, schema)
 
     def close(self) -> None:
         """Close database connection."""

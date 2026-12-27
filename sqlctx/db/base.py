@@ -56,8 +56,7 @@ def redact_url(url: str) -> str:
     query = parts.query
     if query:
         redacted_pairs = [
-            (k, "***" if k.lower() in _SENSITIVE_URL_PARAMS else v)
-            for k, v in parse_qsl(query, keep_blank_values=True)
+            (k, "***" if k.lower() in _SENSITIVE_URL_PARAMS else v) for k, v in parse_qsl(query, keep_blank_values=True)
         ]
         query = urlencode(redacted_pairs)
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
@@ -240,6 +239,12 @@ class _SerializedCursor:
         self._adapter = adapter
         self._lock = lock
 
+    def _close_result(self, result: Any) -> None:
+        # Some drivers (notably MotherDuck) return the connection itself.
+        close = getattr(result, "close", None)
+        if callable(close) and result is not getattr(self._adapter, "raw_connection", None):
+            close()
+
     def execute(self, sql: str) -> Any:
         """Execute SQL and fully materialize the result under the shared-connection lock."""
         with self._lock:
@@ -251,9 +256,7 @@ class _SerializedCursor:
                 reader = self._adapter.fetch_record_batch(result)
                 table = reader.read_all()
             finally:
-                close_result = getattr(result, "close", None)
-                if callable(close_result):
-                    close_result()
+                self._close_result(result)
         return _MaterializedResult(table)
 
     def execute_bounded(self, sql: str) -> Any:
@@ -279,9 +282,7 @@ class _SerializedCursor:
                     return _MaterializedResult(bounded_table(reader))
                 finally:
                     if not use_bounded:
-                        close_result = getattr(result, "close", None)
-                        if callable(close_result):
-                            close_result()
+                        self._close_result(result)
         finally:
             self._lock.release()
 

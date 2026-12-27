@@ -12,6 +12,7 @@ therefore honored instead of being replaced by a fixed answer.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from typing import Any
 
@@ -277,11 +278,7 @@ def use_compatibility_objects(sql: str, *, native=None) -> str:
     return "".join(pieces)
 
 
-import re as _re
-
-_SAFE_CATALOG_DATA_TYPE = _re.compile(
-    r"^[A-Za-z][A-Za-z0-9_ ]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\s*\[\s*\])*$"
-)
+_SAFE_CATALOG_DATA_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9_ ]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\s*\[\s*\])*$")
 _DISALLOWED_TYPE_KEYWORDS = frozenset(
     {
         "SELECT",
@@ -320,7 +317,7 @@ def _is_safe_catalog_data_type(data_type: str) -> bool:
         return False
     if not _SAFE_CATALOG_DATA_TYPE.fullmatch(stripped):
         return False
-    words = _re.findall(r"[A-Za-z_][A-Za-z0-9_]*", stripped)
+    words = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", stripped)
     return not any(word.upper() in _DISALLOWED_TYPE_KEYWORDS for word in words)
 
 
@@ -335,70 +332,38 @@ class PgCatalog:
 
     def query(self, sql: str, visible_models: list[str], *, include_sources: bool) -> Any:
         """Run a catalog query for a session under ServerLimits and return a PyArrow table."""
-        from time import monotonic
+        from sqlctx.server.common import run_bounded_task
 
-        import duckdb
+        return run_bounded_task(self._query, sql, frozenset(visible_models), include_sources)
 
+    def _query(self, sql: str, visible_models: frozenset[str], include_sources: bool) -> Any:
+        from contextlib import closing
+
+        from sqlctx.db._deadline import cancel_after
         from sqlctx.db._duckdb_compat import fetch_arrow_reader
-        from sqlctx.server.common import (
-            QueryConcurrencyError,
-            _acquire_query_slot,
-            _execution_deadline,
-            bounded_table,
-            current_limits,
-            remaining_execution_time,
-        )
+        from sqlctx.server.common import bounded_table, remaining_execution_time
 
-        limits = current_limits()
-        if not _acquire_query_slot(limits):
-            raise QueryConcurrencyError("Server query concurrency limit reached")
-        deadline = monotonic() + limits.timeout_seconds
-        token = _execution_deadline.set(deadline)
-        cursor = None
-        watchdog = None
-        finished = threading.Event()
-        try:
-            cursor = self._database(frozenset(visible_models), include_sources).cursor()
-
-            def interrupt():
-                if finished.wait(max(0.0, deadline - monotonic())):
-                    return
-                while not finished.is_set():
-                    try:
-                        cursor.interrupt()
-                    except (duckdb.Error, RuntimeError, OSError):
-                        pass
-                    finished.wait(0.01)
-
-            if callable(getattr(cursor, "interrupt", None)):
-                watchdog = threading.Thread(target=interrupt, name="sqlctx-pgcat-watchdog", daemon=True)
-                watchdog.start()
-
-            remaining_execution_time()
-            cursor.execute(f"USE {CATALOG_DATABASE}")
-            native = native_server_module(self.layer)
-            remaining_execution_time()
-            result = cursor.execute(use_compatibility_objects(sql, native=native))
-            remaining_execution_time()
-            return bounded_table(fetch_arrow_reader(result))
-        finally:
-            try:
-                if watchdog is not None:
-                    finished.set()
-                    watchdog.join(timeout=1.0)
-            finally:
-                try:
-                    if cursor is not None:
-                        cursor.close()
-                finally:
-                    _execution_deadline.reset(token)
-                    limits.slots.release()
+        remaining_execution_time()
+        with closing(self._database(visible_models, include_sources).cursor()) as cursor:
+            remaining = remaining_execution_time()
+            assert remaining is not None
+            with cancel_after(remaining, cursor.interrupt):
+                cursor.execute(f"USE {CATALOG_DATABASE}")
+                native = native_server_module(self.layer)
+                query = use_compatibility_objects(sql, native=native)
+                remaining_execution_time()
+                result = cursor.execute(query)
+                remaining_execution_time()
+                return bounded_table(fetch_arrow_reader(result))
 
     def _database(self, visible_models: frozenset[str], include_sources: bool) -> Any:
         generation = int(getattr(self.layer, "result_generation", 0))
         enforce_visibility = bool(getattr(self.layer, "enforce_visibility", False))
         key = (visible_models, include_sources, generation, enforce_visibility)
+        from sqlctx.server.common import remaining_execution_time
+
         with self._lock:
+            remaining_execution_time()
             # Evict stale-generation databases so schema/visibility updates never serve stale metadata.
             stale_keys = [k for k in self._databases if k[2] != generation or k[3] != enforce_visibility]
             for stale_key in stale_keys:

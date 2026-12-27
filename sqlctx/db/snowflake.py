@@ -1,7 +1,7 @@
 """Snowflake database adapter."""
 
-from contextlib import closing, contextmanager
 import math
+from contextlib import closing, contextmanager
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -159,8 +159,8 @@ class SnowflakeAdapter(BaseDatabaseAdapter):
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
-        timeout = max(1, math.ceil(submission_budget(timeout_seconds)))
         with self._connection_lock(), closing(self.conn.cursor()) as cursor:
+            timeout = max(1, math.ceil(submission_budget(timeout_seconds)))
             cursor.execute(sql, timeout=timeout)
             yield SnowflakeResult(cursor)
 

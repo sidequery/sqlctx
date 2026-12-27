@@ -309,7 +309,7 @@ def connection_config_example(connection: str) -> dict | None:
     credentials = {"password_file": CONNECTION_PASSWORD_FILE} if parts.password is not None else {}
 
     if scheme == "duckdb":
-        path = parts.netloc + parts.path
+        path = unquote(parts.netloc + parts.path)
         if path.startswith("md:") or path in {"", "/", ":memory:", "/:memory:"}:
             return None
         return {"type": "duckdb", "path": path}

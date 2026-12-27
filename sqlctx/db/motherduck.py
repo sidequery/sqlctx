@@ -2,13 +2,13 @@
 
 from contextlib import contextmanager
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import duckdb
 
 from sqlctx.db._deadline import cancel_after
 from sqlctx.db._duckdb_compat import fetch_arrow_reader
-from sqlctx.db.base import BaseDatabaseAdapter, redact_url, validate_identifier
+from sqlctx.db.base import BaseDatabaseAdapter, redact_url
 
 
 class MotherDuckAdapter(BaseDatabaseAdapter):
@@ -31,6 +31,8 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
             **kwargs: Additional connection parameters
         """
         conn_str = f"md:{database}"
+        if options := kwargs.pop("connection_options", None):
+            conn_str += "?" + urlencode(options, doseq=True)
 
         # Pass token via DuckDB config dict so it is never embedded in connection
         # strings or leaked in exception/diagnostic messages.
@@ -65,49 +67,19 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
         """Fetch result as Arrow RecordBatch."""
         return fetch_arrow_reader(result)
 
+    supports_catalog_schema = True
+
     def get_tables(self) -> list[dict]:
-        """Get list of tables in database."""
+        from sqlctx.db._duckdb_compat import list_tables
+
         with self._connection_lock():
-            result = self.conn.execute(
-                """
-                SELECT table_name, schema_name as schema
-                FROM duckdb_tables()
-                WHERE database_name = current_database()
-                  AND schema_name NOT IN ('information_schema', 'pg_catalog')
-            """
-            )
-            rows = result.fetchall()
-        return [{"table_name": row[0], "schema": row[1]} for row in rows]
+            return list_tables(self.conn)
 
     def get_columns(self, table_name: str, schema: str | None = None) -> list[dict]:
-        """Get columns for a table."""
-        validate_identifier(table_name, "table name")
-        if schema:
-            validate_identifier(schema, "schema name")
+        from sqlctx.db._duckdb_compat import table_columns
+
         with self._connection_lock():
-            if schema:
-                result = self.conn.execute(
-                    """
-                    SELECT column_name, data_type
-                    FROM duckdb_columns()
-                    WHERE database_name = current_database()
-                      AND table_name = ?
-                      AND schema_name = ?
-                    """,
-                    [table_name, schema],
-                )
-            else:
-                result = self.conn.execute(
-                    """
-                    SELECT column_name, data_type
-                    FROM duckdb_columns()
-                    WHERE database_name = current_database()
-                      AND table_name = ?
-                    """,
-                    [table_name],
-                )
-            rows = result.fetchall()
-        return [{"column_name": row[0], "data_type": row[1]} for row in rows]
+            return table_columns(self.conn, table_name, schema)
 
     def close(self) -> None:
         """Close database connection."""
@@ -140,9 +112,7 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
             MotherDuckAdapter instance
         """
         if not url.startswith("duckdb://md:"):
-            raise ValueError(
-                f"Invalid MotherDuck URL: {redact_url(url)} (expected format: duckdb://md:database_name)"
-            )
+            raise ValueError(f"Invalid MotherDuck URL: {redact_url(url)} (expected format: duckdb://md:database_name)")
 
         parsed = urlparse(url)
         # Strip query parameters from the database portion so ?motherduck_token=...
@@ -155,7 +125,8 @@ class MotherDuckAdapter(BaseDatabaseAdapter):
         else:
             database = unquote(conn_part[3:]) or "my_db"
 
-        query = parse_qs(parsed.query)
-        token = query.get("motherduck_token", [None])[-1]
-
-        return cls(database=database, token=token)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        token = query.pop("motherduck_token", [None])[-1]
+        # Keep driver-specific non-secret options in the MotherDuck URI and
+        # let the installed extension validate names and values for its version.
+        return cls(database=database, token=token, connection_options=query)

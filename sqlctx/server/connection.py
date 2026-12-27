@@ -4,23 +4,17 @@ import json
 import logging
 import re
 import secrets
-import threading
-from time import monotonic
 
 import riffq
 
 from sqlctx.core.semantic_layer import SemanticLayer
 from sqlctx.core.transport_security import controls_are_active, rewrite_transport_sql
 from sqlctx.server.common import (
-    QueryConcurrencyError,
     ServerLimits,
-    _acquire_query_slot,
-    _execution_deadline,
     bounded_table,
-    current_limits,
     execute_bounded,
+    execute_bounded_wire_read,
     native_server_module,
-    remaining_execution_time,
     request_limits,
     result_to_record_batch_reader,
     to_json_compatible,
@@ -272,7 +266,17 @@ def _is_read_statement(statement, dialect: str | None = None) -> bool:
     return not any(isinstance(node, (exp.DML, exp.DDL, exp.Into, exp.Command)) for node in statement.walk())
 
 
-def _is_select_query(sql: str, dialect: str) -> bool:
+def _is_select_query(sql: str, dialect: str, *, native=None) -> bool:
+    if native is not None:
+        # The native transport inspector recognizes SELECT and set operations.
+        # Other wire reads, including standalone VALUES, use a bounded drain
+        # without appending a SELECT-specific LIMIT.
+        try:
+            statement = json.loads(native.inspect_transport_sql(sql, dialect))
+        except ValueError:
+            _native_statement(sql, dialect, native, secured=False)
+            return False
+        return bool(statement["selects"])
     import sqlglot
     from sqlglot import exp
     from sqlglot.errors import SqlglotError
@@ -281,7 +285,7 @@ def _is_select_query(sql: str, dialect: str) -> bool:
         statements = [stmt for stmt in sqlglot.parse(sql, dialect=dialect) if stmt is not None]
     except SqlglotError:
         return False
-    return len(statements) == 1 and isinstance(statements[0], (exp.Select, exp.SetOperation, exp.Subquery, exp.Values))
+    return len(statements) == 1 and isinstance(statements[0], (exp.Select, exp.SetOperation, exp.Subquery))
 
 
 def _native_statement(sql: str, dialect: str, native, *, secured: bool) -> dict:
@@ -383,54 +387,6 @@ def split_statements(sql: str, dialect: str, *, native=None) -> list[str]:
 def _is_session_statement(statement: str) -> bool:
     """Whether a statement is acknowledged without running anything."""
     return statement.lstrip().lower().startswith("set ") or _SESSION_COMMAND.match(statement) is not None
-
-
-def _execute_non_select_bounded(layer: SemanticLayer, sql: str):
-    """Execute a read-only non-SELECT statement (SHOW/EXPLAIN/DESCRIBE) under ServerLimits."""
-    import duckdb
-
-    limits = current_limits()
-    if not _acquire_query_slot(limits):
-        raise QueryConcurrencyError("Server query concurrency limit reached")
-    deadline = monotonic() + limits.timeout_seconds
-    token = _execution_deadline.set(deadline)
-    cursor = None
-    watchdog = None
-    finished = threading.Event()
-    try:
-        cursor = layer.adapter.cursor()
-
-        def interrupt():
-            if finished.wait(max(0.0, deadline - monotonic())):
-                return
-            while not finished.is_set():
-                try:
-                    cursor.interrupt()
-                except (duckdb.Error, RuntimeError, OSError):
-                    pass
-                finished.wait(0.01)
-
-        if callable(getattr(cursor, "interrupt", None)):
-            watchdog = threading.Thread(target=interrupt, name="sqlctx-pg-watchdog", daemon=True)
-            watchdog.start()
-
-        remaining_execution_time()
-        result = cursor.execute(sql)
-        remaining_execution_time()
-        reader = result_to_record_batch_reader(result, layer.adapter)
-        return bounded_table(reader)
-    finally:
-        try:
-            if watchdog is not None:
-                finished.set()
-                watchdog.join(timeout=1.0)
-        finally:
-            try:
-                if cursor is not None:
-                    cursor.close()
-            finally:
-                _execution_deadline.reset(token)
-                limits.slots.release()
 
 
 def wire_safe_table(table):
@@ -536,8 +492,8 @@ class SemanticLayerConnection(riffq.BaseConnection):
             authenticated = (
                 isinstance(user, str)
                 and isinstance(pwd, str)
-                and secrets.compare_digest(user, self.username)
-                and secrets.compare_digest(pwd, self.password)
+                and secrets.compare_digest(user.encode("utf-8"), self.username.encode("utf-8"))
+                and secrets.compare_digest(pwd.encode("utf-8"), self.password.encode("utf-8"))
             )
             self.session_user = user if authenticated else None
             callback(authenticated)
@@ -571,7 +527,9 @@ class SemanticLayerConnection(riffq.BaseConnection):
 
     def _handle_query(self, sql, callback, **kwargs):
         """Handle a SQL query."""
-        limits_token = request_limits.set(self.server_limits) if getattr(self, "server_limits", None) is not None else None
+        limits_token = (
+            request_limits.set(self.server_limits) if getattr(self, "server_limits", None) is not None else None
+        )
         try:
             query_args = kwargs.get("query_args")
             describe = bool(kwargs.get("do_describe"))
@@ -651,10 +609,10 @@ class SemanticLayerConnection(riffq.BaseConnection):
             )
 
             # Execute under ServerLimits on an isolated cursor that is always closed.
-            if _is_select_query(rendered_sql, self.layer.dialect):
+            if _is_select_query(rendered_sql, self.layer.dialect, native=native):
                 table = execute_bounded(self.layer, rendered_sql, arrow=True)
             else:
-                table = _execute_non_select_bounded(self.layer, rendered_sql)
+                table = execute_bounded_wire_read(self.layer, rendered_sql)
 
             # Convert to Arrow and send
             self._send_table(table, callback)

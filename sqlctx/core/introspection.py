@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, is_dataclass
 from typing import Any
-
-import re
 
 from sqlctx.core.metric import Metric
 from sqlctx.core.model import Model
@@ -95,6 +94,28 @@ def resolve_metric_ref(
         return None
 
 
+def canonical_model_name(graph: SemanticGraph, name: str) -> str:
+    """Resolve a query role for permission checks without changing its SQL identity."""
+    try:
+        return graph.get_model(name).name
+    except KeyError:
+        return name
+
+
+def _reference_text(expression: str) -> str:
+    """Ignore literals and comments while retaining quoted column references."""
+    from sqlctx.runtime import native_authoring
+
+    if native_authoring():
+        from sqlctx_rs import metric_column_references
+
+        return " ".join(f"{model}.{field}" if model else field for model, field in metric_column_references(expression))
+
+    from sqlctx.sql.fragment import mask_sql_literals_comments_and_quoted_identifiers
+
+    return mask_sql_literals_comments_and_quoted_identifiers(expression, kinds={"string", "comment"})
+
+
 def metric_is_accessible(
     metric: Metric,
     graph: SemanticGraph,
@@ -103,7 +124,7 @@ def metric_is_accessible(
     owner_model: str | None = None,
 ) -> bool:
     """Return whether ``metric`` touches only models in ``accessible_models``."""
-    if owner_model is not None and owner_model not in accessible_models:
+    if owner_model is not None and canonical_model_name(graph, owner_model) not in accessible_models:
         return False
 
     inaccessible = set(graph.models.keys()) - accessible_models
@@ -117,19 +138,28 @@ def metric_is_accessible(
         if "." in ref and ref.split(".", 1)[0] in inaccessible:
             return False
         resolved = resolve_metric_ref(graph, ref, default_model=owner_model)
-        if resolved is not None and resolved[0] in inaccessible:
+        if (
+            resolved is not None
+            and resolved[0] is not None
+            and canonical_model_name(graph, resolved[0]) in inaccessible
+        ):
             return False
 
     for dep in metric.get_dependencies(graph, owner_model):
         if "." in dep and dep.split(".", 1)[0] in inaccessible:
             return False
         resolved = resolve_metric_ref(graph, dep, default_model=owner_model)
-        if resolved is not None and resolved[0] in inaccessible:
+        if (
+            resolved is not None
+            and resolved[0] is not None
+            and canonical_model_name(graph, resolved[0]) in inaccessible
+        ):
             return False
 
     for attr in ("entity", "base_event", "conversion_event", "sql"):
         text = getattr(metric, attr, None)
         if isinstance(text, str) and text:
+            text = _reference_text(text)
             for hidden_model in inaccessible:
                 if re.search(rf"\b{re.escape(hidden_model)}\s*\.", text, re.IGNORECASE):
                     return False
@@ -147,6 +177,7 @@ def _expression_references_hidden(
 ) -> bool:
     if not expr:
         return False
+    expr = _reference_text(expr)
     if accessible_models is not None:
         inaccessible = set(graph.models.keys()) - accessible_models
         for hidden_model in inaccessible:
@@ -155,11 +186,7 @@ def _expression_references_hidden(
     if not enforce_visibility:
         return False
     for m_name, m in graph.models.items():
-        private_names = [
-            f.name
-            for f in (*m.dimensions, *m.metrics, *m.segments)
-            if not getattr(f, "public", True)
-        ]
+        private_names = [f.name for f in (*m.dimensions, *m.metrics, *m.segments) if not getattr(f, "public", True)]
         for field_name in private_names:
             if re.search(rf"\b{re.escape(m_name)}\s*\.\s*{re.escape(field_name)}(?:__\w+)?\b", expr, re.IGNORECASE):
                 return True
@@ -261,7 +288,11 @@ def metric_ref_is_visible(
     if resolved is None:
         return True
     owner_model, target = resolved
-    if accessible_models is not None and owner_model is not None and owner_model not in accessible_models:
+    if (
+        accessible_models is not None
+        and owner_model is not None
+        and canonical_model_name(graph, owner_model) not in accessible_models
+    ):
         return False
     if enforce_visibility and not getattr(target, "public", True):
         return False
@@ -402,7 +433,7 @@ def _describe_model(
         "kind": model_kind,
         "table": model.table,
         "sql": model.sql,
-        "primary_key": visible_dimension_name(model, model.primary_key, enforce_visibility),
+        "primary_key": visible_key_value(model, model.primary_key, enforce_visibility),
         "dimensions": [
             _describe_dimension(dimension, warnings, model, include_source_file=include_source_file)
             for dimension in dimensions

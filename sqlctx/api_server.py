@@ -406,12 +406,18 @@ def create_app(
             return app.openapi()
 
         @app.get("/docs", dependencies=[Depends(require_auth)], include_in_schema=False)
-        def swagger_docs():
-            return get_swagger_ui_html(openapi_url="/openapi.json", title=f"{app.title} - Swagger UI")
+        def swagger_docs(request: Request):
+            return get_swagger_ui_html(
+                openapi_url=request.scope.get("root_path", "").rstrip("/") + "/openapi.json",
+                title=f"{app.title} - Swagger UI",
+            )
 
         @app.get("/redoc", dependencies=[Depends(require_auth)], include_in_schema=False)
-        def redoc_docs():
-            return get_redoc_html(openapi_url="/openapi.json", title=f"{app.title} - ReDoc")
+        def redoc_docs(request: Request):
+            return get_redoc_html(
+                openapi_url=request.scope.get("root_path", "").rstrip("/") + "/openapi.json",
+                title=f"{app.title} - ReDoc",
+            )
 
     @app.exception_handler(ValueError)
     async def handle_value_error(_request: Request, exc: ValueError):
@@ -1092,9 +1098,7 @@ def _get_dml_types() -> tuple[type, ...]:
             "TruncateTable",
             "Command",
         )
-        _DML_TYPES = tuple(
-            node_type for name in candidate_names if (node_type := getattr(exp, name, None)) is not None
-        )
+        _DML_TYPES = tuple(node_type for name in candidate_names if (node_type := getattr(exp, name, None)) is not None)
     return _DML_TYPES
 
 

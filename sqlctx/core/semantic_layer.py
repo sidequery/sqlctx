@@ -631,8 +631,9 @@ class SemanticLayer:
             # Parse table reference: "table", "schema.table", or "catalog.schema.table"
             parts = model.table.split(".")
             if len(parts) >= 3:
-                # catalog.schema.table -- use last two parts
                 schema, table_name = parts[-2], parts[-1]
+                if getattr(type(self.adapter), "supports_catalog_schema", False):
+                    schema = f"{parts[-3]}.{schema}"
             elif len(parts) == 2:
                 schema, table_name = parts
             else:
@@ -2469,7 +2470,7 @@ class SemanticLayer:
         """
         from urllib.parse import quote, urlencode
 
-        def quote_userinfo(value) -> str:
+        def quote_component(value) -> str:
             return quote(str(value), safe="")
 
         conn_type = config.get("type", "duckdb").lower()
@@ -2478,7 +2479,9 @@ class SemanticLayer:
             path = config.get("path", ":memory:")
             if path.startswith("md:"):
                 return f"duckdb://{path}"
-            return f"duckdb:///{path}"
+            from sqlctx.paths import duckdb_file_url
+
+            return duckdb_file_url(path)
 
         elif conn_type in ("postgres", "postgresql"):
             host = config.get("host", "localhost")
@@ -2488,17 +2491,17 @@ class SemanticLayer:
             password = config.get("password", "")
 
             if user and password:
-                return f"postgres://{quote_userinfo(user)}:{quote_userinfo(password)}@{host}:{port}/{database}"
+                return f"postgres://{quote_component(user)}:{quote_component(password)}@{host}:{port}/{quote_component(database)}"
             elif user:
-                return f"postgres://{quote_userinfo(user)}@{host}:{port}/{database}"
+                return f"postgres://{quote_component(user)}@{host}:{port}/{quote_component(database)}"
             else:
-                return f"postgres://{host}:{port}/{database}"
+                return f"postgres://{host}:{port}/{quote_component(database)}"
 
         elif conn_type == "bigquery":
             project = config.get("project")
             dataset = config.get("dataset", "")
             if project:
-                return f"bigquery://{project}/{dataset}"
+                return f"bigquery://{quote_component(project)}/{quote_component(dataset)}"
             raise ValueError("BigQuery connection requires 'project' field")
 
         elif conn_type == "snowflake":
@@ -2511,14 +2514,14 @@ class SemanticLayer:
             if not account:
                 raise ValueError("Snowflake connection requires 'account' field")
 
-            path = f"/{database}" if database else ""
+            path = f"/{quote_component(database)}" if database else ""
             if schema:
-                path += f"/{schema}"
+                path += f"/{quote_component(schema)}"
 
             if user and password:
-                return f"snowflake://{quote_userinfo(user)}:{quote_userinfo(password)}@{account}{path}"
+                return f"snowflake://{quote_component(user)}:{quote_component(password)}@{account}{path}"
             elif user:
-                return f"snowflake://{quote_userinfo(user)}@{account}{path}"
+                return f"snowflake://{quote_component(user)}@{account}{path}"
             else:
                 return f"snowflake://{account}{path}"
 
@@ -2530,15 +2533,15 @@ class SemanticLayer:
             password = config.get("password", "")
 
             if user and password:
-                return f"clickhouse://{quote_userinfo(user)}:{quote_userinfo(password)}@{host}:{port}/{database}"
+                return f"clickhouse://{quote_component(user)}:{quote_component(password)}@{host}:{port}/{quote_component(database)}"
             elif user:
-                return f"clickhouse://{quote_userinfo(user)}@{host}:{port}/{database}"
+                return f"clickhouse://{quote_component(user)}@{host}:{port}/{quote_component(database)}"
             else:
-                return f"clickhouse://{host}:{port}/{database}"
+                return f"clickhouse://{host}:{port}/{quote_component(database)}"
 
         elif conn_type == "databricks":
             server = config.get("server") or config.get("host")
-            http_path = config.get("http_path")
+            http_path = quote(config.get("http_path") or "", safe="/")
             token = config.get("token", "")
 
             if not server:
@@ -2546,13 +2549,13 @@ class SemanticLayer:
             if not http_path:
                 raise ValueError("Databricks connection requires 'http_path' field")
 
-            return f"databricks://{quote_userinfo(token)}@{server}/{http_path}"
+            return f"databricks://{quote_component(token)}@{server}/{http_path}"
 
         elif conn_type == "spark":
             host = config.get("host", "localhost")
             port = config.get("port", 10000)
             database = config.get("database", "default")
-            return f"spark://{host}:{port}/{database}"
+            return f"spark://{host}:{port}/{quote_component(database)}"
 
         elif conn_type == "adbc":
             # ADBC connection: driver + optional uri + optional params

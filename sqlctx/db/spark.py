@@ -26,7 +26,16 @@ def _filter_describe_columns(rows: list[tuple]) -> list[dict]:
         if not row or len(row) < 2:
             break
         col_name = str(row[0]).strip() if row[0] is not None else ""
-        if not col_name or col_name.startswith("#"):
+        if not col_name or (
+            not str(row[1] or "").strip()
+            and col_name
+            in {
+                "# Partition Information",
+                "# Detailed Table Information",
+                "# Metadata Columns",
+                "# Clustering Information",
+            }
+        ):
             break
         columns.append({"column_name": row[0], "data_type": row[1]})
     return columns

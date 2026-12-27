@@ -294,8 +294,7 @@ def bounded_sql(sql: str, dialect: str, *, layer=None) -> str:
         or (limit is not None and bool(limit.expressions))
         or (limit is not None and bool(limit.args.get("percent") or limit.args.get("with_ties")))
         or (
-            limit_options is not None
-            and bool(limit_options.args.get("percent") or limit_options.args.get("with_ties"))
+            limit_options is not None and bool(limit_options.args.get("percent") or limit_options.args.get("with_ties"))
         )
     )
     dialect_lower = (dialect or "").lower()
@@ -511,6 +510,17 @@ def run_bounded_task(fn, *args, **kwargs) -> Any:
     if not done or monotonic() >= deadline:
         raise ValueError("Task exceeded server execution deadline")
     return outcome.result()
+
+
+def execute_bounded_wire_read(layer: Any, sql: str) -> Any:
+    """Drain a validated wire read whose syntax does not admit a SELECT limit."""
+
+    def run():
+        deadline = _execution_deadline.get()
+        assert deadline is not None
+        return _execute_and_drain(layer, sql, True, deadline)
+
+    return run_bounded_task(run)
 
 
 def _execute_and_drain(layer: Any, query: str, arrow: bool, deadline: float) -> Any:

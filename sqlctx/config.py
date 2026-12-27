@@ -6,6 +6,7 @@ from urllib.parse import quote, urlencode
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from sqlctx.paths import duckdb_file_url
 from sqlctx.runtime import default_engine
 from sqlctx.yaml_compat import safe_load as _yaml_safe_load
 
@@ -459,7 +460,7 @@ def build_connection_string(config: SqlctxConfig) -> str:
         return "duckdb:///:memory:"
 
     if isinstance(config.connection, DuckDBConnection):
-        connection = f"duckdb:///{config.connection.path}"
+        connection = duckdb_file_url(config.connection.path)
         if config.connection.config:
             connection = f"{connection}?{urlencode(config.connection.config)}"
         return connection
@@ -470,24 +471,24 @@ def build_connection_string(config: SqlctxConfig) -> str:
         password_part = f":{quote(password, safe='')}" if password else ""
         return (
             f"postgres://{quote(config.connection.username, safe='')}{password_part}@"
-            f"{config.connection.host}:{config.connection.port}/{config.connection.database}"
+            f"{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
         )
     elif isinstance(config.connection, BigQueryConnection):
-        dataset_part = f"/{config.connection.dataset_id}" if config.connection.dataset_id else ""
-        return f"bigquery://{config.connection.project_id}{dataset_part}"
+        dataset_part = f"/{quote(config.connection.dataset_id, safe='')}" if config.connection.dataset_id else ""
+        return f"bigquery://{quote(config.connection.project_id, safe='')}{dataset_part}"
     elif isinstance(config.connection, ClickHouseConnection):
         password = _connection_password(config.connection)
         password_part = f":{quote(password, safe='')}" if password else ""
         return (
             f"clickhouse://{quote(config.connection.username, safe='')}{password_part}@"
-            f"{config.connection.host}:{config.connection.port}/{config.connection.database}"
+            f"{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
         )
     elif isinstance(config.connection, SnowflakeConnection):
         path = ""
         if config.connection.database:
-            path = f"/{config.connection.database}"
+            path = f"/{quote(config.connection.database, safe='')}"
             if config.connection.schema_name:
-                path = f"{path}/{config.connection.schema_name}"
+                path = f"{path}/{quote(config.connection.schema_name, safe='')}"
 
         params = []
         if config.connection.warehouse:
@@ -506,9 +507,9 @@ def build_connection_string(config: SqlctxConfig) -> str:
             password_part = f":{quote(password, safe='')}" if password else ""
             return (
                 f"spark://{quote(config.connection.username, safe='')}{password_part}@"
-                f"{config.connection.host}:{config.connection.port}/{config.connection.database}"
+                f"{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
             )
-        return f"spark://{config.connection.host}:{config.connection.port}/{config.connection.database}"
+        return f"spark://{config.connection.host}:{config.connection.port}/{quote(config.connection.database, safe='')}"
     elif isinstance(config.connection, ADBCConnection):
         conn = config.connection
         # Pass through all fields except type and driver

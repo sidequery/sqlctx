@@ -20,13 +20,15 @@ def cancel_after(
     cancel: Callable[[], object] | None,
     *,
     retry_interval: float = 0.05,
-    join_timeout: float = 5.0,
+    join_timeout: float | None = None,
 ) -> Iterator[None]:
     """Cancel an active statement after ``seconds`` and retry until completion.
 
     Retries cancel calls while the statement is still active so a cancel that
-    races before ``execute()`` enters the driver is not lost, and bounds the
-    watchdog join so a wedged remote cancel RPC cannot block cleanup forever.
+    races before ``execute()`` enters the driver is not lost. On a shared
+    connection the execution worker must retain its lock until cancellation
+    finishes, even after the caller has timed out. Only job-specific cancel
+    callbacks independent of the connection may opt into a bounded join.
     """
     if cancel is None:
         # Some ADBC driver managers do not expose statement cancellation.

@@ -99,3 +99,56 @@ def test_snowflake_forwards_remaining_budget_and_closes_cursor(limits):
     assert common.execute_bounded(layer, "select 42 as n") == [{"n": 42}]
     assert 0 < received[0] <= limits.timeout_seconds
     assert closed.is_set()
+
+
+def test_snowflake_cursor_open_consumes_deadline(limits):
+    opened, resume, closed = Event(), Event(), Event()
+    received = []
+
+    def slow_open():
+        opened.set()
+        assert resume.wait(3)
+        return SimpleNamespace(execute=lambda *args, **kwargs: received.append(args), close=closed.set)
+
+    adapter = SnowflakeAdapter.__new__(SnowflakeAdapter)
+    adapter.conn = SimpleNamespace(cursor=slow_open)
+    try:
+        with pytest.raises(ValueError, match="deadline"):
+            common.execute_bounded(SimpleNamespace(adapter=adapter, dialect="snowflake"), "select 42")
+        assert opened.is_set()
+    finally:
+        resume.set()
+    assert closed.wait(2)
+    assert received == []
+
+
+def test_serialized_connection_held_until_cancel_finishes():
+    import threading
+
+    from sqlctx.db._deadline import cancel_after
+    from sqlctx.db.motherduck import MotherDuckAdapter
+
+    started, release, submitted = Event(), Event(), Event()
+    adapter = MotherDuckAdapter.__new__(MotherDuckAdapter)
+    adapter.conn = SimpleNamespace(execute=lambda sql: submitted.set())
+
+    def cancel():
+        started.set()
+        release.wait(3)
+
+    def first_request():
+        with adapter._connection_lock(), cancel_after(0, cancel):
+            started.wait(2)
+
+    first = threading.Thread(target=first_request)
+    second = threading.Thread(target=adapter.execute, args=("select 2",))
+    first.start()
+    try:
+        assert started.wait(2)
+        second.start()
+        assert not submitted.wait(0.1)
+    finally:
+        release.set()
+        first.join(2)
+        second.join(2)
+    assert submitted.is_set()

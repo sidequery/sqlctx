@@ -5,7 +5,7 @@ import re
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
-from functools import partial, wraps
+from functools import wraps
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -65,7 +65,9 @@ def initialize_layer(
         if db_path == ":memory:":
             connection = "duckdb:///:memory:"
         else:
-            connection = f"duckdb:///{Path(db_path).absolute()}"
+            from sqlctx.paths import duckdb_file_url
+
+            connection = duckdb_file_url(Path(db_path).absolute())
 
     _layer = SemanticLayer(
         connection=connection,
@@ -232,10 +234,12 @@ def _is_http_request() -> bool:
     return _request_context.get() is not None
 
 
-def _visible_dimension_name(model: Any, name: str | None, enforce_visibility: bool) -> str | None:
-    from sqlctx.core.introspection import visible_dimension_name
+def _visible_dimension_name(
+    model: Any, name: str | list[str] | None, enforce_visibility: bool
+) -> str | list[str] | None:
+    from sqlctx.core.introspection import visible_key_value
 
-    return visible_dimension_name(model, name, enforce_visibility)
+    return visible_key_value(model, name, enforce_visibility)
 
 
 @mcp.tool(structured_output=False)
@@ -580,6 +584,7 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
     """
     from sqlctx.core.introspection import (
         accessible_model_names,
+        canonical_model_name,
         filter_visible_filters,
         metric_is_accessible,
     )
@@ -615,7 +620,7 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
         if identity in visited:
             return
         visited.add(identity)
-        if (dependency_model is not None and dependency_model not in accessible) or (
+        if (dependency_model is not None and canonical_model_name(layer.graph, dependency_model) not in accessible) or (
             layer.enforce_visibility and not getattr(dependency_metric, "public", True)
         ):
             hidden_dependency_count += 1
@@ -634,7 +639,7 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
             canonical_dependencies.append(dependency)
             continue
         dependency_model, dependency_metric = resolved
-        if (dependency_model is not None and dependency_model not in accessible) or (
+        if (dependency_model is not None and canonical_model_name(layer.graph, dependency_model) not in accessible) or (
             layer.enforce_visibility and not getattr(dependency_metric, "public", True)
         ):
             hidden_dependency_count += 1
@@ -685,7 +690,7 @@ def explain_metric(metric_name: str) -> dict[str, Any]:
     if hidden_dependency_count:
         result["hidden_dependency_count"] = hidden_dependency_count
 
-    source_owner = layer.graph.models[model_name] if model_name else metric
+    source_owner = layer.graph.get_model(model_name) if model_name else metric
     if source_format := getattr(source_owner, "_source_format", None):
         result["source_format"] = source_format
     if not _is_http_request():
@@ -1359,7 +1364,7 @@ def run_sql(query: str) -> dict[str, Any]:
 
     response = {
         "sql": executed_sql,
-        "original_sql": normalized_query,
+        "original_sql": query,
         "rows": row_dicts,
         "row_count": len(row_dicts),
     }
@@ -1387,7 +1392,7 @@ def validate_query(
         - valid: True if all references are valid, False otherwise
         - errors: List of validation error messages (empty if valid)
     """
-    from sqlctx.core.introspection import accessible_model_names, metric_is_accessible
+    from sqlctx.core.introspection import accessible_model_names, canonical_model_name, metric_is_accessible
     from sqlctx.core.semantic_layer import SecurityError
     from sqlctx.validation import validate_query as _validate_query
 
@@ -1396,7 +1401,7 @@ def validate_query(
 
     for ref in [*(dimensions or []), *(metrics or [])]:
         if "." in ref:
-            model_name = ref.split(".", 1)[0]
+            model_name = canonical_model_name(layer.graph, ref.split(".", 1)[0])
             if model_name in layer.graph.models and model_name not in accessible:
                 raise SecurityError(f"Access denied to model '{model_name}'")
     for metric_ref in metrics or []:

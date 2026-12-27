@@ -127,9 +127,7 @@ class BigQueryAdapter(BaseDatabaseAdapter):
             from google.auth.credentials import AnonymousCredentials
 
             # Avoid double-prefixing http:// when BIGQUERY_EMULATOR_HOST already has a scheme.
-            endpoint = (
-                emulator_host if emulator_host.startswith(("http://", "https://")) else f"http://{emulator_host}"
-            )
+            endpoint = emulator_host if emulator_host.startswith(("http://", "https://")) else f"http://{emulator_host}"
             client_options = kwargs.pop("client_options", None) or ClientOptions(api_endpoint=endpoint)
             # Only default to AnonymousCredentials if the caller did not supply credentials.
             effective_credentials = credentials if credentials is not None else AnonymousCredentials()
@@ -157,7 +155,7 @@ class BigQueryAdapter(BaseDatabaseAdapter):
             deadline = monotonic() + timeout_seconds
             job = self.client.query(sql, timeout=timeout_seconds)
             remaining = max(0.0, deadline - monotonic())
-            with cancel_after(remaining, job.cancel):
+            with cancel_after(remaining, job.cancel, join_timeout=5.0):
                 yield BigQueryResult(job, timeout=max(0.0, deadline - monotonic()))
 
     def executemany(self, sql: str, params: list) -> Any:
