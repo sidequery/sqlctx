@@ -439,7 +439,7 @@ def _lower(expression: Expression, *, dialect: DialectName | None) -> tuple[str,
                 _reject("null_comparison", "NULL supports only equality and inequality comparisons")
             non_null = expression.right if left_type == "null" else expression.left
             non_null_sql, non_null_precedence, required = _lower(non_null, dialect=dialect)
-            non_null_sql = _parenthesize(non_null_sql, non_null_precedence < precedence)
+            non_null_sql = _parenthesize(non_null_sql, non_null_precedence <= precedence)
             negated = operator in {"!=", "<>"}
             return f"{non_null_sql} IS {'NOT ' if negated else ''}NULL", precedence, required
         left_sql, left_precedence, left_required = _lower(expression.left, dialect=dialect)

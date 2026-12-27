@@ -76,6 +76,10 @@ def _reject(code: str, message: str) -> MalloyQueryMapping:
     return MalloyQueryMapping(None, None, (MalloyQueryDiagnostic(code, message),))
 
 
+def _path_text(path, stream: CommonTokenStream) -> str:
+    return ".".join(_source_text(part, stream).strip("`") for part in path.fieldName())
+
+
 def _field_path(entry, stream: CommonTokenStream) -> tuple[str | None, MalloyQueryDiagnostic | None]:
     tagged = entry.taggedRef()
     if tagged is not None:
@@ -84,21 +88,21 @@ def _field_path(entry, stream: CommonTokenStream) -> tuple[str | None, MalloyQue
                 "malloy_query_field_expression_unsupported",
                 f"query field expression '{_source_text(tagged, stream)}' requires Malloy field semantics",
             )
-        return _source_text(tagged.fieldPath(), stream), None
+        return _path_text(tagged.fieldPath(), stream), None
 
     definition = entry.fieldDef()
     if definition is None:
         return None, MalloyQueryDiagnostic(
             "malloy_query_field_expression_unsupported", "query field is not a direct semantic field reference"
         )
-    alias = _source_text(definition.fieldNameDef(), stream)
+    alias = _source_text(definition.fieldNameDef(), stream).strip("`")
     expression = definition.fieldExpr()
     if not isinstance(expression, MalloyParser.ExprFieldPathContext):
         return None, MalloyQueryDiagnostic(
             "malloy_query_field_expression_unsupported",
             f"query field '{alias}' is defined by an expression which has no native consumption representation",
         )
-    source = _source_text(expression.fieldPath(), stream)
+    source = _path_text(expression.fieldPath(), stream)
     if alias != source.rsplit(".", 1)[-1]:
         return None, MalloyQueryDiagnostic(
             "malloy_query_rename_unsupported",
@@ -249,7 +253,7 @@ def _filters(statement, stream: CommonTokenStream) -> tuple[list[str], list[Mall
             )
             continue
         try:
-            parse_one(text)
+            parsed = parse_one(text)
         except Exception:
             diagnostics.append(
                 MalloyQueryDiagnostic(
@@ -257,8 +261,38 @@ def _filters(statement, stream: CommonTokenStream) -> tuple[list[str], list[Mall
                     f"filter expression '{text}' is not accepted by the native SQL expression parser",
                 )
             )
-        else:
-            result.append(text)
+            continue
+
+        # Malloy uses `= null` / `!= null` for NULL checks; SQL `= NULL` is always UNKNOWN/FALSE.
+        rewrote_null = False
+        invalid_null_cmp = False
+
+        def _rewrite_null_cmp(node: exp.Expression) -> exp.Expression:
+            nonlocal rewrote_null, invalid_null_cmp
+            if isinstance(node, (exp.EQ, exp.NEQ)):
+                left, right = node.this, node.expression
+                if isinstance(left, exp.Null) or isinstance(right, exp.Null):
+                    other = right if isinstance(left, exp.Null) else left
+                    if isinstance(other, exp.Binary):
+                        other = exp.Paren(this=other)
+                    is_null = exp.Is(this=other, expression=exp.Null())
+                    rewrote_null = True
+                    return exp.Not(this=is_null) if isinstance(node, exp.NEQ) else is_null
+            elif isinstance(node, (exp.LT, exp.LTE, exp.GT, exp.GTE)):
+                if isinstance(node.this, exp.Null) or isinstance(node.expression, exp.Null):
+                    invalid_null_cmp = True
+            return node
+
+        transformed = parsed.transform(_rewrite_null_cmp)
+        if invalid_null_cmp:
+            diagnostics.append(
+                MalloyQueryDiagnostic(
+                    "malloy_query_filter_expression_unsupported",
+                    f"filter expression '{text}' uses unsupported ordering comparison with NULL",
+                )
+            )
+            continue
+        result.append(transformed.sql() if rewrote_null else text)
     return result, diagnostics
 
 
@@ -302,7 +336,7 @@ def map_malloy_query(
     if len(definitions) != 1:
         return _reject("malloy_query_definition_invalid", "expected exactly one top-level Malloy query definition")
     definition = definitions[0]
-    parsed_name = _source_text(definition.queryName(), stream)
+    parsed_name = _source_text(definition.queryName(), stream).strip("`")
     expected_declared_name = declared_name or name
     if parsed_name != expected_declared_name:
         return _reject(
@@ -325,7 +359,7 @@ def map_malloy_query(
             "malloy_query_source_arguments_unsupported",
             "Malloy source arguments do not match SavedQuery runtime parameter semantics",
         )
-    source_name = _source_text(source.id_(), stream)
+    source_name = _source_text(source.id_(), stream).strip("`")
     native_source_name = source_model_override or source_name
     segment = expression.segExpr()
     if not isinstance(segment, MalloyParser.SegOpsContext):

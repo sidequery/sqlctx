@@ -12,7 +12,15 @@ from pathlib import Path
 
 from sqlglot import exp
 
-from sqlctx.adapters.base import BaseAdapter, graph_only_metric_names, reject_unsupported_export
+from sqlctx.adapters.base import (
+    BaseAdapter,
+    foreign_ratio_operands,
+    graph_only_metric_names,
+    reject_unsupported_export,
+    safe_is_within,
+    security_export_problems,
+    strip_model_qualifier,
+)
 from sqlctx.adapters.malloy_expressions import MalloyExpressionBuilder, MalloyExpressionLoweringError
 from sqlctx.adapters.malloy_modules import (
     MalloyExportStatement,
@@ -41,6 +49,104 @@ from sqlctx.sql.fragment import (
     protected_sql_spans,
     replace_outside_sql_protected,
 )
+
+_MALLOY_RESERVED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "all",
+        "and",
+        "as",
+        "asc",
+        "avg",
+        "boolean",
+        "by",
+        "case",
+        "cast",
+        "compose",
+        "condition",
+        "count",
+        "date",
+        "day",
+        "days",
+        "desc",
+        "distinct",
+        "else",
+        "end",
+        "exclude",
+        "export",
+        "extend",
+        "false",
+        "filter",
+        "for",
+        "from",
+        "full",
+        "has",
+        "hour",
+        "hours",
+        "import",
+        "in",
+        "include",
+        "inner",
+        "internal",
+        "is",
+        "json",
+        "last",
+        "left",
+        "like",
+        "max",
+        "min",
+        "minute",
+        "minutes",
+        "month",
+        "months",
+        "not",
+        "now",
+        "null",
+        "number",
+        "on",
+        "or",
+        "pick",
+        "private",
+        "public",
+        "quarter",
+        "quarters",
+        "right",
+        "second",
+        "seconds",
+        "source",
+        "sql",
+        "string",
+        "sum",
+        "table",
+        "then",
+        "this",
+        "timestamp",
+        "timestamptz",
+        "to",
+        "true",
+        "turtle",
+        "ungrouped",
+        "virtual",
+        "week",
+        "weeks",
+        "when",
+        "with",
+        "year",
+        "years",
+    }
+)
+
+
+def _quote_malloy_identifier(name: str) -> str:
+    """Backtick-quote a Malloy identifier if it is a reserved keyword or non-simple identifier."""
+    if not name:
+        return name
+    if name.startswith("`") and name.endswith("`") and len(name) >= 2:
+        return name
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name.lower() in _MALLOY_RESERVED_KEYWORDS:
+        escaped = name.replace("`", "")
+        return f"`{escaped}`"
+    return name
+
 
 try:
     from antlr4 import CommonTokenStream, InputStream
@@ -333,11 +439,16 @@ def _normalize_dot_aggregates(s: str) -> str:
                 if depth == 0:
                     field = s[field_start:i]
                     args = s[paren + 1 : p - 1].strip()
+                    if args:
+                        # Do not emit invalid two-argument SQL aggregate like SUM(items, price).
+                        field_start = None
+                        i = p
+                        continue
                     if agg == "count_distinct":
                         repl = f"COUNT(DISTINCT {field})"
                     else:
                         sql_agg = agg.upper()
-                        repl = f"{sql_agg}({field}, {args})" if args else f"{sql_agg}({field})"
+                        repl = f"{sql_agg}({field})"
                     result.append(s[last:field_start])
                     result.append(repl)
                     last = i = p
@@ -435,6 +546,8 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         self.unsupported_features: list[str] = []
         self.expression_diagnostics: list[tuple[str, str, str]] = []
         self.source_diagnostics: list[tuple[str, str, str]] = []
+        self._current_dimension_semantic_types: dict[str, str] = {}
+        self._last_lowered_semantic_type: str = "unknown"
         self._source_invalid = False
 
     def _reset_current(self):
@@ -451,6 +564,8 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         self.current_relationships = []
         self.current_segments = []
         self.current_invariant_filters = []
+        self._current_dimension_semantic_types = {}
+        self._last_lowered_semantic_type = "unknown"
         self._timezone = None
         self._model_tags = []
         self._accept_fields = []
@@ -694,8 +809,8 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 if ids:
                     # Malloy names the local binding first and the exported source
                     # second: ``import { local_name is exported_name }``.
-                    local_name = self._get_text(ids[0])
-                    exported_name = self._get_text(ids[1]) if len(ids) > 1 else local_name
+                    local_name = self._identifier(ids[0])
+                    exported_name = self._identifier(ids[1]) if len(ids) > 1 else local_name
                     compatibility_items.append((local_name, exported_name if exported_name != local_name else None))
                     items.append(MalloyImportItem(local_name=local_name, exported_name=exported_name))
             self.imports.append((file_path, compatibility_items))
@@ -725,12 +840,12 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         for export_item in ctx.exportItem():
             id_ctx = export_item.id_()
             if id_ctx:
-                name = self._get_text(id_ctx)
+                name = self._identifier(id_ctx)
                 if name:
                     self.exports.append(name)
         self.statements.append(
             MalloyExportStatement(
-                names=tuple(self._get_text(item.id_()) for item in ctx.exportItem()), location=self._location(ctx)
+                names=tuple(self._identifier(item.id_()) for item in ctx.exportItem()), location=self._location(ctx)
             )
         )
         return self.visitChildren(ctx)
@@ -758,7 +873,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             name_def = type_def.userTypeNameDef()
             type_expr = type_def.userTypeExpr()
             if name_def:
-                name = self._get_text(name_def)
+                name = self._identifier(name_def)
                 definition = self._get_text(type_expr) if type_expr else ""
                 if name:
                     self.user_types[name] = definition
@@ -781,7 +896,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             name_def = given_def.givenNameDef()
             given_type = given_def.givenType()
             if name_def:
-                name = self._get_text(name_def)
+                name = self._identifier(name_def)
                 type_text = self._get_text(given_type) if given_type else ""
                 if name:
                     self.given[name] = type_text
@@ -798,12 +913,16 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             for query_def in query_defs.topLevelQueryDef():
                 query_name = query_def.queryName()
                 if query_name:
-                    name = self._get_text(query_name)
+                    name = self._identifier(query_name)
                     if name:
                         values.append((name, self._get_text(query_def)))
         if values:
             self.statements.append(MalloyNamedStatement("query", tuple(values), self._location(ctx)))
         return self.visitChildren(ctx)
+
+    def _identifier(self, ctx) -> str:
+        """Store the semantic name, keeping Malloy delimiters only in source text."""
+        return self._get_text(ctx).strip("`")
 
     def _get_text(self, ctx) -> str:
         """Get text from context, preserving whitespace.
@@ -1025,8 +1144,12 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             field = dot_match.group(1).strip()
             agg_func = dot_match.group(2).lower()
             extra_arg = dot_match.group(3).strip()
+            if extra_arg:
+                # Join-scoped aggregate with explicit expression (e.g. items.sum(price * qty))
+                # cannot be lowered by dropping extra_arg.
+                return None, None
             # For dot-method, the field IS the argument
-            if agg_func == "count" and not extra_arg:
+            if agg_func == "count":
                 return "count", field
             return agg_func, field
 
@@ -1663,7 +1786,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         # Get source name
         name_def = ctx.sourceNameDef()
         if name_def:
-            self.current_model_name = self._get_text(name_def)
+            self.current_model_name = self._identifier(name_def)
 
         # ``from(...)`` is a reserved-token spelling in the bundled grammar and
         # may arrive through ANTLR error recovery rather than SQIDContext. Detect
@@ -1714,7 +1837,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 if conn_id:
                     id_ctx = conn_id.id_()
                     if id_ctx:
-                        self.current_connection = self._get_text(id_ctx)
+                        self.current_connection = self._identifier(id_ctx)
                 table_path = explore_table.tablePath()
                 if table_path:
                     self.current_table = self._extract_string(self._get_text(table_path))
@@ -1754,7 +1877,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 if conn_id:
                     id_ctx = conn_id.id_()
                     if id_ctx:
-                        self.current_connection = self._get_text(id_ctx)
+                        self.current_connection = self._identifier(id_ctx)
                 # Extract SQL string
                 sql_string = sql_source.sqlString()
                 if sql_string:
@@ -1800,7 +1923,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         if isinstance(ctx, MalloyParser.SQIDContext):
             id_ctx = ctx.id_()
             if id_ctx:
-                self.current_extends = self._get_text(id_ctx)
+                self.current_extends = self._identifier(id_ctx)
             return
 
         # Unsupported source shapes are rejected by the whole-subtree preflight
@@ -1854,7 +1977,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         if conn_id:
             id_ctx = conn_id.id_()
             if id_ctx:
-                self.current_connection = self._get_text(id_ctx)
+                self.current_connection = self._identifier(id_ctx)
         short_string = ctx.shortString()
         if short_string:
             virtual_name = self._extract_string(self._get_text(short_string))
@@ -1903,7 +2026,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             if isinstance(stmt, MalloyParser.DefExplorePrimaryKeyContext):
                 field_name = stmt.fieldName()
                 if field_name:
-                    self.current_primary_key = self._get_text(field_name)
+                    self.current_primary_key = self._identifier(field_name)
             elif isinstance(stmt, MalloyParser.DefExploreDimension_stubContext):
                 def_dims = stmt.defDimensions()
                 if def_dims:
@@ -1933,7 +2056,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         if isinstance(ctx, MalloyParser.DefExplorePrimaryKeyContext):
             field_name = ctx.fieldName()
             if field_name:
-                self.current_primary_key = self._get_text(field_name)
+                self.current_primary_key = self._identifier(field_name)
             return
 
         # Dimensions
@@ -2010,8 +2133,8 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 for rename_entry in rename_list.renameEntry():
                     field_names = rename_entry.fieldName()
                     if field_names and len(field_names) >= 2:
-                        new_name = self._get_text(field_names[0])
-                        old_name = self._get_text(field_names[1])
+                        new_name = self._identifier(field_names[0])
+                        old_name = self._identifier(field_names[1])
                         dim_type = self._infer_dimension_type(old_name, new_name)
                         metadata = {"malloy_rename_source": old_name}
                         if access != "public":
@@ -2053,7 +2176,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         if not name_def:
             return
 
-        name = self._get_text(name_def)
+        name = self._identifier(name_def)
 
         # Get annotations from tags
         tags_ctx = ctx.tags()
@@ -2074,12 +2197,14 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
 
         # Get the expression
         field_expr = ctx.fieldExpr()
+        lowered_semantic_type = "unknown"
         if field_expr is None:
             sql = name
         else:
             sql = self._lower_scalar_field_expression(field_expr, name, "dimension")
             if sql is None:
                 return
+            lowered_semantic_type = self._last_lowered_semantic_type
 
         # Legacy pick/when is deliberately outside the typed subset. Keep this
         # code reachable only for already-lowered SQL for backward-compatible
@@ -2121,8 +2246,12 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             # durations. Their lowered SQL cannot be pasted back into Malloy.
             dim_metadata = dict(dim_metadata or {})
             dim_metadata["malloy_date_cast"] = {"expression": self._get_text(outer), "sql": sql}
+            lowered_semantic_type = "date"
         elif dim_type == "time":
             granularity = self._extract_granularity(sql)
+
+        if lowered_semantic_type != "unknown":
+            self._current_dimension_semantic_types[name] = lowered_semantic_type
 
         self.current_dimensions.append(
             Dimension(
@@ -2151,15 +2280,27 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         return self.connection_dialects.get(connection)
 
     def _field_semantic_type(self, path: str) -> str:
-        name = path.rsplit(".", 1)[-1].strip("`")
+        # Joined fields belong to a different source whose schema may not be
+        # bound yet. A matching local leaf is not evidence of their type.
+        if "." in path:
+            return "unknown"
+        name = path.strip("`")
+        inferred = self._current_dimension_semantic_types.get(name)
+        if inferred and inferred != "unknown":
+            return inferred
         dimension = next((item for item in self.current_dimensions if item.name == name), None)
         if dimension is not None:
+            malloy_type = (dimension.metadata or {}).get("malloy_type")
+            if malloy_type in {"number", "boolean", "string", "date", "timestamp"}:
+                return malloy_type
+            if dimension.type == "time":
+                return "date" if dimension.granularity in {"day", "week", "month", "quarter", "year"} else "timestamp"
             return {
+                "numeric": "number",
                 "number": "number",
                 "boolean": "boolean",
                 "string": "string",
                 "date": "date",
-                "time": "timestamp",
             }.get(dimension.type, "unknown")
         if any(item.name == name for item in self.current_metrics):
             return "number"
@@ -2176,7 +2317,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         if isinstance(ctx, MalloyParser.ExprExprContext):
             return self._typed_scalar_expression(ctx.fieldExpr(), builder)
         if isinstance(ctx, MalloyParser.ExprFieldPathContext):
-            parts = tuple(self._get_text(part).strip("`") for part in ctx.fieldPath().fieldName())
+            parts = tuple(self._identifier(part) for part in ctx.fieldPath().fieldName())
             path = ".".join(parts)
             return builder.field(*parts, semantic_type=self._field_semantic_type(path))
         if isinstance(ctx, MalloyParser.ExprLiteralContext):
@@ -2308,12 +2449,12 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             MalloyParser.ExprLiteralRecordContext,
             MalloyParser.ExprRangeContext,
             MalloyParser.ExprForRangeContext,
+            MalloyParser.ExprUngroupContext,
         )
         aggregate_nodes = (
             MalloyParser.ExprAggregateContext,
             MalloyParser.ExprAggFuncContext,
             MalloyParser.ExprPathlessAggregateContext,
-            MalloyParser.ExprUngroupContext,
         )
         scalar_functions = {
             "abs",
@@ -2393,6 +2534,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         return False
 
     def _lower_scalar_field_expression(self, ctx, name: str, kind: str) -> str | None:
+        self._last_lowered_semantic_type = "unknown"
         try:
             # DuckDB regex dimensions are an established exact legacy path whose
             # spelling and quoting are part of the adapter's export contract.
@@ -2408,6 +2550,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 )
             ):
                 self._validate_legacy_expression_tree(ctx)
+                self._last_lowered_semantic_type = "boolean"
                 return self._transform_malloy_expr(self._get_text(ctx))
             dialect = self._expression_dialect()
             if dialect is None and self._requires_resolved_expression_dialect(ctx):
@@ -2415,7 +2558,9 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                     f"connection '{self.current_connection}' has no resolved SQL dialect for this expression"
                 )
             builder = MalloyExpressionBuilder(dialect=dialect)
-            return builder.lower(self._typed_scalar_expression(ctx, builder)).sql
+            lowered = builder.lower(self._typed_scalar_expression(ctx, builder))
+            self._last_lowered_semantic_type = lowered.semantic_type
+            return lowered.sql
         except _UnsupportedTypedShapeError:
             try:
                 self._validate_legacy_expression_tree(ctx)
@@ -2441,7 +2586,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         if not name_def:
             return
 
-        name = self._get_text(name_def)
+        name = self._identifier(name_def)
 
         # Get annotations from tags
         tags_ctx = ctx.tags()
@@ -2470,20 +2615,31 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 props = node.fieldProperties()
                 if props:
                     for prop_stmt in props.fieldPropertyStatement():
-                        if isinstance(prop_stmt, MalloyParser.WhereStatementContext) or hasattr(
-                            prop_stmt, "whereStatement"
-                        ):
-                            where_stmt = (
-                                prop_stmt
-                                if isinstance(prop_stmt, MalloyParser.WhereStatementContext)
-                                else getattr(prop_stmt, "whereStatement", lambda: None)()
+                        where_stmt = (
+                            prop_stmt
+                            if isinstance(prop_stmt, MalloyParser.WhereStatementContext)
+                            else getattr(prop_stmt, "whereStatement", lambda: None)()
+                        )
+                        if where_stmt is not None:
+                            filter_list = where_stmt.filterClauseList()
+                            if filter_list:
+                                expressions = list(filter_list.fieldExpr())
+                                collected_filters.extend(self._get_text(f) for f in expressions)
+                                filter_contexts.extend(expressions)
+                        else:
+                            prop_text = self._get_text(prop_stmt).split(":", 1)[0].strip() or type(prop_stmt).__name__
+                            self.expression_diagnostics.append(
+                                (
+                                    "malloy_measure_property_unsupported",
+                                    f"measure '{name}' uses unsupported property '{prop_text}'",
+                                    self._location(prop_stmt).display,
+                                )
                             )
-                            if where_stmt:
-                                filter_list = where_stmt.filterClauseList()
-                                if filter_list:
-                                    expressions = list(filter_list.fieldExpr())
-                                    collected_filters.extend(self._get_text(f) for f in expressions)
-                                    filter_contexts.extend(expressions)
+                            self._record_unsupported(
+                                f"measure '{name}' uses unsupported property '{prop_text}'",
+                                fail_strict=True,
+                            )
+                            return
                 node = node.fieldExpr()
 
             expr_text = self._get_text(node) if node is not None else ""
@@ -2502,11 +2658,24 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 lowered_filters.append(lowered_filter)
             filters = lowered_filters
 
+        # Reject join-scoped aggregate expressions with explicit expression arguments
+        # (e.g. `items.sum(price * qty)`), which evaluate inside the joined source's
+        # row scope and cannot be lowered without dropping the expression or emitting
+        # invalid two-argument SQL aggregates.
+        if scalar_node is not None:
+            for desc in self._walk_expression_context(scalar_node):
+                if isinstance(desc, MalloyParser.ExprAggregateContext) and desc.fieldExpr() is not None:
+                    detail = f"measure '{name}' uses join-scoped aggregate expression '{self._get_text(desc)}' which cannot be lowered safely"
+                    self.expression_diagnostics.append(
+                        ("malloy_expression_join_scoped_aggregate", detail, self._location(desc).display)
+                    )
+                    self._record_unsupported(detail, fail_strict=True)
+                    return
+
         aggregate_contexts = (
             MalloyParser.ExprAggregateContext,
             MalloyParser.ExprAggFuncContext,
             MalloyParser.ExprPathlessAggregateContext,
-            MalloyParser.ExprUngroupContext,
         )
 
         def has_aggregate(node) -> bool:
@@ -2539,13 +2708,6 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 return True, f"{self._get_text(node.aggregate())}({lowered_argument})"
             if isinstance(node, MalloyParser.ExprAggregateContext):
                 field_path = self._get_text(node.fieldPath())
-                argument = node.fieldExpr()
-                if argument is not None:
-                    # Malloy permits a refinement argument on relationship-scoped
-                    # aggregates. Validate and lower it even though the native
-                    # metric stores the aggregate's scoped field as its SQL input.
-                    if self._lower_scalar_field_expression(argument, name, "aggregate argument") is None:
-                        return True, ""
                 return True, f"{field_path}.{self._get_text(node.aggregate())}()"
             if isinstance(node, MalloyParser.ExprAggFuncContext):
                 arguments = node.argumentList()
@@ -2736,9 +2898,17 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
 
         # Get join name (could be alias is source or just source)
         join_name_def = join_from.joinNameDef()
-        name = self._get_text(join_name_def) if join_name_def else None
+        name = self._identifier(join_name_def) if join_name_def else None
 
         if not name:
+            return
+
+        # Reject parameterized join targets (`join_one: alias is src(arg is 1)` or `join_one: src(arg is 1)`).
+        if hasattr(join_from, "sourceArguments") and join_from.sourceArguments() is not None:
+            self._record_unsupported(
+                f"source '{self.current_model_name}' join '{name}' uses parameterized source arguments which are not supported",
+                fail_strict=True,
+            )
             return
 
         # Check if there's an isExplore (alias is source with inline definition)
@@ -2752,7 +2922,17 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
                 if not self._extract_inline_join_source(name, sq_expr):
                     return
             elif sq_expr:
-                target_name = self._get_text(sq_expr)
+                if hasattr(sq_expr, "sourceArguments") and sq_expr.sourceArguments() is not None:
+                    self._record_unsupported(
+                        f"source '{self.current_model_name}' join '{name}' uses parameterized source arguments which are not supported",
+                        fail_strict=True,
+                    )
+                    return
+                target_name = (
+                    self._identifier(sq_expr.id_())
+                    if hasattr(sq_expr, "id_") and sq_expr.id_()
+                    else self._get_text(sq_expr)
+                )
                 aliased_reference = target_name != name
 
         join_metadata = None
@@ -3178,6 +3358,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             list(self.current_relationships),
             list(self.current_segments),
             list(self.current_invariant_filters),
+            dict(self._current_dimension_semantic_types),
             self._timezone,
             list(self._model_tags),
             list(self._accept_fields),
@@ -3200,6 +3381,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
         self.current_relationships = []
         self.current_segments = []
         self.current_invariant_filters = []
+        self._current_dimension_semantic_types = {}
         self._timezone = None
         self._model_tags = []
         self._accept_fields = []
@@ -3294,6 +3476,7 @@ class MalloyModelVisitor(MalloyParserVisitor):  # type: ignore[misc]
             self.current_relationships,
             self.current_segments,
             self.current_invariant_filters,
+            self._current_dimension_semantic_types,
             self._timezone,
             self._model_tags,
             self._accept_fields,
@@ -3482,7 +3665,11 @@ class MalloyAdapter(BaseAdapter):
         graph = SemanticGraph()
         source_path = Path(source).resolve()
         if source_path.is_dir():
-            entries = sorted(source_path.rglob("*.malloy"))
+            entries = [
+                p
+                for p in sorted(source_path.rglob("*.malloy"))
+                if not p.is_symlink() and safe_is_within(p, source_path)
+            ]
             default_root = source_path
         else:
             entries = [source_path]
@@ -3505,7 +3692,7 @@ class MalloyAdapter(BaseAdapter):
                 known_dimensions, known_metrics = self._query_field_catalog(resolution.models, source_model)
             else:
                 known_dimensions, known_metrics = set(), set()
-            declared_name = raw_definition.split(" is", 1)[0].strip()
+            declared_name = resolved_query.declared_name or raw_definition.split(" is", 1)[0].strip()
             try:
                 mapping = map_malloy_query(
                     name,
@@ -3817,19 +4004,33 @@ class MalloyAdapter(BaseAdapter):
         from sqlctx.core.inheritance import resolve_model_inheritance
 
         resolved_models = resolve_model_inheritance(graph.models)
-        # A Malloy measure lives inside a source; a metric no model owns has
-        # nowhere to go and must not disappear from the output.
-        reject_unsupported_export(
-            "malloy",
-            [
+        # Collect all unsupported export constructs before writing output so
+        # export fails closed instead of silently dropping security or metrics.
+        export_problems: list[tuple[str, str, str]] = [
+            *security_export_problems("malloy", resolved_models.values()),
+            *(
                 (
                     "graph_metrics",
                     name,
                     f"Graph-level metric '{name}' has no owning Malloy source; attach it to a model before exporting",
                 )
                 for name in graph_only_metric_names(graph, resolved_models)
-            ],
-        )
+            ),
+        ]
+        for model in resolved_models.values():
+            if len(model.primary_key_columns) > 1:
+                export_problems.append(
+                    (
+                        "primary_key",
+                        model.name,
+                        f"source '{model.name}' has a composite primary key that Malloy cannot represent",
+                    )
+                )
+            for metric in model.metrics:
+                reason = self._unsupported_export_metric_reason(metric, model.name)
+                if reason is not None:
+                    export_problems.append(("unsupported_metric", f"{model.name}.{metric.name}", reason))
+        reject_unsupported_export("malloy", export_problems)
 
         # Generate Malloy content
         lines = []
@@ -3848,18 +4049,30 @@ class MalloyAdapter(BaseAdapter):
             f.write("\n".join(lines))
 
     def _strip_model_prefix(self, sql: str) -> str:
-        """Strip {model}. prefix from SQL expression.
+        """Strip executable {model}. prefixes without mutating string literals or comments."""
+        return strip_model_qualifier(sql)
 
-        Malloy doesn't need table qualifiers for column references within a source,
-        so we remove the {model}. placeholder that sqlctx uses internally.
-
-        Args:
-            sql: SQL expression that may contain {model}. prefixes
-
-        Returns:
-            SQL expression with {model}. prefixes removed
-        """
-        return sql.replace("{model}.", "")
+    @staticmethod
+    def _unsupported_export_metric_reason(metric: Metric, model_name: str) -> str | None:
+        """Return a rejection reason if metric cannot be faithfully exported to Malloy."""
+        if metric.type in ("cumulative", "time_comparison", "conversion", "cohort"):
+            return f"metric '{model_name}.{metric.name}' has unsupported type '{metric.type}' for Malloy export"
+        if metric.type == "ratio":
+            if not (metric.numerator and metric.denominator):
+                return f"ratio metric '{model_name}.{metric.name}' is missing numerator or denominator"
+            if metric.filters:
+                return f"ratio metric '{model_name}.{metric.name}' with filters cannot be represented in Malloy"
+            foreign = foreign_ratio_operands(metric, model_name)
+            if foreign:
+                return f"ratio metric '{model_name}.{metric.name}' references foreign operand(s) {', '.join(foreign)}"
+            return None
+        if metric.agg:
+            return None
+        if metric.sql:
+            if metric.filters:
+                return f"derived metric '{model_name}.{metric.name}' with filters cannot be represented in Malloy"
+            return None
+        return f"metric '{model_name}.{metric.name}' has no Malloy-exportable expression"
 
     def _export_source(self, model: Model, *, inherited: bool = False) -> list[str]:
         """Export a model to Malloy source definition.
@@ -3872,6 +4085,7 @@ class MalloyAdapter(BaseAdapter):
             List of lines for the source definition
         """
         lines = []
+        q = _quote_malloy_identifier
 
         # Model description as tag annotation
         if model.description:
@@ -3879,20 +4093,21 @@ class MalloyAdapter(BaseAdapter):
 
         # Source header - use connection from metadata, default to duckdb
         connection = (model.metadata or {}).get("connection", "duckdb")
+        model_id = q(model.name)
         if model.sql:
-            lines.append(f'source: {model.name} is {connection}.sql("""{model.sql}""") extend {{')
+            lines.append(f'source: {model_id} is {connection}.sql("""{model.sql}""") extend {{')
         elif model.table:
-            lines.append(f"source: {model.name} is {connection}.table('{model.table}') extend {{")
+            lines.append(f"source: {model_id} is {connection}.table('{model.table}') extend {{")
         elif model.extends:
             # Tableless derived source: reference the base so the output is valid
             # Malloy (`source: x is base extend {`) rather than a bare `extend {`.
-            lines.append(f"source: {model.name} is {model.extends} extend {{")
+            lines.append(f"source: {model_id} is {q(model.extends)} extend {{")
         else:
-            lines.append(f"source: {model.name} extend {{")
+            lines.append(f"source: {model_id} extend {{")
 
         # Primary key
         if model.primary_key:
-            lines.append(f"  primary_key: {model.primary_key}")
+            lines.append(f"  primary_key: {q(model.primary_key_columns[0])}")
 
         # Malloy source-level where clauses are intrinsic filters, not reusable
         # named segments. Emit every predicate separately; repeated where clauses
@@ -3912,16 +4127,16 @@ class MalloyAdapter(BaseAdapter):
             malloy_accept = model.schema_exposure.accept
             malloy_except = model.schema_exposure.except_fields
         if malloy_accept:
-            lines.append(f"  accept: {', '.join(malloy_accept)}")
+            lines.append(f"  accept: {', '.join(q(f) for f in malloy_accept)}")
         if malloy_except:
-            lines.append(f"  except: {', '.join(malloy_except)}")
+            lines.append(f"  except: {', '.join(q(f) for f in malloy_except)}")
 
-        # Separate renames from computed dimensions for proper export
+        # Separate renames from computed dimensions for proper export.
+        # Do NOT blindly skip primary_key dimensions: custom-SQL or non-public PK
+        # dimensions must still be exported so `primary_key: <pk>` resolves.
         renames_to_export: list[tuple[str, str, str]] = []
         dims_to_export: list[tuple[Dimension, str, str]] = []
         for dim in model.dimensions:
-            if dim.name == model.primary_key:
-                continue
             sql = self._strip_model_prefix(dim.sql or dim.name).strip()
             access = (dim.metadata or {}).get("malloy_access") or ("public" if dim.public else "private")
             # Public passthrough dimensions are intrinsic Malloy source fields.
@@ -3947,7 +4162,7 @@ class MalloyAdapter(BaseAdapter):
             prefix = "" if access == "public" else f"{access} "
             lines.append(f"  {prefix}rename:")
             for new_name, old_name in access_renames:
-                lines.append(f"    {new_name} is {old_name}")
+                lines.append(f"    {q(new_name)} is {q(old_name)}")
 
         # Export computed dimensions
         for access in ("public", "internal", "private"):
@@ -3958,6 +4173,7 @@ class MalloyAdapter(BaseAdapter):
             prefix = "" if access == "public" else f"{access} "
             lines.append(f"  {prefix}dimension:")
             for dim, sql in access_dims:
+                dim_id = q(dim.name)
                 if dim.description:
                     lines.append(f"    # desc: {self._one_line(dim.description)}")
                 if dim.type == "time" and dim.granularity:
@@ -3968,37 +4184,34 @@ class MalloyAdapter(BaseAdapter):
                         and original.get("sql") == dim.sql
                         and original.get("expression")
                     ):
-                        lines.append(f"    {dim.name} is {original['expression']}")
+                        lines.append(f"    {dim_id} is {original['expression']}")
                         continue
                     if dim.granularity == "day" and re.match(r"CAST\s*\(", sql, re.IGNORECASE):
                         cast = parse_sql_fragment(sql)
                         if isinstance(cast, exp.Cast) and cast.to.is_type("date"):
-                            lines.append(f"    {dim.name} is {self._export_date_cast(cast, dim.name)}")
+                            lines.append(f"    {dim_id} is {self._export_date_cast(cast, dim.name)}")
                             continue
                     sql_lower = sql.lower()
                     already_has_truncation = (
                         "date_trunc" in sql_lower or "::date" in sql_lower or sql_lower.endswith(f".{dim.granularity}")
                     )
                     if not already_has_truncation:
-                        lines.append(f"    {dim.name} is {sql}.{dim.granularity}")
+                        lines.append(f"    {dim_id} is {sql}.{dim.granularity}")
                     else:
-                        lines.append(f"    {dim.name} is {sql}")
+                        lines.append(f"    {dim_id} is {sql}")
                 else:
-                    lines.append(f"    {dim.name} is {sql}")
+                    lines.append(f"    {dim_id} is {sql}")
 
         # Measures
         measure_lines: dict[str, list[str]] = {"public": [], "internal": [], "private": []}
         for metric in model.metrics:
             measure_expr = self._format_measure(metric)
             if measure_expr is None:
-                # No faithful Malloy representation (e.g. cumulative/derived with
-                # no sql); skip it rather than silently emitting a bogus count().
-                measure_lines["public"].append(f"    // {metric.name}: unsupported metric type, not exported")
                 continue
             access = (metric.metadata or {}).get("malloy_access") or metric.visibility
             if metric.description:
                 measure_lines[access].append(f"    # desc: {self._one_line(metric.description)}")
-            measure_lines[access].append(f"    {metric.name} is {measure_expr}")
+            measure_lines[access].append(f"    {q(metric.name)} is {measure_expr}")
         for access in ("public", "internal", "private"):
             access_lines = measure_lines[access]
             if not any(not line.lstrip().startswith("//") for line in access_lines):
@@ -4011,7 +4224,8 @@ class MalloyAdapter(BaseAdapter):
         # Joins - Tier 4.4: use on condition from metadata when available
         for rel in model.relationships:
             lines.append("")
-            join_reference = f"{rel.name} is {rel.related_model}" if rel.target_model else rel.name
+            rel_id = q(rel.name)
+            join_reference = f"{rel_id} is {q(rel.related_model)}" if rel.target_model else rel_id
             if rel.type == "cross":
                 # A cross join takes no key clause in Malloy.
                 lines.append(f"  join_cross: {join_reference}")
@@ -4025,12 +4239,29 @@ class MalloyAdapter(BaseAdapter):
             elif rel.sql:
                 rendered_condition = self._native_join_sql_to_malloy(rel, model.name)
                 lines.append(f"  {join_type}: {join_reference} on {rendered_condition}")
-            elif rel.foreign_key:
-                if isinstance(rel.foreign_key, list):
+            elif rel.type == "one_to_many":
+                # Malloy's `with` clause is only valid for join_one (foreign_key -> target PK).
+                # Emit `join_many: target on <local_pk> = <target>.<foreign_key>`.
+                local_keys = rel.primary_key_columns or model.primary_key_columns
+                target_keys = rel.foreign_key_columns
+                if len(local_keys) > 1 or len(target_keys) > 1:
                     raise ValueError(
                         f"Cannot export relationship '{rel.name}' with composite keys and no exact SQL predicate"
                     )
-                lines.append(f"  {join_type}: {join_reference} with {rel.foreign_key}")
+                if local_keys and target_keys:
+                    lines.append(
+                        f"  {join_type}: {join_reference} on {q(local_keys[0])} = {rel_id}.{q(target_keys[0])}"
+                    )
+                else:
+                    raise ValueError(
+                        f"Cannot export one_to_many relationship '{rel.name}' without primary_key and foreign_key"
+                    )
+            elif rel.foreign_key:
+                if len(rel.foreign_key_columns) > 1:
+                    raise ValueError(
+                        f"Cannot export relationship '{rel.name}' with composite keys and no exact SQL predicate"
+                    )
+                lines.append(f"  {join_type}: {join_reference} with {q(rel.foreign_key_columns[0])}")
             else:
                 lines.append(f"  {join_type}: {join_reference}")
 
@@ -4109,6 +4340,18 @@ class MalloyAdapter(BaseAdapter):
             Malloy representation (so the caller can skip it instead of emitting a
             misleading default).
         """
+        if metric.type in ("cumulative", "time_comparison", "conversion", "cohort"):
+            return None
+
+        # Ratio metric
+        if metric.type == "ratio":
+            if metric.numerator and metric.denominator and not metric.filters:
+                # Preflight has verified that both operands are local.
+                numerator = _quote_malloy_identifier(metric.numerator.rsplit(".", 1)[-1])
+                denominator = _quote_malloy_identifier(metric.denominator.rsplit(".", 1)[-1])
+                return f"{numerator} / {denominator}"
+            return None
+
         # Simple aggregation
         if metric.agg:
             filters = [self._strip_model_prefix(f) for f in metric.filters or []]
@@ -4131,14 +4374,10 @@ class MalloyAdapter(BaseAdapter):
 
             return expr
 
-        # Derived/ratio metric
-        if metric.type == "ratio" and metric.numerator and metric.denominator:
-            return f"{metric.numerator} / {metric.denominator}"
-
         # Fallback to sql. Convert the SQL aggregate forms that import
         # normalization introduces back to Malloy so the derived measure
         # round-trips (Malloy has no count(*) or count(DISTINCT ...)).
-        if metric.sql:
+        if metric.sql and not metric.filters:
             return self._sql_aggs_to_malloy(self._strip_model_prefix(metric.sql))
 
         # No faithful Malloy representation for this metric.

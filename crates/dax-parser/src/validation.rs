@@ -242,7 +242,7 @@ fn validate_params(params: &[FuncParam], path: &str, issues: &mut Vec<Validation
                 ),
             );
         }
-        if !names.insert(param.name.to_ascii_lowercase()) {
+        if !names.insert(param.name.to_lowercase()) {
             issue(
                 issues,
                 ValidationCode::DuplicateParameter,
@@ -266,7 +266,7 @@ fn validate_params(params: &[FuncParam], path: &str, issues: &mut Vec<Validation
     let optional_names: HashSet<String> = params
         .iter()
         .filter(|param| param.default.is_some())
-        .map(|param| param.name.to_ascii_lowercase())
+        .map(|param| param.name.to_lowercase())
         .collect();
     for (index, param) in params.iter().enumerate() {
         let Some(default) = &param.default else {
@@ -293,51 +293,55 @@ fn collect_free_identifiers(
     bound: &HashSet<String>,
     identifiers: &mut HashSet<String>,
 ) {
-    match expr {
-        Expr::Identifier(name) => {
-            let normalized = name.to_ascii_lowercase();
-            if !bound.contains(&normalized) {
-                identifiers.insert(normalized);
-            }
-        }
-        Expr::FunctionCall { args, .. } | Expr::Tuple(args) => {
-            for arg in args {
-                collect_free_identifiers(arg, bound, identifiers);
-            }
-        }
-        Expr::DataTable { rows, .. } | Expr::TableConstructor(rows) => {
-            for row in rows {
-                for value in row {
-                    collect_free_identifiers(value, bound, identifiers);
+    let mut stack: Vec<(&Expr, std::rc::Rc<HashSet<String>>)> =
+        vec![(expr, std::rc::Rc::new(bound.clone()))];
+    while let Some((node, scope)) = stack.pop() {
+        match node {
+            Expr::Identifier(name) => {
+                let normalized = name.to_lowercase();
+                if !scope.contains(&normalized) {
+                    identifiers.insert(normalized);
                 }
             }
-        }
-        Expr::Unary { expr, .. } | Expr::Paren(expr) => {
-            collect_free_identifiers(expr, bound, identifiers)
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_free_identifiers(left, bound, identifiers);
-            collect_free_identifiers(right, bound, identifiers);
-        }
-        Expr::VarBlock { decls, body } => {
-            let mut local_bound = bound.clone();
-            for decl in decls {
-                collect_free_identifiers(&decl.expr, &local_bound, identifiers);
-                local_bound.insert(decl.name.to_ascii_lowercase());
+            Expr::FunctionCall { args, .. } | Expr::Tuple(args) => {
+                for arg in args {
+                    stack.push((arg, std::rc::Rc::clone(&scope)));
+                }
             }
-            collect_free_identifiers(body, &local_bound, identifiers);
+            Expr::DataTable { rows, .. } | Expr::TableConstructor(rows) => {
+                for row in rows {
+                    for value in row {
+                        stack.push((value, std::rc::Rc::clone(&scope)));
+                    }
+                }
+            }
+            Expr::Unary { expr, .. } | Expr::Paren(expr) => {
+                stack.push((expr, scope));
+            }
+            Expr::Binary { left, right, .. } => {
+                stack.push((right, std::rc::Rc::clone(&scope)));
+                stack.push((left, scope));
+            }
+            Expr::VarBlock { decls, body } => {
+                let mut local_bound = (*scope).clone();
+                for decl in decls {
+                    stack.push((&decl.expr, std::rc::Rc::new(local_bound.clone())));
+                    local_bound.insert(decl.name.to_lowercase());
+                }
+                stack.push((body, std::rc::Rc::new(local_bound)));
+            }
+            Expr::Number(_)
+            | Expr::String(_)
+            | Expr::DateTime(_)
+            | Expr::Boolean(_)
+            | Expr::Blank
+            | Expr::Omitted
+            | Expr::Parameter(_)
+            | Expr::TableRef(_)
+            | Expr::BracketRef(_)
+            | Expr::TableColumnRef { .. }
+            | Expr::HierarchyRef { .. } => {}
         }
-        Expr::Number(_)
-        | Expr::String(_)
-        | Expr::DateTime(_)
-        | Expr::Boolean(_)
-        | Expr::Blank
-        | Expr::Omitted
-        | Expr::Parameter(_)
-        | Expr::TableRef(_)
-        | Expr::BracketRef(_)
-        | Expr::TableColumnRef { .. }
-        | Expr::HierarchyRef { .. } => {}
     }
 }
 
@@ -365,6 +369,16 @@ fn check_expected_kind(
     }
 }
 
+fn is_valid_dax_number(raw: &str) -> bool {
+    if raw.parse::<f64>().is_ok() {
+        return true;
+    }
+    if !raw.contains('.') && raw.matches(',').count() == 1 {
+        return raw.replace(',', ".").parse::<f64>().is_ok();
+    }
+    false
+}
+
 fn datatable_value_compatible(value: &Expr, data_type: &DataTableType) -> bool {
     let value = match value {
         Expr::Paren(inner) => return datatable_value_compatible(inner, data_type),
@@ -384,16 +398,16 @@ fn datatable_value_compatible(value: &Expr, data_type: &DataTableType) -> bool {
         DataTableType::String => true,
         DataTableType::Boolean => match value {
             Expr::Boolean(_) => true,
-            Expr::Number(raw) => raw.parse::<f64>().is_ok(),
+            Expr::Number(raw) => is_valid_dax_number(raw),
             Expr::String(raw) => {
                 raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false")
             }
             _ => false,
         },
         DataTableType::Currency | DataTableType::Double | DataTableType::Integer => match value {
-            Expr::Number(raw) => raw.parse::<f64>().is_ok(),
+            Expr::Number(raw) => is_valid_dax_number(raw),
             Expr::Boolean(_) | Expr::DateTime(_) => true,
-            Expr::String(raw) => raw.parse::<f64>().is_ok(),
+            Expr::String(raw) => is_valid_dax_number(raw),
             Expr::FunctionCall { name, .. }
                 if name.eq_ignore_ascii_case("date") || name.eq_ignore_ascii_case("time") =>
             {
@@ -607,6 +621,96 @@ fn validate_param_argument(
     }
 }
 
+// These signatures have no fixed position at which grouping ends. Keep
+// the fixed arguments in the catalog and validate the variable tail here.
+fn validate_grouping_arguments(
+    name: &str,
+    args: &[Expr],
+    kinds: &[ExprKind],
+    path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mut named = false;
+    let mut value_expected = false;
+    let mut table_seen = false;
+    let start = match name {
+        "SUMMARIZE" | "GROUPBY" => 1,
+        "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS" => 0,
+        _ => return,
+    };
+    for (i, arg) in args.iter().enumerate().skip(start) {
+        let arg = unparenthesized(arg);
+        let actual = kinds[i];
+        if value_expected {
+            check_expected_kind(
+                actual,
+                ExprKind::Scalar,
+                &format!("{path}.args[{i}]"),
+                "named expression",
+                issues,
+            );
+            value_expected = false;
+            continue;
+        }
+        if matches!(arg, Expr::Omitted) {
+            // Missing positional slots are handled by validate_call_arity.
+            continue;
+        }
+        if name != "ADDMISSINGITEMS" && matches!(arg, Expr::String(_)) {
+            named = true;
+            value_expected = true;
+            continue;
+        }
+        let is_column = column_reference_shape(arg);
+        let is_table = matches!(actual, ExprKind::Table | ExprKind::Unknown);
+        let valid = match name {
+            _ if named => false,
+            "SUMMARIZE" => {
+                is_column
+                    || matches!(arg, Expr::FunctionCall {name, ..}
+                if name.eq_ignore_ascii_case("ROLLUP") || name.eq_ignore_ascii_case("ROLLUPGROUP"))
+            }
+            "GROUPBY" => is_column,
+            "SUMMARIZECOLUMNS" => is_column || is_table,
+            // Optional show-all columns precede a required table, followed
+            // by grouping columns and optional filter tables.
+            "ADDMISSINGITEMS" => {
+                table_seen |= is_table;
+                is_column || is_table
+            }
+            _ => unreachable!(),
+        };
+        if !valid {
+            issue(
+                issues,
+                ValidationCode::InvalidArgumentType,
+                &format!("{path}.args[{i}]"),
+                if named {
+                    format!("{name} expects a quoted expression name")
+                } else {
+                    format!("invalid grouping argument {} in {name}", i + 1)
+                },
+            );
+        }
+    }
+    if value_expected {
+        issue(
+            issues,
+            ValidationCode::MissingRequiredArgument,
+            path,
+            format!("missing expression after the last name in {name}"),
+        );
+    }
+    if name == "ADDMISSINGITEMS" && !args.is_empty() && !table_seen {
+        issue(
+            issues,
+            ValidationCode::ExpectedTable,
+            path,
+            "ADDMISSINGITEMS requires a table",
+        );
+    }
+}
+
 fn validate_call_arity(
     name: &str,
     args: &[Expr],
@@ -616,7 +720,7 @@ fn validate_call_arity(
     options: ValidationOptions,
     issues: &mut Vec<ValidationIssue>,
 ) -> ExprKind {
-    if let Some(params) = udfs.get(&name.to_ascii_lowercase()) {
+    if let Some(params) = udfs.get(&name.to_lowercase()) {
         if args.len() > params.len() {
             issue(
                 issues,
@@ -733,6 +837,7 @@ fn validate_call_arity(
             );
         }
     }
+    validate_grouping_arguments(signature.name, args, arg_kinds, path, issues);
     match signature.result {
         ResultKind::Scalar => ExprKind::Scalar,
         ResultKind::Table => ExprKind::Table,
@@ -747,7 +852,32 @@ fn validate_expr(
     options: ValidationOptions,
     issues: &mut Vec<ValidationIssue>,
 ) -> ExprKind {
-    match expr {
+    let mut buf = path.to_string();
+    validate_expr_buf(expr, &mut buf, udfs, options, issues)
+}
+
+fn validate_expr_buf(
+    expr: &Expr,
+    path: &mut String,
+    udfs: &HashMap<String, &[FuncParam]>,
+    options: ValidationOptions,
+    issues: &mut Vec<ValidationIssue>,
+) -> ExprKind {
+    use std::fmt::Write;
+
+    // Unroll left-deep binary chains iteratively so pathological chains such as
+    // `1 + 1 + ...` (50k+ ops) neither overflow the native stack nor allocate
+    // O(N^2) path strings.
+    let mut binary_chain: Vec<(&BinaryOp, &Expr, usize)> = Vec::new();
+    let mut current = expr;
+    while let Expr::Binary { op, left, right } = current {
+        let saved_len = path.len();
+        path.push_str(".left");
+        binary_chain.push((op, right, saved_len));
+        current = left;
+    }
+
+    let mut acc_kind = match current {
         Expr::Number(_)
         | Expr::String(_)
         | Expr::DateTime(_)
@@ -757,54 +887,47 @@ fn validate_expr(
         | Expr::TableColumnRef { .. }
         | Expr::HierarchyRef { .. } => ExprKind::Scalar,
         Expr::Tuple(elements) => {
+            let base_len = path.len();
             for (index, element) in elements.iter().enumerate() {
-                let element_path = format!("{path}.elements[{index}]");
-                let kind = validate_expr(element, &element_path, udfs, options, issues);
-                check_expected_kind(
-                    kind,
-                    ExprKind::Scalar,
-                    &element_path,
-                    "tuple element",
-                    issues,
-                );
+                let _ = write!(path, ".elements[{index}]");
+                let kind = validate_expr_buf(element, path, udfs, options, issues);
+                check_expected_kind(kind, ExprKind::Scalar, path, "tuple element", issues);
+                path.truncate(base_len);
             }
             ExprKind::Scalar
         }
         Expr::TableRef(_) => ExprKind::Table,
         Expr::TableConstructor(rows) => {
+            let base_len = path.len();
             for (row_index, row) in rows.iter().enumerate() {
                 for (column_index, value) in row.iter().enumerate() {
-                    let value_path = format!("{path}.rows[{row_index}][{column_index}]");
-                    let kind = validate_expr(value, &value_path, udfs, options, issues);
+                    let _ = write!(path, ".rows[{row_index}][{column_index}]");
+                    let kind = validate_expr_buf(value, path, udfs, options, issues);
                     check_expected_kind(
                         kind,
                         ExprKind::Scalar,
-                        &value_path,
+                        path,
                         "table-constructor cell",
                         issues,
                     );
+                    path.truncate(base_len);
                 }
             }
             ExprKind::Table
         }
         Expr::DataTable { columns, rows } => {
+            let base_len = path.len();
             for (row_index, row) in rows.iter().enumerate() {
                 for (column_index, value) in row.iter().enumerate() {
-                    let value_path = format!("{path}.rows[{row_index}][{column_index}]");
-                    let kind = validate_expr(value, &value_path, udfs, options, issues);
-                    check_expected_kind(
-                        kind,
-                        ExprKind::Scalar,
-                        &value_path,
-                        "DATATABLE cell",
-                        issues,
-                    );
+                    let _ = write!(path, ".rows[{row_index}][{column_index}]");
+                    let kind = validate_expr_buf(value, path, udfs, options, issues);
+                    check_expected_kind(kind, ExprKind::Scalar, path, "DATATABLE cell", issues);
                     if let Some(column) = columns.get(column_index) {
                         if !datatable_value_compatible(value, &column.data_type) {
                             issue(
                                 issues,
                                 ValidationCode::InvalidDataTableValue,
-                                &value_path,
+                                path,
                                 format!(
                                     "value is not statically convertible to DATATABLE column `{}` ({:?})",
                                     column.name, column.data_type
@@ -812,97 +935,98 @@ fn validate_expr(
                             );
                         }
                     }
+                    path.truncate(base_len);
                 }
             }
             ExprKind::Table
         }
         Expr::Identifier(_) | Expr::Parameter(_) | Expr::Omitted => ExprKind::Unknown,
-        Expr::Paren(inner) => validate_expr(inner, path, udfs, options, issues),
+        Expr::Paren(inner) => validate_expr_buf(inner, path, udfs, options, issues),
         Expr::Unary { expr, .. } => {
-            let operand_path = format!("{path}.expr");
-            let kind = validate_expr(expr, &operand_path, udfs, options, issues);
-            check_expected_kind(
-                kind,
-                ExprKind::Scalar,
-                &operand_path,
-                "unary operator",
-                issues,
-            );
+            let base_len = path.len();
+            path.push_str(".expr");
+            let kind = validate_expr_buf(expr, path, udfs, options, issues);
+            check_expected_kind(kind, ExprKind::Scalar, path, "unary operator", issues);
+            path.truncate(base_len);
             ExprKind::Scalar
         }
-        Expr::Binary { op, left, right } => {
-            let left_path = format!("{path}.left");
-            let right_path = format!("{path}.right");
-            let left_kind = validate_expr(left, &left_path, udfs, options, issues);
-            let right_kind = validate_expr(right, &right_path, udfs, options, issues);
-            check_expected_kind(
-                left_kind,
-                ExprKind::Scalar,
-                &left_path,
-                "binary operator operand",
-                issues,
-            );
-            check_expected_kind(
-                right_kind,
-                if matches!(op, BinaryOp::In) {
-                    ExprKind::Table
-                } else {
-                    ExprKind::Scalar
-                },
-                &right_path,
-                if matches!(op, BinaryOp::In) {
-                    "IN right operand"
-                } else {
-                    "binary operator operand"
-                },
-                issues,
-            );
-            ExprKind::Scalar
-        }
+        Expr::Binary { .. } => unreachable!(),
         Expr::FunctionCall { name, args } => {
-            let arg_kinds: Vec<_> = args
-                .iter()
-                .enumerate()
-                .map(|(index, arg)| {
-                    validate_expr(arg, &format!("{path}.args[{index}]"), udfs, options, issues)
-                })
-                .collect();
+            let base_len = path.len();
+            let mut arg_kinds = Vec::with_capacity(args.len());
+            for (index, arg) in args.iter().enumerate() {
+                let _ = write!(path, ".args[{index}]");
+                arg_kinds.push(validate_expr_buf(arg, path, udfs, options, issues));
+                path.truncate(base_len);
+            }
             validate_call_arity(name, args, &arg_kinds, path, udfs, options, issues)
         }
         Expr::VarBlock { decls, body } => {
+            let base_len = path.len();
             let mut names = HashSet::new();
             for (index, decl) in decls.iter().enumerate() {
-                let decl_path = format!("{path}.decls[{index}]");
+                let _ = write!(path, ".decls[{index}]");
                 if !valid_variable_name(&decl.name) || reserved_word(&decl.name) {
                     issue(
                         issues,
                         ValidationCode::InvalidVariableName,
-                        &decl_path,
+                        path,
                         format!("invalid or reserved DAX variable name `{}`", decl.name),
                     );
                 }
-                if !names.insert(decl.name.to_ascii_lowercase()) {
+                if !names.insert(decl.name.to_lowercase()) {
                     issue(
                         issues,
                         ValidationCode::DuplicateVariable,
-                        &decl_path,
+                        path,
                         format!(
                             "duplicate DAX variable `{}` in the same VAR block",
                             decl.name
                         ),
                     );
                 }
-                validate_expr(
-                    &decl.expr,
-                    &format!("{decl_path}.expr"),
-                    udfs,
-                    options,
-                    issues,
-                );
+                path.push_str(".expr");
+                validate_expr_buf(&decl.expr, path, udfs, options, issues);
+                path.truncate(base_len);
             }
-            validate_expr(body, &format!("{path}.body"), udfs, options, issues)
+            path.push_str(".body");
+            let body_kind = validate_expr_buf(body, path, udfs, options, issues);
+            path.truncate(base_len);
+            body_kind
         }
+    };
+
+    while let Some((op, right, saved_len)) = binary_chain.pop() {
+        check_expected_kind(
+            acc_kind,
+            ExprKind::Scalar,
+            path,
+            "binary operator operand",
+            issues,
+        );
+        path.truncate(saved_len);
+        path.push_str(".right");
+        let right_kind = validate_expr_buf(right, path, udfs, options, issues);
+        check_expected_kind(
+            right_kind,
+            if matches!(op, BinaryOp::In) {
+                ExprKind::Table
+            } else {
+                ExprKind::Scalar
+            },
+            path,
+            if matches!(op, BinaryOp::In) {
+                "IN right operand"
+            } else {
+                "binary operator operand"
+            },
+            issues,
+        );
+        path.truncate(saved_len);
+        acc_kind = ExprKind::Scalar;
     }
+
+    acc_kind
 }
 
 pub fn validate_expression(expr: &Expr, options: ValidationOptions) -> Vec<ValidationIssue> {
@@ -918,7 +1042,7 @@ pub fn validate_query(query: &Query, options: ValidationOptions) -> Vec<Validati
     if let Some(define) = &query.define {
         for (index, definition) in define.defs.iter().enumerate() {
             if let Definition::Function { name, params, .. } = definition {
-                if udfs.insert(name.to_ascii_lowercase(), params).is_some() {
+                if udfs.insert(name.to_lowercase(), params).is_some() {
                     issue(
                         &mut issues,
                         ValidationCode::DuplicateFunction,
@@ -1046,6 +1170,36 @@ mod tests {
     use crate::{parse_expression, parse_query};
 
     use super::*;
+
+    #[test]
+    fn grouping_signatures_check_columns_tables_and_named_pairs() {
+        for source in [
+            "SUMMARIZE(Sales, 42)",
+            "GROUPBY(Sales, 42)",
+            "SUMMARIZECOLUMNS(42)",
+            "ADDMISSINGITEMS(42)",
+            "ADDMISSINGITEMS(Sales[Region])",
+            r#"SUMMARIZE(Sales, Sales[Region], "Missing value")"#,
+            r#"SUMMARIZECOLUMNS("X", 1, Sales[Region])"#,
+            r#"GROUPBY(Sales, "X", {1})"#,
+        ] {
+            let expr = parse_expression(source).unwrap();
+            assert!(
+                !validate_expression(&expr, ValidationOptions::default()).is_empty(),
+                "{source}"
+            );
+        }
+        for source in [
+            r#"SUMMARIZECOLUMNS(Sales[Region], FILTER(Sales, Sales[Amount] > 0), "A", 1, "B", 2)"#,
+            r#"SUMMARIZE(Sales, ROLLUP(Sales[Region]), "A", 1)"#,
+            r#"ADDMISSINGITEMS(, SUMMARIZECOLUMNS(Sales[Region]), Sales[Region])"#,
+            r#"GROUPBY(Sales, Sales[Region], "Total", SUMX(CURRENTGROUP(), Sales[Amount]))"#,
+        ] {
+            let expr = parse_expression(source).unwrap();
+            let issues = validate_expression(&expr, ValidationOptions::default());
+            assert!(issues.is_empty(), "{source}: {issues:?}");
+        }
+    }
 
     #[test]
     fn validates_builtin_arity_without_rejecting_future_functions_by_default() {

@@ -147,6 +147,31 @@ def graph_only_metric_names(graph: SemanticGraph, models: dict) -> list[str]:
     return [name for name, metric in graph.metrics.items() if id(metric) not in owned]
 
 
+def safe_is_within(path: Path, root: Path) -> bool:
+    """Return True if resolved path stays within root, returning False on symlink loops or OS errors."""
+    from sqlctx.paths import is_within
+
+    try:
+        return is_within(path, root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def security_export_problems(format_name: str, models) -> list[tuple[str, str, str]]:
+    """Return export problems for any model carrying a SecurityPolicy that the target format cannot represent."""
+    problems: list[tuple[str, str, str]] = []
+    for model in models:
+        if getattr(model, "security", None) is not None:
+            problems.append(
+                (
+                    "security",
+                    model.name,
+                    f"model '{model.name}' security policy cannot be represented in {format_name}",
+                )
+            )
+    return problems
+
+
 class BaseAdapter(ABC):
     """Base adapter for importing/exporting semantic models from external formats."""
 

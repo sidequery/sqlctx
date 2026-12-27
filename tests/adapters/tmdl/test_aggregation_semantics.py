@@ -114,9 +114,9 @@ def test_dax_literals_never_bind_to_matching_physical_names(tmp_path, parser_mod
     ("values", "expected"),
     [
         ([1, 1, None], (2, 1)),
-        ([None, None], (1, 0)),
+        ([None, None], (1, None)),
         ([1, 1, 2], (2, 2)),
-        ([], (None, 0)),
+        ([], (None, None)),
     ],
 )
 def test_distinctcount_preserves_blank_and_empty_input(tmp_path, parser_mode, values, expected):
@@ -342,3 +342,21 @@ def test_non_query_partitions_require_materialization(tmp_path, query):
     assert graph.models["Sales"].table == "Sales"
     assert graph.models["Sales"].sql is None
     assert [warning["code"] for warning in graph.import_warnings] == ["partition_source"]
+
+
+def test_sumx_preserves_blank_products(tmp_path):
+    pytest.importorskip("sqlctx_dax")
+    path = tmp_path / "products.tmdl"
+    path.write_text(
+        "table Sales\n"
+        "    column Quantity\n        dataType: int64\n"
+        "    column Price\n        dataType: double\n"
+        "    measure Revenue = SUMX(Sales, Sales[Quantity] * Sales[Price])\n"
+    )
+    sql = compile_graph(tmdl.TMDLAdapter().parse(path), metrics=["Sales.Revenue"])
+    with duckdb.connect() as db:
+        db.execute("create table Sales(Quantity int, Price double)")
+        db.execute("insert into Sales values (null, 3), (2, null)")
+        assert db.execute(sql).fetchone() == (None,)
+        db.execute("insert into Sales values (2, 3)")
+        assert db.execute(sql).fetchone() == (6,)

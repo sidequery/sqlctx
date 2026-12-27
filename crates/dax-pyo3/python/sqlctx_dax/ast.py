@@ -890,7 +890,7 @@ def from_raw_query(raw: Any) -> Query:
 def from_raw_tokens(raw: Any, *, source: str | None = None) -> list[Token]:
     if not isinstance(raw, Iterable):
         raise ValueError(f"Invalid token list: {raw!r}")
-    byte_to_codepoint = _utf8_byte_to_codepoint_offsets(source) if source is not None else None
+    byte_to_codepoint = _utf8_offset_mapper(source) if source is not None else None
     return [_from_raw_token(token, byte_to_codepoint=byte_to_codepoint) for token in raw]
 
 
@@ -939,12 +939,26 @@ def _utf8_byte_to_codepoint_offsets(source: str) -> dict[int, int]:
     return offsets
 
 
-def _span(raw: Any, *, byte_to_codepoint: dict[int, int] | None = None) -> Span:
+def _utf8_offset_mapper(source: str) -> dict[int, int] | int:
+    # For pure ASCII sources, UTF-8 byte offsets equal Python str codepoint
+    # offsets; store only the length for O(1) bounds checking instead of an O(N) dict.
+    if source.isascii():
+        return len(source)
+    return _utf8_byte_to_codepoint_offsets(source)
+
+
+def _span(raw: Any, *, byte_to_codepoint: dict[int, int] | int | None = None) -> Span:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid span payload: {raw!r}")
     start = int(raw["start"])
     end = int(raw["end"])
     if byte_to_codepoint is None:
+        return Span(start=start, end=end)
+    if isinstance(byte_to_codepoint, int):
+        if start < 0 or start > byte_to_codepoint:
+            raise ValueError(f"Span offset is not a UTF-8 character boundary: {start}")
+        if end < 0 or end > byte_to_codepoint:
+            raise ValueError(f"Span offset is not a UTF-8 character boundary: {end}")
         return Span(start=start, end=end)
     try:
         return Span(start=byte_to_codepoint[start], end=byte_to_codepoint[end])
@@ -957,7 +971,7 @@ def _from_raw_lossless(raw: Any, *, query: bool) -> LosslessParse:
         raise ValueError(f"Invalid lossless parse payload: {raw!r}")
     ast = from_raw_query(raw["ast"]) if query else from_raw_expr(raw["ast"])
     source = raw["source"]
-    byte_to_codepoint = _utf8_byte_to_codepoint_offsets(source)
+    byte_to_codepoint = _utf8_offset_mapper(source)
     return LosslessParse(
         ast=ast,
         source=source,
@@ -997,7 +1011,7 @@ def _from_raw_recovered_query_item(raw: Any) -> RecoveredQueryItem:
 def _from_raw_recovery(raw: Any, *, query: bool, source: str) -> RecoveryResult:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid recovery payload: {raw!r}")
-    byte_to_codepoint = _utf8_byte_to_codepoint_offsets(source)
+    byte_to_codepoint = _utf8_offset_mapper(source)
     return RecoveryResult(
         items=[
             RecoveredItem(
@@ -1159,7 +1173,7 @@ def _from_raw_order_key(raw: Any) -> OrderKey:
     return OrderKey(expr=from_raw_expr(raw["expr"]), direction=_to_sort_direction(raw["direction"]))
 
 
-def _from_raw_token(raw: Any, *, byte_to_codepoint: dict[int, int] | None = None) -> Token:
+def _from_raw_token(raw: Any, *, byte_to_codepoint: dict[int, int] | int | None = None) -> Token:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid token payload: {raw!r}")
     return Token(
@@ -1168,7 +1182,7 @@ def _from_raw_token(raw: Any, *, byte_to_codepoint: dict[int, int] | None = None
     )
 
 
-def _from_raw_span(raw: Any, *, byte_to_codepoint: dict[int, int] | None = None) -> Span:
+def _from_raw_span(raw: Any, *, byte_to_codepoint: dict[int, int] | int | None = None) -> Span:
     return _span(raw, byte_to_codepoint=byte_to_codepoint)
 
 
@@ -1197,36 +1211,39 @@ def _from_raw_token_kind(raw: Any) -> TokenKind:
     return _unit_token_kind(key)
 
 
+_UNIT_TOKEN_KINDS: dict[str, TokenKind] = {
+    "LParen": LParen(),
+    "RParen": RParen(),
+    "LBrace": LBrace(),
+    "RBrace": RBrace(),
+    "Comma": Comma(),
+    "Semicolon": Semicolon(),
+    "Colon": Colon(),
+    "Arrow": Arrow(),
+    "Plus": Plus(),
+    "Minus": Minus(),
+    "Star": Star(),
+    "Slash": Slash(),
+    "Caret": Caret(),
+    "Amp": Amp(),
+    "Eq": Eq(),
+    "EqEq": EqEq(),
+    "Neq": Neq(),
+    "Lt": Lt(),
+    "Lte": Lte(),
+    "Gt": Gt(),
+    "Gte": Gte(),
+    "Dot": Dot(),
+    "AndAnd": AndAnd(),
+    "OrOr": OrOr(),
+    "Eof": Eof(),
+}
+
+
 def _unit_token_kind(name: str) -> TokenKind:
-    mapping: dict[str, TokenKind] = {
-        "LParen": LParen(),
-        "RParen": RParen(),
-        "LBrace": LBrace(),
-        "RBrace": RBrace(),
-        "Comma": Comma(),
-        "Semicolon": Semicolon(),
-        "Colon": Colon(),
-        "Arrow": Arrow(),
-        "Plus": Plus(),
-        "Minus": Minus(),
-        "Star": Star(),
-        "Slash": Slash(),
-        "Caret": Caret(),
-        "Amp": Amp(),
-        "Eq": Eq(),
-        "EqEq": EqEq(),
-        "Neq": Neq(),
-        "Lt": Lt(),
-        "Lte": Lte(),
-        "Gt": Gt(),
-        "Gte": Gte(),
-        "Dot": Dot(),
-        "AndAnd": AndAnd(),
-        "OrOr": OrOr(),
-        "Eof": Eof(),
-    }
-    if name in mapping:
-        return mapping[name]
+    token = _UNIT_TOKEN_KINDS.get(name)
+    if token is not None:
+        return token
     raise ValueError(f"Unknown token kind: {name}")
 
 

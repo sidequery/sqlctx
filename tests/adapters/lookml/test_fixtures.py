@@ -405,7 +405,8 @@ class TestBQTheLookSessions:
     def test_event_sessions_is_derived_table(self):
         model = self.graph.get_model("event_sessions")
         assert model.table is None
-        assert model.sql is not None
+        assert model.sql is None
+        assert (model.meta or {}).get("unsupported_derived_table") is True
 
     def test_event_sessions_dimensions(self):
         model = self.graph.get_model("event_sessions")
@@ -448,7 +449,8 @@ class TestBQTheLookSessions:
     def test_user_order_facts_derived_table(self):
         model = self.graph.get_model("user_order_facts")
         assert model.table is None
-        assert model.sql is not None
+        assert model.sql is None
+        assert (model.meta or {}).get("unsupported_derived_table") is True
 
     def test_user_order_facts_dimensions(self):
         model = self.graph.get_model("user_order_facts")

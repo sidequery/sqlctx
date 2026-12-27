@@ -513,6 +513,19 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 ',' => {
+                    // When commas also separate arguments, a comma following
+                    // an expression starts a new argument, e.g. IF(TRUE(),1, 0).
+                    if self.dialect.allow_decimal_comma
+                        && self.dialect.allow_semicolon_separators
+                        && matches!(self.peek_byte_n(1), Some(b'0'..=b'9'))
+                    {
+                        let end = self.lex_number()?;
+                        let raw = self.input[start..end].to_string();
+                        return Ok(Token {
+                            kind: TokenKind::Number(raw),
+                            span: Span::new(start, end),
+                        });
+                    }
                     self.bump_char();
                     return Ok(Token {
                         kind: TokenKind::Comma,
@@ -983,61 +996,193 @@ impl BinaryOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub enum Expr {
-    Number(String),
-    String(String),
-    DateTime(String),
-    Boolean(bool),
-    Blank,
-    Omitted,
+// ExprParts has the same variants and child types as Expr, but no destructor
+// on the outer node. Keep one definition so new variants appear in both APIs.
+macro_rules! expression_type {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        pub enum $name {
+            Number(String),
+            String(String),
+            DateTime(String),
+            Boolean(bool),
+            Blank,
+            Omitted,
 
-    Parameter(String), // @param (START AT)
+            Parameter(String), // @param (START AT)
 
-    Identifier(String),  // variables, etc.
-    TableRef(TableName), // bare table reference: 'Sales' or Sales
-    BracketRef(String),  // [Measure] / [Column]
-    TableColumnRef {
-        table: TableName,
-        column: String,
-    },
-    HierarchyRef {
-        table: TableName,
-        column: String,
-        levels: Vec<String>,
-    },
+            Identifier(String),  // variables, etc.
+            TableRef(TableName), // bare table reference: 'Sales' or Sales
+            BracketRef(String),  // [Measure] / [Column]
+            TableColumnRef {
+                table: TableName,
+                column: String,
+            },
+            HierarchyRef {
+                table: TableName,
+                column: String,
+                levels: Vec<String>,
+            },
 
-    FunctionCall {
-        name: String,
-        args: Vec<Expr>,
-    },
+            FunctionCall {
+                name: String,
+                args: Vec<Expr>,
+            },
 
-    DataTable {
-        columns: Vec<DataTableColumn>,
-        rows: Vec<Vec<Expr>>,
-    },
+            DataTable {
+                columns: Vec<DataTableColumn>,
+                rows: Vec<Vec<Expr>>,
+            },
 
-    Unary {
-        op: UnaryOp,
-        expr: Box<Expr>,
-    },
-    Binary {
-        op: BinaryOp,
-        left: Box<Expr>,
-        right: Box<Expr>,
-    },
+            Unary {
+                op: UnaryOp,
+                expr: Box<Expr>,
+            },
+            Binary {
+                op: BinaryOp,
+                left: Box<Expr>,
+                right: Box<Expr>,
+            },
 
-    VarBlock {
-        decls: Vec<VarDecl>,
-        body: Box<Expr>,
-    },
+            VarBlock {
+                decls: Vec<VarDecl>,
+                body: Box<Expr>,
+            },
 
-    // Table constructor: { <row>, <row>, ... } where row is scalar or tuple (..)
-    // Stored as rows of expressions (columns per row).
-    TableConstructor(Vec<Vec<Expr>>),
+            // Table constructor: { <row>, <row>, ... } where row is scalar or tuple (..)
+            // Stored as rows of expressions (columns per row).
+            TableConstructor(Vec<Vec<Expr>>),
 
-    Paren(Box<Expr>),
-    Tuple(Vec<Expr>),
+            Paren(Box<Expr>),
+            Tuple(Vec<Expr>),
+        }
+    };
+}
+
+expression_type!(
+    Expr,
+    "DAX expression. Borrow to inspect, or use [Expr::into_parts] to move fields out."
+);
+expression_type!(
+    ExprParts,
+    "Owned fields of one [Expr] node. Its children remain stack-safe [Expr] values."
+);
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack: Vec<Expr> = Vec::new();
+        Self::push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            Self::push_children(&mut node, &mut stack);
+        }
+    }
+}
+
+impl Expr {
+    /// Consume one node without cloning its children. Since `Expr` now has
+    /// iterative `Drop`, migrate a by-value `match expr { Expr::FunctionCall ...
+    /// }` to `match expr.into_parts() { ExprParts::FunctionCall ... }`.
+    ///
+    /// ```
+    /// use dax_parser::{parse_expression, ExprParts};
+    /// let expr = parse_expression("SUM(Sales[Amount])").unwrap();
+    /// let ExprParts::FunctionCall { name, args } = expr.into_parts() else { unreachable!() };
+    /// assert_eq!(name, "SUM");
+    /// assert_eq!(args.len(), 1);
+    /// ```
+    pub fn into_parts(mut self) -> ExprParts {
+        use std::mem::{replace, take};
+        let table = |t: &mut TableName| replace(t, TableName::unquoted(""));
+        let child = |node: &mut Box<Expr>| replace(node, Box::new(Expr::Blank));
+        match &mut self {
+            Self::Number(x) => ExprParts::Number(take(x)),
+            Self::String(x) => ExprParts::String(take(x)),
+            Self::DateTime(x) => ExprParts::DateTime(take(x)),
+            Self::Boolean(x) => ExprParts::Boolean(*x),
+            Self::Blank => ExprParts::Blank,
+            Self::Omitted => ExprParts::Omitted,
+            Self::Parameter(x) => ExprParts::Parameter(take(x)),
+            Self::Identifier(x) => ExprParts::Identifier(take(x)),
+            Self::TableRef(t) => ExprParts::TableRef(table(t)),
+            Self::BracketRef(x) => ExprParts::BracketRef(take(x)),
+            Self::TableColumnRef { table: t, column } => ExprParts::TableColumnRef {
+                table: table(t),
+                column: take(column),
+            },
+            Self::HierarchyRef {
+                table: t,
+                column,
+                levels,
+            } => ExprParts::HierarchyRef {
+                table: table(t),
+                column: take(column),
+                levels: take(levels),
+            },
+            Self::FunctionCall { name, args } => ExprParts::FunctionCall {
+                name: take(name),
+                args: take(args),
+            },
+            Self::DataTable { columns, rows } => ExprParts::DataTable {
+                columns: take(columns),
+                rows: take(rows),
+            },
+            Self::Unary { op, expr } => ExprParts::Unary {
+                op: op.clone(),
+                expr: child(expr),
+            },
+            Self::Binary { op, left, right } => ExprParts::Binary {
+                op: op.clone(),
+                left: child(left),
+                right: child(right),
+            },
+            Self::VarBlock { decls, body } => ExprParts::VarBlock {
+                decls: take(decls),
+                body: child(body),
+            },
+            Self::TableConstructor(rows) => ExprParts::TableConstructor(take(rows)),
+            Self::Paren(x) => ExprParts::Paren(child(x)),
+            Self::Tuple(args) => ExprParts::Tuple(take(args)),
+        }
+    }
+
+    fn push_children(node: &mut Expr, stack: &mut Vec<Expr>) {
+        match node {
+            Expr::Unary { expr, .. } | Expr::Paren(expr) => {
+                stack.push(std::mem::replace(expr.as_mut(), Expr::Blank));
+            }
+            Expr::Binary { left, right, .. } => {
+                stack.push(std::mem::replace(left.as_mut(), Expr::Blank));
+                stack.push(std::mem::replace(right.as_mut(), Expr::Blank));
+            }
+            Expr::FunctionCall { args, .. } | Expr::Tuple(args) => {
+                stack.extend(std::mem::take(args));
+            }
+            Expr::DataTable { rows, .. } | Expr::TableConstructor(rows) => {
+                for row in std::mem::take(rows) {
+                    stack.extend(row);
+                }
+            }
+            Expr::VarBlock { decls, body } => {
+                for decl in std::mem::take(decls) {
+                    stack.push(decl.expr);
+                }
+                stack.push(std::mem::replace(body.as_mut(), Expr::Blank));
+            }
+            Expr::Number(_)
+            | Expr::String(_)
+            | Expr::DateTime(_)
+            | Expr::Boolean(_)
+            | Expr::Blank
+            | Expr::Omitted
+            | Expr::Parameter(_)
+            | Expr::Identifier(_)
+            | Expr::TableRef(_)
+            | Expr::BracketRef(_)
+            | Expr::TableColumnRef { .. }
+            | Expr::HierarchyRef { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1158,9 +1303,9 @@ pub struct EvaluateStmt {
 /// {Paren / parse_arg_list / parse_table_constructor / parse_var_block} -> parse_expr_bp)
 /// has no natural bound, so pathological input (deeply nested parens/args/unary ops or
 /// right-associative `^` chains) would overflow the native stack — a hardware fault that
-/// PyO3 cannot convert into a catchable Python exception. We cap the depth and surface a
-/// normal `ParseError` instead. 256 is far beyond any real-world formula nesting.
-const MAX_PARSE_DEPTH: usize = 256;
+/// PyO3 cannot convert into a catchable Python exception. 128 stays safely inside 512 KB–2 MB
+/// worker stacks while remaining far beyond any real-world DAX formula nesting.
+const MAX_PARSE_DEPTH: usize = 128;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -1170,7 +1315,14 @@ pub struct Parser {
     node_spans: Vec<AstNodeSpan>,
 }
 impl Parser {
-    pub fn new(tokens: Vec<Token>, dialect: Dialect) -> Self {
+    pub fn new(mut tokens: Vec<Token>, dialect: Dialect) -> Self {
+        if !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
+            let end = tokens.last().map_or(0, |t| t.span.end);
+            tokens.push(Token {
+                kind: TokenKind::Eof,
+                span: Span::new(end, end),
+            });
+        }
         Self {
             tokens,
             i: 0,
@@ -1188,15 +1340,24 @@ impl Parser {
     }
 
     fn record_node(&mut self, kind: AstNodeKind, start: usize) {
+        let end = self.consumed_end(start).max(start);
         self.node_spans.push(AstNodeSpan {
             kind,
-            span: Span::new(start, self.consumed_end(start)),
+            span: Span::new(start, end),
         });
     }
 
     fn record_expr(&mut self, start: usize, expr: Expr) -> Expr {
         self.record_node(AstNodeKind::Expression, start);
         expr
+    }
+
+    fn record_omitted_expr(&mut self, position: usize) -> Expr {
+        self.node_spans.push(AstNodeSpan {
+            kind: AstNodeKind::Expression,
+            span: Span::new(position, position),
+        });
+        Expr::Omitted
     }
 
     fn peek(&self) -> &Token {
@@ -1307,12 +1468,58 @@ impl Parser {
         }
     }
 
+    fn comma_is_list_separator(&self) -> bool {
+        // In localized decimal-comma dialects (`,` decimal, `;` list separator),
+        // `,` is exclusively a decimal separator so `F(1, 2)` is not silently
+        // parsed differently from `F(1,2)`.
+        !(self.dialect.allow_decimal_comma && self.dialect.allow_semicolon_separators)
+    }
+
+    fn peek_is_separator(&self) -> bool {
+        (self.comma_is_list_separator() && self.peek_is(TokenKind::Comma))
+            || (self.dialect.allow_semicolon_separators && self.peek_is(TokenKind::Semicolon))
+    }
+
     fn eat_separator(&mut self) -> bool {
-        if self.eat(TokenKind::Comma).is_some() {
+        self.skip_doc_comments();
+        if self.comma_is_list_separator() && self.eat(TokenKind::Comma).is_some() {
             true
         } else {
             self.dialect.allow_semicolon_separators && self.eat(TokenKind::Semicolon).is_some()
         }
+    }
+
+    fn eat_clause_separator(&mut self, boundary_keywords: &[&str]) -> bool {
+        self.skip_doc_comments();
+        if self.comma_is_list_separator() && self.eat(TokenKind::Comma).is_some() {
+            return true;
+        }
+        if !self.dialect.allow_semicolon_separators || !self.peek_is(TokenKind::Semicolon) {
+            return false;
+        }
+        // In top-level query clauses (ORDER BY, START AT, WITH VISUAL SHAPE),
+        // a trailing `;` terminates the statement when followed by EOF, another
+        // `;`, or the next statement/clause keyword.
+        let mut look = self.i + 1;
+        while let Some(tok) = self.tokens.get(look) {
+            if matches!(tok.kind, TokenKind::DocComment(_)) {
+                look += 1;
+                continue;
+            }
+            let is_boundary = match &tok.kind {
+                TokenKind::Eof | TokenKind::Semicolon => true,
+                TokenKind::Ident(s) => boundary_keywords
+                    .iter()
+                    .any(|kw| s.eq_ignore_ascii_case(kw)),
+                _ => false,
+            };
+            if is_boundary {
+                return false;
+            }
+            break;
+        }
+        self.bump();
+        true
     }
 
     fn consume_stmt_terminators(&mut self) {
@@ -1362,7 +1569,9 @@ impl Parser {
         self.skip_doc_comments();
         // Optional leading '=' (Excel/Power Pivot convention).
         self.eat(TokenKind::Eq);
+        self.skip_doc_comments();
         let expr = self.parse_expr_bp(0)?;
+        self.skip_doc_comments();
         self.expect_eof()?;
         Ok(expr)
     }
@@ -1580,7 +1789,10 @@ impl Parser {
             let mut groups = Vec::new();
             while self.eat_kw("group") {
                 let mut columns = vec![self.parse_visual_shape_column()?];
-                while self.eat_separator() {
+                while self.eat_clause_separator(&[
+                    "total", "group", "order", "axis", "densify", "measure", "function", "var",
+                    "table", "column", "evaluate",
+                ]) {
                     columns.push(self.parse_visual_shape_column()?);
                 }
                 self.expect_kw("total")?;
@@ -1591,7 +1803,9 @@ impl Parser {
             self.expect_kw("order")?;
             self.expect_kw("by")?;
             let mut order_by = vec![self.parse_visual_shape_column()?];
-            while self.eat_separator() {
+            while self.eat_clause_separator(&[
+                "axis", "densify", "measure", "function", "var", "table", "column", "evaluate",
+            ]) {
                 order_by.push(self.parse_visual_shape_column()?);
             }
 
@@ -1780,7 +1994,9 @@ impl Parser {
 
         let mut keys = Vec::new();
         loop {
+            self.skip_doc_comments();
             let expr = self.parse_expr_bp(0)?;
+            self.skip_doc_comments();
 
             let direction = if self.peek_kw("asc") {
                 self.bump();
@@ -1794,7 +2010,7 @@ impl Parser {
 
             keys.push(OrderKey { expr, direction });
 
-            if self.eat_separator() {
+            if self.eat_clause_separator(&["start", "evaluate"]) {
                 continue;
             }
             break;
@@ -1809,6 +2025,7 @@ impl Parser {
 
         let mut values = Vec::new();
         loop {
+            self.skip_doc_comments();
             let span = self.peek().span;
             let value = self.parse_expr_bp(0)?;
             if !Self::is_start_at_value(&value) {
@@ -1818,7 +2035,7 @@ impl Parser {
                 });
             }
             values.push(value);
-            if self.eat_separator() {
+            if self.eat_clause_separator(&["evaluate"]) {
                 continue;
             }
             break;
@@ -1892,25 +2109,29 @@ impl Parser {
     }
 
     fn parse_expr_bp_impl(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        self.skip_doc_comments();
         let start = self.peek().span.start;
-        let mut lhs = self.parse_prefix()?;
+        let lhs = self.parse_prefix()?;
+        self.parse_infix_tail(start, lhs, min_bp)
+    }
 
-        while let Some((op, lbp, rbp)) = self.peek_infix_op() {
-            if lbp < min_bp {
+    fn parse_infix_tail(
+        &mut self,
+        start: usize,
+        mut lhs: Expr,
+        min_bp: u8,
+    ) -> Result<Expr, ParseError> {
+        loop {
+            // A doc comment between DEFINE entries belongs to the next
+            // declaration. Only consume it here if this expression continues.
+            let before_comments = self.i;
+            self.skip_doc_comments();
+            let Some((op, _, rbp)) = self.peek_infix_op().filter(|(_, lbp, _)| *lbp >= min_bp)
+            else {
+                self.i = before_comments;
                 break;
-            }
-
-            // consume operator token/keyword
-            match op {
-                BinaryOp::In => {
-                    // IN is an identifier token
-                    self.bump();
-                }
-                _ => {
-                    self.bump();
-                }
-            }
-
+            };
+            self.bump();
             let rhs = self.parse_expr_bp(rbp)?;
             let binary = Expr::Binary {
                 op,
@@ -1924,6 +2145,7 @@ impl Parser {
     }
 
     fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
+        self.skip_doc_comments();
         // VAR blocks are expressions (not just top-level)
         if self.peek_kw("var") {
             return self.parse_var_block();
@@ -2021,6 +2243,7 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        self.skip_doc_comments();
         let start = self.peek().span.start;
         match self.peek().kind.clone() {
             TokenKind::Number(n) => {
@@ -2097,6 +2320,7 @@ impl Parser {
                 let first = self.parse_expr_bp(0)?;
                 if self.eat_separator() {
                     let mut elements = vec![first];
+                    self.skip_doc_comments();
                     if self.peek_is(TokenKind::RParen) {
                         return Err(ParseError {
                             message: "trailing separator in tuple expression".into(),
@@ -2108,6 +2332,7 @@ impl Parser {
                         if !self.eat_separator() {
                             break;
                         }
+                        self.skip_doc_comments();
                         if self.peek_is(TokenKind::RParen) {
                             return Err(ParseError {
                                 message: "trailing separator in tuple expression".into(),
@@ -2115,20 +2340,17 @@ impl Parser {
                             });
                         }
                     }
+                    self.skip_doc_comments();
                     self.expect(TokenKind::RParen, "`)`")?;
                     let expr = Expr::Tuple(elements);
                     return Ok(self.record_expr(start, expr));
                 }
+                self.skip_doc_comments();
                 self.expect(TokenKind::RParen, "`)`")?;
                 let expr = Expr::Paren(Box::new(first));
                 Ok(self.record_expr(start, expr))
             }
             TokenKind::LBrace => self.parse_table_constructor(),
-            TokenKind::DocComment(_) => {
-                // Treat doc comments as trivia; skip and parse next primary.
-                self.bump();
-                self.parse_primary()
-            }
             TokenKind::Eof => Err(ParseError {
                 message: "unexpected end of input".into(),
                 span: self.peek().span,
@@ -2142,6 +2364,7 @@ impl Parser {
 
     fn parse_arg_list(&mut self) -> Result<Vec<Expr>, ParseError> {
         // assumes '(' already consumed
+        self.skip_doc_comments();
         if self.peek_is(TokenKind::RParen) {
             self.bump();
             return Ok(Vec::new());
@@ -2149,19 +2372,19 @@ impl Parser {
 
         let mut args = Vec::new();
         loop {
+            self.skip_doc_comments();
             // Empty positional slots are distinct from BLANK() in DAX. They are
             // valid only within function argument lists (for example INDEX(1, , -1)).
-            let expr = if self.peek_is(TokenKind::Comma)
-                || (self.dialect.allow_semicolon_separators && self.peek_is(TokenKind::Semicolon))
-            {
+            let expr = if self.peek_is_separator() {
                 let position = self.peek().span.start;
-                self.record_expr(position, Expr::Omitted)
+                self.record_omitted_expr(position)
             } else {
                 self.parse_expr_bp(0)?
             };
             args.push(expr);
 
             if self.eat_separator() {
+                self.skip_doc_comments();
                 // disallow trailing separator: must have another expr next
                 if self.peek_is(TokenKind::RParen) {
                     return Err(ParseError {
@@ -2175,11 +2398,13 @@ impl Parser {
             break;
         }
 
+        self.skip_doc_comments();
         self.expect(TokenKind::RParen, "`)`")?;
         Ok(args)
     }
 
     fn parse_datatable_type(&mut self) -> Result<DataTableType, ParseError> {
+        self.skip_doc_comments();
         let span = self.peek().span;
         let TokenKind::Ident(name) = self.peek().kind.clone() else {
             return Err(ParseError {
@@ -2250,6 +2475,7 @@ impl Parser {
         let mut columns = Vec::new();
 
         loop {
+            self.skip_doc_comments();
             let span = self.peek().span;
             let TokenKind::String(name) = self.peek().kind.clone() else {
                 return Err(ParseError {
@@ -2273,6 +2499,7 @@ impl Parser {
                     span: self.peek().span,
                 });
             }
+            self.skip_doc_comments();
             if self.peek_is(TokenKind::LBrace) {
                 break;
             }
@@ -2280,18 +2507,18 @@ impl Parser {
 
         self.expect(TokenKind::LBrace, "`{`")?;
         let mut rows = Vec::new();
+        self.skip_doc_comments();
         if !self.peek_is(TokenKind::RBrace) {
             loop {
+                self.skip_doc_comments();
                 self.expect(TokenKind::LBrace, "DATATABLE row opening `{`")?;
                 let mut row = Vec::new();
                 loop {
+                    self.skip_doc_comments();
                     let value_span = self.peek().span;
-                    let value = if self.peek_is(TokenKind::Comma)
-                        || (self.dialect.allow_semicolon_separators
-                            && self.peek_is(TokenKind::Semicolon))
-                    {
+                    let value = if self.peek_is_separator() {
                         let position = self.peek().span.start;
-                        self.record_expr(position, Expr::Omitted)
+                        self.record_omitted_expr(position)
                     } else {
                         self.parse_expr_bp(0)?
                     };
@@ -2303,11 +2530,12 @@ impl Parser {
                     }
                     row.push(value);
                     if self.eat_separator() {
+                        self.skip_doc_comments();
                         if self.peek_is(TokenKind::RBrace) {
                             // DATATABLE treats a missing value as BLANK(), including
                             // the final field in a fixed-width row.
                             let position = self.peek().span.start;
-                            let omitted = self.record_expr(position, Expr::Omitted);
+                            let omitted = self.record_omitted_expr(position);
                             row.push(omitted);
                             break;
                         }
@@ -2315,6 +2543,7 @@ impl Parser {
                     }
                     break;
                 }
+                self.skip_doc_comments();
                 self.expect(TokenKind::RBrace, "DATATABLE row closing `}`")?;
                 if row.len() != columns.len() {
                     return Err(ParseError {
@@ -2328,6 +2557,7 @@ impl Parser {
                 }
                 rows.push(row);
                 if self.eat_separator() {
+                    self.skip_doc_comments();
                     if self.peek_is(TokenKind::RBrace) {
                         return Err(ParseError {
                             message: "trailing separator in DATATABLE row list".into(),
@@ -2339,7 +2569,9 @@ impl Parser {
                 break;
             }
         }
+        self.skip_doc_comments();
         self.expect(TokenKind::RBrace, "DATATABLE values closing `}`")?;
+        self.skip_doc_comments();
         self.expect(TokenKind::RParen, "`)`")?;
         let expr = Expr::DataTable { columns, rows };
         Ok(self.record_expr(start, expr))
@@ -2347,6 +2579,7 @@ impl Parser {
 
     fn parse_var_block(&mut self) -> Result<Expr, ParseError> {
         // VAR <name> = <expr> [VAR ...] RETURN <expr>
+        self.skip_doc_comments();
         let start = self.peek().span.start;
         let mut decls = Vec::new();
 
@@ -2358,10 +2591,13 @@ impl Parser {
         }
 
         while self.eat_kw("var") {
+            self.skip_doc_comments();
             let name = self.expect_ident("variable name")?;
+            self.skip_doc_comments();
             self.expect(TokenKind::Eq, "`=`")?;
             let expr = self.parse_expr_bp(0)?;
             decls.push(VarDecl { name, expr });
+            self.skip_doc_comments();
         }
 
         self.expect_kw("return")?;
@@ -2379,6 +2615,7 @@ impl Parser {
         // row := scalar_expr | '(' expr (, expr)* ')'
         let start = self.peek().span.start;
         self.expect(TokenKind::LBrace, "`{`")?;
+        self.skip_doc_comments();
 
         if self.peek_is(TokenKind::RBrace) {
             return Err(ParseError {
@@ -2390,8 +2627,11 @@ impl Parser {
         let mut rows: Vec<Vec<Expr>> = Vec::new();
 
         loop {
+            self.skip_doc_comments();
             let row = if self.peek_is(TokenKind::LParen) {
+                let row_start = self.peek().span.start;
                 self.bump(); // (
+                self.skip_doc_comments();
                 if self.peek_is(TokenKind::RParen) {
                     return Err(ParseError {
                         message: "empty tuple row in table constructor".into(),
@@ -2399,23 +2639,46 @@ impl Parser {
                     });
                 }
 
-                let mut cols = Vec::new();
-                loop {
-                    cols.push(self.parse_expr_bp(0)?);
-                    if self.eat_separator() {
-                        if self.peek_is(TokenKind::RParen) {
-                            return Err(ParseError {
-                                message: "trailing separator in tuple row".into(),
-                                span: self.peek().span,
-                            });
-                        }
-                        continue;
+                let first = self.parse_expr_bp(0)?;
+                if self.eat_separator() {
+                    let mut cols = vec![first];
+                    self.skip_doc_comments();
+                    if self.peek_is(TokenKind::RParen) {
+                        return Err(ParseError {
+                            message: "trailing separator in tuple row".into(),
+                            span: self.peek().span,
+                        });
                     }
-                    break;
+                    loop {
+                        cols.push(self.parse_expr_bp(0)?);
+                        if self.eat_separator() {
+                            self.skip_doc_comments();
+                            if self.peek_is(TokenKind::RParen) {
+                                return Err(ParseError {
+                                    message: "trailing separator in tuple row".into(),
+                                    span: self.peek().span,
+                                });
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    self.skip_doc_comments();
+                    self.expect(TokenKind::RParen, "`)`")?;
+                    cols
+                } else {
+                    self.skip_doc_comments();
+                    self.expect(TokenKind::RParen, "`)`")?;
+                    self.skip_doc_comments();
+                    if self.peek_infix_op().is_some() {
+                        // Parenthesized scalar expression followed by an infix
+                        // operator, e.g. `{ (1 + 2) * 3 }`.
+                        let paren = self.record_expr(row_start, Expr::Paren(Box::new(first)));
+                        vec![self.parse_infix_tail(row_start, paren, 0)?]
+                    } else {
+                        vec![first]
+                    }
                 }
-
-                self.expect(TokenKind::RParen, "`)`")?;
-                cols
             } else {
                 vec![self.parse_expr_bp(0)?]
             };
@@ -2434,6 +2697,7 @@ impl Parser {
             rows.push(row);
 
             if self.eat_separator() {
+                self.skip_doc_comments();
                 if self.peek_is(TokenKind::RBrace) {
                     return Err(ParseError {
                         message: "trailing separator in table constructor".into(),
@@ -2446,6 +2710,7 @@ impl Parser {
             break;
         }
 
+        self.skip_doc_comments();
         self.expect(TokenKind::RBrace, "`}`")?;
         let expr = Expr::TableConstructor(rows);
         Ok(self.record_expr(start, expr))
@@ -3130,7 +3395,7 @@ mod tests {
             )"#,
         )
         .unwrap();
-        let Expr::DataTable { columns, rows } = expr else {
+        let ExprParts::DataTable { columns, rows } = expr.into_parts() else {
             panic!("expected DATATABLE AST");
         };
         assert_eq!(columns.len(), 3);
@@ -3787,5 +4052,261 @@ mod tests {
             &source[parsed.span.start..parsed.span.end],
             "DEFINE MEASURE 'T'[M] = 1 + 2\n-- between\nEVALUATE { [M] }"
         );
+    }
+
+    #[test]
+    fn deep_left_binary_chain_parses_formats_validates_and_drops_on_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let src = vec!["1"; 20_000].join(" + ");
+                let expr = parse_expression(&src).expect("20k binary chain should parse");
+                let formatted = format_expression(&expr);
+                assert_eq!(formatted, src);
+                let issues = validate_expression(&expr, ValidationOptions::default());
+                assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+                let model = ModelMetadata::default();
+                let model_issues = validate_expression_against_model(&expr, &model);
+                assert!(
+                    model_issues.is_empty(),
+                    "unexpected model issues: {model_issues:?}"
+                );
+                drop(expr);
+            })
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread should not overflow");
+    }
+
+    #[test]
+    fn doc_comments_are_iterative_and_allowed_before_prefixes_and_eof() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let src = format!("({}1)", "///\n".repeat(25_000));
+                assert!(parse_expression(&src).is_ok());
+            })
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("doc comment loop should not overflow");
+
+        assert!(parse_expression("/// neg\n-1").is_ok());
+        assert!(parse_expression("/// not\nNOT TRUE").is_ok());
+        assert!(parse_expression("/// var\nVAR x = 1\n/// ret\nRETURN x").is_ok());
+        assert!(parse_expression("1 + 2\n/// trailing").is_ok());
+    }
+
+    #[test]
+    fn definition_docs_survive_expression_lookahead_and_formatting() {
+        let source = "DEFINE\n/// first\nMEASURE T[A] = 1\n/// inside\n+ 2\n/// second\nMEASURE T[B] = 3\nEVALUATE T";
+        let query = parse_query(source).unwrap();
+        let defs = &query.define.as_ref().unwrap().defs;
+        assert!(matches!(&defs[0], Definition::Measure { doc: Some(doc), .. } if doc == "first"));
+        assert!(matches!(&defs[1], Definition::Measure { doc: Some(doc), .. } if doc == "second"));
+        let formatted = format_query(&query);
+        assert!(formatted.contains("1 + 2"));
+        assert_eq!(parse_query(&formatted).unwrap(), query);
+    }
+
+    #[test]
+    fn comma_list_dialect_keeps_separators_before_digits() {
+        let dialect = Dialect {
+            allow_decimal_comma: true,
+            allow_semicolon_separators: false,
+            ..Dialect::default()
+        };
+        let expected = parse_expression("IF(TRUE(), 1, 0)").unwrap();
+        for source in ["IF(TRUE(),1, 0)", "IF(TRUE(), 1, 0)"] {
+            assert_eq!(
+                parse_expression_with_dialect(source, dialect).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            parse_expression_with_dialect("1,25", dialect).unwrap(),
+            num!("1,25")
+        );
+    }
+
+    #[test]
+    fn parser_new_with_empty_tokens_does_not_panic() {
+        let mut parser = Parser::new(Vec::new(), Dialect::default());
+        assert!(parser.parse_formula_expression().is_err());
+    }
+
+    #[test]
+    fn omitted_argument_has_non_inverted_lossless_span() {
+        let source = "INDEX(1, , -1)";
+        let parsed = parse_expression_lossless(source).unwrap();
+        for node in &parsed.nodes {
+            assert!(
+                node.span.start <= node.span.end,
+                "inverted span: {:?}",
+                node.span
+            );
+            let _ = &source[node.span.start..node.span.end];
+        }
+    }
+
+    #[test]
+    fn table_constructor_handles_parenthesized_expression_with_infix_tail() {
+        let expr = parse_expression("{ (1 + 2) * 3 }").unwrap();
+        assert_eq!(
+            expr,
+            Expr::TableConstructor(vec![vec![bin!(
+                BinaryOp::Mul,
+                Expr::Paren(Box::new(bin!(BinaryOp::Add, num!("1"), num!("2")))),
+                num!("3")
+            )]])
+        );
+    }
+
+    #[test]
+    fn trailing_semicolon_terminates_order_by_start_at_and_visual_shape() {
+        let q1 = parse_query("EVALUATE Sales ORDER BY Sales[Amount];").unwrap();
+        assert_eq!(q1.evaluates.len(), 1);
+        assert_eq!(q1.evaluates[0].order_by.len(), 1);
+
+        let q2 = parse_query("EVALUATE Sales ORDER BY Sales[Amount] START AT 1;").unwrap();
+        assert_eq!(q2.evaluates[0].start_at.as_ref().map(Vec::len), Some(1));
+
+        let q3 = parse_query(
+            "EVALUATE Sales ORDER BY Sales[Amount]; EVALUATE Products ORDER BY Products[Id];",
+        )
+        .unwrap();
+        assert_eq!(q3.evaluates.len(), 2);
+
+        let q4 = parse_query(
+            "DEFINE TABLE T = Sales WITH VISUAL SHAPE AXIS Rows GROUP [Year] TOTAL [IsTotal] ORDER BY [Year]; EVALUATE T",
+        )
+        .unwrap();
+        assert_eq!(q4.evaluates.len(), 1);
+    }
+
+    #[test]
+    fn decimal_comma_supports_leading_comma_and_rejects_comma_list_separator() {
+        let d = Dialect {
+            allow_decimal_comma: true,
+            ..Dialect::default()
+        };
+        let e = parse_expression_with_dialect("F(,5; 1,25)", d).unwrap();
+        assert_eq!(
+            e,
+            Expr::FunctionCall {
+                name: "F".into(),
+                args: vec![num!(",5"), num!("1,25")],
+            }
+        );
+        // With decimal comma + semicolon list separators, `1, 2` is NOT a 2-arg call.
+        assert!(parse_expression_with_dialect("F(1, 2)", d).is_err());
+
+        // Localized decimal-comma DATATABLE validates cleanly.
+        let dt =
+            parse_expression_with_dialect(r#"DATATABLE("X"; DOUBLE; { { 1,5 }; { ,25 } })"#, d)
+                .unwrap();
+        let issues = validate_expression(&dt, ValidationOptions::default());
+        assert!(issues.is_empty(), "unexpected DATATABLE issues: {issues:?}");
+    }
+
+    #[test]
+    fn summarize_groupby_addmissingitems_validate_without_false_positives() {
+        for dax in [
+            r#"SUMMARIZECOLUMNS("Total", [Sales])"#,
+            r#"SUMMARIZECOLUMNS(Sales[Region], "Total", [Sales])"#,
+            r#"SUMMARIZE(Sales)"#,
+            r#"SUMMARIZE(Sales, Sales[Region], "Total", SUM(Sales[Amount]))"#,
+            r#"GROUPBY(Sales, Sales[Region], "Total", SUMX(CURRENTGROUP(), Sales[Amount]))"#,
+            r#"ADDMISSINGITEMS(Sales[Region], SUMMARIZECOLUMNS(Sales[Region], "X", [Sales]), Sales[Region])"#,
+        ] {
+            let expr = parse_expression(dax).unwrap();
+            let issues = validate_expression(&expr, ValidationOptions::default());
+            assert!(
+                issues.is_empty(),
+                "false-positive validation issues for `{dax}`: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_uses_unicode_case_folding_for_udfs_and_params() {
+        let q = parse_query(
+            "DEFINE FUNCTION Café = (a: NUMERIC) => a
+             FUNCTION café = (b: NUMERIC) => b
+             EVALUATE { Café(1) }",
+        )
+        .unwrap();
+        let issues = validate_query(&q, ValidationOptions::default());
+        assert!(issues
+            .iter()
+            .any(|i| i.code == ValidationCode::DuplicateFunction));
+
+        let q2 = parse_query(
+            "DEFINE FUNCTION F = (Café: NUMERIC, café: NUMERIC) => Café
+             EVALUATE { F(1, 2) }",
+        )
+        .unwrap();
+        let issues2 = validate_query(&q2, ValidationOptions::default());
+        assert!(issues2
+            .iter()
+            .any(|i| i.code == ValidationCode::DuplicateParameter));
+    }
+
+    #[test]
+    fn model_validation_handles_unknown_schema_define_column_shadowed_tables_and_enums() {
+        let model = ModelMetadata {
+            tables: vec![
+                ModelTable {
+                    name: "Sales".into(),
+                    columns: vec!["Amount".into(), "Region".into()],
+                    measures: vec!["Total Sales".into()],
+                },
+                ModelTable {
+                    name: "Regions".into(),
+                    columns: vec!["Region".into()],
+                    measures: vec![],
+                },
+            ],
+        };
+
+        // Unknown-schema DEFINE TABLE + DEFINE COLUMN should not emit false UnknownMember.
+        let q_col = parse_query(
+            "DEFINE TABLE T = SUMMARIZECOLUMNS(Sales[Region], \"Total\", [Total Sales])
+             COLUMN T[Doubled] = [Total] * 2
+             EVALUATE T",
+        )
+        .unwrap();
+        let issues_col = validate_query_against_model(&q_col, &model);
+        assert!(
+            issues_col.is_empty(),
+            "unexpected unknown-schema DEFINE COLUMN issues: {issues_col:?}"
+        );
+
+        // Shadowed model table with known schema should not leak the shadowed model's measures.
+        let q_shadow = parse_query(
+            "DEFINE TABLE Sales = DATATABLE(\"X\", INTEGER, { { 1 } })
+             EVALUATE { Sales[Total Sales] }",
+        )
+        .unwrap();
+        let issues_shadow = validate_query_against_model(&q_shadow, &model);
+        assert!(
+            issues_shadow
+                .iter()
+                .any(|i| i.code == ModelValidationCode::UnknownMember),
+            "expected UnknownMember for measure on shadowed table, got: {issues_shadow:?}"
+        );
+
+        // Standard DAX enum keywords should not emit UnknownIdentifier.
+        for dax in [
+            "CALCULATE([Total Sales], CROSSFILTER(Sales[Region], Regions[Region], BOTH))",
+            "RANKX(Sales, [Total Sales], , DESC, DENSE)",
+            "WINDOW(1, ABS, 0, REL, Sales, ORDERBY(Sales[Amount], ASC), KEEP)",
+        ] {
+            let expr = parse_expression(dax).unwrap();
+            let issues = validate_expression_against_model(&expr, &model);
+            assert!(
+                issues.is_empty(),
+                "unexpected enum keyword issues for `{dax}`: {issues:?}"
+            );
+        }
     }
 }
