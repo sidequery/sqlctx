@@ -95,6 +95,7 @@ type DatabaseOption = (String, String);
 type ConnectionOption = (OptionConnection, OptionValue);
 #[cfg(not(feature = "runtime-server-adbc"))]
 type ConnectionOption = (String, String);
+type UserAttributes = JsonMap<String, JsonValue>;
 
 const ARROW_STREAM_MEDIA_TYPE: &str = "application/vnd.apache.arrow.stream";
 const USER_ATTRS_HEADER: &str = "x-sqlctx-user";
@@ -134,7 +135,7 @@ struct AppState {
     runtime: Arc<SqlctxRuntime>,
     enforce_visibility: bool,
     trust_user_header: bool,
-    default_user_attributes: Option<JsonMap<String, JsonValue>>,
+    default_user_attributes: Option<UserAttributes>,
     adbc_driver: Option<String>,
     adbc_uri: Option<String>,
     adbc_entrypoint: Option<String>,
@@ -204,7 +205,7 @@ struct ServerConfig {
     max_request_body_bytes: usize,
     enforce_visibility: bool,
     trust_user_header: bool,
-    user_attributes: Option<JsonMap<String, JsonValue>>,
+    user_attributes: Option<UserAttributes>,
     adbc_driver: Option<String>,
     adbc_uri: Option<String>,
     adbc_entrypoint: Option<String>,
@@ -794,7 +795,7 @@ fn security_controls_active(runtime: &SqlctxRuntime, enforce_visibility: bool) -
 fn resolve_user_attributes(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<Option<JsonMap<String, JsonValue>>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Option<UserAttributes>, (StatusCode, Json<ErrorResponse>)> {
     if let Some(raw_header) = headers.get(USER_ATTRS_HEADER) {
         if !state.trust_user_header {
             return Err(json_error(
@@ -829,10 +830,7 @@ fn resolve_user_attributes(
     Ok(state.default_user_attributes.clone())
 }
 
-fn evaluate_access_rule(
-    access: &AccessRule,
-    user_attributes: Option<&JsonMap<String, JsonValue>>,
-) -> bool {
+fn evaluate_access_rule(access: &AccessRule, user_attributes: Option<&UserAttributes>) -> bool {
     let AccessRule::Expression(source) = access else {
         return matches!(access, AccessRule::Bool(true));
     };
@@ -856,7 +854,7 @@ fn evaluate_access_rule(
 fn model_is_accessible(
     model: &Model,
     enforce_visibility: bool,
-    user_attributes: Option<&JsonMap<String, JsonValue>>,
+    user_attributes: Option<&UserAttributes>,
 ) -> bool {
     if enforce_visibility
         && model
@@ -933,7 +931,7 @@ fn compile_request(
     runtime: &SqlctxRuntime,
     request: &QueryRequest,
     enforce_visibility: bool,
-    user_attributes: Option<JsonMap<String, JsonValue>>,
+    user_attributes: Option<UserAttributes>,
 ) -> Result<String, String> {
     let mut filters = request.filters.clone();
     if let Some(where_clause) = &request.where_clause {
@@ -1299,7 +1297,7 @@ async fn get_models(
 fn graph_payload(
     runtime: &SqlctxRuntime,
     enforce_visibility: bool,
-    user_attributes: Option<&JsonMap<String, JsonValue>>,
+    user_attributes: Option<&UserAttributes>,
 ) -> JsonValue {
     let payload = runtime.loaded_graph_payload();
     let accessible_models: Vec<&Model> = payload
@@ -1362,7 +1360,7 @@ async fn graph(
 fn describe_payload(
     runtime: &SqlctxRuntime,
     enforce_visibility: bool,
-    user_attributes: Option<&JsonMap<String, JsonValue>>,
+    user_attributes: Option<&UserAttributes>,
 ) -> JsonValue {
     let payload = runtime.loaded_graph_payload();
     let accessible_models: Vec<&Model> = payload
@@ -1826,7 +1824,7 @@ fn parse_bool_flag(name: &str, value: &str) -> Result<bool, String> {
     }
 }
 
-fn load_user_attrs_file(path: &str) -> Result<JsonMap<String, JsonValue>, String> {
+fn load_user_attrs_file(path: &str) -> Result<UserAttributes, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read user attributes file '{path}': {e}"))?;
     let parsed: JsonValue = serde_json::from_str(&content)
