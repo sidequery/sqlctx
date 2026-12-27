@@ -81,6 +81,11 @@ def _call_semantic_entrypoint(rust_module, name: str, *args, **kwargs):
             or not all(isinstance(capability, str) for capability in capabilities)
         ):
             raise TypeError("Rust unsupported-feature error has an invalid capabilities payload") from error
+        # The legacy YAML materializer exposes the extension's exception and
+        # capability list directly. Only SemanticInput calls translate it for
+        # engine selection and fallback.
+        if name == "generate_preaggregation_materialization_sql":
+            raise
         raise UnsupportedSemanticFeaturesError(capabilities) from error
 
 
