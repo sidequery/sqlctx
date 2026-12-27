@@ -655,7 +655,7 @@ fn try_atomic_exchange(a: &Path, b: &Path) -> io::Result<bool> {
             // EINVAL, ENOSYS, EOPNOTSUPP
             return Ok(false);
         }
-        return Err(err);
+        Err(err)
     }
     #[cfg(target_os = "macos")]
     {
@@ -679,7 +679,7 @@ fn try_atomic_exchange(a: &Path, b: &Path) -> io::Result<bool> {
             // EINVAL, ENOTSUP, ENOSYS
             return Ok(false);
         }
-        return Err(err);
+        Err(err)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -723,7 +723,7 @@ fn try_rename_noreplace(stage: &Path, file: &Path) -> io::Result<bool> {
         if matches!(err.raw_os_error(), Some(22 | 38 | 95)) {
             return Ok(false);
         }
-        return Err(err);
+        Err(err)
     }
     #[cfg(target_os = "macos")]
     {
@@ -746,7 +746,7 @@ fn try_rename_noreplace(stage: &Path, file: &Path) -> io::Result<bool> {
         if matches!(err.raw_os_error(), Some(22 | 45 | 78)) {
             return Ok(false);
         }
-        return Err(err);
+        Err(err)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

@@ -195,7 +195,7 @@ fn ansi_value_frames(sql: &str) -> Result<String, String> {
     if additions.is_empty() {
         return Ok(sql.to_owned());
     }
-    additions.sort_by(|a, b| b.0.cmp(&a.0));
+    additions.sort_by_key(|&(position, _)| std::cmp::Reverse(position));
     let mut out = sql.to_owned();
     for (position, frame) in additions {
         out.insert_str(position, frame);
