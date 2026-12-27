@@ -1,8 +1,24 @@
 /**
- * yardstick_ffi.h - C FFI for DuckDB parser integration
+ * yardstick_ffi.h - Bidirectional C FFI for DuckDB parser integration
  *
- * Flat C structs for passing data between C++ (DuckDB) and Rust (yardstick-rs).
- * All memory is allocated by Rust and freed via explicit free functions.
+ * Flat C structs for passing data between C++ (DuckDB) and Rust (duckdb_measures).
+ *
+ * Allocator & ownership rules (DO NOT MIX ALLOCATORS):
+ * - C++-allocated results (yardstick_find_*, yardstick_parse_*, yardstick_apply_replacements,
+ *   yardstick_replace_range, yardstick_qualify_expression, yardstick_expand_aggregate_call,
+ *   yardstick_decorate_measure, yardstick_window_marker, yardstick_resolve_measure_reference,
+ *   yardstick_rewrite_measure_windows, yardstick_current_choices, yardstick_current_domain,
+ *   yardstick_rewrite_visible_filter, yardstick_inline_order_by_subquery_aliases*) use the C/C++
+ *   heap and MUST be freed via yardstick_free_string() or the matching yardstick_free_*() C++ function.
+ * - Rust-allocated results (yardstick_measure_query, yardstick_measure_formula,
+ *   yardstick_projected_fact_id, yardstick_current_intersection, yardstick_current_singleton,
+ *   yardstick_rewrite_percentile_within_group, yardstick_expand_curly_braces,
+ *   yardstick_extract_*_view_name, yardstick_process_create_view, yardstick_expand_aggregate,
+ *   yardstick_expand_inherited_projection, yardstick_get_measure_aggregation,
+ *   yardstick_*_measure_view_snapshot) use the Rust allocator and MUST be freed via
+ *   yardstick_free(), yardstick_free_*_result(), or yardstick_free_measure_view_snapshot().
+ * - yardstick_restore_measure_view_snapshot(view_name, snapshot) ALWAYS takes ownership of and
+ *   frees `snapshot`, even when `view_name` is NULL or invalid UTF-8.
  */
 
 #ifndef YARDSTICK_FFI_H
@@ -19,22 +35,28 @@ extern "C" {
 /* Consult the current measure namespace without treating placeholder columns as dimensions. */
 bool yardstick_is_measure_column(const char* view_name, const char* column_name);
 
-/* Query-local namespace used by configured definition tables. */
+/* Query-local namespace and overlay stack used by configured definition tables and legacy batches. */
 void yardstick_push_measure_view_namespace(void);
 void yardstick_pop_measure_view_namespace(void);
+void yardstick_push_measure_view_overlay(void);
+void yardstick_pop_measure_view_overlay(void);
+void yardstick_set_measure_view_overlay(const char* name, const void* snapshot);
+void yardstick_bypass_measure_view_overlay(const char* name);
 void yardstick_rename_measure_view(const char* old_name, const char* new_name);
 
-/* Borrow a native catalog snapshot and copy its definition into this binding. */
-void yardstick_import_measure_view(const char* key, const void* snapshot);
-void yardstick_alias_measure_view(const char *source, const char *key, const char *const *names,
-                                 const char *const *aliases, size_t count);
+/* Borrow a native catalog snapshot and copy its definition into this binding.
+ * Returns true if imported into an active namespace, false otherwise. */
+bool yardstick_import_measure_view(const char* key, const void* snapshot);
+bool yardstick_alias_measure_view(const char *source, const char *key, const char *const *names,
+                                  const char *const *aliases, size_t count);
+/* Rust-allocated strings: free with yardstick_free(). */
 char *yardstick_measure_query(const char *key);
 char *yardstick_measure_formula(const char *key, const char *column);
 char *yardstick_projected_fact_id(const char *key);
-void yardstick_project_measure_view(const char *source, const char *key, const char *rows,
-                                   const char *projection, const char *const *names,
-                                   const char *const *expressions, const char *const *formulas, size_t count,
-                                   const char *fact_id, bool volatile_projection);
+bool yardstick_project_measure_view(const char *source, const char *key, const char *rows,
+                                    const char *projection, const char *const *names,
+                                    const char *const *expressions, const char *const *formulas, size_t count,
+                                    const char *fact_id, bool volatile_projection);
 
 /* =============================================================================
  * AT Modifier Types (matches ContextModifier enum in Rust)
@@ -520,11 +542,14 @@ bool yardstick_drop_measure_view_from_sql(const char* sql);
 bool yardstick_has_curly_brace(const char* sql);
 bool yardstick_has_at_syntax(const char* sql);
 
+/* Rust-allocated strings/results: free with yardstick_free() / yardstick_free_*_result(). */
+char* yardstick_rewrite_percentile_within_group(const char* sql);
 char* yardstick_expand_curly_braces(const char* sql);
 char* yardstick_extract_view_name(const char* sql);
 char* yardstick_extract_drop_view_name(const char* sql);
 void* yardstick_snapshot_measure_view(const char* view_name);
 void* yardstick_empty_measure_view_snapshot(void);
+/* Takes ownership of and frees `snapshot` unconditionally, even on NULL or invalid UTF-8 `view_name`. */
 void yardstick_restore_measure_view_snapshot(const char* view_name, void* snapshot);
 void yardstick_free_measure_view_snapshot(void* snapshot);
 struct YardstickCreateViewResult yardstick_process_create_view(const char* sql);
@@ -536,6 +561,42 @@ void yardstick_free(char* ptr);
 void yardstick_free_create_view_result(struct YardstickCreateViewResult result);
 void yardstick_free_aggregate_result(struct YardstickAggregateResult result);
 void yardstick_free_measure_agg_result(struct YardstickMeasureAggResult result);
+
+/* Register all 26 C++ parser callbacks atomically in Rust. */
+void yardstick_init_parser_ffi(
+    YardstickAggregateCallList* (*find_aggregates)(const char*),
+    void (*free_aggregate_list)(YardstickAggregateCallList*),
+    YardstickSelectInfo* (*parse_select)(const char*, const char* const*, size_t, bool),
+    void (*free_select_info)(YardstickSelectInfo*),
+    YardstickExpressionInfo* (*parse_expression)(const char*),
+    void (*free_expression_info)(YardstickExpressionInfo*),
+    YardstickCreateViewInfo* (*parse_create_view)(const char*),
+    void (*free_create_view_info)(YardstickCreateViewInfo*),
+    char* (*replace_range)(const char*, uint32_t, uint32_t, const char*),
+    char* (*apply_replacements)(const char*, const YardstickReplacement*, size_t),
+    char* (*qualify_expression)(const char*, const char*, const char*),
+    char* (*inline_order_by_subquery_aliases)(const char*, const char* const*, size_t),
+    void (*free_string)(char*),
+    char* (*expand_aggregate_call)(const char*, const char*, const YardstickAtModifier*, size_t,
+                                   const char*, const char*, const char*, const char* const*, size_t),
+    YardstickCurrentReferenceList* (*find_current_references)(const char*),
+    void (*free_current_references)(YardstickCurrentReferenceList*),
+    char* (*current_choices)(const char*, const char*, const char*, const char*, char**),
+    char* (*current_domain)(const char*, const char*, bool),
+    int32_t (*expressions_equal)(const char*, const char*),
+    YardstickQueryScopeList* (*find_query_scopes)(const char*),
+    void (*free_query_scopes)(YardstickQueryScopeList*),
+    char* (*rewrite_visible_filter)(const char*, const char*, const char* const*, const char* const*,
+                                    size_t, const char* const*, size_t, const char* const*, size_t,
+                                    const char* const*, size_t, char**, char**),
+    char* (*decorate_measure)(const char*, const char*, bool, const char* const*, const char* const*,
+                              size_t, const char* const*, size_t, const char* const*, size_t, char**),
+    char* (*window_marker)(const char*, const char*, bool, char**),
+    char* (*rewrite_measure_windows)(const char*, const YardstickWindowSource*, size_t,
+                                     const YardstickWindowCall*, size_t, const char* const*, size_t,
+                                     const char* const*, size_t, char**),
+    char* (*resolve_measure_reference)(const char*, const char*, const char* const*, size_t, char**)
+);
 
 #ifdef __cplusplus
 }

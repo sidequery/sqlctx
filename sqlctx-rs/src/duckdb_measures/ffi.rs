@@ -309,6 +309,7 @@ pub extern "C" fn yardstick_projected_fact_id(key: *const c_char) -> *mut c_char
 
 /// Rename the columns of a direct legacy view without changing its input rows.
 /// Move every slot from the original metadata so swaps are simultaneous.
+/// Returns `true` if the aliased view was imported into an active namespace.
 ///
 /// # Safety
 /// `names` and `aliases` must each hold `count` readable pointers. Each entry,
@@ -320,17 +321,22 @@ pub unsafe extern "C" fn yardstick_alias_measure_view(
     names: *const *const c_char,
     aliases: *const *const c_char,
     count: usize,
-) {
-    catch_or((), || {
+) -> bool {
+    catch_or(false, || {
         if source.is_null()
             || key.is_null()
             || (count > 0 && (names.is_null() || aliases.is_null()))
         {
-            return;
+            return false;
         }
-        let read = |s| CStr::from_ptr(s).to_string_lossy().into_owned();
-        let Some(mut view) = get_measure_view(&read(source)) else {
-            return;
+        let Ok(source) = CStr::from_ptr(source).to_str() else {
+            return false;
+        };
+        let Ok(key) = CStr::from_ptr(key).to_str() else {
+            return false;
+        };
+        let Some(mut view) = get_measure_view(source) else {
+            return false;
         };
         let measures = std::mem::take(&mut view.measures);
         let dimensions = std::mem::take(&mut view.dimension_exprs);
@@ -338,16 +344,20 @@ pub unsafe extern "C" fn yardstick_alias_measure_view(
             let name_ptr = *names.add(i);
             let alias_ptr = *aliases.add(i);
             if name_ptr.is_null() || alias_ptr.is_null() {
-                continue;
+                return false;
             }
-            let name = read(name_ptr);
-            let alias = read(alias_ptr);
+            let Ok(name) = CStr::from_ptr(name_ptr).to_str() else {
+                return false;
+            };
+            let Ok(alias) = CStr::from_ptr(alias_ptr).to_str() else {
+                return false;
+            };
             if let Some(measure) = measures
                 .iter()
-                .find(|m| m.column_name.eq_ignore_ascii_case(&name))
+                .find(|m| m.column_name.eq_ignore_ascii_case(name))
             {
                 let mut measure = measure.clone();
-                measure.column_name = alias;
+                measure.column_name = alias.to_owned();
                 view.measures.push(measure);
             } else {
                 let expression = dimensions
@@ -358,12 +368,13 @@ pub unsafe extern "C" fn yardstick_alias_measure_view(
                     .insert(alias.to_ascii_lowercase(), expression);
             }
         }
-        crate::duckdb_measures::sql::measures::import_measure_view(&read(key), view);
-    });
+        crate::duckdb_measures::sql::measures::import_measure_view(key, view)
+    })
 }
 
 /// Import only the measures exposed by this projection. Its rows have already
 /// been restricted to original identities retained by all intervening queries.
+/// Returns `true` if the projected view was imported into an active namespace.
 ///
 /// # Safety
 /// `names`, `expressions` and `formulas` must each hold `count` readable pointers.
@@ -381,19 +392,34 @@ pub unsafe extern "C" fn yardstick_project_measure_view(
     count: usize,
     fact_id: *const c_char,
     volatile_projection: bool,
-) {
-    catch_or((), || {
+) -> bool {
+    catch_or(false, || {
         if source.is_null()
             || key.is_null()
             || rows.is_null()
             || projection.is_null()
             || (count > 0 && (names.is_null() || expressions.is_null() || formulas.is_null()))
         {
-            return;
+            return false;
         }
-        let read = |s| CStr::from_ptr(s).to_string_lossy().into_owned();
-        let Some(mut view) = get_measure_view(&read(source)) else {
-            return;
+        let (Ok(source), Ok(key), Ok(rows), Ok(projection)) = (
+            CStr::from_ptr(source).to_str(),
+            CStr::from_ptr(key).to_str(),
+            CStr::from_ptr(rows).to_str(),
+            CStr::from_ptr(projection).to_str(),
+        ) else {
+            return false;
+        };
+        let fact_id = if fact_id.is_null() {
+            None
+        } else {
+            let Ok(id) = CStr::from_ptr(fact_id).to_str() else {
+                return false;
+            };
+            (!id.is_empty()).then(|| id.to_owned())
+        };
+        let Some(mut view) = get_measure_view(source) else {
+            return false;
         };
         let original = std::mem::take(&mut view.measures);
         view.dimension_exprs.clear();
@@ -402,38 +428,42 @@ pub unsafe extern "C" fn yardstick_project_measure_view(
             let name_ptr = *names.add(i);
             let expr_ptr = *expressions.add(i);
             if name_ptr.is_null() || expr_ptr.is_null() {
-                continue;
+                return false;
             }
-            let name = read(name_ptr);
-            let expr = read(expr_ptr);
+            let Ok(name) = CStr::from_ptr(name_ptr).to_str() else {
+                return false;
+            };
+            let Ok(expr) = CStr::from_ptr(expr_ptr).to_str() else {
+                return false;
+            };
             if let Some(measure) = original
                 .iter()
-                .find(|m| m.column_name.eq_ignore_ascii_case(&expr))
+                .find(|m| m.column_name.eq_ignore_ascii_case(expr))
             {
                 let mut measure = measure.clone();
-                measure.column_name = name;
-                if !(*formulas.add(i)).is_null() {
-                    measure.expression = read(*formulas.add(i));
+                measure.column_name = name.to_owned();
+                let formula_ptr = *formulas.add(i);
+                if !formula_ptr.is_null() {
+                    let Ok(formula) = CStr::from_ptr(formula_ptr).to_str() else {
+                        return false;
+                    };
+                    measure.expression = formula.to_owned();
                 }
                 view.measures.push(measure);
             } else {
-                view.dimension_exprs.insert(name.to_ascii_lowercase(), expr);
+                view.dimension_exprs
+                    .insert(name.to_ascii_lowercase(), expr.to_owned());
             }
         }
-        view.base_query = read(projection);
+        view.base_query = projection.to_owned();
         view.metadata_query_sql = None;
-        view.base_relation_sql = Some(read(rows));
-        let id = if fact_id.is_null() {
-            String::new()
-        } else {
-            read(fact_id)
-        };
-        view.projected_fact_id = (!id.is_empty()).then_some(id);
+        view.base_relation_sql = Some(rows.to_owned());
+        view.projected_fact_id = fact_id;
         view.volatile_projection = volatile_projection;
         view.retained_fact_id = None;
         view.base_table = None;
-        crate::duckdb_measures::sql::measures::import_measure_view(&read(key), view);
-    });
+        crate::duckdb_measures::sql::measures::import_measure_view(key, view)
+    })
 }
 
 /// Snapshot a measure view catalog entry before a speculative rewrite mutates it.
@@ -481,19 +511,25 @@ pub extern "C" fn yardstick_pop_measure_view_namespace() {
 }
 
 /// Copy the native view version's immutable metadata into this binding.
+/// Returns `true` if a view was imported into an active namespace.
 #[no_mangle]
-pub extern "C" fn yardstick_import_measure_view(key: *const c_char, snapshot: *const c_void) {
-    catch_or((), || {
+pub extern "C" fn yardstick_import_measure_view(
+    key: *const c_char,
+    snapshot: *const c_void,
+) -> bool {
+    catch_or(false, || {
         if key.is_null() || snapshot.is_null() {
-            return;
+            return false;
         }
         let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else {
-            return;
+            return false;
         };
         if let Some(view) = unsafe { &*snapshot.cast::<Option<MeasureView>>() } {
-            crate::duckdb_measures::sql::measures::import_measure_view(key, view.clone());
+            crate::duckdb_measures::sql::measures::import_measure_view(key, view.clone())
+        } else {
+            false
         }
-    });
+    })
 }
 
 #[no_mangle]
@@ -551,7 +587,8 @@ pub extern "C" fn yardstick_empty_measure_view_snapshot() -> *mut c_void {
     })
 }
 
-/// Restore a previously snapped catalog entry, or drop the view if it did not exist.
+/// Restore a previously snapped catalog entry under `view_name`, or drop the view if it did not exist.
+/// Always takes ownership of and frees `snapshot` (even if `view_name` is NULL or invalid UTF-8).
 #[no_mangle]
 pub extern "C" fn yardstick_restore_measure_view_snapshot(
     view_name: *const c_char,
@@ -575,7 +612,10 @@ pub extern "C" fn yardstick_restore_measure_view_snapshot(
         };
 
         match *snapshot {
-            Some(view) => restore_measure_view(view),
+            Some(mut view) => {
+                view.view_name = view_name_str.to_owned();
+                restore_measure_view(view);
+            }
             None => {
                 drop_measure_view(view_name_str);
             }
@@ -586,12 +626,14 @@ pub extern "C" fn yardstick_restore_measure_view_snapshot(
 /// Free a measure view snapshot without restoring it.
 #[no_mangle]
 pub extern "C" fn yardstick_free_measure_view_snapshot(snapshot: *mut c_void) {
-    if snapshot.is_null() {
-        return;
-    }
-    unsafe {
-        drop(Box::from_raw(snapshot as *mut Option<MeasureView>));
-    }
+    catch_or((), || {
+        if snapshot.is_null() {
+            return;
+        }
+        unsafe {
+            drop(Box::from_raw(snapshot as *mut Option<MeasureView>));
+        }
+    });
 }
 
 /// Check if SQL contains curly brace measure syntax: `{column}`
@@ -641,7 +683,7 @@ pub extern "C" fn yardstick_process_create_view(sql: *const c_char) -> Yardstick
             is_measure_view: false,
             view_name: ptr::null_mut(),
             clean_sql: ptr::null_mut(),
-            error: to_c_string(&error),
+            error: to_error_c_string(&error),
         },
         || {
             if sql.is_null() {
@@ -649,7 +691,7 @@ pub extern "C" fn yardstick_process_create_view(sql: *const c_char) -> Yardstick
                     is_measure_view: false,
                     view_name: ptr::null_mut(),
                     clean_sql: ptr::null_mut(),
-                    error: to_c_string("Error: null sql pointer"),
+                    error: to_error_c_string("Error: null sql pointer"),
                 };
             }
 
@@ -661,7 +703,7 @@ pub extern "C" fn yardstick_process_create_view(sql: *const c_char) -> Yardstick
                             is_measure_view: false,
                             view_name: ptr::null_mut(),
                             clean_sql: ptr::null_mut(),
-                            error: to_c_string(&format!("Error: invalid UTF-8: {e}")),
+                            error: to_error_c_string(&format!("Error: invalid UTF-8: {e}")),
                         };
                     }
                 }
@@ -670,20 +712,30 @@ pub extern "C" fn yardstick_process_create_view(sql: *const c_char) -> Yardstick
             let result = process_create_view(sql_str);
 
             let clean_sql = to_c_string(&result.clean_sql);
+            let mut view_name_nul_err = false;
+            let view_name = match result.view_name {
+                Some(ref name) => {
+                    let ptr = to_c_string(name);
+                    if ptr.is_null() {
+                        view_name_nul_err = true;
+                    }
+                    ptr
+                }
+                None => ptr::null_mut(),
+            };
             let error = if let Some(err) = result.error {
-                to_c_string(&err)
+                to_error_c_string(&err)
             } else if clean_sql.is_null() {
-                to_c_string("Error: rewritten view SQL contains an interior NUL byte")
+                to_error_c_string("Error: rewritten view SQL contains an interior NUL byte")
+            } else if view_name_nul_err {
+                to_error_c_string("Error: view name contains an interior NUL byte")
             } else {
                 ptr::null_mut()
             };
 
             YardstickCreateViewResult {
                 is_measure_view: result.is_measure_view,
-                view_name: result
-                    .view_name
-                    .map(|s| to_c_string(&s))
-                    .unwrap_or(ptr::null_mut()),
+                view_name,
                 clean_sql,
                 error,
             }
@@ -716,7 +768,7 @@ fn expand_sql(
         |error| YardstickAggregateResult {
             had_aggregate: false,
             expanded_sql: ptr::null_mut(),
-            error: to_c_string(&error),
+            error: to_error_c_string(&error),
             warnings: ptr::null_mut(),
         },
         || {
@@ -724,7 +776,7 @@ fn expand_sql(
                 return YardstickAggregateResult {
                     had_aggregate: false,
                     expanded_sql: ptr::null_mut(),
-                    error: to_c_string("Error: null sql pointer"),
+                    error: to_error_c_string("Error: null sql pointer"),
                     warnings: ptr::null_mut(),
                 };
             }
@@ -736,7 +788,7 @@ fn expand_sql(
                         return YardstickAggregateResult {
                             had_aggregate: false,
                             expanded_sql: ptr::null_mut(),
-                            error: to_c_string(&format!("Error: invalid UTF-8: {e}")),
+                            error: to_error_c_string(&format!("Error: invalid UTF-8: {e}")),
                             warnings: ptr::null_mut(),
                         };
                     }
@@ -747,9 +799,9 @@ fn expand_sql(
 
             let expanded_sql = to_c_string(&result.expanded_sql);
             let error = if let Some(err) = result.error {
-                to_c_string(&err)
+                to_error_c_string(&err)
             } else if expanded_sql.is_null() {
-                to_c_string("Error: expanded SQL contains an interior NUL byte")
+                to_error_c_string("Error: expanded SQL contains an interior NUL byte")
             } else {
                 ptr::null_mut()
             };
@@ -761,7 +813,7 @@ fn expand_sql(
                 warnings: if result.warnings.is_empty() {
                     ptr::null_mut()
                 } else {
-                    to_c_string(&result.warnings.join("\n"))
+                    to_error_c_string(&result.warnings.join("\n"))
                 },
             }
         },
@@ -843,11 +895,13 @@ pub extern "C" fn yardstick_get_measure_aggregation(
 /// Free a string returned by yardstick functions
 #[no_mangle]
 pub extern "C" fn yardstick_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            drop(CString::from_raw(ptr));
+    catch_or((), || {
+        if !ptr.is_null() {
+            unsafe {
+                drop(CString::from_raw(ptr));
+            }
         }
-    }
+    });
 }
 
 /// Free a YardstickMeasureAggResult
@@ -873,12 +927,24 @@ pub extern "C" fn yardstick_free_aggregate_result(result: YardstickAggregateResu
     yardstick_free(result.warnings);
 }
 
-// Helper: convert Rust string to C string
+// Helper: convert Rust string to C string (returns NULL on interior NUL).
 fn to_c_string(s: &str) -> *mut c_char {
     match CString::new(s) {
         Ok(cs) => cs.into_raw(),
         Err(_) => ptr::null_mut(),
     }
+}
+
+// Helper: convert error/diagnostic string to non-NULL C string, sanitizing interior NUL bytes
+// so errors and panics never collapse to NULL (which callers treat as success).
+fn to_error_c_string(s: &str) -> *mut c_char {
+    if let Ok(cs) = CString::new(s) {
+        return cs.into_raw();
+    }
+    let sanitized = s.replace('\0', "\\0");
+    CString::new(sanitized)
+        .unwrap_or_else(|_| CString::new("Error: internal diagnostic error").unwrap())
+        .into_raw()
 }
 
 #[cfg(test)]
@@ -957,5 +1023,65 @@ mod tests {
         let view = get_measure_view("SALES").expect("case-insensitive lookup");
         assert_eq!(view.measures[0].expression, "SUM(b)");
         pop_measure_view_namespace();
+    }
+
+    #[test]
+    fn to_error_c_string_sanitizes_interior_nul_bytes() {
+        let ptr = to_error_c_string("bad\0error\0message");
+        assert!(!ptr.is_null(), "error string must never collapse to NULL");
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        yardstick_free(ptr);
+        assert_eq!(text, "bad\\0error\\0message");
+    }
+
+    #[test]
+    fn import_and_alias_return_false_without_active_namespace() {
+        let snap = yardstick_empty_measure_view_snapshot();
+        let key = CString::new("isolated_v").unwrap();
+        assert!(!yardstick_import_measure_view(key.as_ptr(), snap));
+        yardstick_free_measure_view_snapshot(snap);
+
+        let src = CString::new("missing_src").unwrap();
+        assert!(!unsafe {
+            yardstick_alias_measure_view(src.as_ptr(), key.as_ptr(), ptr::null(), ptr::null(), 0)
+        });
+    }
+
+    #[test]
+    fn rename_in_overlay_does_not_leak_to_permanent_catalog() {
+        use crate::duckdb_measures::sql::measures::{
+            pop_measure_view_overlay, push_measure_view_overlay, set_measure_view_overlay,
+        };
+        let old_c = CString::new("overlay_only_old_v").unwrap();
+        let new_c = CString::new("overlay_only_new_v").unwrap();
+
+        push_measure_view_overlay();
+        set_measure_view_overlay(
+            "overlay_only_old_v",
+            Some(MeasureView {
+                view_name: "overlay_only_old_v".to_owned(),
+                base_query: "SELECT SUM(x) AS rev FROM facts".to_owned(),
+                metadata_query_sql: None,
+                base_table: Some("facts".to_owned()),
+                base_relation_sql: None,
+                projected_fact_id: None,
+                retained_fact_id: None,
+                volatile_projection: false,
+                dimension_exprs: std::collections::HashMap::new(),
+                group_by_cols: vec![],
+                measures: vec![crate::duckdb_measures::sql::ViewMeasure {
+                    column_name: "rev".to_owned(),
+                    expression: "SUM(x)".to_owned(),
+                    is_decomposable: true,
+                }],
+            }),
+        );
+        yardstick_rename_measure_view(old_c.as_ptr(), new_c.as_ptr());
+        assert!(get_measure_view("overlay_only_old_v").is_none());
+        assert!(get_measure_view("overlay_only_new_v").is_some());
+        pop_measure_view_overlay();
+
+        assert!(get_measure_view("overlay_only_old_v").is_none());
+        assert!(get_measure_view("overlay_only_new_v").is_none());
     }
 }
