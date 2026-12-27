@@ -335,18 +335,33 @@ def test_pg_server_executes_previewed_sql(name: str, layer: SemanticLayer, monke
     """The real PG handler executes the same SQL and returns the previewed rows."""
     pytest.importorskip("riffq", reason="PG wire server requires the optional 'riffq' dependency")
     pytest.importorskip("pyarrow")
+    from sqlctx.server import connection as pg
+    from sqlctx.server.common import bounded_sql
     from sqlctx.server.connection import SemanticLayerConnection
 
     sql = SQL_FIRST_QUERIES[name]
     previewed_sql = _rewrite_cli(layer, sql)
     previewed_rows = _fetch_sorted(layer, previewed_sql)
     cursor = layer.adapter.cursor()
+    submitted_sql = []
     executed_sql = []
+    closed = []
+    execute_bounded = pg.execute_bounded
+
+    def record_submission(layer, query, **kwargs):
+        submitted_sql.append(query)
+        return execute_bounded(layer, query, **kwargs)
+
+    monkeypatch.setattr(pg, "execute_bounded", record_submission)
 
     class RecordingCursor:
         def execute(self, query):
             executed_sql.append(query)
             return cursor.execute(query)
+
+        def close(self):
+            cursor.close()
+            closed.append(True)
 
     monkeypatch.setattr(layer.adapter, "cursor", lambda: RecordingCursor())
     connection = SemanticLayerConnection(1, None, layer)
@@ -358,5 +373,9 @@ def test_pg_server_executes_previewed_sql(name: str, layer: SemanticLayer, monke
     connection.send_reader = capture_reader
     connection._handle_query(sql, lambda *_: None)
 
-    assert executed_sql == [previewed_sql]
+    # The semantic rewrite remains byte-identical. Only the transport's
+    # driver-side row limit may change the submitted SQL.
+    assert submitted_sql == [previewed_sql]
+    assert executed_sql == [bounded_sql(previewed_sql, layer.dialect, layer=layer)]
+    assert closed == [True]
     assert _sort_rows(rows) == previewed_rows

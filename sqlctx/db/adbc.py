@@ -21,6 +21,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+from weakref import WeakSet
 
 from sqlctx.db._deadline import cancel_after, submission_budget
 from sqlctx.db.base import BaseDatabaseAdapter, redact_url, validate_identifier
@@ -36,6 +37,7 @@ class ADBCResult:
             cursor: ADBC DB-API cursor object
         """
         self.cursor = cursor
+        self._closed = False
         self._close_after_fetch = close_after_fetch
         self._description = cursor.description
 
@@ -66,10 +68,15 @@ class ADBCResult:
 
     def close(self) -> None:
         """Close the cursor."""
+        if self._closed:
+            return
         try:
             self.cursor.close()
         except Exception:
-            pass
+            # Preserve fetch results and errors. A live statement can be
+            # retried during adapter shutdown, when the driver checks them.
+            return
+        self._closed = True
 
     def fetch_record_batch(self) -> Any:
         """Fetch result as Arrow RecordBatch.
@@ -225,12 +232,22 @@ class ADBCAdapter(BaseDatabaseAdapter):
             autocommit=autocommit,
         )
 
+    def _track_result(self, cursor: Any) -> ADBCResult:
+        # A single fetchone() need not exhaust the result. Retain no rows or
+        # discarded results, but close live statements before the connection.
+        if not hasattr(self, "_results"):
+            self._results: WeakSet[ADBCResult] = WeakSet()
+        result = ADBCResult(cursor)
+        self._results.add(result)
+        return result
+
     def execute(self, sql: str) -> ADBCResult:
         """Execute SQL and return wrapped cursor."""
         with self._connection_lock():
             cursor = self.conn.cursor()
             try:
                 cursor.execute(_ensure_trailing_newline(sql))
+                return self._track_result(cursor)
             except BaseException:
                 close_fn = getattr(cursor, "close", None)
                 if callable(close_fn):
@@ -239,7 +256,6 @@ class ADBCAdapter(BaseDatabaseAdapter):
                     except Exception:
                         pass
                 raise
-            return ADBCResult(cursor)
 
     @contextmanager
     def bounded_execution(self, sql: str, timeout_seconds: float):
@@ -254,6 +270,7 @@ class ADBCAdapter(BaseDatabaseAdapter):
             cursor = self.conn.cursor()
             try:
                 cursor.executemany(sql, params)
+                return self._track_result(cursor)
             except BaseException:
                 close_fn = getattr(cursor, "close", None)
                 if callable(close_fn):
@@ -262,7 +279,6 @@ class ADBCAdapter(BaseDatabaseAdapter):
                     except Exception:
                         pass
                 raise
-            return ADBCResult(cursor)
 
     def fetchone(self, result: ADBCResult) -> tuple | None:
         """Fetch one row from result."""
@@ -417,6 +433,8 @@ class ADBCAdapter(BaseDatabaseAdapter):
     def close(self) -> None:
         """Close database connection."""
         with self._connection_lock():
+            for result in list(getattr(self, "_results", ())):
+                result.close()
             self.conn.close()
 
     @property

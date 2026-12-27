@@ -69,10 +69,7 @@ def sqlite_adapter():
 
     adapter = ADBCAdapter(driver=SQLITE_DRIVER_NAME, uri=":memory:")
     yield adapter
-    try:
-        adapter.close()
-    except RuntimeError:
-        pass  # Ignore close errors from open statements
+    adapter.close()
 
 
 def test_adbc_adapter_init():
@@ -162,6 +159,18 @@ def test_adbc_adapter_close(sqlite_adapter):
     # After close, new queries should fail
     with pytest.raises(Exception):
         sqlite_adapter.execute("SELECT 1")
+
+
+def test_adbc_close_releases_partially_consumed_statements(sqlite_adapter):
+    first = sqlite_adapter.execute("select 1 union all select 2 union all select 3")
+    assert first.fetchone() == (1,)
+    assert first.fetchone() == (2,)
+    second = sqlite_adapter.execute("select 4 union all select 5")
+    assert second.fetchone() == (4,)
+    sqlite_adapter.close()
+    # Closing a result again after its adapter shuts down is harmless.
+    first.close()
+    second.close()
 
 
 def test_adbc_adapter_fetch_record_batch(sqlite_adapter):
