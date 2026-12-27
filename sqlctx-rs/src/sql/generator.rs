@@ -438,6 +438,9 @@ impl<'a> SqlGenerator<'a> {
                         "Invalid ORDER BY clause: '{order}'"
                     )));
                 }
+                // A dotted path can parse as a scalar expression. Report an
+                // unknown model before rejecting the expression's shape.
+                validate(field)?;
                 let expression = &order_clause.expressions[0].this;
                 if !matches!(
                     expression,
@@ -448,7 +451,6 @@ impl<'a> SqlGenerator<'a> {
                         "Invalid ORDER BY expression: '{order}'"
                     )));
                 }
-                validate(field)?;
             }
         }
         Ok(())
@@ -4444,12 +4446,15 @@ impl<'a> SqlGenerator<'a> {
                 self.interval_sql(window_num, window_unit)
             )
         };
+        // DuckDB conversion rates historically use FLOAT, including repeating fractions.
+        let numerator = if self.dialect == DialectType::DuckDB {
+            "COUNT(DISTINCT conversions.entity)::FLOAT"
+        } else {
+            "COUNT(DISTINCT conversions.entity)"
+        };
         let ratio_expr = self.fill_metric_expression(
             metric,
-            self.safe_divide_sql(
-                "COUNT(DISTINCT conversions.entity)",
-                "COUNT(DISTINCT base_events.entity)",
-            ),
+            self.safe_divide_sql(numerator, "COUNT(DISTINCT base_events.entity)"),
         )?;
 
         let mut sql = format!(
@@ -7871,249 +7876,6 @@ impl<'a> SqlGenerator<'a> {
         }
     }
 
-    fn is_non_time_dimension_expr(&self, expr: &Expression) -> bool {
-        let Expression::Column(col) = expr else {
-            return false;
-        };
-        if let Some(table) = &col.table {
-            let model_name = table.name.strip_suffix("_cte").unwrap_or(&table.name);
-            if let Some(model) = self.graph.get_model(model_name) {
-                if let Some(dim) = model.get_dimension(&col.name.name) {
-                    return dim.r#type != crate::core::DimensionType::Time;
-                }
-            }
-            return false;
-        }
-        let mut saw_declared = false;
-        for model in self.graph.models() {
-            if let Some(dim) = model.get_dimension(&col.name.name) {
-                saw_declared = true;
-                if dim.r#type == crate::core::DimensionType::Time {
-                    return false;
-                }
-            }
-        }
-        saw_declared
-    }
-
-    fn is_non_time_dimension_ref(&self, column_ref: &str) -> bool {
-        let trimmed = column_ref.trim().trim_matches('"');
-        if let Some((owner, field)) = trimmed.split_once('.') {
-            let owner = owner.trim().trim_matches('"');
-            let owner = owner.strip_suffix("_cte").unwrap_or(owner);
-            let field = field.trim().trim_matches('"');
-            if let Some(model) = self.graph.get_model(owner) {
-                if let Some(dim) = model.get_dimension(field) {
-                    return dim.r#type != crate::core::DimensionType::Time;
-                }
-            }
-            return false;
-        }
-        let mut saw_declared = false;
-        for model in self.graph.models() {
-            if let Some(dim) = model.get_dimension(trimmed) {
-                saw_declared = true;
-                if dim.r#type == crate::core::DimensionType::Time {
-                    return false;
-                }
-            }
-        }
-        saw_declared
-    }
-
-    fn rewrite_relative_dates_ast(&self, expr: Expression) -> Result<Expression> {
-        let first_err: std::cell::RefCell<Option<SqlctxError>> = std::cell::RefCell::new(None);
-        let record_err = |err: SqlctxError| {
-            let mut slot = first_err.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(err);
-            }
-        };
-        let emit_canonical = |e: &Expression| -> Result<String> {
-            crate::semantic_input::dialects::emit(e.clone(), SOURCE_DIALECT, SOURCE_DIALECT)
-                .map(|s| s.trim_end().to_string())
-                .map_err(|err| SqlctxError::SqlGeneration(err.to_string()))
-        };
-        let rewritten = polyglot_sql::transform_map(expr, &|node| {
-            if first_err.borrow().is_some() {
-                return Ok(node);
-            }
-            match node {
-                Expression::Eq(mut binary) => {
-                    if !self.is_non_time_dimension_expr(&binary.left) {
-                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
-                            if RelativeDate::is_relative_date(value) {
-                                match emit_canonical(&binary.left) {
-                                    Ok(left_sql) => {
-                                        if let Some(range_sql) =
-                                            RelativeDate::to_range(value, &left_sql)
-                                        {
-                                            match self.parse_where_expr(&range_sql) {
-                                                Ok(parsed) => {
-                                                    return Ok(Expression::Paren(Box::new(
-                                                        polyglot_sql::expressions::Paren {
-                                                            this: parsed,
-                                                            trailing_comments: Vec::new(),
-                                                        },
-                                                    )));
-                                                }
-                                                Err(err) => {
-                                                    record_err(err);
-                                                    return Ok(Expression::Eq(binary));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        record_err(err);
-                                        return Ok(Expression::Eq(binary));
-                                    }
-                                }
-                                if let Some(sql_date) = RelativeDate::parse(value) {
-                                    match parse_semantic_expression(&sql_date) {
-                                        Ok(parsed) => binary.right = parsed,
-                                        Err(err) => record_err(err),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::Eq(binary))
-                }
-                Expression::Neq(mut binary) => {
-                    if !self.is_non_time_dimension_expr(&binary.left) {
-                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
-                            if RelativeDate::is_relative_date(value) {
-                                match emit_canonical(&binary.left) {
-                                    Ok(left_sql) => {
-                                        if let Some(range_sql) =
-                                            RelativeDate::to_range(value, &left_sql)
-                                        {
-                                            match self
-                                                .parse_where_expr(&format!("NOT ({range_sql})"))
-                                            {
-                                                Ok(parsed) => return Ok(parsed),
-                                                Err(err) => {
-                                                    record_err(err);
-                                                    return Ok(Expression::Neq(binary));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        record_err(err);
-                                        return Ok(Expression::Neq(binary));
-                                    }
-                                }
-                                if let Some(sql_date) = RelativeDate::parse(value) {
-                                    match parse_semantic_expression(&sql_date) {
-                                        Ok(parsed) => binary.right = parsed,
-                                        Err(err) => record_err(err),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::Neq(binary))
-                }
-                Expression::Gt(mut binary) => {
-                    if !self.is_non_time_dimension_expr(&binary.left) {
-                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
-                            if let Some(sql_date) = RelativeDate::parse(value) {
-                                match parse_semantic_expression(&sql_date) {
-                                    Ok(parsed) => binary.right = parsed,
-                                    Err(err) => record_err(err),
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::Gt(binary))
-                }
-                Expression::Gte(mut binary) => {
-                    if !self.is_non_time_dimension_expr(&binary.left) {
-                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
-                            if let Some(sql_date) = RelativeDate::parse(value) {
-                                match parse_semantic_expression(&sql_date) {
-                                    Ok(parsed) => binary.right = parsed,
-                                    Err(err) => record_err(err),
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::Gte(binary))
-                }
-                Expression::Lt(mut binary) => {
-                    if !self.is_non_time_dimension_expr(&binary.left) {
-                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
-                            if let Some(sql_date) = RelativeDate::parse(value) {
-                                match parse_semantic_expression(&sql_date) {
-                                    Ok(parsed) => binary.right = parsed,
-                                    Err(err) => record_err(err),
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::Lt(binary))
-                }
-                Expression::Lte(mut binary) => {
-                    if !self.is_non_time_dimension_expr(&binary.left) {
-                        if let Some(Literal::String(value)) = crate::core::literal(&binary.right) {
-                            if let Some(sql_date) = RelativeDate::parse(value) {
-                                match parse_semantic_expression(&sql_date) {
-                                    Ok(parsed) => binary.right = parsed,
-                                    Err(err) => record_err(err),
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::Lte(binary))
-                }
-                Expression::In(mut values) => {
-                    if !self.is_non_time_dimension_expr(&values.this) {
-                        for value in &mut values.expressions {
-                            if let Some(Literal::String(text)) = crate::core::literal(value) {
-                                if let Some(sql_date) = RelativeDate::parse(text) {
-                                    match parse_semantic_expression(&sql_date) {
-                                        Ok(parsed) => *value = parsed,
-                                        Err(err) => record_err(err),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::In(values))
-                }
-                Expression::Between(mut between) => {
-                    if !self.is_non_time_dimension_expr(&between.this) {
-                        if let Some(Literal::String(value)) = crate::core::literal(&between.low) {
-                            if let Some(sql_date) = RelativeDate::parse(value) {
-                                match parse_semantic_expression(&sql_date) {
-                                    Ok(parsed) => between.low = parsed,
-                                    Err(err) => record_err(err),
-                                }
-                            }
-                        }
-                        if let Some(Literal::String(value)) = crate::core::literal(&between.high) {
-                            if let Some(sql_date) = RelativeDate::parse(value) {
-                                match parse_semantic_expression(&sql_date) {
-                                    Ok(parsed) => between.high = parsed,
-                                    Err(err) => record_err(err),
-                                }
-                            }
-                        }
-                    }
-                    Ok(Expression::Between(between))
-                }
-                other => Ok(other),
-            }
-        })
-        .map_err(|e| SqlctxError::SqlGeneration(e.to_string()))?;
-        if let Some(err) = first_err.into_inner() {
-            return Err(err);
-        }
-        Ok(rewritten)
-    }
-
     fn expand_filter_with_polyglot(&self, filter: &str) -> Result<String> {
         let parsed = self.parse_where_expr(filter)?;
         let mut keys = HashMap::new();
@@ -8182,10 +7944,10 @@ impl<'a> SqlGenerator<'a> {
         let first_err: std::cell::RefCell<Option<SqlctxError>> = std::cell::RefCell::new(None);
 
         let rewritten = polyglot_sql::transform_map(parsed, &|node| {
-            if first_err.borrow().is_some() {
-                return Ok(node);
-            }
             if let Expression::Column(col) = &node {
+                if first_err.borrow().is_some() {
+                    return Ok(node);
+                }
                 if let Some(table) = &col.table {
                     if let Some(model) = graph.get_model(&table.name) {
                         if let Some(dimension) = model.get_dimension(&col.name.name) {
@@ -8266,55 +8028,24 @@ impl<'a> SqlGenerator<'a> {
                 }
             }
 
-            expanded_filter = self.expand_relative_dates(&expanded_filter);
             expanded.push(expanded_filter);
         }
 
         Ok(expanded)
     }
 
-    /// Expand relative date expressions in a filter string
     fn expand_relative_dates(&self, filter: &str) -> String {
-        if let Ok(parsed) = self.parse_where_expr(filter) {
-            if let Ok(rewritten) = self.rewrite_relative_dates_ast(parsed) {
-                if let Ok(emitted) =
-                    crate::semantic_input::dialects::emit(rewritten, SOURCE_DIALECT, SOURCE_DIALECT)
-                {
-                    return emitted.trim_end().to_string();
-                }
-            }
+        if !filter.contains('\'') {
+            return filter.to_owned();
         }
-
-        static COMPARISON: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r"^(.+?)\s*(>=|<=|<>|!=|>|<|=)\s*'([^']+)'$")
-                .expect("valid relative date comparison regex")
-        });
-        if let Some(cap) = COMPARISON.captures(filter.trim()) {
-            let column = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let operator = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-            let value = cap.get(3).map(|m| m.as_str()).unwrap_or("");
-
-            if !self.is_non_time_dimension_ref(column) && RelativeDate::is_relative_date(value) {
-                if operator == "=" {
-                    if let Some(range_sql) = RelativeDate::to_range(value, column) {
-                        return range_sql;
-                    }
-                } else if matches!(operator, "!=" | "<>") {
-                    if let Some(range_sql) = RelativeDate::to_range(value, column) {
-                        return format!("NOT ({range_sql})");
-                    }
-                    if let Some(sql_date) = RelativeDate::parse(value) {
-                        return format!("{column} <> {sql_date}");
-                    }
-                } else if matches!(operator, ">=" | ">" | "<=" | "<") {
-                    if let Some(sql_date) = RelativeDate::parse(value) {
-                        return format!("{column} {operator} {sql_date}");
-                    }
-                }
-            }
-        }
-
-        filter.to_string()
+        self.parse_where_expr(filter)
+            .and_then(|parsed| self.rewrite_relative_dates_ast(parsed))
+            .and_then(|rewritten| {
+                crate::semantic_input::dialects::emit(rewritten, SOURCE_DIALECT, SOURCE_DIALECT)
+                    .map(|sql| sql.trim_end().to_owned())
+                    .map_err(|error| SqlctxError::SqlGeneration(error.to_string()))
+            })
+            .unwrap_or_else(|_| filter.to_owned())
     }
 
     /// Check each source grain against the edges actually used by this query.

@@ -369,7 +369,12 @@ impl SqlGenerator<'_> {
         inner_metric.name = "__funnel_result".into();
         inner_metric.entity = Some("__funnel_entity".into());
         inner_metric.filters.clear();
-        inner_metric.fill_nulls_with = None;
+        // The Python handoff keeps an empty base population's rate undefined.
+        // Native metrics retain their fill at the ratio expression, including
+        // when policies or segments require this scoped projection.
+        if self.graph.has_strict_metric_scope() {
+            inner_metric.fill_nulls_with = None;
+        }
         secured.metrics = vec![inner_metric];
         // This inner projection exposes only the funnel columns. Source
         // rollups reference measures that no longer exist on this model.
@@ -386,9 +391,8 @@ impl SqlGenerator<'_> {
             .with_dialect(self.dialect)
             .with_timezone(self.timezone.clone())
             .generate_conversion_query(&inner_reference, &inner_dimensions, &[], &[], None, None)?;
-        let funnel_value = self.fill_metric_expression(metric, "__funnel_result".into())?;
         output.push(format!(
-            "{funnel_value} AS {}",
+            "__funnel_result AS {}",
             self.population_identifier(&metric.name)
         ));
         let mut sql = format!(
