@@ -1,7 +1,7 @@
 # Checking sqlctx protocols with TLA+
 
 Run all models from the repository root with Docker, curl and shasum.
-The runner verifies the TLC 1.8.0 jar, uses a pinned Java 21 container and
+The runner verifies the TLC 1.7.4 jar, uses a pinned Java 21 container and
 keeps the state graph in memory. Set `TLA2TOOLS_JAR` to an existing copy for
 offline use with the image already cached.
 
