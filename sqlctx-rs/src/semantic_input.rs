@@ -3232,6 +3232,31 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_context_qualify_keeps_window_over_filtered_metrics() {
+        let mut source = input();
+        source["models"][0]["security"] = json!({"row_filters":["tenant = {{ user.tenant }}"]});
+        let input = source.to_string();
+        let context = r#"{"user_attributes":{"tenant":7}}"#;
+        for sql in [
+            "select orders.status, orders.revenue from metrics qualify row_number() over (order by orders.revenue desc) = 1",
+            "select orders.status, orders.revenue, row_number() over (order by orders.revenue desc) as rn from metrics qualify rn = 1",
+        ] {
+            let rewritten = rewrite_with_semantic_input_context(&input, sql, context).unwrap();
+            assert!(rewritten.contains("WHERE tenant = 7"), "{rewritten}");
+            assert!(rewritten.contains("QUALIFY ROW_NUMBER() OVER"), "{rewritten}");
+            assert!(!rewritten.contains("orders.revenue"), "{rewritten}");
+        }
+        assert!(matches!(
+            rewrite_with_semantic_input_context(
+                &input,
+                "select orders.revenue from metrics qualify 1 = 1",
+                context,
+            ),
+            Err(SqlctxError::UnsupportedSemanticFeatures { .. })
+        ));
+    }
+
+    #[test]
     fn rewrite_context_rejects_unsupported_shapes_and_forged_controls() {
         let input = input().to_string();
         for sql in [

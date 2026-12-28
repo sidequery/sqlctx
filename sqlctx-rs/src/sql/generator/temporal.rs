@@ -766,11 +766,28 @@ mod tests {
             sql.contains("DATE_TRUNC('day', events_cte.__sqlctx_window_day)"),
             "{sql}"
         );
-        assert!(
-            sql.contains("COALESCE(events_cte.__sqlctx_window_day"),
+        let Expression::Select(select) =
+            polyglot_sql::parse_one(&sql, DialectType::DuckDB).unwrap()
+        else {
+            panic!("Expected an outer SELECT: {sql}");
+        };
+        let predicate = select.where_clause.expect("outer window filter").this;
+        // Expression binding can parenthesize the projected column.
+        let predicate = polyglot_sql::traversal::transform_all(predicate, &|node| {
+            Ok(match node {
+                Expression::Paren(paren) => paren.this,
+                other => other,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            predicate,
+            parse_semantic_expression(
+                "COALESCE(events_cte.__sqlctx_window_day, '2024-01-01') > '2024-01-02'"
+            )
+            .unwrap(),
             "{sql}"
         );
-        polyglot_sql::parse_one(&sql, DialectType::DuckDB).unwrap();
     }
 
     #[test]

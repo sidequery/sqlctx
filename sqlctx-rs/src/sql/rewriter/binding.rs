@@ -222,6 +222,7 @@ struct Bindings {
     group_keys: HashMap<String, String>,
     aggregate_inputs: Vec<String>,
     next_metric: usize,
+    has_scope_window: bool,
     strict_fields: bool,
     secured_subquery: bool,
 }
@@ -547,6 +548,7 @@ impl Bindings {
                 return Ok(Some(node.clone()));
             }
             if matches!(node, Expression::WindowFunction(_)) {
+                self.has_scope_window = true;
                 // The window head and its FILTER operate on grouped results.
                 // Bind their inputs without hoisting the aggregate out of OVER.
                 return transform_nodes(node.clone(), &mut |child| {
@@ -875,6 +877,7 @@ impl QueryRewriter<'_> {
             group_keys: HashMap::new(),
             aggregate_inputs: Vec::new(),
             next_metric: 0,
+            has_scope_window: false,
             strict_fields: self.security_controls,
             secured_subquery: self.security_controls && nested,
         };
@@ -967,6 +970,13 @@ impl QueryRewriter<'_> {
                 }
                 item.this = bindings.expression(item.this.clone(), Some(&aliases), None)?;
             }
+        }
+        // Only windows bound in this SELECT can support QUALIFY. Nested
+        // queries stop at validate_subquery and have their own window scope.
+        if select.qualify.is_some() && !bindings.has_scope_window {
+            return Err(SqlctxError::UnsupportedSemanticFeatures {
+                capabilities: vec!["rewrite.scoped_select_shape".into()],
+            });
         }
         if select.group_by.is_some() && bindings.query.dimensions.len() != selected_dimensions {
             return Err(SqlctxError::Validation(

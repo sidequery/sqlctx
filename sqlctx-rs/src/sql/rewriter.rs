@@ -544,6 +544,12 @@ mod tests {
             Err(SqlctxError::UnsupportedSemanticFeatures { .. })
         ));
         assert!(matches!(
+            rewriter.rewrite(
+                "SELECT orders.revenue FROM metrics QUALIFY (SELECT ROW_NUMBER() OVER ()) = 1"
+            ),
+            Err(SqlctxError::UnsupportedSemanticFeatures { .. })
+        ));
+        assert!(matches!(
             rewriter.rewrite("SELECT orders.missing FROM metrics"),
             Err(SqlctxError::Validation(_))
         ));
