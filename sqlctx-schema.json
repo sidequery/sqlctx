@@ -1992,7 +1992,7 @@
       "type": "object"
     },
     "SecurityPolicy": {
-      "description": "Model-level security policy: access gate plus row-level filters.\n\nAttributes:\n    access: Whether the model may be queried. A literal ``bool`` or a Jinja\n        boolean expression over ``user`` (rendered as ``{{ (EXPR) }}`` and\n        interpreted truthy/falsy). Defaults to ``True`` (no access restriction).\n    row_filters: SQL filter templates rendered per-request over ``user`` and\n        AND-ed into the model's CTE (row-level security). Defaults to empty.",
+      "description": "Model-level security policy: access gate plus row-level filters.\n\nAttributes:\n    access: Whether the model may be queried. A literal ``bool`` or a Jinja\n        boolean expression over ``user`` (rendered as ``{{ (EXPR) }}`` and\n        interpreted truthy/falsy). Defaults to ``True`` (no access restriction).\n    row_filters: SQL filter templates rendered per-request over ``user`` and\n        AND-ed into the model CTE (row-level security). Defaults to empty.",
       "properties": {
         "access": {
           "anyOf": [
@@ -5112,7 +5112,7 @@
             "type": "object"
           },
           "SecurityPolicy": {
-            "description": "Model-level security policy: access gate plus row-level filters.\n\nAttributes:\n    access: Whether the model may be queried. A literal ``bool`` or a Jinja\n        boolean expression over ``user`` (rendered as ``{{ (EXPR) }}`` and\n        interpreted truthy/falsy). Defaults to ``True`` (no access restriction).\n    row_filters: SQL filter templates rendered per-request over ``user`` and\n        AND-ed into the model's CTE (row-level security). Defaults to empty.",
+            "description": "Model-level security policy: access gate plus row-level filters.\n\nAttributes:\n    access: Whether the model may be queried. A literal ``bool`` or a Jinja\n        boolean expression over ``user`` (rendered as ``{{ (EXPR) }}`` and\n        interpreted truthy/falsy). Defaults to ``True`` (no access restriction).\n    row_filters: SQL filter templates rendered per-request over ``user`` and\n        AND-ed into the model CTE (row-level security). Defaults to empty.",
             "properties": {
               "access": {
                 "anyOf": [
