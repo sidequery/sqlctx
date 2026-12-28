@@ -32,6 +32,26 @@ def test_shared_definition_store_rejects_stale_writer():
             assert second.execute("select aggregate(revenue) from totals").fetchall() == [(120,)]
 
 
+def test_explain_analyze_replaces_only_the_stored_definition(tmp_path):
+    store = f"attach {literal(str(tmp_path / 'definitions.duckdb'))} as store; set yardstick_definition_table='store.main.definitions';"
+    setup = """
+        create table store.main.facts as select 7 as amount;
+        create view sales as select sum(amount) as measure revenue from store.main.facts;
+    """
+    replacement = "create or replace view sales as select 17 as value;"
+    (original,) = execute(
+        "select aggregate(revenue)::integer as revenue from sales;",
+        setup=store + setup + "explain " + replacement,
+    )
+    assert original == [{"revenue": 7}]
+    replaced, native = execute(
+        "select value from sales; select count(*)::integer as n from duckdb_views() where view_name='sales';",
+        setup=store + "explain analyze " + replacement,
+    )
+    assert replaced == [{"value": 17}]
+    assert native == [{"n": 0}]
+
+
 def test_shared_definition_and_guard_roll_back_together_on_reopen(tmp_path):
     database = tmp_path / "shared.duckdb"
     store = "set yardstick_definition_table = 'shared.main.definitions';"

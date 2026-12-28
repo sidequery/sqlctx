@@ -42,7 +42,7 @@ struct SqlctxPublicQueryPlan {
 // as execution, without executing queries or emitting runtime warnings.
 SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string &sql, bool explain);
 void CheckSqlctxMeasureScope(const string &sql);
-void ApplySqlctxPrepareTypes(SQLStatement &statement, const string &type_list);
+void ValidateSqlctxPrepare(SQLStatement &statement, const string &type_list);
 unique_ptr<SQLStatement> WrapSqlctxQuery(unique_ptr<SQLStatement> statement, bool explicit_semantic = false,
                                        const string &source_override = "", const ParserOptions *parser_options = nullptr);
 #if SQLCTX_GRAMMAR_EXTENSION

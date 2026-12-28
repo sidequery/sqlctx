@@ -179,16 +179,19 @@ def test_relocation_distinguishes_catalog_table_collision_from_struct(tmp_path):
         create table sales as select 42 as amount, {'nested': {'value': 7}} as metadata;
         create view by_catalog as select sum(sales.main.sales.amount) as measure revenue from sales.main.sales;
         create view by_struct as select sum(sales.metadata.nested.value) as measure revenue from sales.main.sales sales;
+        create view by_both as select sum(sales.main.sales.amount + sales.metadata.nested.value)
+            as measure revenue from sales.main.sales;
         """,
     )
     rows = execute(
         """
         select revenue::bigint as total from renamed.main.by_catalog;
         select revenue::bigint as total from renamed.main.by_struct;
+        select revenue::bigint as total from renamed.main.by_both;
         """,
         setup=f"attach {literal(str(database))} as renamed;",
     )
-    assert rows == [[{"total": 42}], [{"total": 7}]]
+    assert rows == [[{"total": 42}], [{"total": 7}], [{"total": 49}]]
 
 
 def test_typed_semantic_prepare_applies_each_declared_type():
@@ -209,4 +212,14 @@ def test_typed_semantic_prepare_rejects_wrong_arity():
         "prepare filtered(integer, varchar) as semantic select revenue from sales where region=$1;",
         setup=FACTS + MODEL,
         error="PREPARE type count must match",
+    )
+
+
+@pytest.mark.parametrize("parser_setup", ["", CORE_GRAMMAR], ids=["override", "explicit"])
+def test_prepare_rejects_temporary_measure_view_before_binding(grammar, parser_setup):
+    execute(
+        "prepare shadow as create temporary view sales(id, total) as "
+        "select id, sum(amount) as measure revenue from facts;",
+        setup=parser_setup + FACTS,
+        error="not a preparable statement",
     )

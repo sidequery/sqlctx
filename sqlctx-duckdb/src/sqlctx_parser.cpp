@@ -328,9 +328,13 @@ unique_ptr<SQLStatement> ParseCompatibilityStatement(const string &sql, const Pa
                 auto child = ParseCompatibilityStatement(nested_sql, options);
                 Parser parser(WithoutOverrides(options));
                 auto prefix = sql.substr(0, tokens[nested].start);
-                if (Keyword(tokens, 0, "PREPARE") && nested > 3 && tokens[2].text == "(") {
-                    ApplySqlctxPrepareTypes(*child, sql.substr(tokens[2].start, tokens[nested - 1].start - tokens[2].start));
-                    prefix = sql.substr(0, tokens[2].start) + " AS ";
+                if (Keyword(tokens, 0, "PREPARE")) {
+                    string types;
+                    if (nested > 3 && tokens[2].text == "(") {
+                        types = sql.substr(tokens[2].start, tokens[nested - 1].start - tokens[2].start);
+                        prefix = sql.substr(0, tokens[2].start) + " AS ";
+                    }
+                    ValidateSqlctxPrepare(*child, types);
                 }
                 parser.ParseQuery(prefix + "SELECT 1");
                 auto statement = std::move(parser.statements.at(0));
@@ -3174,7 +3178,7 @@ public:
 // DuckDB parses typed PREPARE but rejects its type list during transformation.
 // Parse each type in CAST position instead, retaining the host's type grammar
 // and parameter numbering on every occurrence, including during rebind.
-void ApplySqlctxPrepareTypes(SQLStatement &statement, const string &type_list) {
+static void ApplySqlctxPrepareTypes(SQLStatement &statement, const string &type_list) {
     auto tokens = Tokens(type_list);
     if (tokens.size() < 3 || tokens.front().text != "(" || tokens.back().text != ")") {
         throw ParserException("Expected a PREPARE parameter type list");
@@ -3252,6 +3256,27 @@ void ApplySqlctxPrepareTypes(SQLStatement &statement, const string &type_list) {
         ParsedExpressionIterator::EnumerateChildren(*expr, apply);
     };
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*query->node, apply);
+}
+
+static constexpr const char *PREPARE_ERROR = "sqlctx_prepare_error";
+
+void ValidateSqlctxPrepare(SQLStatement &statement, const string &type_list) {
+    try {
+        if (statement.type == StatementType::EXTENSION_STATEMENT) {
+            auto &extension = statement.Cast<ExtensionStatement>();
+            if (extension.extension.plan_function == sqlctx_plan) {
+                auto &data = static_cast<SqlctxParseData &>(*extension.parse_data);
+                // Persistent definitions bind on EXECUTE. TEMP declarations install
+                // a batch-local shadow and must never be bound during PREPARE.
+                if (data.operation == "declare_measure_view" && SqlctxMeasureViewTarget(data.content).temporary) {
+                    throw ParserException("CREATE TEMP VIEW is not a preparable statement");
+                }
+            }
+        }
+        if (!type_list.empty()) ApplySqlctxPrepareTypes(statement, type_list);
+    } catch (const ParserException &error) {
+        throw ParserException(unordered_map<string, string> {{PREPARE_ERROR, "true"}}, ErrorData(error).RawMessage());
+    }
 }
 
 void QualifySqlctxPhysicalSources(ClientContext &context, QueryNode &query, const SqlctxCatalogSnapshot &snapshot,
@@ -4211,6 +4236,12 @@ ParserOverrideResult sqlctx_parser_override(ParserExtensionInfo *info, const str
     }
     if (info && (measure_sql || HasCatalogReference(query) || RouteYardstickDefinitionStatements(query, options))) {
         auto parsed = yardstick_parser_override(info, query, options);
+        // DuckDB's fallback mode ignores extension errors. Once the SQLCtx
+        // PREPARE grammar matched, retain its specific validation diagnostic.
+        if (parsed.type == ParserExtensionResultType::DISPLAY_EXTENSION_ERROR &&
+            parsed.error.ExtraInfo().count(PREPARE_ERROR)) {
+            parsed.error.Throw();
+        }
         if (parsed.type != ParserExtensionResultType::DISPLAY_ORIGINAL_ERROR) return parsed;
     }
 #endif

@@ -320,7 +320,7 @@ static auto TransformPrepare(PEGTransformer &transformer, ParseResult &result) {
     statement->statement = TransformPreparable(transformer, list.GetChild(list.GetChildren().size() - 1));
     statement->statement->named_param_map = transformer.named_parameter_map;
     statement->statement->has_anonymous_parameters = transformer.has_anonymous_parameters;
-    if (types.HasResult()) ApplySqlctxPrepareTypes(*statement->statement, source);
+    ValidateSqlctxPrepare(*statement->statement, source);
     transformer.ClearParameters();
     unique_ptr<SQLStatement> prepared = std::move(statement);
     return StatementResult(transformer, std::move(prepared));

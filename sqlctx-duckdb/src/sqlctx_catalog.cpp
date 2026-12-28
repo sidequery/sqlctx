@@ -25,6 +25,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -737,16 +738,10 @@ constexpr const char *DEFINITION_TABLE_SETTING = "yardstick_definition_table";
 constexpr const char *DEFINITION_GUARD_PREFIX = "yardstick_guard_v1:";
 constexpr const char *DEFINITION_GUARD_PREDICATE = "view_catalog = '' AND view_schema = '' AND view_name = ''";
 thread_local idx_t definition_store_bypass = 0;
-thread_local idx_t definition_worker_depth = 0;
 
 struct DefinitionStoreBypass {
     DefinitionStoreBypass() { ++definition_store_bypass; }
     ~DefinitionStoreBypass() { --definition_store_bypass; }
-};
-
-struct DefinitionWorkerScope {
-    DefinitionWorkerScope() { ++definition_worker_depth; }
-    ~DefinitionWorkerScope() { --definition_worker_depth; }
 };
 
 string StoreIdentifier(const string &value) {
@@ -842,21 +837,17 @@ public:
 };
 
 struct DefinitionProfilerScope {
-    explicit DefinitionProfilerScope(ClientContext &context)
-        : data(ClientData::Get(context)), swapped(definition_worker_depth == 0) {
-        // Never mutate ClientData::profiler (a non-atomic shared_ptr) from
-        // pipeline worker threads while the client thread may read it concurrently.
-        if (swapped) {
-            previous = data.profiler;
-            data.profiler = make_shared_ptr<QueryProfiler>(context);
-        }
+    // Each nested Executor initializes its own operator tree. Reusing the
+    // active EXPLAIN ANALYZE profiler would invalidate its outer nodes.
+    // Definition writes enter here on the client before workers are scheduled.
+    explicit DefinitionProfilerScope(ClientContext &context) : data(ClientData::Get(context)), previous(data.profiler) {
+        data.profiler = make_shared_ptr<QueryProfiler>(context);
     }
-    ~DefinitionProfilerScope() {
-        if (swapped) data.profiler = std::move(previous);
-    }
+    ~DefinitionProfilerScope() { data.profiler = std::move(previous); }
+    DefinitionProfilerScope(const DefinitionProfilerScope &) = delete;
+    DefinitionProfilerScope &operator=(const DefinitionProfilerScope &) = delete;
     ClientData &data;
     shared_ptr<QueryProfiler> previous;
-    bool swapped = false;
 };
 
 vector<vector<Value>> ExecuteDefinitionSQL(ClientContext &context, const string &sql) {
@@ -1008,16 +999,13 @@ unique_ptr<FunctionData> BindDefinitionWriteFunction(ClientContext &context, Tab
     return std::move(data);
 }
 
-void RunDefinitionWriteFunction(ClientContext &context, TableFunctionInput &input, DataChunk &) {
-    auto &state = input.global_state->Cast<MutationGlobalState>();
-    if (state.done) return;
-    state.done = true;
-    DefinitionWorkerScope worker;
+unique_ptr<GlobalTableFunctionState> InitDefinitionWrite(ClientContext &context, TableFunctionInitInput &input) {
     auto &data = input.bind_data->Cast<DefinitionWriteData>();
     ExecuteDefinitionWrite(context, data.store, data.view, data.drop);
+    return nullptr;
 }
 
-struct DefinitionWriteSourceState : GlobalSourceState { bool done = false; };
+void RunDefinitionWriteFunction(ClientContext &, TableFunctionInput &, DataChunk &) {}
 
 class DefinitionWriteSource : public PhysicalOperator {
 public:
@@ -1028,16 +1016,13 @@ public:
     SqlctxStoredView view;
     bool drop;
     bool IsSource() const override { return true; }
-    unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
-        return make_uniq<DefinitionWriteSourceState>();
+    void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override {
+        // The standalone DDL source has no input dependencies. Run its nested
+        // plans once at executor startup, never at bind time or in a worker.
+        PhysicalOperator::BuildPipelines(current, meta_pipeline);
+        ExecuteDefinitionWrite(current.GetClientContext(), store, view, drop);
     }
-    SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &, OperatorSourceInput &input) const override {
-        auto &state = input.global_state.Cast<DefinitionWriteSourceState>();
-        if (!state.done) {
-            state.done = true;
-            DefinitionWorkerScope worker;
-            ExecuteDefinitionWrite(context.client, store, view, drop);
-        }
+    SourceResultType GetDataInternal(ExecutionContext &, DataChunk &, OperatorSourceInput &) const override {
         return SourceResultType::FINISHED;
     }
 };
@@ -1193,7 +1178,9 @@ ParserExtensionPlanResult PlanSqlctxDefinitionWrite(ClientContext &context, cons
     info->view = view;
     info->drop = drop;
     result.function = TableFunction("sqlctx_definition_store_write", {}, RunDefinitionWriteFunction,
-                                   BindDefinitionWriteFunction, InitMutation);
+                                   BindDefinitionWriteFunction, InitDefinitionWrite);
+    // Schedule-time initialization runs once before table-scan workers start.
+    result.function.global_initialization = TableFunctionInitialization::INITIALIZE_ON_SCHEDULE;
     result.function.function_info = std::move(info);
     result.return_type = StatementReturnType::NOTHING;
     StatementProperties properties;
