@@ -61,10 +61,12 @@ fn released_column_free_calculation_requires_one_dataset() {
                 ]}}]
             }]
         });
+        // Versioned 0.1.1 semantic_model documents now route through the strict
+        // OssieForwardAdapter (sql_is_complete = true) and enforce sole-dataset ownership.
         let graph = sqlctx::load_from_string(&document.to_string()).unwrap();
         let metric = graph.get_metric("adjusted_count").unwrap();
         assert_eq!(metric.r#type, sqlctx::MetricType::Derived);
-        assert!(!metric.sql_is_complete);
+        assert!(metric.sql_is_complete);
         let result = sqlctx::SqlGenerator::new(&graph)
             .generate(&sqlctx::SemanticQuery::new().with_metrics(vec!["adjusted_count".into()]));
         if dataset_count == 1 {
@@ -73,6 +75,26 @@ fn released_column_free_calculation_requires_one_dataset() {
             assert!(sql.contains("raw_orders0"), "{sql}");
         } else {
             assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("metric.graph_scope.adjusted_count"));
+        }
+
+        // Legacy OsiAdapter also preserves sole-dataset ownership for column-free calculations.
+        let legacy_graph = sqlctx::adapters::OsiAdapter::new()
+            .parse_str(&document.to_string())
+            .unwrap();
+        let legacy_metric = legacy_graph.get_metric("adjusted_count").unwrap();
+        assert_eq!(legacy_metric.r#type, sqlctx::MetricType::Derived);
+        assert!(!legacy_metric.sql_is_complete);
+        let legacy_result = sqlctx::SqlGenerator::new(&legacy_graph)
+            .generate(&sqlctx::SemanticQuery::new().with_metrics(vec!["adjusted_count".into()]));
+        if dataset_count == 1 {
+            let sql = legacy_result.unwrap();
+            assert!(sql.contains("COUNT(*)"), "{sql}");
+            assert!(sql.contains("raw_orders0"), "{sql}");
+        } else {
+            assert!(legacy_result
                 .unwrap_err()
                 .to_string()
                 .contains("metric.graph_scope.adjusted_count"));

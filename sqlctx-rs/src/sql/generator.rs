@@ -422,8 +422,8 @@ impl<'a> SqlGenerator<'a> {
         // window metric, carry its reference into the grouped inner planner
         // instead of forcing it through source-local metric resolution.
         let mut deferred_graph_metrics = HashSet::new();
-        if self.graph.has_strict_metric_scope() {
-            for reference in &query.metrics {
+        for reference in &query.metrics {
+            if self.graph.strict_metric(reference) {
                 if let Some(metric) = self.graph.get_metric(reference) {
                     if matches!(metric.r#type, MetricType::Derived | MetricType::Ratio)
                         && metric.offset_window.is_none()
@@ -895,7 +895,7 @@ impl<'a> SqlGenerator<'a> {
                         });
                     }
                     // Use symmetric aggregate to prevent fan-out inflation
-                    if self.graph.has_strict_metric_scope() && model.primary_keys().len() != 1 {
+                    if self.graph.strict_model(&model.name) && model.primary_keys().len() != 1 {
                         if model.primary_keys().is_empty() {
                             return Err(SqlctxError::Validation(format!(
                                 "Model '{}' has no primary key for fanout-safe aggregation",
@@ -1627,7 +1627,7 @@ impl<'a> SqlGenerator<'a> {
         visiting: &mut HashSet<String>,
     ) -> Result<Vec<String>> {
         if !visiting.insert(reference.to_string()) {
-            if self.graph.has_strict_metric_scope() {
+            if self.graph.strict_metric(reference) {
                 return Err(SqlctxError::CircularDependency(reference.to_string()));
             }
             return Ok(Vec::new());
@@ -1644,8 +1644,7 @@ impl<'a> SqlGenerator<'a> {
         metric: &Metric,
         visiting: &mut HashSet<String>,
     ) -> Result<Vec<String>> {
-        if self.graph.has_strict_metric_scope() || aggregate_plan::is_osi_model_calculation(metric)
-        {
+        if self.graph.strict_metric(reference) || aggregate_plan::is_osi_model_calculation(metric) {
             return self.strict_graph_metric_owners(reference, metric, visiting);
         }
         let mut owners = HashSet::new();
@@ -1853,8 +1852,8 @@ impl<'a> SqlGenerator<'a> {
             .map(|model| model.name.clone()))
     }
 
-    fn metric_reference_tokens(&self, expression: &str) -> Result<Vec<String>> {
-        if self.graph.has_strict_metric_scope() {
+    fn metric_reference_tokens(&self, expression: &str, owner: &str) -> Result<Vec<String>> {
+        if self.graph.strict_model(owner) {
             let expression = crate::core::replace_model_placeholder(expression, None)?;
             return Ok(semantic_column_references(&expression)?
                 .into_iter()
@@ -2079,7 +2078,7 @@ impl<'a> SqlGenerator<'a> {
         exprs.extend(window_refs.iter().map(String::as_str));
 
         for expr in &exprs {
-            self.collect_models_from_sql_references(expr, models)?;
+            self.collect_models_from_sql_references(expr, &metric_ref.model, models)?;
         }
 
         if metric.r#type == MetricType::Simple {
@@ -2088,7 +2087,7 @@ impl<'a> SqlGenerator<'a> {
         }
 
         for expr in exprs {
-            for token in self.metric_reference_tokens(expr)? {
+            for token in self.metric_reference_tokens(expr, &metric_ref.model)? {
                 let token = token.as_str();
                 if Self::is_sql_keyword_or_function(token) {
                     continue;
@@ -2118,9 +2117,10 @@ impl<'a> SqlGenerator<'a> {
     fn collect_models_from_sql_references(
         &self,
         expr: &str,
+        owner: &str,
         models: &mut HashSet<String>,
     ) -> Result<()> {
-        if self.graph.has_strict_metric_scope() {
+        if self.graph.strict_model(owner) {
             let expr = crate::core::replace_model_placeholder(expr, None)?;
             for column in semantic_column_references(&expr)? {
                 if let Some(model) = column.model {
@@ -2399,7 +2399,7 @@ impl<'a> SqlGenerator<'a> {
         deps: &mut HashSet<(String, String, bool)>,
         visiting: &mut HashSet<(String, String, bool)>,
     ) -> Result<()> {
-        for token in self.metric_reference_tokens(expr)? {
+        for token in self.metric_reference_tokens(expr, default_model)? {
             let token = token.as_str();
             let Some((model, name, graph_metric)) =
                 self.resolve_metric_reference_location(token, default_model)?
@@ -2438,7 +2438,7 @@ impl<'a> SqlGenerator<'a> {
 
         let metric = self.metric_for_ref(metric_ref)?;
 
-        if self.graph.has_strict_metric_scope() && metric.r#type == MetricType::Derived {
+        if self.graph.strict_model(&metric_ref.model) && metric.r#type == MetricType::Derived {
             let expression = self.imported_calculation_expression(metric, &metric_ref.model)?;
             let expression =
                 crate::core::replace_model_placeholder(&expression, Some(&metric_ref.model))?;
@@ -2476,7 +2476,7 @@ impl<'a> SqlGenerator<'a> {
                 )?;
             }
             MetricType::Derived => {
-                for token in self.metric_reference_tokens(metric.sql_expr())? {
+                for token in self.metric_reference_tokens(metric.sql_expr(), &metric_ref.model)? {
                     let token = token.as_str();
                     let Some((model, name, graph_metric)) =
                         self.resolve_metric_reference_location(token, &metric_ref.model)?
@@ -3285,7 +3285,7 @@ impl<'a> SqlGenerator<'a> {
                         .to_string(),
                 ));
             }
-            if self.graph.has_strict_metric_scope() {
+            if self.graph.strict_model(&conversion_metric_ref.model) {
                 return self.generate_scoped_conversion(
                     query,
                     conversion_metric_ref,
@@ -3319,7 +3319,7 @@ impl<'a> SqlGenerator<'a> {
                         .to_string(),
                 ));
             }
-            if self.graph.has_strict_metric_scope() {
+            if self.graph.strict_model(&cohort_metric_ref.model) {
                 return self.generate_scoped_cohort(query, cohort_metric_ref, dimension_refs);
             }
             return self.generate_cohort_query(
@@ -5357,9 +5357,25 @@ impl<'a> SqlGenerator<'a> {
         dimension_refs: &[DimensionRef],
         filter_columns: &HashSet<String>,
     ) -> bool {
-        // Like Python, rollup_join is a local rollup. Declared build ranges
-        // are metadata except for the fresh-source split of a lambda rollup.
+        // Native lambdas without a boundary read the materialized batch.
+        // Cube live unions must cover the fresh source, and composed Cube
+        // joins cannot be replaced with a single local rollup.
+        let cube_import = preagg
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.pointer("/cube/imported"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         if preagg.preagg_type == crate::core::PreAggregationType::OriginalSql
+            || (cube_import && preagg.preagg_type == crate::core::PreAggregationType::RollupJoin)
+            || (cube_import
+                && preagg.union_with_source_data
+                && (preagg.preagg_type != crate::core::PreAggregationType::Lambda
+                    || preagg
+                        .build_range_end
+                        .as_deref()
+                        .is_none_or(|end| end.trim().is_empty())
+                    || preagg.time_dimension.is_none()))
             || !preagg.has_unique_output_names()
             || preagg.sql.is_some()
             || preagg.time_dimension.is_some() != preagg.granularity.is_some()
@@ -6832,13 +6848,13 @@ impl<'a> SqlGenerator<'a> {
 
         let alias = self.model_alias(&model_name);
         let expanded = match metric.r#type {
-            MetricType::Conversion if self.graph.has_strict_metric_scope() => {
+            MetricType::Conversion if self.graph.strict_model(&model_name) => {
                 return Err(SqlctxError::UnsupportedSemanticFeatures {
                     capabilities: vec!["metric.conversion_wrapper".into()],
                 });
             }
             MetricType::Retention => return Err(retention::unsupported("wrapped_metric")),
-            MetricType::Cohort if self.graph.has_strict_metric_scope() => {
+            MetricType::Cohort if self.graph.strict_model(&model_name) => {
                 return Err(SqlctxError::UnsupportedSemanticFeatures {
                     capabilities: vec!["metric.cohort_wrapper".into()],
                 });
@@ -6909,7 +6925,7 @@ impl<'a> SqlGenerator<'a> {
         default_model: &str,
         visited: &mut HashSet<(String, String, bool)>,
     ) -> Result<String> {
-        if self.graph.has_strict_metric_scope() {
+        if self.graph.strict_model(default_model) {
             return self.expand_strict_derived_metric(expr, default_model, visited);
         }
         if Self::is_inline_aggregate_expression(expr) {
@@ -8239,6 +8255,23 @@ mod tests {
             let sql = SqlGenerator::new(&graph).generate(&query).unwrap();
             assert!(!sql.contains("used_preagg=true"), "{sql}");
         }
+    }
+
+    #[test]
+    fn native_lambda_without_cutoff_uses_materialized_batch() {
+        let mut model = rollup_model();
+        let rollup = &mut model.pre_aggregations[0];
+        rollup.preagg_type = crate::core::PreAggregationType::Lambda;
+        rollup.union_with_source_data = true;
+        rollup.build_range_end = None;
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        let query = SemanticQuery::new()
+            .with_metrics(vec!["orders.revenue".into()])
+            .with_use_preaggregations(true);
+        let sql = SqlGenerator::new(&graph).generate(&query).unwrap();
+        assert!(sql.contains("used_preagg=true"), "{sql}");
+        assert!(!sql.contains("UNION ALL"), "{sql}");
     }
 
     #[test]

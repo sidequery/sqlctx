@@ -23,8 +23,8 @@ pub(crate) mod catalogs;
 mod dates;
 pub(crate) mod dialects;
 mod fragments;
-mod inheritance;
-mod literals;
+pub(crate) mod inheritance;
+pub(crate) mod literals;
 pub(crate) mod policies;
 pub(crate) mod required_filters;
 
@@ -102,7 +102,7 @@ pub(crate) fn with_semantic_stack<T: Send>(
         // spawning and joining an OS thread for each synchronous bridge call.
         #[cfg(feature = "python")]
         {
-            stacker::grow(16 * 1024 * 1024, || {
+            stacker::maybe_grow(2 * 1024 * 1024, 16 * 1024 * 1024, || {
                 SEMANTIC_WORKER.set(true);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
                 SEMANTIC_WORKER.set(false);
@@ -1710,9 +1710,11 @@ fn prepare_query_expressions(
             // planners and table calculations bind these names before rendering
             // SQL identifiers; quoting here changes the lookup key.
             let render_reference = |reference: &str| {
-                // A selected name bypasses dialect parsing. Carry PostgreSQL's
-                // default NULL ordering through the DuckDB intermediate plan.
+                // Selected names bypass transpilation. Pin source defaults
+                // before any specialized planner consumes this order.
                 let suffix = match (dialect, suffix.as_str()) {
+                    (source, "DESC") if dialects::sorts_nulls_low(source) => "DESC NULLS LAST",
+                    (source, "" | "ASC") if dialects::sorts_nulls_low(source) => "ASC NULLS FIRST",
                     (DialectType::PostgreSQL, "DESC") => "DESC NULLS FIRST",
                     (DialectType::PostgreSQL, "" | "ASC") => "ASC NULLS LAST",
                     (_, other) => other,

@@ -57,7 +57,11 @@ fn definition(
         .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| invalid(catalog, format!("Unknown {catalog} entry '{name}'")))?;
-    if visibility && entry.get("visibility").is_some_and(|v| v != "public") {
+    if visibility
+        && entry
+            .get("visibility")
+            .is_some_and(|v| !v.is_null() && v != "public")
+    {
         return Err(invalid(catalog, format!("'{name}' is not public")));
     }
     for field in DESCRIPTIVE_FIELDS {
@@ -539,7 +543,11 @@ fn bind_columns(
             let mut names = BTreeSet::new();
             let locals = if fields.len() == 1 && fields.contains_key("select") {
                 local_sources(&fields["select"], &mut names);
-                Some(&names)
+                if names.is_empty() {
+                    locals
+                } else {
+                    Some(&names)
+                }
             } else {
                 locals
             };
@@ -677,4 +685,37 @@ pub(super) fn qualify(query: &mut QueryInput, graph: &SemanticGraph) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_less_correlated_subquery_binds_outer_columns() {
+        let scope = Scope {
+            base: "orders",
+            metric: &|_| false,
+            model: &|name| name == "orders",
+            quote_base: true,
+        };
+        let expr = parse_field("EXISTS (SELECT 1 WHERE secret_col = 'x')", false).unwrap();
+        let mut refs = BTreeSet::new();
+        let rendered = render_field(expr, &scope, &mut refs).unwrap();
+        assert!(
+            refs.contains("orders.secret_col"),
+            "expected orders.secret_col in {refs:?} (rendered: {rendered})"
+        );
+    }
+
+    #[test]
+    fn explore_definition_accepts_explicit_null_visibility() {
+        let entries = vec![serde_json::json!({
+            "name": "sales",
+            "model": "orders",
+            "visibility": null
+        })];
+        let explore = definition(&entries, "explores", "sales", true).unwrap();
+        assert_eq!(explore.get("name").and_then(Value::as_str), Some("sales"));
+    }
 }

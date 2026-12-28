@@ -46,6 +46,7 @@ impl Segment {
 
 /// Only rewrite unquoted Cube qualifiers. Tokenizer spans count characters,
 /// so a non-ASCII literal before a reference must not shift the replacement.
+/// Supports both `${CUBE}.col` / `{CUBE}.col` and in-brace `${CUBE.col}` / `{CUBE.col}`.
 pub(crate) fn rewrite_cube_qualifier(sql: &str, cube_name: &str, owner: Option<&str>) -> String {
     use polyglot_sql::{dialects::Dialect, DialectType, TokenType};
     if !sql.contains('{') {
@@ -55,25 +56,62 @@ pub(crate) fn rewrite_cube_qualifier(sql: &str, cube_name: &str, owner: Option<&
         return sql.to_owned();
     };
     let mut chars: Vec<_> = sql.chars().collect();
-    for window in tokens.windows(4).rev() {
-        if window[0].token_type != TokenType::LBrace
-            || !(window[1].text == "CUBE" || window[1].text == cube_name)
-            || window[2].token_type != TokenType::RBrace
-            || window[3].token_type != TokenType::Dot
-            || window[2].span.end - window[0].span.start != window[1].text.chars().count() + 2
-        {
-            continue;
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].token_type == TokenType::LBrace {
+            // Form 1: ${CUBE}.col or {CUBE}.col (4 tokens: `{`, ident, `}`, `.`)
+            if i + 3 < tokens.len()
+                && (tokens[i + 1].text == "CUBE" || tokens[i + 1].text == cube_name)
+                && tokens[i + 2].token_type == TokenType::RBrace
+                && tokens[i + 3].token_type == TokenType::Dot
+                && tokens[i + 2].span.end - tokens[i].span.start
+                    == tokens[i + 1].text.chars().count() + 2
+            {
+                let mut start = tokens[i].span.start;
+                if start > 0 && chars[start - 1] == '$' {
+                    start -= 1;
+                }
+                let end = if owner.is_some() {
+                    tokens[i + 2].span.end
+                } else {
+                    tokens[i + 3].span.end
+                };
+                replacements.push((start, end, owner.unwrap_or_default().to_owned()));
+                i += 4;
+                continue;
+            }
+            // Form 2: ${CUBE.col} or {CUBE.col} (5 tokens: `{`, ident, `.`, col, `}`)
+            if i + 4 < tokens.len()
+                && (tokens[i + 1].text == "CUBE" || tokens[i + 1].text == cube_name)
+                && tokens[i + 2].token_type == TokenType::Dot
+                && matches!(
+                    tokens[i + 3].token_type,
+                    TokenType::Var | TokenType::Identifier | TokenType::QuotedIdentifier
+                )
+                && tokens[i + 4].token_type == TokenType::RBrace
+            {
+                let mut start = tokens[i].span.start;
+                if start > 0 && chars[start - 1] == '$' {
+                    start -= 1;
+                }
+                let end = tokens[i + 4].span.end;
+                let col_raw: String = chars[tokens[i + 3].span.start..tokens[i + 3].span.end]
+                    .iter()
+                    .collect();
+                let replacement = match owner {
+                    Some(alias) => format!("{alias}.{col_raw}"),
+                    None => col_raw,
+                };
+                replacements.push((start, end, replacement));
+                i += 5;
+                continue;
+            }
         }
-        let mut start = window[0].span.start;
-        if start > 0 && chars[start - 1] == '$' {
-            start -= 1;
-        }
-        let end = if owner.is_some() {
-            window[2].span.end
-        } else {
-            window[3].span.end
-        };
-        chars.splice(start..end, owner.unwrap_or_default().chars());
+        i += 1;
+    }
+    for (start, end, replacement) in replacements.into_iter().rev() {
+        chars.splice(start..end, replacement.chars());
     }
     chars.into_iter().collect()
 }
@@ -103,6 +141,18 @@ mod tests {
         assert_eq!(
             segment.get_sql("o"),
             "o.x = '${CUBE}.x' AND o.y = '{model}.y' /* ${CUBE}.z */"
+        );
+    }
+
+    #[test]
+    fn segment_rewrites_in_brace_cube_column_syntax() {
+        let segment = Segment::new(
+            "in_brace",
+            "${CUBE.status} = 'open' AND {CUBE.tier} = '${CUBE.tier}'",
+        );
+        assert_eq!(
+            segment.get_sql("orders"),
+            "orders.status = 'open' AND orders.tier = '${CUBE.tier}'"
         );
     }
 }

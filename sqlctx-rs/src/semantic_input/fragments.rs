@@ -55,6 +55,24 @@ fn validate_nodes(root: &Expression, path: &str) -> Result<()> {
                     "Query expressions cannot introduce physical data sources",
                 ));
             }
+            Expression::From(from) => {
+                if from.expressions.iter().any(|source| {
+                    !matches!(source, Expression::Subquery(_) | Expression::Values(_))
+                }) {
+                    return Err(super::invalid(
+                        path,
+                        "Query expressions cannot introduce physical data sources",
+                    ));
+                }
+            }
+            Expression::Join(join) => {
+                if !matches!(join.this, Expression::Subquery(_) | Expression::Values(_)) {
+                    return Err(super::invalid(
+                        path,
+                        "Query expressions cannot introduce physical data sources",
+                    ));
+                }
+            }
             Expression::Select(select) if select.into.is_some() => {
                 return Err(super::invalid(
                     path,
@@ -227,6 +245,8 @@ mod tests {
                 "EXISTS (SELECT 1 FROM secret_table)",
                 "events.user_id IN (SELECT user_id FROM events_raw)",
                 "EXISTS (SELECT 1 FROM read_csv('/tmp/private.csv'))",
+                "EXISTS (SELECT 1 FROM '/tmp/private.parquet' WHERE secret LIKE 'a%')",
+                "EXISTS (SELECT 1 FROM (SELECT 1) AS a JOIN '/tmp/private.parquet' AS b ON TRUE)",
                 "1 = 1 UNION SELECT 1",
                 "1 = 1 ORDER BY 1",
                 "1 = 1; SELECT 2",

@@ -101,8 +101,11 @@ select agg(s.total_quantity) as total_quantity from store_sales s;
 ```
 
 The imported definitions persist in the database. A physical table, view, or
-CTE named `metrics` keeps its ordinary DuckDB meaning. The wrapped file uses
-the OSI reader. Flat files use the Rust Ossie importer and its offline schema.
+CTE named `metrics` keeps its ordinary DuckDB meaning. The Rust Ossie importer
+validates both formats offline. The upstream `0.1.1` TPC-DS example references
+`ss_ticket_number` in its primary and unique keys but omits the field declaration.
+Before loading that example, add `ss_ticket_number` to `store_sales.fields` with
+the ANSI SQL expression `ss_ticket_number`.
 Draft dataset metrics that require source measure-relation metadata
 (`AGG(source.measure)`) are currently unsupported.
 

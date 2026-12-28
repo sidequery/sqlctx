@@ -9,9 +9,10 @@ The file declares `version: "0.1.1"`. SHA-256:
 Retrieved November 24, 2026. The older `tests/fixtures/osi/tpcds_osi_official.yaml`
 has different bytes and a different declared version; it is not this fixture.
 
-`sqlctx-duckdb/test/test_catalog_host.py` loads this exact file through
-`sqlctx_load_file`, creates matching `tpcds.public` physical sources, and asserts
+`sqlctx-duckdb/test/test_catalog_host.py` creates matching `tpcds.public` physical
+sources and verifies that `sqlctx_load_file` rejects this exact file. Its primary
+and unique keys reference `ss_ticket_number`, which the `store_sales` dataset
+omits from `fields`. The test adds just that field to a temporary copy and checks
 total sales, total profit, joined brand sales, filtered sales, customer lifetime
-value, and store productivity. It repeats
-the queries after reopening the persisted database read-only. CI uses only
-these local bytes; no network is needed.
+value, and store productivity. It repeats the queries after reopening the persisted
+database read-only. CI needs no network access for this fixture.

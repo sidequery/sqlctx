@@ -24,9 +24,11 @@ for the complete invocation.
 `test_catalog_host.py` uses the same environment variables and verifies
 SHOW/DESCRIBE metadata, compatible dimensions, native SELECT, prepared reads,
 transaction rollback, and export/import across restart and read-only connections.
-It also imports unchanged, checksum-pinned upstream Ossie 0.1.1 and 0.3.0.dev0
-TPC-DS files, queries their metrics against seeded physical tables, and repeats
-the results after a read-only reopen. Provenance and licenses live beside the
+It also verifies the checksums of both upstream Ossie TPC-DS examples. The
+0.1.1 example must fail validation because its keys reference an undeclared
+field. The test adds that field to a temporary copy and loads the 0.3.0.dev0
+example unchanged. It queries both models against seeded physical tables and
+repeats the queries after a read-only reopen. Provenance and licenses live beside the
 fixtures under `tests/ossie-fixtures/upstream/{faf5810,d27a6be}`; CI needs no network.
 
 `test_prepared_catalog_host.py` checks rebinding of prepared reads and writes

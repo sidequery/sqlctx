@@ -19,6 +19,20 @@ impl Aggregation {
     }
 }
 
+/// Quote a SQL alias when it is not a plain ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+fn quote_alias_if_needed(name: &str) -> String {
+    let mut chars = name.chars();
+    let is_plain = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if is_plain {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
 pub(crate) fn materialization_sql(
     model: &Model,
     preagg: &PreAggregation,
@@ -59,7 +73,8 @@ pub(crate) fn materialization_sql(
         let Some(sql) = &preagg.sql else {
             return Ok(base);
         };
-        let alias = format!("{}__base", model.name);
+        let raw_alias = format!("{}__base", model.name);
+        let alias = quote_alias_if_needed(&raw_alias);
         let scoped = model.sql.is_some() || !filters.is_empty();
         let bound =
             replace_model_placeholder(sql, Some(if scoped { &alias } else { &from_clause }))?;
@@ -100,8 +115,9 @@ pub(crate) fn materialization_sql(
             return Err(unsupported("window_dimension"));
         }
         let expression = source_expression(time_dim.sql_expr())?;
+        let time_alias = quote_alias_if_needed(&format!("{time_dimension}_{granularity}"));
         select_exprs.push(format!(
-            "DATE_TRUNC('{granularity}', {expression}) as {time_dimension}_{granularity}"
+            "DATE_TRUNC('{granularity}', {expression}) as {time_alias}"
         ));
         group_by_positions.push(select_exprs.len().to_string());
     }
@@ -112,8 +128,9 @@ pub(crate) fn materialization_sql(
         if dim.window.is_some() {
             return Err(unsupported("window_dimension"));
         }
+        let dim_alias = quote_alias_if_needed(dim_name);
         select_exprs.push(format!(
-            "{} as {dim_name}",
+            "{} as {dim_alias}",
             source_expression(dim.sql_expr())?
         ));
         group_by_positions.push(select_exprs.len().to_string());
@@ -180,7 +197,8 @@ pub(crate) fn materialization_sql(
         if measure.agg == Some(Aggregation::CountDistinct) {
             expression = format!("DISTINCT {expression}");
         }
-        select_exprs.push(format!("{aggregate}({expression}) as {measure_name}_raw"));
+        let measure_alias = quote_alias_if_needed(&format!("{measure_name}_raw"));
+        select_exprs.push(format!("{aggregate}({expression}) as {measure_alias}"));
     }
     if select_exprs.is_empty() {
         return Err(unsupported("empty_rollup"));
@@ -413,5 +431,22 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("WHERE (id >= 2)"), "{sql}");
+    }
+
+    #[test]
+    fn special_character_aliases_are_quoted_in_materialization_sql() {
+        let model: Model = serde_json::from_value(serde_json::json!({
+            "name":"orders", "table":"orders", "primary_key":"id",
+            "dimensions":[{"name":"order region", "type":"categorical", "sql":"region"}],
+            "metrics":[{"name":"gross revenue", "agg":"sum", "sql":"amount"}]
+        }))
+        .unwrap();
+        let preagg: PreAggregation = serde_json::from_value(serde_json::json!({
+            "name":"state", "dimensions":["order region"], "measures":["gross revenue"]
+        }))
+        .unwrap();
+        let sql = materialization_sql(&model, &preagg, &[], None).unwrap();
+        assert!(sql.contains("as \"order region\""), "{sql}");
+        assert!(sql.contains("as \"gross revenue_raw\""), "{sql}");
     }
 }

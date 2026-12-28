@@ -1,13 +1,4 @@
-//! Symmetric aggregates for handling fan-out in joins
-//!
-//! Symmetric aggregates prevent double-counting when joins create multiple rows
-//! for a single entity (fan-out). Uses the formula:
-//!
-//! ```sql
-//! SUM(DISTINCT HASH(pk) * multiplier + value) - SUM(DISTINCT HASH(pk) * multiplier)
-//! ```
-//!
-//! This ensures each row from the left side is counted exactly once.
+//! Aggregate each entity once even when a join repeats its row.
 
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +57,7 @@ pub enum SymmetricAggType {
 /// use sqlctx::core::symmetric_agg::{build_symmetric_aggregate_sql, SymmetricAggType, SqlDialect};
 ///
 /// let sql = build_symmetric_aggregate_sql("amount", "order_id", SymmetricAggType::Sum, None, SqlDialect::DuckDB);
-/// assert!(sql.contains("SUM(DISTINCT"));
+/// assert!(sql.contains("LIST(DISTINCT ROW(order_id, amount)"));
 /// ```
 pub fn build_symmetric_aggregate_sql(
     measure_expr: &str,
@@ -97,65 +88,19 @@ pub fn build_symmetric_aggregate_sql_with_key_expr(
     dialect: SqlDialect,
 ) -> String {
     let pk_col = primary_key_expr.to_string();
+    let is_simple_column = !measure_expr.is_empty()
+        && measure_expr != "*"
+        && measure_expr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
     let measure_col = match model_alias {
-        Some(alias) => format!("{alias}.{measure_expr}"),
-        None => measure_expr.to_string(),
+        Some(alias) if is_simple_column => format!("{alias}.{measure_expr}"),
+        _ => measure_expr.to_string(),
     };
-
-    // Dialect-specific hash function and multiplier
-    let (hash_expr, multiplier) = match dialect {
-        SqlDialect::BigQuery => (
-            format!("CAST(FARM_FINGERPRINT(CAST({pk_col} AS STRING)) AS BIGNUMERIC)"),
-            "1000000000000".to_string(),
-        ),
-        SqlDialect::Postgres => (
-            format!("hashtext({pk_col}::text)::numeric"),
-            "1000000000000".to_string(),
-        ),
-        SqlDialect::Snowflake => (
-            format!("HASH({pk_col})::NUMBER(38, 0)"),
-            "1000000000000".to_string(),
-        ),
-        SqlDialect::ClickHouse => (
-            format!("halfMD5(CAST({pk_col} AS String))"),
-            "1000000000000".to_string(),
-        ),
-        SqlDialect::Databricks | SqlDialect::Spark => (
-            format!("xxhash64(CAST({pk_col} AS STRING))"),
-            "1000000000000".to_string(),
-        ),
-        SqlDialect::DuckDB => (
-            format!("HASH({pk_col})::HUGEINT"),
-            "(1::HUGEINT << 40)".to_string(),
-        ),
-    };
-
-    let symmetric_base_expr = format!("({hash_expr} * {multiplier})");
-    // COALESCE the measure to 0 so a NULL value doesn't drop the row from the
-    // value-bearing SUM while its hash term survives in the subtractor SUM, which
-    // would break the cancellation and leave a huge HASH*multiplier in the result.
-    let symmetric_measure_expr = format!("COALESCE({measure_col}, 0)");
 
     match agg_type {
-        SymmetricAggType::Sum => {
-            // SUM(DISTINCT HASH(pk) * multiplier + value) - SUM(DISTINCT HASH(pk) * multiplier)
-            format!(
-                "(SUM(DISTINCT {symmetric_base_expr} + {symmetric_measure_expr}) - \
-                 SUM(DISTINCT {symmetric_base_expr}))"
-            )
-        }
-        SymmetricAggType::Avg => {
-            // Sum (NULL-coalesced for the hash trick) divided by the count of entities
-            // that actually have a value. SQL AVG ignores NULLs, so NULL-measure rows
-            // must be excluded from the denominator too, else the coalesced 0 in the
-            // numerator would drag the average down ({10, NULL} -> 5 not 10).
-            let sum_expr = format!(
-                "(SUM(DISTINCT {symmetric_base_expr} + {symmetric_measure_expr}) - \
-                 SUM(DISTINCT {symmetric_base_expr}))"
-            );
-            format!(
-                "{sum_expr} / NULLIF(COUNT(DISTINCT CASE WHEN {measure_col} IS NOT NULL THEN {pk_col} END), 0)"
-            )
+        SymmetricAggType::Sum | SymmetricAggType::Avg => {
+            symmetric_sum_or_avg(&pk_col, &measure_col, agg_type, dialect)
         }
         SymmetricAggType::Count => {
             // COUNT(*) has no per-row value to gate on, so count distinct PKs directly.
@@ -173,6 +118,73 @@ pub fn build_symmetric_aggregate_sql_with_key_expr(
         }
         SymmetricAggType::Min => format!("MIN({measure_col})"),
         SymmetricAggType::Max => format!("MAX({measure_col})"),
+    }
+}
+
+fn symmetric_sum_or_avg(
+    key: &str,
+    value: &str,
+    agg_type: SymmetricAggType,
+    dialect: SqlDialect,
+) -> String {
+    let avg = agg_type == SymmetricAggType::Avg;
+    let valid = format!("{key} IS NOT NULL AND {value} IS NOT NULL");
+    // The measure is functionally dependent on the key. Distinct typed pairs
+    // keep equal values from different entities without sacrificing scale.
+    let sum = match dialect {
+        SqlDialect::DuckDB => {
+            let agg = if avg { "AVG" } else { "SUM" };
+            return format!(
+                "LIST_{agg}(LIST_TRANSFORM(LIST(DISTINCT ROW({key}, {value})) \
+                 FILTER (WHERE {key} IS NOT NULL), lambda entity: entity[2]))"
+            );
+        }
+        SqlDialect::ClickHouse => {
+            let agg = if avg { "avg" } else { "sum" };
+            return format!(
+                "arrayReduce('{agg}OrNull', arrayMap(entity -> entity.2, \
+                 groupUniqArrayIf(tuple({key}, {value}), isNotNull({key}) AND isNotNull({value}))))"
+            );
+        }
+        SqlDialect::Snowflake => {
+            // A nonnumeric VARIANT makes the cast fail with a diagnostic if
+            // the fixed-scale accumulator would round an input.
+            format!(
+                "REDUCE(ARRAY_AGG(DISTINCT CASE WHEN {valid} THEN ARRAY_CONSTRUCT({key}, \
+                 IFF({value} <> ROUND({value}, 18), TO_VARIANT('Symmetric aggregate requires at most 18 fractional digits'), \
+                 TO_VARIANT({value}))) END), 0::NUMBER(38, 18), (acc, entity) -> acc + entity[1]::NUMBER(38, 18))"
+            )
+        }
+        SqlDialect::Databricks | SqlDialect::Spark => {
+            // Reserve one digit for addition. Non-ANSI overflow returns NULL
+            // instead of raising, so check that before reducing the next pair.
+            format!(
+                "AGGREGATE(COLLECT_SET(NAMED_STRUCT('k', {key}, 'v', {value})) FILTER (WHERE {valid}), \
+                 CAST(0 AS DECIMAL(37, 18)), (acc, entity) -> CASE WHEN entity.v <> ROUND(entity.v, 18) \
+                 THEN RAISE_ERROR('Symmetric aggregate requires at most 18 fractional digits') \
+                 ELSE COALESCE(CAST(acc + CAST(entity.v AS DECIMAL(37, 18)) AS DECIMAL(37, 18)), \
+                 RAISE_ERROR('Symmetric aggregate decimal overflow')) END)"
+            )
+        }
+        SqlDialect::BigQuery | SqlDialect::Postgres => {
+            let (hash, numeric) = if dialect == SqlDialect::BigQuery {
+                (format!("(CAST(FARM_FINGERPRINT(CAST({key} AS STRING)) AS BIGNUMERIC) * CAST(1000000000000 AS BIGNUMERIC))"), "BIGNUMERIC")
+            } else {
+                (
+                    format!("(hashtextextended({key}::text, 0)::numeric * 1000000000000::numeric)"),
+                    "NUMERIC",
+                )
+            };
+            format!(
+                "(SUM(DISTINCT CASE WHEN {valid} THEN {hash} + CAST({value} AS {numeric}) END) \
+                 - SUM(DISTINCT CASE WHEN {valid} THEN {hash} END))"
+            )
+        }
+    };
+    if avg {
+        format!("{sum} / NULLIF(COUNT(DISTINCT CASE WHEN {value} IS NOT NULL THEN {key} END), 0)")
+    } else {
+        format!("CASE WHEN COUNT(CASE WHEN {valid} THEN 1 END) = 0 THEN NULL ELSE {sum} END")
     }
 }
 
@@ -199,10 +211,9 @@ mod tests {
             None,
             SqlDialect::DuckDB,
         );
-        assert!(sql.contains("SUM(DISTINCT"));
-        assert!(sql.contains("HASH(order_id)::HUGEINT"));
-        assert!(sql.contains("+ COALESCE(amount, 0)"));
-        assert!(sql.contains("(1::HUGEINT << 40)"));
+        assert!(sql.contains("LIST_SUM(LIST_TRANSFORM(LIST(DISTINCT ROW(order_id, amount))"));
+        assert!(sql.contains("FILTER (WHERE order_id IS NOT NULL)"));
+        assert!(!sql.contains("CAST("));
     }
 
     #[test]
@@ -216,7 +227,7 @@ mod tests {
         );
         assert!(sql.contains("o.order_id"));
         assert!(sql.contains("o.amount"));
-        assert!(sql.contains("NULLIF(COUNT(DISTINCT"));
+        assert!(sql.contains("LIST_AVG(LIST_TRANSFORM(LIST(DISTINCT ROW(o.order_id, o.amount))"));
     }
 
     #[test]
@@ -303,7 +314,114 @@ mod tests {
             Some("o"),
             SqlDialect::DuckDB,
         );
-        assert!(sql.contains("HASH(CONCAT("));
-        assert!(sql.contains("+ COALESCE(o.amount, 0)"));
+        assert!(sql.contains("LIST(DISTINCT ROW(CONCAT("));
+        assert!(sql.contains("), o.amount)) FILTER"));
+    }
+
+    #[test]
+    fn test_symmetric_sum_uses_exact_decimals_and_null_semantics() {
+        let pg = build_symmetric_aggregate_sql(
+            "amount",
+            "order_id",
+            SymmetricAggType::Sum,
+            None,
+            SqlDialect::Postgres,
+        );
+        assert!(pg.contains("hashtextextended"), "{pg}");
+        assert!(pg.contains("AS NUMERIC"), "{pg}");
+
+        let ch = build_symmetric_aggregate_sql(
+            "amount",
+            "order_id",
+            SymmetricAggType::Sum,
+            None,
+            SqlDialect::ClickHouse,
+        );
+        assert!(
+            ch.contains("groupUniqArrayIf(tuple(order_id, amount)"),
+            "{ch}"
+        );
+        assert!(ch.contains("sumOrNull"), "{ch}");
+
+        for dialect in [
+            SqlDialect::Spark,
+            SqlDialect::Databricks,
+            SqlDialect::Snowflake,
+        ] {
+            for agg in [SymmetricAggType::Sum, SymmetricAggType::Avg] {
+                let sql = build_symmetric_aggregate_sql("amount", "order_id", agg, None, dialect);
+                assert!(sql.contains("at most 18 fractional digits"), "{sql}");
+                assert!(
+                    sql.contains("order_id IS NOT NULL AND amount IS NOT NULL"),
+                    "{sql}"
+                );
+                if dialect == SqlDialect::Snowflake {
+                    assert!(
+                        sql.contains("ARRAY_CONSTRUCT(order_id, IFF(amount <> ROUND(amount, 18)"),
+                        "{sql}"
+                    );
+                } else {
+                    assert!(
+                        sql.contains("COLLECT_SET(NAMED_STRUCT('k', order_id, 'v', amount))"),
+                        "{sql}"
+                    );
+                    assert!(sql.contains("entity.v <> ROUND(entity.v, 18)"), "{sql}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "adbc-exec")]
+    #[test]
+    fn symmetric_decimal_fanout_matches_source_in_duckdb() {
+        use crate::{execute_with_adbc, AdbcExecutionRequest, AdbcValue};
+
+        let Ok(driver) = std::env::var("SQLCTX_TEST_ADBC_DUCKDB_DRIVER") else {
+            return;
+        };
+        let aggregate = |agg| {
+            build_symmetric_aggregate_sql("amount", "order_id", agg, Some("o"), SqlDialect::DuckDB)
+        };
+        let sum = aggregate(SymmetricAggType::Sum);
+        let avg = aggregate(SymmetricAggType::Avg);
+        let sql = format!(
+            "with orders as (
+                select order_id, cast(amount as decimal(12, 6)) as amount
+                from (values (1, 0.00001), (2, 0.00001), (3, -0.000003), (4, null)) t(order_id, amount)
+            ), actual as (
+                select {sum} as total, {avg} as mean from orders o
+                join (values (1), (1), (2), (3), (3), (3), (4)) items(order_id) using (order_id)
+            ), expected as (
+                select sum(amount) as total, avg(amount) as mean from orders
+            ), missing as (
+                select {sum} as total, {avg} as mean from orders o where amount is null
+            )
+            select actual.total = expected.total, actual.mean = expected.mean,
+                   missing.total is null, missing.mean is null
+            from actual, expected, missing"
+        );
+        let result = execute_with_adbc(AdbcExecutionRequest {
+            driver,
+            sql,
+            uri: None,
+            entrypoint: Some("duckdb_adbc_init".to_string()),
+            database_options: vec![],
+            connection_options: vec![],
+        })
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![AdbcValue::Bool(true); 4]]);
+    }
+
+    #[test]
+    fn test_symmetric_sum_expression_not_prefixed_with_alias() {
+        let sql = build_symmetric_aggregate_sql(
+            "price * quantity",
+            "order_id",
+            SymmetricAggType::Sum,
+            Some("o"),
+            SqlDialect::DuckDB,
+        );
+        assert!(!sql.contains("o.price * quantity"), "{sql}");
+        assert!(sql.contains("price * quantity"), "{sql}");
     }
 }

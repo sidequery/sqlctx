@@ -4,6 +4,7 @@
 //! operation validates a private graph and returns a candidate for the host to
 //! publish atomically. Failed operations have no observable mutation.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -43,6 +44,12 @@ struct Snapshot {
     models: Vec<Model>,
     #[serde(default)]
     metrics: Vec<Metric>,
+    // Scope belongs to the imported declarations, not to the whole catalog.
+    // A scoped metric without a dataset owner is a model-level calculation.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    scoped_models: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    scoped_metrics: BTreeMap<String, Option<String>>,
     #[serde(default)]
     parameters: Vec<Parameter>,
     #[serde(default)]
@@ -75,6 +82,21 @@ impl Snapshot {
             version: 1,
             models: graph.models().cloned().collect(),
             metrics: graph.graph_metrics().cloned().collect(),
+            scoped_models: graph
+                .models()
+                .filter(|model| graph.strict_model(&model.name))
+                .map(|model| model.name.clone())
+                .collect(),
+            scoped_metrics: graph
+                .graph_metrics()
+                .filter(|metric| graph.strict_metric(&metric.name))
+                .map(|metric| {
+                    (
+                        metric.name.clone(),
+                        graph.metric_owner(&metric.name).map(str::to_owned),
+                    )
+                })
+                .collect(),
             parameters: graph.parameters().cloned().collect(),
             table_calculations: graph.table_calculations().cloned().collect(),
             metadata: graph.metadata().cloned(),
@@ -109,6 +131,35 @@ impl Snapshot {
         for model in self.models {
             graph.add_model(model).map_err(|e| e.to_string())?;
         }
+        if !self.scoped_models.is_empty() || !self.scoped_metrics.is_empty() {
+            // Even an all-Ossie snapshot can gain native declarations later.
+            // Preserve explicit scopes without inferring them from user metadata.
+            if self
+                .scoped_models
+                .iter()
+                .any(|name| graph.get_model(name).is_none())
+                || self
+                    .scoped_metrics
+                    .keys()
+                    .any(|name| graph.get_metric(name).is_none())
+            {
+                return Err("catalog scope references a missing declaration".into());
+            }
+            let owners = self
+                .scoped_metrics
+                .iter()
+                .filter_map(|(name, owner)| {
+                    owner.as_ref().map(|owner| (name.clone(), owner.clone()))
+                })
+                .collect();
+            graph
+                .set_mixed_metric_scopes(
+                    owners,
+                    self.scoped_models.into_iter().collect(),
+                    self.scoped_metrics.into_keys().collect(),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         for metric in graph.graph_metrics() {
             graph
                 .validate_metric_dependencies(metric)
@@ -129,8 +180,10 @@ impl Snapshot {
             )?;
             self.models
                 .retain(|current| !current.name.eq_ignore_ascii_case(&model.name));
+            self.scoped_models.remove(&model.name);
             self.models.push(model);
         }
+        self.scoped_models.extend(incoming.scoped_models);
         for metric in incoming.metrics {
             check_import_name(
                 "metric",
@@ -139,8 +192,10 @@ impl Snapshot {
             )?;
             self.metrics
                 .retain(|current| !current.name.eq_ignore_ascii_case(&metric.name));
+            self.scoped_metrics.remove(&metric.name);
             self.metrics.push(metric);
         }
+        self.scoped_metrics.extend(incoming.scoped_metrics);
         for parameter in incoming.parameters {
             check_import_name(
                 "parameter",
@@ -432,6 +487,7 @@ fn drop_definition(
             _ => unreachable!(),
         }
     } else {
+        snapshot.scoped_models.remove(&target_model.name);
         snapshot.models.remove(index);
     }
     restrict_drop(&snapshot, &target_model, target_field.as_deref())?;
@@ -1203,7 +1259,11 @@ fn apply_on_semantic_worker(
     }
     // Reconstruct before publishing so source replacements are checked against
     // every persisted view selection, including nested views.
-    let graph = Snapshot::from_graph(&state.graph).into_graph()?;
+    let mut candidate = Snapshot::from_graph(&state.graph);
+    if let ("model", true, Some(name)) = (operation, replace, &state.active_model) {
+        candidate.scoped_models.remove(name);
+    }
+    let graph = candidate.into_graph()?;
     let snapshot =
         serde_json::to_string(&Snapshot::from_graph(&graph)).map_err(|e| e.to_string())?;
     Ok((snapshot, state.active_model.unwrap_or_default()))
@@ -2208,6 +2268,87 @@ sql_metrics: |
         let graph = Snapshot::parse(&merged).unwrap().into_graph().unwrap();
         assert_eq!(graph.metadata().unwrap()["owner"], "finance");
         assert_eq!(graph.metadata().unwrap()["department"], "analytics");
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_imported_scopes_across_native_edits() {
+        let imported = r#"
+version: 0.3.0.dev0
+name: reporting
+datasets:
+  - name: expenses
+    source: raw_expenses
+    fields:
+      - {name: amount, expression: {sql: amount}}
+    metrics:
+      - {name: total, expression: {sql: "SUM(amount)"}}
+  - name: unused
+    source: raw_unused
+    fields:
+      - {name: id, expression: {sql: id}}
+metrics:
+  - {name: overall, expression: {sql: "SUM(expenses.amount)"}}
+"#;
+        let (snapshot, _) = load_sources("", &[("report.yml", imported)], false).unwrap();
+        let (snapshot, _) = apply_ffi(
+            &snapshot,
+            "",
+            "model",
+            "MODEL (name orders, table raw_orders, primary_key id);",
+            false,
+        )
+        .unwrap();
+        let graph = Snapshot::parse(&snapshot).unwrap().into_graph().unwrap();
+        assert!(graph.strict_model("expenses"));
+        assert!(!graph.strict_model("orders"));
+        assert!(graph.strict_metric("overall"));
+        assert_eq!(graph.metric_owner("overall"), None);
+        assert!(graph.strict_metric("expenses.total"));
+        assert_eq!(graph.metric_owner("expenses.total"), Some("expenses"));
+
+        let (replaced, _) = apply_ffi(
+            &snapshot,
+            "",
+            "model",
+            "MODEL (name unused, table new_rows, primary_key id);",
+            true,
+        )
+        .unwrap();
+        let graph = Snapshot::parse(&replaced).unwrap().into_graph().unwrap();
+        assert!(!graph.strict_model("unused"));
+        assert!(graph.strict_model("expenses"));
+
+        let (dropped, _) = apply_ffi(&snapshot, "", "drop_model", r#"["unused"]"#, false).unwrap();
+        let reopened = Snapshot::parse(&dropped).unwrap();
+        assert!(!reopened.scoped_models.contains("unused"));
+        assert!(reopened.scoped_models.contains("expenses"));
+        assert!(apply_ffi(&snapshot, "", "drop_model", r#"["expenses"]"#, false).is_err());
+    }
+
+    #[test]
+    fn native_snapshot_replacement_clears_scope_and_owner_without_using_metadata() {
+        let mut model = Model::new("orders", "id").with_table("raw_orders");
+        model.metadata = Some(serde_json::json!({"ossie_scope_name":"user_label"}));
+        let mut metric = Metric::derived("total", "SUM(orders.amount)");
+        metric.metadata = Some(serde_json::json!({"ossie_expression_dialect":"ANSI_SQL"}));
+        let mut graph = SemanticGraph::new();
+        graph.add_model(model).unwrap();
+        graph.add_metric_unvalidated(metric).unwrap();
+        let native = serde_json::to_string(&Snapshot::from_graph(&graph)).unwrap();
+        assert!(!native.contains("scoped_metrics"));
+        assert!(!native.contains("scoped_models"));
+        graph
+            .set_metric_scopes(std::collections::HashMap::from([(
+                "total".into(),
+                "orders".into(),
+            )]))
+            .unwrap();
+        let scoped = serde_json::to_string(&Snapshot::from_graph(&graph)).unwrap();
+        let (replaced, _) = apply_ffi(&scoped, "", "import", &native, false).unwrap();
+        let graph = Snapshot::parse(&replaced).unwrap().into_graph().unwrap();
+        assert!(!graph.strict_model("orders"));
+        assert!(!graph.strict_metric("total"));
+        assert_eq!(graph.metric_owner("total"), None);
     }
 
     #[test]
