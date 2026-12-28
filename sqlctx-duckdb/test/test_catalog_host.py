@@ -552,9 +552,27 @@ def test_upstream_ossie_file_metrics_and_reopen(tmp_path, pin, checksum, dataset
         / pin
         / "examples/tpcds_semantic_model.yaml"
     )
-    # Keep the upstream bytes unchanged, including physical source catalog names.
-    assert hashlib.sha256(fixture.read_bytes()).hexdigest() == checksum
+    upstream = fixture.read_bytes()
+    assert hashlib.sha256(upstream).hexdigest() == checksum
     database = tmp_path / "tpcds.duckdb"
+    setup = TPCDS_SETUP
+    if pin == "faf5810":
+        # The upstream primary and unique keys reference ss_ticket_number.
+        # The physical column exists, but Ossie requires a declared field too.
+        execute(
+            f"select * from sqlctx_load_file({literal(str(fixture))});",
+            setup=setup,
+            database=database,
+            error="ossie.semantic.dataset.key_field_unknown",
+        )
+        setup = ""
+        fixture = tmp_path / "tpcds_semantic_model.yaml"
+        fields = b"        fields:\n"
+        ticket = (
+            b"          - name: ss_ticket_number\n"
+            b"            expression: {dialects: [{dialect: ANSI_SQL, expression: ss_ticket_number}]}\n"
+        )
+        fixture.write_bytes(upstream.replace(fields, fields + ticket, 1))
     query = """
         select total_sales, total_profit from metrics;
         select item.i_brand, sales_by_brand from metrics order by item.i_brand;
@@ -572,7 +590,7 @@ def test_upstream_ossie_file_metrics_and_reopen(tmp_path, pin, checksum, dataset
         query += "\n".join(window_queries)
     results = execute(
         query,
-        setup=TPCDS_SETUP + f"select * from sqlctx_load_file({literal(str(fixture))});",
+        setup=setup + f"select * from sqlctx_load_file({literal(str(fixture))});",
         database=database,
     )
     assert results[0] == [{"total_sales": "65.00", "total_profit": "8.00"}]
