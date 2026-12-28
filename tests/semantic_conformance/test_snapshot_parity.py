@@ -195,6 +195,13 @@ def test_intraday_snapshot_uses_declared_dimension_grain(layer, granularity, exp
     # Day grain preserves both of A's latest-day values (170+180), while a raw
     # timestamp selects only 180. B contributes 80; C/D contribute no value.
     assert result(layer, metrics=["snapshots.closing"]) == [(expected,)]
+    # A requested month partitions that same selection. B's last date falls
+    # in January, leaving only A's balance for February.
+    assert set(result(layer, metrics=["snapshots.closing"], dimensions=["snapshots.day__month"])) == {
+        ("2024-01-01", 260),
+        ("2024-02-01", expected - 80),
+        (None, None),
+    }
 
 
 def test_snapshot_count_and_distinct_count_mask_rows_not_entities(layer):

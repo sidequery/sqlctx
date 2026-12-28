@@ -94,17 +94,13 @@ impl SqlGenerator<'_> {
                 self.population_identifier(&dimension.alias)
             ));
         }
-        // Step predicates refer to physical source columns in the Python contract.
-        // Resolve only owner qualifiers, preserving literals and guarding row scope.
-        let mut physical = model.clone();
-        physical.dimensions.clear();
         let mut inner_metric = metric.clone();
         inner_metric.entity = Some("__funnel_entity".into());
         inner_metric.name = "__funnel_result".into();
         inner_metric.filters.clear();
         let mut inner_steps = Vec::new();
         for (index, step) in steps.iter().enumerate() {
-            let expression = self.conversion_source_expression(&physical, step)?;
+            let expression = self.conversion_source_expression(model, step)?;
             let internal = format!("__funnel_step_{index}");
             projection.push(format!("({expression}) AS {internal}"));
             inner_steps.push(internal);
@@ -178,12 +174,7 @@ impl SqlGenerator<'_> {
         if !order.is_empty() {
             sql.push_str(&format!(" ORDER BY {order}"));
         }
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!(" LIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!(" OFFSET {offset}"));
-        }
+        self.append_limit_offset(&mut sql, query.limit, query.offset, !order.is_empty());
         Ok(sql)
     }
 
@@ -390,12 +381,7 @@ impl SqlGenerator<'_> {
         if !ordering.is_empty() {
             sql.push_str(&format!(" ORDER BY {ordering}"));
         }
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!(" LIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!(" OFFSET {offset}"));
-        }
+        self.append_limit_offset(&mut sql, query.limit, query.offset, !ordering.is_empty());
         Ok(sql)
     }
 }

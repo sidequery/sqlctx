@@ -3849,7 +3849,7 @@ def test_lookml_filtered_multi_column_distinct_folds_around_the_tuple():
     )
     assert (
         LookMLAdapter._fold_complete_sql_filters("COUNT(DISTINCT {model}.uid, {model}.oid)", ["{model}.s = 'x'"])
-        is not None
+        == "COUNT(DISTINCT CASE WHEN {model}.s = 'x' THEN {model}.uid END, CASE WHEN {model}.s = 'x' THEN {model}.oid END)"
     )
     assert LookMLAdapter._fold_complete_sql_filters("COUNT(DISTINCT {model}.uid)", ["{model}.s = 'x'"]) is None
 
@@ -3862,6 +3862,8 @@ view: orders {
   dimension: oid { type: number  sql: ${TABLE}.oid ;; }
   dimension: status { type: string  sql: ${TABLE}.status ;; }
   measure: pairs { type: number  sql: COUNT(DISTINCT (${uid}, ${oid})) ;; filters: [status: "completed"] }
+  measure: comma_pairs { type: number  sql: COUNT(DISTINCT ${uid}, ${oid}) ;; filters: [status: "completed"] }
+  measure: doubled { type: number  sql: 2 * ${comma_pairs} ;; }
 }
 """
     )
@@ -3876,6 +3878,12 @@ view: orders {
     )
     # Only the two 'completed' rows, both (1, 10) -> one distinct pair. Nulling would give 2.
     assert con.execute(sql).fetchall() == [(1,)]
+    # Comma-form COUNT drops a row with any NULL argument, unlike a tuple
+    # whose value is still present. Keep that distinction after folding.
+    con.execute("insert into orders values (4, 3, null, 'completed')")
+    assert con.execute(sql).fetchall() == [(2,)]
+    comma_sql = layer.compile(metrics=["orders.comma_pairs", "orders.doubled"])
+    assert con.execute(comma_sql).fetchall() == [(1, 2)]
 
 
 def test_lookml_complete_measure_own_filter_resolves_renamed_dimension():

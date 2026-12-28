@@ -575,7 +575,8 @@ impl<'a, 'g> Plan<'a, 'g> {
                 })?;
                 let numerator = self.expand(numerator, resolved.context.as_deref())?;
                 let denominator = self.expand(denominator, resolved.context.as_deref())?;
-                format!("({numerator}) / NULLIF(({denominator}), 0)")
+                self.generator
+                    .safe_divide_canonical_sql(&numerator, &denominator)
             }
             MetricType::Derived => {
                 let sql = metric.sql.as_deref().ok_or_else(|| {
@@ -1514,12 +1515,12 @@ fn generate_populations(
         }));
         sql.push_str(&format!("\n{}", generator.emit_expression(&clause)?));
     }
-    if let Some(limit) = query.limit {
-        sql.push_str(&format!("\nLIMIT {limit}"));
-    }
-    if let Some(offset) = query.offset {
-        sql.push_str(&format!("\nOFFSET {offset}"));
-    }
+    generator.append_limit_offset(
+        &mut sql,
+        query.limit,
+        query.offset,
+        !query.order_by.is_empty(),
+    );
     if used_rollup {
         sql.push_str(ROLLUP_MARKER);
     }

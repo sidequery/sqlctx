@@ -3,6 +3,7 @@ import pytest
 
 from sqlctx import SemanticLayer
 from sqlctx.adapters.yardstick import YardstickAdapter
+from tests.engine_helpers import _use_rust
 from tests.queries.yardstick_replay_runtime import replay_runtime
 
 
@@ -247,3 +248,33 @@ def test_joined_visible_set_releases_year_and_preserves_region(year, join, where
         ) == [(2024, expected)]
     finally:
         layer.adapter.close()
+
+
+def test_using_key_owned_by_physical_table_before_measure_view(context_runtime):
+    context_runtime.execute(
+        "create table join_keys(y int); insert into join_keys values (1), (1), (3); "
+        "create view join_metrics as select y, sum(x) as measure m, count(*) as measure n from t"
+    )
+    # The physical table has no declared model schema. Its duplicated key
+    # multiplies joined rows, but each defining fact contributes only once.
+    assert context_runtime.execute(
+        "select y, count(*), aggregate(v.m) from join_keys d join join_metrics v using(y) group by y"
+    ) == [(1, 2, 10)]
+    assert context_runtime.execute(
+        "select y, count(*), aggregate(v.m), aggregate(v.n) from join_keys d "
+        "full join join_metrics v using(y) group by y order by y"
+    ) == [(1, 2, 10, 1), (2, 1, 20, 1), (3, 1, None, 0)]
+
+
+def test_using_key_inferred_from_intermediate_physical_relation():
+    with SemanticLayer(fallback=not _use_rust()) as layer:
+        runtime = replay_runtime(layer, YardstickAdapter())
+        runtime.execute(
+            "create table join_keys(y int); insert into join_keys values (1), (3); "
+            "create table facts(y int, x int); insert into facts values (1, 10), (2, 20); "
+            "create view join_metrics as select y, sum(x) as measure m from facts"
+        )
+        assert runtime.execute(
+            "select y, aggregate(v.m) from (values (0)) a(i) cross join join_keys d "
+            "join join_metrics v using(y) group by y"
+        ) == [(1, 10)]

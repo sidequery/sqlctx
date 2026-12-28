@@ -182,7 +182,9 @@ def test_compile_freezes_sqlctx_relative_date_range():
     sql = _compile(layer, metrics=["events.event_count"], filters=["events.timestamp = 'yesterday'"])
 
     yesterday = (NOW.astimezone().date() - timedelta(days=1)).isoformat()
-    assert f"timestamp = CAST('{yesterday}' AS DATE)" in sql
+    today = NOW.astimezone().date().isoformat()
+    assert f"timestamp >= CAST('{yesterday}' AS DATE)" in sql
+    assert f"timestamp < CAST('{today}' AS DATE)" in sql
 
 
 def test_freezing_can_be_disabled_and_is_off_for_other_dialects():
@@ -251,3 +253,19 @@ def test_current_date_is_left_alone_when_session_timezone_is_unknown():
 
     assert "CURRENT_DATE - INTERVAL '30' DAY" in sql
     assert f"timestamp < {NOW_TZ}" in sql
+
+
+def test_nested_alias_only_shadows_bare_calls_in_its_consumers():
+    sql = (
+        "with stamp as (select current_date as current_date), "
+        "sibling as (select current_date as other_date) "
+        "select current_date, other_date from stamp cross join sibling"
+    )
+    assert freeze(sql) == (
+        "with stamp as (select CAST('2026-10-11' AS DATE) as current_date), "
+        "sibling as (select CAST('2026-10-11' AS DATE) as other_date) "
+        "select current_date, other_date from stamp cross join sibling"
+    )
+    assert freeze("with x(current_timestamp) as (select current_timestamp) select current_timestamp from x") == (
+        f"with x(current_timestamp) as (select {NOW_TZ}) select current_timestamp from x"
+    )

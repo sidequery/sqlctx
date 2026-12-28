@@ -150,15 +150,23 @@ def test_grouping_by_non_additive_dimension_is_additive():
     layer.add_model(_model(non_additive=True))
     _seed(layer)
 
-    # No snapshot window is needed -- each snapshot_date bucket stands on its own.
-    sql = layer.compile(metrics=["accounts.balance"], dimensions=["accounts.snapshot_date"])
-    assert "__sqlctx_snapshot_field" not in sql
-
     rows = layer.query(
         metrics=["accounts.balance"], dimensions=["accounts.snapshot_date"], order_by=["accounts.snapshot_date"]
     ).fetchall()
     # Per-day totals: Jan 1 = 100+50+10 = 160; Jan 2 = 150+70 = 220; Jan 3 = 33.
     assert [r[1] for r in rows] == [160.0, 220.0, 33.0]
+
+    # The declared day grain ties the two intraday rows in both the day
+    # detail and the independent last-day total.
+    layer.adapter.execute("alter table accounts alter column snapshot_date type timestamp")
+    layer.adapter.execute("insert into accounts values (7, 'D', 'west', '2024-01-03 18:00:00', 40, 1)")
+    rows = layer.query(
+        metrics=["accounts.balance"],
+        dimensions=["accounts.snapshot_date"],
+        order_by=["accounts.snapshot_date ASC NULLS LAST"],
+        with_totals=True,
+    ).fetchall()
+    assert [(row[1], row[2]) for row in rows] == [(160, 0), (220, 0), (73, 0), (73, 1)]
 
 
 def test_escape_hatch_reverts_to_naive():

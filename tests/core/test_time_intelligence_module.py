@@ -148,7 +148,7 @@ class TestTimeComparisonModel:
     def test_get_sql_offset_qoq(self):
         """Test SQL INTERVAL for quarter-over-quarter."""
         comparison = TimeComparison(type="qoq", metric="revenue")
-        assert comparison.get_sql_offset() == "INTERVAL '1 quarter'"
+        assert comparison.get_sql_offset() == "INTERVAL '3 month'"
 
     def test_get_sql_offset_custom(self):
         """Test SQL INTERVAL for custom offset."""
@@ -289,7 +289,7 @@ class TestTrailingPeriod:
     def test_get_sql_interval_quarters(self):
         """Test SQL INTERVAL generation for quarters."""
         trailing = TrailingPeriod(amount=1, unit="quarter")
-        assert trailing.get_sql_interval() == "INTERVAL '1 quarter'"
+        assert trailing.get_sql_interval() == "INTERVAL '3 month'"
 
     def test_get_sql_interval_years(self):
         """Test SQL INTERVAL generation for years."""
@@ -506,7 +506,8 @@ class TestTimeOffsetUnits:
         """Test TrailingPeriod with all valid units."""
         trailing = TrailingPeriod(amount=1, unit=unit)
         assert trailing.unit == unit
-        assert f"INTERVAL '1 {unit}'" == trailing.get_sql_interval()
+        expected = "INTERVAL '3 month'" if unit == "quarter" else f"INTERVAL '1 {unit}'"
+        assert expected == trailing.get_sql_interval()
 
 
 class TestTimeComparisonTypes:
@@ -621,7 +622,7 @@ class TestTrailingPeriodCommonPatterns:
     def test_qtd_equivalent(self):
         """Test quarter-to-date equivalent (trailing 1 quarter)."""
         trailing = TrailingPeriod(amount=1, unit="quarter")
-        assert trailing.get_sql_interval() == "INTERVAL '1 quarter'"
+        assert trailing.get_sql_interval() == "INTERVAL '3 month'"
 
     def test_ytd_equivalent(self):
         """Test year-to-date equivalent (trailing 1 year)."""

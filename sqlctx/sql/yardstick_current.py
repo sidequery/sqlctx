@@ -103,8 +103,17 @@ def current_value_sql(
                     # Collect all non-negated BETWEEN bounds so both a narrower
                     # range and kissing ranges (e.g. [2020, 2024] & [2024, 2025])
                     # prove CURRENT once all BETWEEN predicates are applied.
-                    between_lows.append(restore(low, bindings).sql(dialect=dialect))
-                    between_highs.append(restore(high, bindings).sql(dialect=dialect))
+                    # For BETWEEN SYMMETRIC, the effective bounds are LEAST/GREATEST.
+                    low_expr = restore(low, bindings)
+                    high_expr = restore(high, bindings)
+                    if probe.args.get("symmetric"):
+                        eff_low = exp.Least(this=low_expr.copy(), expressions=[high_expr.copy()])
+                        eff_high = exp.Greatest(this=low_expr.copy(), expressions=[high_expr.copy()])
+                        between_lows.append(eff_low.sql(dialect=dialect))
+                        between_highs.append(eff_high.sql(dialect=dialect))
+                    else:
+                        between_lows.append(low_expr.sql(dialect=dialect))
+                        between_highs.append(high_expr.sql(dialect=dialect))
             if values and isinstance(probe, (exp.EQ, exp.NullSafeEQ, exp.In)):
                 # The typed comparison below already enforces this predicate.
                 # Do not duplicate a previous CURRENT capture in the generated SQL.
@@ -112,7 +121,7 @@ def current_value_sql(
                 continue
         restrictions.append(restore(probe, bindings).sql(dialect=dialect))
 
-    if not values and between_lows and dialect == "duckdb":
+    if not values and between_lows:
         values = between_lows
         restrictions.append("(" + " OR ".join(f"__ys_choice.v = ({high})" for high in between_highs) + ")")
         null_safe = False
@@ -122,7 +131,16 @@ def current_value_sql(
     if grouping is not None and not restrictions:
         return grouping
     if dialect != "duckdb":
-        return values[0] if len(set(values)) == 1 else "NULL"
+        if not restrictions:
+            return values[0] if len(set(values)) == 1 else "NULL"
+        union_rows = " UNION ALL ".join(f"SELECT {value} AS v" for value in values)
+        cond_list = (["__ys_choice.v IS NOT NULL"] if not null_safe else []) + restrictions
+        where = " AND ".join(f"({condition})" for condition in cond_list)
+        pick_fn = "any" if dialect == "clickhouse" else "MIN"
+        return (
+            f"(SELECT CASE WHEN COUNT(*) = 1 THEN {pick_fn}(__ys_matches.v) END FROM "
+            f"(SELECT DISTINCT __ys_choice.v FROM ({union_rows}) AS __ys_choice WHERE {where}) AS __ys_matches)"
+        )
 
     # Compare in the database's common type. Casting a decimal to INTEGER
     # rounds it, so only keep values that still compare equal after the cast.

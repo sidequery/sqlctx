@@ -1,7 +1,61 @@
 //! Adapter-provided join kinds retain their declared direction through role paths.
 
-use crate::core::{JoinStep, SemanticGraph};
+use crate::core::{parse_semantic_expression, JoinStep, SemanticGraph};
 use crate::error::{Result, SqlctxError};
+use polyglot_sql::Expression;
+
+// A joined filter can be pushed below a LEFT JOIN and promote it to INNER
+// only if no NULL-extended row can satisfy it. Unknown expressions stay
+// outside the join, where DuckDB can evaluate their actual NULL semantics.
+pub(super) fn rejects_unmatched(filter: &str, owner: &str) -> bool {
+    fn strict(expr: &Expression, owner: &str) -> bool {
+        match expr {
+            Expression::Column(col) => col.table.as_ref().is_some_and(|table| {
+                let name = table.name.as_str();
+                name.strip_suffix("_cte").unwrap_or(name) == owner
+            }),
+            Expression::Paren(inner) => strict(&inner.this, owner),
+            Expression::Cast(cast) | Expression::TryCast(cast) | Expression::SafeCast(cast) => {
+                strict(&cast.this, owner)
+            }
+            Expression::Neg(unary) => strict(&unary.this, owner),
+            Expression::Add(op)
+            | Expression::Sub(op)
+            | Expression::Mul(op)
+            | Expression::Mod(op) => strict(&op.left, owner) || strict(&op.right, owner),
+            _ => false,
+        }
+    }
+
+    fn rejects(expr: &Expression, owner: &str, negated: bool) -> bool {
+        match expr {
+            Expression::Paren(inner) => rejects(&inner.this, owner, negated),
+            Expression::Not(inner) => rejects(&inner.this, owner, !negated),
+            Expression::And(op) | Expression::Or(op) => {
+                let conjunction = matches!(expr, Expression::And(_)) != negated;
+                let left = rejects(&op.left, owner, negated);
+                let right = rejects(&op.right, owner, negated);
+                if conjunction {
+                    left || right
+                } else {
+                    left && right
+                }
+            }
+            Expression::IsNull(test) => test.not != negated && strict(&test.this, owner),
+            Expression::Eq(op)
+            | Expression::Neq(op)
+            | Expression::Lt(op)
+            | Expression::Lte(op)
+            | Expression::Gt(op)
+            | Expression::Gte(op) => strict(&op.left, owner) || strict(&op.right, owner),
+            Expression::Between(range) => strict(&range.this, owner),
+            Expression::In(set) => !set.expressions.is_empty() && strict(&set.this, owner),
+            _ => false,
+        }
+    }
+
+    parse_semantic_expression(filter).is_ok_and(|expr| rejects(&expr, owner, false))
+}
 
 pub(super) fn explicit_join_type(
     graph: &SemanticGraph,
@@ -58,6 +112,26 @@ mod tests {
     use crate::core::{Dimension, Model, Relationship};
     use crate::sql::{SemanticQuery, SqlGenerator};
     use serde_json::json;
+
+    #[test]
+    fn only_null_rejecting_join_filters_are_pushed() {
+        for predicate in [
+            "buyer.label IS NULL",
+            "buyer.label IS DISTINCT FROM 'vip'",
+            "COALESCE(buyer.label, 'none') = 'none'",
+            "buyer.label = 'vip' OR buyer.label IS NULL",
+            "orders.status = 'paid' OR buyer.label = 'vip'",
+        ] {
+            assert!(!rejects_unmatched(predicate, "buyer"), "{predicate}");
+        }
+        for predicate in [
+            "buyer.label IS NOT NULL",
+            "buyer.label = 'vip' OR buyer.label = 'gold'",
+            "buyer.label IS NULL AND buyer.id > 0",
+        ] {
+            assert!(rejects_unmatched(predicate, "buyer"), "{predicate}");
+        }
+    }
 
     fn graph_with_role(how: &str) -> SemanticGraph {
         let mut graph = SemanticGraph::new();

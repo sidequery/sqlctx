@@ -114,6 +114,8 @@ fn validate_nodes(root: &Expression, path: &str) -> Result<()> {
                         | "div"
                         | "eq"
                         | "neq"
+                        | "null_safe_neq"
+                        | "null_safe_eq"
                         | "lt"
                         | "lte"
                         | "gt"
@@ -264,6 +266,8 @@ mod tests {
                 "EXISTS (SELECT 1 WHERE 2 > 1)",
                 "event_type != '; -- FROM secret_table'",
                 "coalesce(user_id, 0) >= 1",
+                "customers.tier IS DISTINCT FROM 'vip'",
+                "customers.tier IS NOT DISTINCT FROM 'vip'",
                 "CASE WHEN user_id > 0 THEN user_id ELSE 0 END > 0",
                 "lower(event_type) = 'signup'",
                 "COUNT(DISTINCT user_id) > 0",

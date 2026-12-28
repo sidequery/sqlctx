@@ -74,7 +74,7 @@ def test_to_range_last_quarter():
 def test_to_range_today():
     """Test converting single day to filter."""
     result = RelativeDateRange.to_range("today", "event_date")
-    assert result == "event_date = CURRENT_DATE"
+    assert result == "event_date >= CURRENT_DATE AND event_date < CURRENT_DATE + 1"
 
 
 def test_is_relative_date():
@@ -109,11 +109,11 @@ def test_bigquery_dialect():
     assert RelativeDateRange.parse("this year", dialect="bigquery") == "DATE_TRUNC(CURRENT_DATE, YEAR)"
     assert (
         RelativeDateRange.parse("last month", dialect="bigquery")
-        == "DATE_TRUNC(CURRENT_DATE, MONTH) - INTERVAL '1 month'"
+        == "DATE_TRUNC(CURRENT_DATE, MONTH) - INTERVAL 1 MONTH"
     )
 
-    # Simple patterns don't use DATE_TRUNC, should be unchanged
-    assert RelativeDateRange.parse("last 7 days", dialect="bigquery") == "CURRENT_DATE - 7"
+    # Simple patterns use BigQuery INTERVAL N DAY syntax
+    assert RelativeDateRange.parse("last 7 days", dialect="bigquery") == "CURRENT_DATE - INTERVAL 7 DAY"
     assert RelativeDateRange.parse("today", dialect="bigquery") == "CURRENT_DATE"
 
 

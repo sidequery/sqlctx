@@ -18,47 +18,65 @@ def _date_trunc(granularity: str, column_expr: str, dialect: str) -> str:
         return f"DATE_TRUNC('{granularity}', {column_expr})"
 
 
+def _interval(count: int, unit: str, dialect: str) -> str:
+    """Generate dialect-appropriate SQL INTERVAL literal."""
+    if dialect == "bigquery":
+        return f"INTERVAL {count} {unit.upper()}"
+    suffix = "s" if count != 1 else ""
+    return f"INTERVAL '{count} {unit}{suffix}'"
+
+
+def _day_offset(count: int, sign: str, dialect: str) -> str:
+    """Generate dialect-appropriate CURRENT_DATE +/- N days expression."""
+    if dialect == "bigquery":
+        return f"CURRENT_DATE {sign} INTERVAL {count} DAY"
+    return f"CURRENT_DATE {sign} {count}"
+
+
 class RelativeDateRange:
     """Helper for parsing and converting relative date expressions to SQL.
 
     Supports expressions like:
     - "last 7 days", "last 30 days"
     - "this week", "last week", "next week"
-    - "this month", "last month", "next month"
-    - "this quarter", "last quarter"
-    - "this year", "last year"
+    - "this month", "last month", "next month", "next 3 months"
+    - "this quarter", "last quarter", "next quarter", "next 2 quarters"
+    - "this year", "last year", "next year", "next 2 years"
     - "today", "yesterday", "tomorrow"
     """
 
-    # Patterns that don't need DATE_TRUNC
+    # Patterns that don't need DATE_TRUNC: (regex, callable(groups, dialect) -> sql)
     SIMPLE_PATTERNS = {
-        r"^today$": lambda: "CURRENT_DATE",
-        r"^yesterday$": lambda: "CURRENT_DATE - 1",
-        r"^tomorrow$": lambda: "CURRENT_DATE + 1",
-        r"^last (\d+) day(?:s)?$": lambda n: f"CURRENT_DATE - {n}",
-        r"^last (\d+) week(?:s)?$": lambda n: f"CURRENT_DATE - {int(n) * 7}",
-        r"^next (\d+) day(?:s)?$": lambda n: f"CURRENT_DATE + {n}",
-        r"^next (\d+) week(?:s)?$": lambda n: f"CURRENT_DATE + {int(n) * 7}",
+        r"^today$": lambda _g, _d: "CURRENT_DATE",
+        r"^yesterday$": lambda _g, d: _day_offset(1, "-", d),
+        r"^tomorrow$": lambda _g, d: _day_offset(1, "+", d),
+        r"^last (\d+) day(?:s)?$": lambda g, d: _day_offset(int(g[0]), "-", d),
+        r"^last (\d+) week(?:s)?$": lambda g, d: _day_offset(int(g[0]) * 7, "-", d),
+        r"^next (\d+) day(?:s)?$": lambda g, d: _day_offset(int(g[0]), "+", d),
+        r"^next (\d+) week(?:s)?$": lambda g, d: _day_offset(int(g[0]) * 7, "+", d),
     }
 
-    # Patterns that need DATE_TRUNC - return (granularity, template) tuples
+    # Patterns that need DATE_TRUNC - return (granularity, func(groups, dialect) -> template)
     # Template uses {trunc} as placeholder for the DATE_TRUNC expression
     TRUNC_PATTERNS = {
-        r"^last (\d+) month(?:s)?$": ("month", lambda n: "{trunc} - INTERVAL '" + n + " months'"),
-        r"^last (\d+) quarter(?:s)?$": ("quarter", lambda n: "{trunc} - INTERVAL '" + str(int(n) * 3) + " months'"),
-        r"^last (\d+) year(?:s)?$": ("year", lambda n: "{trunc} - INTERVAL '" + n + " years'"),
-        r"^this week$": ("week", lambda: "{trunc}"),
-        r"^last week$": ("week", lambda: "{trunc} - INTERVAL '1 week'"),
-        r"^next week$": ("week", lambda: "{trunc} + INTERVAL '1 week'"),
-        r"^this month$": ("month", lambda: "{trunc}"),
-        r"^last month$": ("month", lambda: "{trunc} - INTERVAL '1 month'"),
-        r"^next month$": ("month", lambda: "{trunc} + INTERVAL '1 month'"),
-        r"^this quarter$": ("quarter", lambda: "{trunc}"),
-        r"^last quarter$": ("quarter", lambda: "{trunc} - INTERVAL '3 months'"),
-        r"^next quarter$": ("quarter", lambda: "{trunc} + INTERVAL '3 months'"),
-        r"^this year$": ("year", lambda: "{trunc}"),
-        r"^last year$": ("year", lambda: "{trunc} - INTERVAL '1 year'"),
-        r"^next year$": ("year", lambda: "{trunc} + INTERVAL '1 year'"),
+        r"^last (\d+) month(?:s)?$": ("month", lambda g, d: f"{{trunc}} - {_interval(int(g[0]), 'month', d)}"),
+        r"^last (\d+) quarter(?:s)?$": ("quarter", lambda g, d: f"{{trunc}} - {_interval(int(g[0]) * 3, 'month', d)}"),
+        r"^last (\d+) year(?:s)?$": ("year", lambda g, d: f"{{trunc}} - {_interval(int(g[0]), 'year', d)}"),
+        r"^next (\d+) month(?:s)?$": ("month", lambda g, d: f"{{trunc}} + {_interval(int(g[0]), 'month', d)}"),
+        r"^next (\d+) quarter(?:s)?$": ("quarter", lambda g, d: f"{{trunc}} + {_interval(int(g[0]) * 3, 'month', d)}"),
+        r"^next (\d+) year(?:s)?$": ("year", lambda g, d: f"{{trunc}} + {_interval(int(g[0]), 'year', d)}"),
+        r"^this week$": ("week", lambda _g, _d: "{trunc}"),
+        r"^last week$": ("week", lambda _g, d: f"{{trunc}} - {_interval(1, 'week', d)}"),
+        r"^next week$": ("week", lambda _g, d: f"{{trunc}} + {_interval(1, 'week', d)}"),
+        r"^this month$": ("month", lambda _g, _d: "{trunc}"),
+        r"^last month$": ("month", lambda _g, d: f"{{trunc}} - {_interval(1, 'month', d)}"),
+        r"^next month$": ("month", lambda _g, d: f"{{trunc}} + {_interval(1, 'month', d)}"),
+        r"^this quarter$": ("quarter", lambda _g, _d: "{trunc}"),
+        r"^last quarter$": ("quarter", lambda _g, d: f"{{trunc}} - {_interval(3, 'month', d)}"),
+        r"^next quarter$": ("quarter", lambda _g, d: f"{{trunc}} + {_interval(3, 'month', d)}"),
+        r"^this year$": ("year", lambda _g, _d: "{trunc}"),
+        r"^last year$": ("year", lambda _g, d: f"{{trunc}} - {_interval(1, 'year', d)}"),
+        r"^next year$": ("year", lambda _g, d: f"{{trunc}} + {_interval(1, 'year', d)}"),
     }
 
     @classmethod
@@ -67,16 +85,10 @@ class RelativeDateRange:
 
         Args:
             expr: Relative date expression (e.g., "last 7 days")
-            dialect: SQL dialect for DATE_TRUNC syntax (default: duckdb)
+            dialect: SQL dialect for DATE_TRUNC and INTERVAL syntax (default: duckdb)
 
         Returns:
             SQL date expression or None if not recognized
-
-        Examples:
-            >>> RelativeDateRange.parse("last 7 days")
-            'CURRENT_DATE - 7'
-            >>> RelativeDateRange.parse("this month")
-            "DATE_TRUNC('month', CURRENT_DATE)"
         """
         expr = expr.lower().strip()
 
@@ -84,20 +96,14 @@ class RelativeDateRange:
         for pattern, sql_func in cls.SIMPLE_PATTERNS.items():
             match = re.match(pattern, expr)
             if match:
-                if match.groups():
-                    return sql_func(match.group(1))
-                else:
-                    return sql_func()
+                return sql_func(match.groups(), dialect)
 
         # Check patterns that need DATE_TRUNC
         for pattern, (granularity, template_func) in cls.TRUNC_PATTERNS.items():
             match = re.match(pattern, expr)
             if match:
                 trunc = _date_trunc(granularity, "CURRENT_DATE", dialect)
-                if match.groups():
-                    template = template_func(match.group(1))
-                else:
-                    template = template_func()
+                template = template_func(match.groups(), dialect)
                 return template.replace("{trunc}", trunc)
 
         return None
@@ -109,16 +115,10 @@ class RelativeDateRange:
         Args:
             expr: Relative date expression
             column: Column name to filter on
-            dialect: SQL dialect for DATE_TRUNC syntax (default: duckdb)
+            dialect: SQL dialect for DATE_TRUNC and INTERVAL syntax (default: duckdb)
 
         Returns:
             SQL WHERE clause expression or None if not recognized
-
-        Examples:
-            >>> RelativeDateRange.to_range("last 7 days", "created_at")
-            'created_at >= CURRENT_DATE - 7'
-            >>> RelativeDateRange.to_range("this month", "order_date")
-            "order_date >= DATE_TRUNC('month', CURRENT_DATE) AND order_date < DATE_TRUNC('month', CURRENT_DATE) + INTERVAL '1 month'"
         """
         expr = expr.lower().strip()
 
@@ -136,28 +136,34 @@ class RelativeDateRange:
                 return f"{column} >= CURRENT_DATE AND {column} <= {sql_expr}"
 
         # "this/last/next [N] week/month/quarter/year" - bounded range spanning N periods.
-        # The window width is N units (so "last 3 months" covers 3 months, not 1; and a bare
-        # "next week" is the whole next calendar week, not the remainder of the current one).
-        period_match = re.match(r"^(?:this|last|next)\s+(?:(\d+)\s+)?(week|month|quarter|year)s?$", expr)
+        period_match = re.match(r"^(this|last|next)\s+(?:(\d+)\s+)?(week|month|quarter|year)s?$", expr)
         if period_match:
-            start_sql = cls.parse(expr, dialect)
+            direction = period_match.group(1)
+            explicit_count = period_match.group(2)
+            unit = period_match.group(3)
+            if direction == "next" and explicit_count is not None:
+                start_sql = cls.parse(f"next {unit}", dialect)
+            else:
+                start_sql = cls.parse(expr, dialect)
             if start_sql:
-                count = int(period_match.group(1)) if period_match.group(1) else 1
-                unit = period_match.group(2)
+                count = int(explicit_count) if explicit_count else 1
                 if unit == "week":
-                    width = f"{count} week" + ("s" if count != 1 else "")
+                    width_sql = _interval(count, "week", dialect)
                 elif unit == "year":
-                    width = f"{count} year" + ("s" if count != 1 else "")
+                    width_sql = _interval(count, "year", dialect)
                 else:
                     months = count if unit == "month" else count * 3
-                    width = f"{months} month" + ("s" if months != 1 else "")
-                return f"{column} >= {start_sql} AND {column} < {start_sql} + INTERVAL '{width}'"
+                    width_sql = _interval(months, "month", dialect)
+                return f"{column} >= {start_sql} AND {column} < {start_sql} + {width_sql}"
 
-        # For single day expressions
-        if expr in ["today", "yesterday", "tomorrow"]:
-            sql_expr = cls.parse(expr, dialect)
-            if sql_expr:
-                return f"{column} = {sql_expr}"
+        # Single-day expressions use half-open [start, start + 1 day) so both
+        # DATE and TIMESTAMP columns include all times on that calendar day.
+        if expr == "today":
+            return f"{column} >= CURRENT_DATE AND {column} < {_day_offset(1, '+', dialect)}"
+        if expr == "yesterday":
+            return f"{column} >= {_day_offset(1, '-', dialect)} AND {column} < CURRENT_DATE"
+        if expr == "tomorrow":
+            return f"{column} >= {_day_offset(1, '+', dialect)} AND {column} < {_day_offset(2, '+', dialect)}"
 
         return None
 

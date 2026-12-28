@@ -93,18 +93,21 @@ class _Value:
 
     def shifted(self, sign: int, unit: str | None, count: int) -> _Value | None:
         """Return ``self +/- count units`` or ``None`` when folding is not exact."""
-        if unit is None:
-            # DATE +/- INTEGER adds days and stays a DATE; other types reject it.
-            if self.kind != "date":
+        try:
+            if unit is None:
+                # DATE +/- INTEGER adds days and stays a DATE; other types reject it.
+                if self.kind != "date":
+                    return None
+                return _Value("date", self.value + sign * timedelta(days=count))
+            step = _EXACT_UNITS.get(unit)
+            if step is None or (self.kind == "timestamptz" and unit not in _SUB_DAY_UNITS):
                 return None
-            return _Value("date", self.value + sign * timedelta(days=count))
-        step = _EXACT_UNITS.get(unit)
-        if step is None or (self.kind == "timestamptz" and unit not in _SUB_DAY_UNITS):
+            if self.kind == "date":
+                start = datetime.combine(self.value, datetime.min.time())
+                return _Value("timestamp", start + sign * count * step)
+            return _Value(self.kind, self.value + sign * count * step)
+        except (OverflowError, ValueError):
             return None
-        if self.kind == "date":
-            start = datetime.combine(self.value, datetime.min.time())
-            return _Value("timestamp", start + sign * count * step)
-        return _Value(self.kind, self.value + sign * count * step)
 
     def sql(self, dialect: str) -> str:
         if self.kind == "date":
@@ -119,6 +122,76 @@ class _Value:
 
 def _timestamp_text(value: datetime) -> str:
     return value.isoformat(sep=" ", timespec="microseconds" if value.microsecond else "seconds")
+
+
+def _ast_current_time_summary(query: exp.Query) -> tuple[dict[str, int], set[str]]:
+    """Count AST current-time calls by kind and collect bare names shadowed by local column aliases."""
+    counts = {"date": 0, "timestamptz": 0}
+    shadowed_bare: set[str] = set()
+
+    for node in query.walk():
+        if isinstance(node, exp.TableAlias):
+            for col in node.columns:
+                name = col.name.lower()
+                if name in {"current_date", "current_timestamp"}:
+                    shadowed_bare.add(name)
+        elif isinstance(node, exp.Alias):
+            parent = node.parent
+            if isinstance(parent, exp.Select) and parent is not query:
+                name = node.alias.lower()
+                if name in {"current_date", "current_timestamp"}:
+                    shadowed_bare.add(name)
+        elif isinstance(node, exp.CurrentDate):
+            counts["date"] += 1
+        elif isinstance(node, exp.CurrentTimestamp):
+            if node.this is None:
+                counts["timestamptz"] += 1
+        elif isinstance(node, exp.Anonymous) and not node.expressions:
+            name = (node.name or "").upper()
+            if name in _DATE_FUNCTIONS:
+                counts["date"] += 1
+            elif name in _TIMESTAMP_FUNCTIONS:
+                counts["timestamptz"] += 1
+
+    return counts, shadowed_bare
+
+
+def _unbound_bare_calls(sql: str, tokens: list[Token], dialect: str, names: set[str]) -> set[int]:
+    """Locate bare calls when an input alias may also name a date or timestamp.
+
+    SQLGlot parses bare keywords as functions without token spans. In this
+    ambiguous case only, parse those tokens as identifiers to recover both
+    their original offsets and the relations visible at each reference.
+    """
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
+    marked = [
+        Token(TokenType.IDENTIFIER, token.text, token.line, token.col, token.start, token.end)
+        if token.token_type in _CALL_NAME_TYPES
+        and token.text.lower() in names
+        and (index + 1 == len(tokens) or tokens[index + 1].token_type != TokenType.L_PAREN)
+        else token
+        for index, token in enumerate(tokens)
+    ]
+    calls = set()
+    try:
+        query = Dialect.get_or_raise(dialect).parser().parse(marked, sql)[0]
+        if query is None:
+            return set()
+        for scope in traverse_scope(query):
+            visible = set()
+            for relation, source in scope.selected_sources.values():
+                columns = relation.alias_column_names
+                if not columns and isinstance(source, Scope):
+                    columns = source.outer_columns or source.expression.named_selects
+                visible.update(name.lower() for name in columns)
+            for column in scope.find_all(exp.Column):
+                if not column.table and column.name.lower() in names - visible:
+                    calls.add(column.this.meta.get("start"))
+    except SqlglotError:
+        # If binding fails, preserve ambiguous bare references.
+        return set()
+    return calls
 
 
 def freeze_current_time(
@@ -156,9 +229,17 @@ def freeze_current_time(
         tokens = Dialect.get_or_raise(dialect).tokenize(sql)
     except SqlglotError:
         return sql
-    if not _is_single_query(tokens) or not _is_query_statement(sql, dialect):
+    if not _is_single_query(tokens):
+        return sql
+    query = _parse_single_query(sql, dialect)
+    if query is None:
         return sql
 
+    ast_counts, shadowed_bare = _ast_current_time_summary(query)
+    if ast_counts["date"] == 0 and ast_counts["timestamptz"] == 0:
+        return sql
+
+    unbound = _unbound_bare_calls(sql, tokens, dialect, shadowed_bare) if shadowed_bare else set()
     if now is None:
         now = datetime.now(UTC)
     elif now.tzinfo is None:
@@ -168,7 +249,12 @@ def freeze_current_time(
     replacements: list[tuple[int, int, str]] = []
     index = 0
     while index < len(tokens):
-        call = _match_call(tokens, index)
+        call = _match_call(
+            tokens,
+            index,
+            ast_counts=ast_counts,
+            shadowed_bare=None if tokens[index].start in unbound else shadowed_bare,
+        )
         if call is None:
             index += 1
             continue
@@ -199,16 +285,50 @@ def uses_current_date(sql: str) -> bool:
     return bool(_DATE_CANDIDATE_PATTERN.search(sql))
 
 
-def _is_query_statement(sql: str, dialect: str) -> bool:
-    """Whether the parsed root statement is a query, so CTE-prefixed DML such as ``WITH ... INSERT`` is excluded."""
+def _parse_single_query(sql: str, dialect: str) -> exp.Query | None:
+    """Return the parsed root query, excluding CTE-prefixed DML and multi-statement SQL."""
     try:
         statements = sqlglot.parse(sql, read=dialect)
     except SqlglotError:
-        return False
-    return len(statements) == 1 and isinstance(statements[0], exp.Query)
+        return None
+    non_empty = [stmt for stmt in statements if stmt is not None and not isinstance(stmt, exp.Semicolon)]
+    if len(non_empty) == 1 and isinstance(non_empty[0], exp.Query):
+        return non_empty[0]
+    return None
 
 
-def _match_call(tokens: list[Token], index: int) -> tuple[str, int] | None:
+def _is_query_statement(sql: str, dialect: str) -> bool:
+    """Whether the parsed root statement is a query, so CTE-prefixed DML such as ``WITH ... INSERT`` is excluded."""
+    return _parse_single_query(sql, dialect) is not None
+
+
+_NON_CALL_PREV_TYPES = _token_types(
+    "DOT",
+    "ALIAS",
+    "WITH",
+    "FROM",
+    "JOIN",
+    "L_BRACE",
+    "NUMBER",
+    "STRING",
+    "VAR",
+    "IDENTIFIER",
+    "R_PAREN",
+    "R_BRACKET",
+    "TRUE",
+    "FALSE",
+    "NULL",
+    "STAR",
+)
+
+
+def _match_call(
+    tokens: list[Token],
+    index: int,
+    *,
+    ast_counts: dict[str, int] | None = None,
+    shadowed_bare: set[str] | None = None,
+) -> tuple[str, int] | None:
     """Match a current-time call at ``index``; return ``(kind, last_token_index)``."""
     token = tokens[index]
     if token.token_type not in _CALL_NAME_TYPES:
@@ -220,17 +340,34 @@ def _match_call(tokens: list[Token], index: int) -> tuple[str, int] | None:
         kind, bare_ok = "timestamptz", _TIMESTAMP_FUNCTIONS[name]
     else:
         return None
+    if ast_counts is not None and ast_counts.get(kind, 0) == 0:
+        return None
+
     previous = tokens[index - 1].token_type if index > 0 else None
-    if previous in (TokenType.DOT, TokenType.ALIAS):
-        return None  # qualified column or output alias, not a call
+    if previous in _NON_CALL_PREV_TYPES:
+        return None  # qualified column, CTE/table name, struct key, or implicit/explicit alias
 
     following = tokens[index + 1].token_type if index + 1 < len(tokens) else None
+    if following == TokenType.COLON:
+        return None  # struct literal key: {current_date: 1}
     if following == TokenType.L_PAREN:
         # Arguments (for example a CURRENT_TIMESTAMP precision) are left untouched.
         if index + 2 < len(tokens) and tokens[index + 2].token_type == TokenType.R_PAREN:
             return kind, index + 2
         return None
-    return (kind, index) if bare_ok else None
+    if not bare_ok:
+        return None
+    if shadowed_bare and name.lower() in shadowed_bare:
+        return None
+    # Guard against CTE definition after comma: WITH a AS (...), current_date AS (...)
+    if (
+        previous == TokenType.COMMA
+        and following == TokenType.ALIAS
+        and index + 2 < len(tokens)
+        and tokens[index + 2].token_type == TokenType.L_PAREN
+    ):
+        return None
+    return kind, index
 
 
 def _fold_arithmetic(tokens: list[Token], call_start: int, call_end: int, value: _Value) -> tuple[_Value, int]:

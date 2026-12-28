@@ -29,14 +29,24 @@ _AGGREGATE_REGEX = re.compile(
 )
 
 
-def expression_has_aggregate(expression: exp.Expression) -> bool:
-    """Return True when expression contains an aggregate function."""
+def expression_has_aggregate(expression: exp.Expression, *, include_windows: bool = False) -> bool:
+    """Return True when expression contains an aggregate function in the current scope."""
     from sqlglot import exp
 
-    if any(isinstance(node, exp.AggFunc) for node in expression.walk()):
-        return True
+    def _prune(node: exp.Expression) -> bool:
+        if isinstance(node, exp.Subquery):
+            return True
+        if not include_windows and isinstance(node, exp.Window):
+            return True
+        if node is not expression and isinstance(node, exp.Query):
+            return True
+        return False
 
-    for node in expression.walk():
+    for node in expression.walk(prune=_prune):
+        if _prune(node):
+            continue
+        if isinstance(node, exp.AggFunc):
+            return True
         if isinstance(node, exp.List):
             return True
         if isinstance(node, exp.Anonymous) and (node.name or "").lower() in _ANONYMOUS_AGGREGATE_FUNCTIONS:
@@ -60,6 +70,6 @@ def sql_has_aggregate(sql_expr: str, dialect: str = "duckdb") -> bool:
 
     try:
         parsed = sqlglot.parse_one(sql_expr, read=dialect)
-        return expression_has_aggregate(parsed)
+        return expression_has_aggregate(parsed, include_windows=True)
     except SqlglotError:
         return bool(_AGGREGATE_REGEX.search(sql_expr))

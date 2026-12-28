@@ -99,6 +99,34 @@ impl SqlGenerator<'_> {
     }
 
     pub(super) fn generate_with_options(&self, query: &SemanticQuery) -> Result<String> {
+        if self.dialect == DialectType::TSQL && query.limit == Some(0) && !query.with_totals {
+            // SQL Server rejects FETCH NEXT 0. Apply TOP to the final SELECT,
+            // leaving CTEs, grouping and the output schema intact.
+            let mut inner = query.clone();
+            inner.limit = None;
+            inner.offset = None;
+            let sql = self.generate_with_options(&inner)?;
+            const MARKER: &str = "\n-- used_preagg=true";
+            let body = sql.strip_suffix(MARKER).unwrap_or(&sql);
+            let mut statement = crate::semantic_input::dialects::parse(body, self.dialect)?;
+            let Expression::Select(select) = &mut statement else {
+                return Err(SqlctxError::UnsupportedSemanticFeatures {
+                    capabilities: vec!["query.limit_zero.result_projection".into()],
+                });
+            };
+            select.top = Some(polyglot_sql::expressions::Top {
+                this: Expression::number(0),
+                percent: false,
+                with_ties: false,
+                parenthesized: false,
+            });
+            let mut result =
+                crate::semantic_input::dialects::emit(statement, self.dialect, self.dialect)?;
+            if sql.ends_with(MARKER) {
+                result.push_str(MARKER);
+            }
+            return Ok(result);
+        }
         if query.aliases.is_empty()
             && !query.with_totals
             && query.timezone.is_none()

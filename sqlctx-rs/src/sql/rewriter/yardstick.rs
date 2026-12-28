@@ -2303,9 +2303,6 @@ impl Lowerer<'_, '_> {
                     .join(", ")
             );
         }
-        let wildcard_source = single
-            && self.source_dialect == DialectType::DuckDB
-            && self.has_wildcard_source(model_name)?;
         let mut context = Vec::new();
         let mut joined_groups = Vec::new();
         for group in groups {
@@ -2365,35 +2362,11 @@ impl Lowerer<'_, '_> {
                 }) {
                     continue;
                 }
-                if optional || wildcard_source {
-                    // Correlate on the qualified group key itself: an output
-                    // alias may shadow a physical column or follow the measure.
-                    if reference(&outer).is_none() {
-                        outer = self.expression(&format!("ANY_VALUE({})", self.sql(&outer)?))?;
-                    }
-                } else if let Some(output_alias) =
-                    context_aliases.get(&signature).filter(|_| !optional)
-                {
-                    // SELECT * imports can expose physical grouping columns
-                    // without declaring dimensions. An unqualified output
-                    // alias with that same name would bind to the inner source
-                    // and turn correlation into a tautology.
-                    let unsafe_alias = columns
-                        .iter()
-                        .any(|(_, name)| name.eq_ignore_ascii_case(output_alias))
-                        || model.dimensions.iter().any(|dimension| {
-                            dimension.name.eq_ignore_ascii_case(output_alias)
-                                && self
-                                    .expression(dimension.sql_expr())
-                                    .ok()
-                                    .and_then(|expression| reference(&expression))
-                                    .is_some_and(|(_, name)| {
-                                        name.eq_ignore_ascii_case(output_alias)
-                                    })
-                        });
-                    if !unsafe_alias {
-                        outer = Expression::Identifier(Identifier::new(output_alias));
-                    }
+                // A SELECT alias can follow the measure or shadow a source column.
+                // Correlate on the qualified grouping key. DuckDB requires a grouped
+                // expression to be aggregated when referenced from a subquery.
+                if self.source_dialect == DialectType::DuckDB && reference(&outer).is_none() {
+                    outer = self.expression(&format!("ANY_VALUE({})", self.sql(&outer)?))?;
                 }
                 context.push((signature, self.sql(&inner)?, self.sql(&outer)?, grouping));
             }
