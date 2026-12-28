@@ -328,6 +328,19 @@ def test_pg_qualified_model_names_still_enforce_policy(secured_pg_connection, so
     assert captured == [{"order_count": 1}]
 
 
+@pytest.mark.parametrize(
+    "source", ["semantic_layer.private_orders", "main.private_orders", "other.orders", "db.main.orders"]
+)
+def test_pg_qualified_sources_require_a_known_model_and_wire_schema(secured_pg_connection, source):
+    from sqlctx.core.semantic_layer import SecurityError
+
+    conn, captured = secured_pg_connection
+    conn.session_user = "alice"
+    with pytest.raises(SecurityError, match="non-semantic source"):
+        conn._handle_query(f"select order_count from {source}", lambda *_: None)
+    assert captured == []
+
+
 def test_pg_session_setting_remains_safe_with_controls(secured_pg_connection):
     conn, captured = secured_pg_connection
     conn._handle_query("SET client_encoding TO 'UTF8'", lambda *_: None)

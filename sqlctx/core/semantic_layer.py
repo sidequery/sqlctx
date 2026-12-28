@@ -1150,6 +1150,7 @@ class SemanticLayer:
         ungrouped: bool,
         parameters: dict | None,
         timezone: str | None,
+        dialect: str,
     ) -> tuple:
         """Resolve defaults and enforce a named consumption contract."""
         caller_supplied_order_by = order_by is not None
@@ -1188,7 +1189,12 @@ class SemanticLayer:
             limit = definition.limit
             parameters = dict(definition.parameters) if definition.parameters is not None else None
 
+        from sqlctx.core.parameter import ParameterSet
+
+        parameter_set = ParameterSet(self.graph.parameters, parameters, dialect=dialect)
         if not explore_name:
+            if saved_query_name and filters:
+                filters = [parameter_set.interpolate(expression) for expression in filters]
             return metrics, dimensions, filters, segments, order_by, limit, parameters, None
 
         contract = self.graph.get_explore(explore_name)
@@ -1225,11 +1231,11 @@ class SemanticLayer:
                 raise ValueError(f"Explore '{explore_name}' does not allow dimension(s): {', '.join(denied)}")
 
         selected_filters = list(contract.default_filters) if filters is None else list(filters)
-        from sqlctx.core.parameter import ParameterSet
-
-        parameter_set = ParameterSet(self.graph.parameters, parameters)
         mandatory_filters = [parameter_set.interpolate(expression) for expression in contract.filters]
-        selected_filters = [parameter_set.interpolate(expression) for expression in selected_filters]
+        authored = filters is None or saved_query_name is not None
+        selected_filters = [
+            parameter_set.interpolate(expression, allow_templates=authored) for expression in selected_filters
+        ]
         graph_metrics = self.graph.metrics.keys()
         if contract.allowed_filter_fields is not None:
             allowed = {
@@ -1350,6 +1356,8 @@ class SemanticLayer:
 
         self.last_engine_selection = None
         if explore or saved_query:
+            from sqlctx.core.parameter import _ResolvedFilter
+
             with authoring_engine(self._authoring_engine):
                 (
                     metrics,
@@ -1373,7 +1381,10 @@ class SemanticLayer:
                     ungrouped=ungrouped,
                     parameters=parameters,
                     timezone=timezone,
+                    dialect=dialect or self.dialect,
                 )
+            if filters:
+                filters = [_ResolvedFilter(sql) for sql in filters]
         else:
             consumption_base_model = None
         metrics = metrics or []
@@ -1439,10 +1450,36 @@ class SemanticLayer:
             allow_rust = False
             self.last_engine_selection = {"engine": "python", "reason": str(error)}
 
+        native_filters = filters
+        if self._native_active and filters and any("{" in sql for sql in filters):
+            from sqlctx.core.parameter import ParameterSet
+            from sqlctx.core.template import is_sql_template
+            from sqlctx.core.transport_security import controls_are_active
+
+            # Native validation and generation both read their filters as
+            # MiniJinja templates. Resolve caller placeholders once and pass
+            # any remaining template syntax (including value text) as data.
+            with authoring_engine("rust"):
+                bindings = ParameterSet(self.graph.parameters, parameters, dialect=dialect or self.dialect)
+                native_filters = []
+                allow_blocks = (
+                    bool(self.graph.parameters) and not (explore or saved_query) and not controls_are_active(self)
+                )
+                for sql in filters:
+                    if allow_blocks and sql.lstrip().startswith(("{%", "{#")):
+                        native_filters.append(sql)
+                        continue
+                    sql = bindings.interpolate(sql, allow_templates=False)
+                    if is_sql_template(sql):
+                        # Quote each opening brace independently, so literal
+                        # text cannot close a raw block early.
+                        sql = sql.replace("{", "{% raw %}{{% endraw %}")
+                    native_filters.append(sql)
+
         filter_context = None
         if self._use_rust_query_validation and has_required_filters(self.graph):
             filter_context = {
-                "filters": filters or [],
+                "filters": native_filters or [],
                 "segments": segments or [],
                 "parameter_values": parameters or {},
                 "ungrouped": ungrouped,
@@ -1460,7 +1497,16 @@ class SemanticLayer:
         # Visibility: when enforce_visibility is set, requesting a non-public field is rejected
         # before any SQL is generated.
         if self.enforce_visibility and not self._native_active:
-            self._enforce_visibility_for_query(metrics, dimensions, filters, order_by, segments)
+            self._enforce_visibility_for_query(
+                metrics,
+                dimensions,
+                filters,
+                order_by,
+                segments,
+                dialect=dialect or self.dialect,
+                parameters=parameters,
+                aliases=aliases,
+            )
 
         # Determine if pre-aggregations should be used
         use_preaggs = use_preaggregations if use_preaggregations is not None else self.use_preaggregations
@@ -1482,7 +1528,7 @@ class SemanticLayer:
                 prepared=prepared,
                 metrics=metrics,
                 dimensions=dimensions,
-                filters=filters,
+                filters=native_filters,
                 segments=segments,
                 order_by=order_by,
                 limit=limit,
@@ -1735,7 +1781,16 @@ class SemanticLayer:
                 dialect=dialect or self.dialect,
             )
             if self.enforce_visibility:
-                self._enforce_visibility_for_query(metrics, dimensions, filters, order_by, segments)
+                self._enforce_visibility_for_query(
+                    metrics,
+                    dimensions,
+                    filters,
+                    order_by,
+                    segments,
+                    dialect=dialect or self.dialect,
+                    parameters=parameters,
+                    aliases=aliases,
+                )
             if use_preaggregations and self._query_has_active_row_filters(
                 metrics, dimensions, filters, user_attributes
             ):
@@ -1863,6 +1918,10 @@ class SemanticLayer:
         filters: list[str] | None = None,
         order_by: list[str] | None = None,
         segments: list[str] | None = None,
+        *,
+        dialect: str,
+        parameters: dict | None,
+        aliases: dict[str, str] | None,
     ) -> None:
         """Reject requests that reference non-public fields when enforce_visibility is set.
 
@@ -1876,7 +1935,17 @@ class SemanticLayer:
         """
         from sqlctx.core.security import enforce_field_visibility
 
-        enforce_field_visibility(self.graph, metrics, dimensions, filters, order_by, segments)
+        enforce_field_visibility(
+            self.graph,
+            metrics,
+            dimensions,
+            filters,
+            order_by,
+            segments,
+            dialect=dialect,
+            parameters=parameters,
+            aliases=aliases,
+        )
 
     def _compile_with_rust(
         self,

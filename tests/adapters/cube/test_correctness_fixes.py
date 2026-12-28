@@ -29,6 +29,11 @@ def test_derived_export_only_rewrites_executable_semantic_member_references():
     assert convert('"orders.total" + orders.total', known) == '"orders.total" + ${orders.total}'
     assert convert("`orders.total` + orders.total", known) == "`orders.total` + ${orders.total}"
     assert convert("[orders.total] + orders.total", known) == "[orders.total] + ${orders.total}"
+    assert (
+        convert("ARRAY[orders.total] + items[orders.total]", known) == "ARRAY[${orders.total}] + items[${orders.total}]"
+    )
+    assert convert("ARRAY /* values */ [orders.total]", known) == "ARRAY /* values */ [${orders.total}]"
+    assert convert("[orders.total, orders.total]", known) == "[${orders.total}, ${orders.total}]"
     assert convert("orders.total /* orders.total */", known) == "${orders.total} /* orders.total */"
     assert convert("orders.total = $$orders.total$$", known) == "${orders.total} = $$orders.total$$"
     assert convert("orders.total = $tag$orders.total$tag$", known) == ("${orders.total} = $tag$orders.total$tag$")

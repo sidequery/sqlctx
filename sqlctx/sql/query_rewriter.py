@@ -227,6 +227,9 @@ class QueryRewriter:
         self.use_preaggregations = use_preaggregations
         self.allow_non_additive_unsafe = allow_non_additive_unsafe
         self.enforce_visibility = enforce_visibility
+        # A secured transport records the compiler's actual output before
+        # combining it with user-authored outer scopes. Never shared across plans.
+        self._generated_sql: list[str] | None = None
         self._rewrite_cache: dict[tuple[object, ...], str] = {}
         self._rewrite_cache_limit = 256
         self._use_rust_rewriter = (
@@ -3461,6 +3464,8 @@ class QueryRewriter:
             # dimension must not become a grouping key the result never shows.
             _explicit_projection=True,
         )
+        if self._generated_sql is not None:
+            self._generated_sql.append(generated_sql)
         if query is not None and self._has_expression_pagination(query):
             generated_sql = self._restore_pagination(generated_sql, query)
         generated_sql = self._preserve_outer_trunc_types(generated_sql, plan)
@@ -7758,6 +7763,8 @@ class QueryRewriter:
             _query_ctes=self._query_ctes_in_scope(parsed),
             _explicit_projection=True,
         )
+        if self._generated_sql is not None:
+            self._generated_sql.append(inner_sql)
 
         if island_plan is not None:
             island_plan.metrics = metrics

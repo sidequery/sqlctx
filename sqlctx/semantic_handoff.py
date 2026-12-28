@@ -36,8 +36,11 @@ def _definition(value: BaseModel) -> dict[str, Any]:
     """
     if isinstance(value, (Model, Metric)) and value.extends:
         # Unresolved children distinguish omitted fields from explicit clears
-        # and default-valued overrides. The receiver applies inheritance.
-        data = value.model_dump(mode="json", exclude_unset=True)
+        # and default-valued overrides. Merge non-default/non-None fields first
+        # so in-place mutations (e.g. .append() to invariant_filters or
+        # required_filters) on default_factory collections are never dropped.
+        data = value.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+        data.update(value.model_dump(mode="json", exclude_unset=True))
     else:
         data = value.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
     if isinstance(value, Relationship) and value.type in ("one_to_one", "one_to_many") and value.primary_key is None:

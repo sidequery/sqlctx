@@ -6,7 +6,12 @@ import json
 import re
 from typing import TYPE_CHECKING
 
-from sqlctx.core.transport_security import controls_are_active, has_declared_security
+from sqlctx.core.transport_security import (
+    controls_are_active,
+    has_declared_security,
+    is_safe_constant_passthrough_sql,
+    is_semantic_source,
+)
 from sqlctx.rust_bridge import _call_semantic_entrypoint, rewrite_semantic_input
 from sqlctx.semantic_handoff import RustBackendUnavailableError, UnsupportedSemanticFeaturesError
 from sqlctx.sql.planner import CandidatePlan, RewriteExplanation
@@ -205,7 +210,9 @@ def explain_native_sql(
     unknown = set()
     for name, schema, catalog in statement["tables"]:
         model = models.get(name.lower())
-        if name.lower() == "metrics":
+        if secured and not is_semantic_source(name, schema, catalog, models=models, transport=transport):
+            unknown.add(".".join(part for part in (catalog, schema, name) if part))
+        elif name.lower() == "metrics":
             semantic = True
         elif model is None:
             unknown.add(".".join(part for part in (catalog, schema, name) if part))
@@ -239,7 +246,7 @@ def explain_native_sql(
             raise ValueError("Only SELECT queries are supported")
         return _passthrough(layer, query, "No semantic compilation")
     if not (semantic or yardstick or ossie):
-        if secured and statement["tables"]:
+        if secured and (statement["tables"] or not is_safe_constant_passthrough_sql(query, layer.dialect)):
             raise SecurityError(f"{transport} refused SQL that could not be proven to use the semantic layer.")
         return _passthrough(layer, query, "No semantic model reference")
 

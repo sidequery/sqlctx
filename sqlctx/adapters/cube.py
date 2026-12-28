@@ -2087,9 +2087,21 @@ class CubeAdapter(BaseAdapter):
         if sql is None:
             return None
 
+        from sqlglot import exp
+
         def _wrap(column, source: str) -> str | None:
             canonical = ".".join(part.name for part in column.parts)
-            return f"${{{source}}}" if canonical in known_members else None
+            if canonical not in known_members:
+                return None
+            # Cube export has no source dialect. Preserve a lone [cube.member]
+            # as a quoted identifier, but rewrite explicit arrays and subscripts.
+            if isinstance(column.parent, exp.Array) and source == canonical:
+                bracket = column.parts[0].meta["start"] - 1
+                if bracket >= 0 and sql.startswith(f"[{source}]", bracket):
+                    prefix = mask_sql_literals_comments_and_quoted_identifiers(sql[:bracket], kinds={"comment"})
+                    if not re.search(r"\bARRAY\s*$", prefix, re.IGNORECASE):
+                        return None
+            return f"${{{source}}}"
 
         rewritten = rewrite_sql_column_spans(sql, _wrap, mask_protected=True)
         return _model_placeholder_to_cube(rewritten if rewritten is not None else sql)

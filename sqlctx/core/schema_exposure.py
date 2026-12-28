@@ -42,22 +42,26 @@ class SchemaExposure(BaseModel):
         if self.accept is not None and self.except_fields:
             raise ValueError("schema_exposure.accept and schema_exposure.except are mutually exclusive")
 
-        accepted = set(self.accept or [])
-        private = set(self.private)
-        accepted_private = accepted & private
+        accepted = {col.casefold(): col for col in (self.accept or [])}
+        private = {col.casefold(): col for col in self.private}
+        accepted_private = set(accepted) & set(private)
         if accepted_private:
-            names = ", ".join(sorted(accepted_private))
+            names = ", ".join(sorted(private[key] for key in accepted_private))
             raise ValueError(f"schema_exposure columns cannot be both accepted and private: {names}")
 
-        excluded_private = set(self.except_fields) & private
+        excluded = {col.casefold(): col for col in self.except_fields}
+        excluded_private = set(excluded) & set(private)
         if excluded_private:
-            names = ", ".join(sorted(excluded_private))
+            names = ", ".join(sorted(private[key] for key in excluded_private))
             raise ValueError(f"schema_exposure columns cannot be both excepted and private: {names}")
 
         return self
 
     def allows(self, column_name: str) -> bool:
         """Return whether a physical column may become an auto dimension."""
-        if self.accept is not None and column_name not in self.accept:
+        normalized = column_name.casefold()
+        if self.accept is not None and not any(col.casefold() == normalized for col in self.accept):
             return False
-        return column_name not in self.except_fields and column_name not in self.private
+        if any(col.casefold() == normalized for col in self.except_fields):
+            return False
+        return not any(col.casefold() == normalized for col in self.private)
