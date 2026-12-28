@@ -3106,6 +3106,15 @@ void SqlctxPostBind(PlannerExtensionInput &input, BoundStatement &bound) {
             return false;
         };
         bool measure_definition = false;
+        if (bound.plan && bound.plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+            bound.plan->children.size() == 1 && bound.plan->children[0]->type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
+            // DuckDB 1.5 calls post-bind only for EXPLAIN, never for its DDL
+            // child. Retry the original statement so RewriteSqlctxStoredDDL
+            // can replace the stored row while preserving the EXPLAIN mode.
+            auto &view = bound.plan->children[0]->Cast<LogicalCreate>().info->Cast<CreateViewInfo>();
+            measure_definition = !view.temporary && !SqlctxDefinitionStoreBypassed() &&
+                                 !SqlctxDefinitionTable(input.context).empty();
+        }
         if (bound.plan && bound.plan->type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
             auto &view = bound.plan->Cast<LogicalCreate>().info->Cast<CreateViewInfo>();
             measure_definition = !ViewWrapperWarnings(input.context, *view.query->node, false).empty();
