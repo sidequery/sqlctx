@@ -1,9 +1,9 @@
 //! Query-only boundary for network execution surfaces. Local database APIs can
 //! still perform explicit updates and semantic rewriting remains general purpose.
 
-use polyglot_sql::{traversal::ExpressionWalk, Expression};
+use polyglot_sql::{traversal::ExpressionWalk, DialectType, Expression};
 
-use super::rewriter::parse_sql_with_large_stack;
+use super::rewriter::run_with_large_stack;
 
 fn is_query(expression: &Expression) -> bool {
     match expression {
@@ -23,7 +23,17 @@ fn is_query(expression: &Expression) -> bool {
 /// This limits statement authority; database grants still govern functions and
 /// tables accessible to SELECT statements.
 pub fn require_query_only_sql(sql: &str) -> Result<(), String> {
-    let statements = parse_sql_with_large_stack(sql).map_err(|error| error.to_string())?;
+    let sql = sql.to_owned();
+    run_with_large_stack(move || {
+        let statements = crate::semantic_input::dialects::parse_many(&sql, DialectType::Generic)?;
+        // Preserve the guard's public messages separately from parser errors.
+        // Keep validation and destruction of the AST on the parser worker.
+        Ok(validate_query_statements(&statements))
+    })
+    .map_err(|error| error.to_string())?
+}
+
+fn validate_query_statements(statements: &[Expression]) -> Result<(), String> {
     if statements.len() != 1 || !is_query(&statements[0]) {
         return Err("SQL execution only supports one query statement".into());
     }
@@ -72,6 +82,17 @@ mod tests {
     }
 
     #[test]
+    fn query_only_distinguishes_guard_rejections_from_parse_errors() {
+        assert_eq!(
+            require_query_only_sql("SELECT 1; SELECT 2").unwrap_err(),
+            "SQL execution only supports one query statement"
+        );
+        assert!(require_query_only_sql("SELECT (")
+            .unwrap_err()
+            .starts_with("SQL parse error: "));
+    }
+
+    #[test]
     fn query_only_preserves_queries_and_quoted_text() {
         for sql in [
             "SELECT 1",
@@ -87,5 +108,15 @@ mod tests {
         ] {
             assert!(require_query_only_sql(sql).is_ok(), "rejected {sql}");
         }
+    }
+
+    #[test]
+    fn query_only_handles_nested_query_on_small_caller_stack() {
+        let nested = format!("SELECT {}1{}", "(".repeat(25), ")".repeat(25));
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || require_query_only_sql(&nested))
+            .unwrap();
+        assert!(handle.join().unwrap().is_ok());
     }
 }

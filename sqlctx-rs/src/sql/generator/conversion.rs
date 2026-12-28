@@ -262,19 +262,20 @@ impl SqlGenerator<'_> {
         {
             return Err(unsupported("joined_policy"));
         }
-        let filters: Vec<_> = query
+        let model_alias = self.model_alias(&model.name);
+        let segment_filters =
+            self.resolve_segments(&query.segments, query.parameter_values.as_ref())?;
+        for (filter, is_segment) in query
             .filters
             .iter()
-            .cloned()
-            .chain(self.resolve_segments(&query.segments, query.parameter_values.as_ref())?)
-            .collect();
-        for filter in filters.iter().chain(&metric.filters) {
+            .map(|f| (f, false))
+            .chain(segment_filters.iter().map(|f| (f, true)))
+            .chain(metric.filters.iter().map(|f| (f, false)))
+        {
             for column in semantic_column_references(filter)? {
-                if column
-                    .model
-                    .as_ref()
-                    .is_some_and(|owner| owner != &model.name)
-                {
+                if column.model.as_ref().is_some_and(|owner| {
+                    owner != &model.name && !(is_segment && owner == &model_alias)
+                }) {
                     return Err(unsupported("joined_filter"));
                 }
                 if model.get_metric(&column.field).is_some()
@@ -284,6 +285,12 @@ impl SqlGenerator<'_> {
                 }
             }
         }
+        let filters: Vec<_> = query
+            .filters
+            .iter()
+            .cloned()
+            .chain(segment_filters)
+            .collect();
         let names: Vec<_> = dimensions
             .iter()
             .map(|dimension| dimension.alias.as_str())
@@ -362,7 +369,12 @@ impl SqlGenerator<'_> {
         inner_metric.name = "__funnel_result".into();
         inner_metric.entity = Some("__funnel_entity".into());
         inner_metric.filters.clear();
-        inner_metric.fill_nulls_with = None;
+        // The Python handoff keeps an empty base population's rate undefined.
+        // Native metrics retain their fill at the ratio expression, including
+        // when policies or segments require this scoped projection.
+        if self.graph.has_strict_metric_scope() {
+            inner_metric.fill_nulls_with = None;
+        }
         secured.metrics = vec![inner_metric];
         // This inner projection exposes only the funnel columns. Source
         // rollups reference measures that no longer exist on this model.
@@ -390,12 +402,7 @@ impl SqlGenerator<'_> {
         if !ordering.is_empty() {
             sql.push_str(&format!(" ORDER BY {ordering}"));
         }
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!(" LIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!(" OFFSET {offset}"));
-        }
+        self.append_limit_offset(&mut sql, query.limit, query.offset, !ordering.is_empty());
         Ok(sql)
     }
 }

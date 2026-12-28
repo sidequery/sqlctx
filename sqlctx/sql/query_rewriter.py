@@ -5763,7 +5763,6 @@ class QueryRewriter:
         context_dimensions: list[dict[str, str]] = []
         model = self.graph.get_model(model_name)
         seen_signatures: set[tuple[str, str]] = set()
-        wildcard_source = single_model_scope and self.dialect == "duckdb" and self._yardstick_view_has_wildcard(model)
 
         for raw_group_expr in group_expressions:
             expanded_group_expressions = self._expand_group_expression_for_yardstick_context(raw_group_expr)
@@ -5799,34 +5798,16 @@ class QueryRewriter:
                 outer_sql = outer_expr.sql(dialect=self.dialect)
                 # GROUPING distinguishes a subtotal (dimension omitted) from
                 # a detail row with a real NULL grouping key.
-                grouping_sql = outer_sql if optional and self.dialect == "duckdb" else ""
+                grouping_sql = outer_sql if optional else ""
                 context_key = (signature, grouping_sql)
                 if context_key in seen_signatures:
                     continue
                 seen_signatures.add(context_key)
-                projection_alias = projection_aliases.get(signature)
-                unsafe_aliases: set[str] = set()
-                for dimension in model.dimensions:
-                    dim_expr = dimension.sql_expr
-                    try:
-                        parsed_dim = parse_fragment(dim_expr, self.dialect)
-                        if isinstance(parsed_dim, exp.Column) and parsed_dim.name.lower() == dimension.name.lower():
-                            unsafe_aliases.add(dimension.name.lower())
-                    except SqlglotError:
-                        if dim_expr.strip().lower() == dimension.name.lower():
-                            unsafe_aliases.add(dimension.name.lower())
 
-                if wildcard_source:
-                    # An output alias can shadow a physical column, or appear after
-                    # the measure. Correlate on the qualified grouping key itself.
-                    if not isinstance(outer_expr, exp.Column):
-                        outer_sql = f"ANY_VALUE({outer_sql})"
-                elif projection_alias and model.get_metric(projection_alias) and self.dialect == "duckdb":
-                    # The query's other outputs can use this name for the measure.
-                    if not isinstance(outer_expr, exp.Column):
-                        outer_sql = f"ANY_VALUE({outer_sql})"
-                elif projection_alias and projection_alias.lower() not in unsafe_aliases:
-                    outer_sql = exp.to_identifier(projection_alias).sql(dialect=self.dialect)
+                # Never correlate via a bare SELECT alias (fails on PostgreSQL
+                # and when a measure precedes the aliased dimension in DuckDB).
+                if self.dialect == "duckdb" and not isinstance(outer_expr, exp.Column):
+                    outer_sql = f"ANY_VALUE({outer_sql})"
 
                 context_dimensions.append(
                     {

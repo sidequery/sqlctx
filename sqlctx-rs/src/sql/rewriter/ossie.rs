@@ -13,7 +13,7 @@ fn key(identifier: &Identifier) -> String {
 }
 
 fn source_key(name: &str) -> String {
-    if name.starts_with('"') && name.ends_with('"') {
+    if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
         name[1..name.len() - 1].replace("\"\"", "\"")
     } else {
         name.to_uppercase()

@@ -27,7 +27,8 @@ fn subqueries(sql: &str, dialect: DialectType) -> Result<Vec<Range<usize>>> {
     while i + 1 < stream.len() {
         if stream[i].token_type == TokenType::LParen
             && (stream[i + 1].text.eq_ignore_ascii_case("SELECT")
-                || stream[i + 1].text.eq_ignore_ascii_case("WITH"))
+                || stream[i + 1].text.eq_ignore_ascii_case("WITH")
+                || stream[i + 1].text.eq_ignore_ascii_case("FROM"))
         {
             let end = matching(&stream, i)?;
             ranges.push(stream[i].span.start..stream[end].span.end);

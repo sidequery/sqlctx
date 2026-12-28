@@ -103,7 +103,7 @@ impl<'a> QueryRewriter<'a> {
     ) -> Self {
         self.query_preparer = Some(prepare);
         self.policy_definitions = policy_definitions;
-        self.security_controls = security_controls || self.required_filters;
+        self.security_controls |= security_controls;
         self
     }
 
@@ -223,18 +223,14 @@ impl<'a> QueryRewriter<'a> {
     }
 }
 
-pub(super) fn parse_sql_with_large_stack(sql: &str) -> Result<Vec<Expression>> {
-    parse_sql_with_dialect(sql, DialectType::Generic)
-}
-
 fn parse_sql_with_dialect(sql: &str, dialect: DialectType) -> Result<Vec<Expression>> {
     let sql = sql.to_owned();
-    run_parser(move || polyglot_parse(&sql, dialect))
+    run_with_large_stack(move || polyglot_parse(&sql, dialect))
 }
 
 fn parse_rewrite_input(sql: &str, input_dialect: DialectType) -> Result<Vec<Expression>> {
     let sql = sql.to_owned();
-    run_parser(move || {
+    run_with_large_stack(move || {
         // Transpilation invokes the same recursive parser as the final parse.
         // Keep both stages on the established parser worker; running source
         // normalization on the caller bypassed its stack protection.
@@ -243,17 +239,17 @@ fn parse_rewrite_input(sql: &str, input_dialect: DialectType) -> Result<Vec<Expr
     })
 }
 
-fn run_parser(
-    parse: impl FnOnce() -> Result<Vec<Expression>> + Send + 'static,
-) -> Result<Vec<Expression>> {
+pub(super) fn run_with_large_stack<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     #[cfg(target_arch = "wasm32")]
     {
-        parse()
+        work()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        parser_worker::run(parse)
+        parser_worker::run_with_result(work)
     }
 }
 
@@ -740,6 +736,31 @@ mod tests {
         assert!(
             !rewritten.contains("ORDER BY orders.revenue"),
             "semantic metric reference leaked into ORDER BY: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn group_by_granularity_and_explicit_join_validation() {
+        let graph = create_test_graph();
+        let rewriter = QueryRewriter::new(&graph);
+
+        let grouped = rewriter
+            .rewrite(
+                "SELECT orders.order_date__month, orders.revenue FROM orders GROUP BY orders.order_date__month",
+            )
+            .unwrap();
+        assert!(
+            grouped.contains("DATE_TRUNC('month'"),
+            "expected split_granularity handling in GROUP BY: {grouped}"
+        );
+
+        // Explicit JOIN with USING against an undeclared/mismatched key must be rejected
+        let bad_using = rewriter.rewrite(
+            "SELECT orders.revenue, customers.segment FROM orders JOIN customers USING (nonexistent_col)",
+        );
+        assert!(
+            bad_using.is_err(),
+            "expected explicit JOIN USING validation error"
         );
     }
 }

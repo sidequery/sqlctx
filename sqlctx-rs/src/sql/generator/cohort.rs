@@ -70,12 +70,13 @@ impl SqlGenerator<'_> {
         let expression = bind_population_owner(expression, model)?;
         let parsed = parse_semantic_expression(&expression)?;
         validate_row_expression(&parsed, &format!("metric.{metric_type}_non_row_expression"))?;
+        let model_alias = self.model_alias(&model.name);
         let mut replacements = HashMap::new();
         for column in semantic_column_references(&expression)? {
             if column
                 .model
                 .as_ref()
-                .is_some_and(|owner| owner != &model.name && owner != "t")
+                .is_some_and(|owner| owner != &model.name && owner != &model_alias && owner != "t")
             {
                 return Err(unsupported("joined_expression"));
             }
@@ -153,8 +154,8 @@ impl SqlGenerator<'_> {
         } else {
             self.population_physical_expression(model, entity, "cohort")?
         };
-        let mut fields = HashMap::from([(entity.to_ascii_lowercase(), entity.to_string())]);
-        let mut inner_select = vec![format!("{entity_sql} AS {}", quote(entity))];
+        let mut fields = HashMap::from([(field.to_ascii_lowercase(), field.to_string())]);
+        let mut inner_select = vec![format!("{entity_sql} AS {}", quote(field))];
         let mut inner_group = vec![entity_sql];
         let mut output_dimensions = Vec::new();
         for name in metric.entity_dimensions.iter().flatten() {
@@ -212,7 +213,7 @@ impl SqlGenerator<'_> {
             {
                 inner_select.push(format!("{sql} AS {}", quote(&dimension.alias)));
                 inner_group.push(sql);
-            } else if dimension.name != entity || dimension.granularity.is_some() {
+            } else if dimension.name != field || dimension.granularity.is_some() {
                 return Err(unsupported("inner_alias_collision"));
             }
         }
@@ -262,7 +263,9 @@ impl SqlGenerator<'_> {
                 predicates.push(format!("({sql})"));
                 continue;
             }
-            for column in semantic_column_references(filter)? {
+            let resolved_filter =
+                crate::core::replace_model_placeholder(filter, Some(&model.name))?;
+            for column in semantic_column_references(&resolved_filter)? {
                 if model.get_metric(&column.field).is_some()
                     || self.graph.get_metric(&column.field).is_some()
                 {
@@ -297,7 +300,7 @@ impl SqlGenerator<'_> {
             Some(sql) => self.cohort_result_expression(sql, &model.name, &fields)?,
             None if *outer_kind == Aggregation::Count => "*".into(),
             None if *outer_kind == Aggregation::CountDistinct => {
-                format!("cohort_sub.{}", quote(entity))
+                format!("cohort_sub.{}", quote(field))
             }
             None => {
                 return Err(SqlctxError::Validation(
@@ -334,12 +337,7 @@ impl SqlGenerator<'_> {
         if !order.is_empty() {
             sql.push_str(&format!("\nORDER BY {order}"));
         }
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!("\nLIMIT {limit}"));
-        }
-        if let Some(offset) = query.offset {
-            sql.push_str(&format!("\nOFFSET {offset}"));
-        }
+        self.append_limit_offset(&mut sql, query.limit, query.offset, !order.is_empty());
         Ok(sql)
     }
 }
