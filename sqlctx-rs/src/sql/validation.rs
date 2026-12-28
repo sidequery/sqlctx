@@ -4,7 +4,6 @@
 use polyglot_sql::{traversal::ExpressionWalk, DialectType, Expression};
 
 use super::rewriter::run_with_large_stack;
-use crate::error::SqlctxError;
 
 fn is_query(expression: &Expression) -> bool {
     match expression {
@@ -27,28 +26,28 @@ pub fn require_query_only_sql(sql: &str) -> Result<(), String> {
     let sql = sql.to_owned();
     run_with_large_stack(move || {
         let statements = crate::semantic_input::dialects::parse_many(&sql, DialectType::Generic)?;
-        if statements.len() != 1 || !is_query(&statements[0]) {
-            return Err(SqlctxError::SqlParse(
-                "SQL execution only supports one query statement".into(),
-            ));
-        }
-        for node in statements[0].dfs() {
-            if node.is_statement() && !is_query(node) {
-                return Err(SqlctxError::SqlParse(
-                    "SQL execution does not support nested non-query statements".into(),
-                ));
-            }
-            if let Expression::Select(select) = node {
-                if select.into.is_some() || !select.locks.is_empty() {
-                    return Err(SqlctxError::SqlParse(
-                        "SQL execution does not support SELECT INTO or locking clauses".into(),
-                    ));
-                }
-            }
-        }
-        Ok(())
+        // Preserve the guard's public messages separately from parser errors.
+        // Keep validation and destruction of the AST on the parser worker.
+        Ok(validate_query_statements(&statements))
     })
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?
+}
+
+fn validate_query_statements(statements: &[Expression]) -> Result<(), String> {
+    if statements.len() != 1 || !is_query(&statements[0]) {
+        return Err("SQL execution only supports one query statement".into());
+    }
+    for node in statements[0].dfs() {
+        if node.is_statement() && !is_query(node) {
+            return Err("SQL execution does not support nested non-query statements".into());
+        }
+        if let Expression::Select(select) = node {
+            if select.into.is_some() || !select.locks.is_empty() {
+                return Err("SQL execution does not support SELECT INTO or locking clauses".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -80,6 +79,17 @@ mod tests {
         ] {
             assert!(require_query_only_sql(sql).is_err(), "accepted {sql}");
         }
+    }
+
+    #[test]
+    fn query_only_distinguishes_guard_rejections_from_parse_errors() {
+        assert_eq!(
+            require_query_only_sql("SELECT 1; SELECT 2").unwrap_err(),
+            "SQL execution only supports one query statement"
+        );
+        assert!(require_query_only_sql("SELECT (")
+            .unwrap_err()
+            .starts_with("SQL parse error: "));
     }
 
     #[test]
