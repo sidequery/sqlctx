@@ -48,8 +48,13 @@ static void LoadFunction(ClientContext &context, TableFunctionInput &input, Data
     auto &data = input.bind_data->Cast<LoadData>();
     auto summary = ExecuteSqlctxMutation(context, data.operation, data.content, false);
     state.done = true;
+#if SQLCTX_VECTOR_APPEND
+    output.data[0].Append(Value(summary));
+    output.CheckCardinality(1);
+#else
     output.SetCardinality(1);
     output.SetValue(0, 0, Value(summary));
+#endif
 }
 
 struct ModelsState : public GlobalTableFunctionState {
@@ -68,18 +73,21 @@ static unique_ptr<FunctionData> ModelsBind(ClientContext &context, TableFunction
 static unique_ptr<GlobalTableFunctionState> ModelsInit(ClientContext &context, TableFunctionInitInput &) {
     auto state = make_uniq<ModelsState>();
     auto snapshot = ReadSqlctxCatalog(context);
-    auto models = sqlctx_snapshot_list_models(snapshot.payload.c_str());
-    if (models.error) {
-        string error(models.error);
-        sqlctx_free_model_list(models);
-        throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
+    struct ModelListOwner {
+        explicit ModelListOwner(SqlctxModelList list) : list(list) {}
+        ~ModelListOwner() { sqlctx_free_model_list(list); }
+        ModelListOwner(const ModelListOwner &) = delete;
+        ModelListOwner &operator=(const ModelListOwner &) = delete;
+        SqlctxModelList list;
+    } owner(sqlctx_snapshot_list_models(snapshot.payload.c_str()));
+    if (owner.list.error) {
+        throw InvalidInputException("sqlctx: %s", SqlctxErrorText(owner.list.error));
     }
     auto public_names = SqlctxMeasureModelNames(context, snapshot);
-    for (idx_t i = 0; i < models.count; ++i) {
-        auto named = public_names.find(models.models[i].name);
-        state->names.emplace_back(named == public_names.end() ? models.models[i].name : named->second);
+    for (idx_t i = 0; i < owner.list.count; ++i) {
+        auto named = public_names.find(owner.list.models[i].name);
+        state->names.emplace_back(named == public_names.end() ? owner.list.models[i].name : named->second);
     }
-    sqlctx_free_model_list(models);
     return std::move(state);
 }
 

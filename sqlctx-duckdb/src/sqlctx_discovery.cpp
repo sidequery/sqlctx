@@ -44,7 +44,17 @@ struct CatalogEntriesOwner {
         }
     }
     ~CatalogEntriesOwner() { sqlctx_free_catalog_entries(result); }
+    CatalogEntriesOwner(const CatalogEntriesOwner &) = delete;
+    CatalogEntriesOwner &operator=(const CatalogEntriesOwner &) = delete;
     SqlctxCatalogEntries result;
+};
+
+struct DiscoveryRewriteResultOwner {
+    explicit DiscoveryRewriteResultOwner(SqlctxRewriteResult result) : result(result) {}
+    ~DiscoveryRewriteResultOwner() { sqlctx_free_result(result); }
+    DiscoveryRewriteResultOwner(const DiscoveryRewriteResultOwner &) = delete;
+    DiscoveryRewriteResultOwner &operator=(const DiscoveryRewriteResultOwner &) = delete;
+    SqlctxRewriteResult result;
 };
 
 string QuoteName(const string &name) {
@@ -95,14 +105,15 @@ LogicalType SqlctxFieldType(ClientContext &context, const string &snapshot, cons
 LogicalType SqlctxFieldType(ClientContext &context, const SqlctxCompilerOwner &compiler, const string &model,
                            const string &field, const string &catalog_name) {
     auto sql = "SELECT " + QuoteName(model) + "." + QuoteName(field) + " FROM " + QuoteName(model);
-    auto result = compiler.Rewrite(sql);
-    string compiled = result.sql ? result.sql : "";
-    string error = result.error ? result.error : "";
-    sqlctx_free_result(result);
-    if (!error.empty()) throw BinderException("%s", error);
+    DiscoveryRewriteResultOwner owner(compiler.Rewrite(sql));
+    if (owner.result.error) throw BinderException("%s", owner.result.error);
+    if (!owner.result.sql) throw BinderException("Semantic field returned no compiled SQL");
+    string compiled(owner.result.sql);
     Parser parser(SqlctxBuiltinParserOptions());
     parser.ParseQuery(compiled);
-    if (parser.statements.size() != 1) throw BinderException("Semantic field must compile to one query");
+    if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+        throw BinderException("Semantic field must compile to one query");
+    }
     if (!catalog_name.empty() && !StringUtil::CIEquals(catalog_name, SqlctxName(DatabaseManager::GetDefaultDatabase(context)))) {
         QualifySqlctxSources(context, *parser.statements[0]->Cast<SelectStatement>().node, catalog_name);
     }
@@ -188,9 +199,23 @@ void ScanDiscovery(ClientContext &, TableFunctionInput &input, DataChunk &output
     auto &state = input.global_state->Cast<DiscoveryState>();
     auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
     for (idx_t row = 0; row < count; ++row) {
+        const auto &row_values = state.rows[state.offset + row];
         for (idx_t column = 0; column < output.ColumnCount(); ++column) {
-            auto id = state.column_ids[column];
-            auto value = id == COLUMN_IDENTIFIER_ROW_ID ? Value::BIGINT(0) : state.rows[state.offset + row][id];
+            Value value;
+            if (column < state.column_ids.size()) {
+                auto id = state.column_ids[column];
+                if (id == COLUMN_IDENTIFIER_ROW_ID) {
+                    value = Value::BIGINT(0);
+                } else if (id < row_values.size()) {
+                    value = row_values[id];
+                } else {
+                    // COLUMN_IDENTIFIER_EMPTY (UINT64_MAX - 1) and other virtual
+                    // projections request a typed placeholder value per row.
+                    value = Value(output.data[column].GetType());
+                }
+            } else {
+                value = Value(output.data[column].GetType());
+            }
 #if SQLCTX_VECTOR_APPEND
             // DuckDB 2 derives expression cardinality from each vector, not
             // just the chunk. SetValue does not advance those vector sizes.
@@ -467,15 +492,20 @@ bool SqlctxPhysicalRelationExists(ClientContext &context, const string &model, c
 #endif
 }
 
-bool SqlctxFindPhysicalRelation(ClientContext &context, const string &name, SqlctxPhysicalRelation &relation) {
-    // Resolve exactly as an unqualified table reference would: temporary
-    // objects and the search path, including views.
+bool SqlctxFindPhysicalRelation(ClientContext &context, const string &catalog, const string &schema,
+                                const string &name, SqlctxPhysicalRelation &relation) {
+    // Resolve using DuckDB's catalog lookup rules (search path when unqualified,
+    // explicit catalog/schema when qualified), including views.
 #if SQLCTX_NEW_IDENTIFIER_API
-    EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(name)));
+    auto qualified = catalog.empty() && schema.empty()
+        ? QualifiedName(Identifier(name))
+        : QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name));
+    EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, qualified);
     auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
 #else
     EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, name);
-    auto entry = Catalog::GetEntry(context, INVALID_CATALOG, INVALID_SCHEMA, lookup, OnEntryNotFound::RETURN_NULL);
+    auto entry = Catalog::GetEntry(context, catalog.empty() ? INVALID_CATALOG : catalog,
+                                   schema.empty() ? INVALID_SCHEMA : schema, lookup, OnEntryNotFound::RETURN_NULL);
 #endif
     if (!entry) return false;
     relation.catalog = SqlctxName(entry->ParentCatalog().GetName());
@@ -500,6 +530,10 @@ bool SqlctxFindPhysicalRelation(ClientContext &context, const string &name, Sqlc
         relation.all_columns = true;
     }
     return true;
+}
+
+bool SqlctxFindPhysicalRelation(ClientContext &context, const string &name, SqlctxPhysicalRelation &relation) {
+    return SqlctxFindPhysicalRelation(context, "", "", name, relation);
 }
 
 void RegisterSqlctxDiscovery(DatabaseInstance &db) {

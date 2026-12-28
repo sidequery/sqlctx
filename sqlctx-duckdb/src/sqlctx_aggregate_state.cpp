@@ -3,6 +3,8 @@
 #include "measures/yardstick_parser_compat.hpp"
 
 #if SQLCTX_GRAMMAR_EXTENSION
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -58,23 +60,32 @@ Identifier FormulaField(const string &formula, const LogicalType &leaves) {
 }
 
 struct StateExpressionData : FunctionData {
-	explicit StateExpressionData(unique_ptr<Expression> expression_p) : expression(std::move(expression_p)) {
+	StateExpressionData(unique_ptr<Expression> expression_p, bool inlinable_p)
+	    : expression(std::move(expression_p)), inlinable(inlinable_p) {
 	}
 	unique_ptr<Expression> expression;
+	bool inlinable = false;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<StateExpressionData>(expression->Copy());
+		return make_uniq<StateExpressionData>(expression->Copy(), inlinable);
 	}
 	bool Equals(const FunctionData &other) const override {
-		return expression->Equals(*other.Cast<StateExpressionData>().expression);
+		auto &o = other.Cast<StateExpressionData>();
+		return inlinable == o.inlinable && expression->Equals(*o.expression);
 	}
 };
 
 unique_ptr<Expression> BindNative(ClientContext &context, const Identifier &name,
 	                               vector<unique_ptr<Expression>> arguments) {
+	auto entry = Catalog::GetEntry<ScalarFunctionCatalogEntry>(
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier::DefaultSchema(), name),
+	    OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		throw BinderException("Missing system scalar function %s", name.GetIdentifierName());
+	}
 	FunctionBinder binder(context);
 	ErrorData error;
-	auto result = binder.BindScalarFunction(Identifier::DefaultSchema(), name, std::move(arguments), error);
+	auto result = binder.BindScalarFunction(*entry, std::move(arguments), error);
 	if (!result) {
 		error.Throw();
 	}
@@ -150,13 +161,34 @@ protected:
 		if (expression->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 			return ConstantBinder::BindExpression(expression, depth, root_expression);
 		}
+		// Let active lambda parameters shadow state fields and resolve struct paths on them.
+		// Call ExpressionBinder directly because ConstantBinder rejects all COLUMN_REFs.
+		if (lambda_bindings) {
+			auto probe = expression->Copy();
+			auto lambda_result = ExpressionBinder::BindExpression(probe, depth, root_expression);
+			if (!lambda_result.HasError()) {
+				return lambda_result;
+			}
+		}
 		auto &reference = expression->Cast<ColumnRefExpression>();
-		if (!reference.IsQualified()) {
+		auto &names = reference.ColumnNames();
+		if (!names.empty()) {
 			for (auto &field : StructType::GetChildTypes(state.GetReturnType())) {
-				if (reference.GetColumnName() == field.first) {
+				if (names[0] == field.first) {
 					vector<unique_ptr<Expression>> arguments;
 					arguments.push_back(ExtractState(context, state, field.first));
-					return BindResult(BindNative(context, "finalize", std::move(arguments)));
+					unique_ptr<Expression> value = BindNative(context, "finalize", std::move(arguments));
+					for (idx_t i = 1; i < names.size(); ++i) {
+						auto &current_type = value->GetReturnType();
+						if (current_type.id() == LogicalTypeId::STRUCT && current_type.HasAlias()) {
+							value = BoundCastExpression::AddCastToType(context, std::move(value), current_type.WithAlias(""));
+						}
+						vector<unique_ptr<Expression>> extract_args;
+						extract_args.push_back(std::move(value));
+						extract_args.push_back(make_uniq<BoundConstantExpression>(Value(names[i].GetIdentifierName())));
+						value = BindNative(context, "struct_extract", std::move(extract_args));
+					}
+					return BindResult(std::move(value));
 				}
 			}
 		}
@@ -197,34 +229,43 @@ unique_ptr<Expression> IfNull(const Expression &input, unique_ptr<Expression> wh
 	return make_uniq<BoundCaseExpression>(std::move(condition), std::move(when_null), std::move(otherwise));
 }
 
-unique_ptr<FunctionData> ReturnExpression(BindScalarFunctionInput &input, unique_ptr<Expression> expression) {
+unique_ptr<FunctionData> ReturnExpression(BindScalarFunctionInput &input, unique_ptr<Expression> expression,
+	                                      bool inlinable) {
 	input.GetBoundFunction().SetReturnType(expression->GetReturnType());
 	if (expression->IsVolatile()) input.GetBoundFunction().SetStability(FunctionStability::VOLATILE);
-	return make_uniq<StateExpressionData>(std::move(expression));
+	return make_uniq<StateExpressionData>(std::move(expression), inlinable);
 }
 
-// Subquery plans cannot be copied into the null check and every aggregate
-// leaf. Let DuckDB plan and evaluate these arguments in their original scope,
-// then evaluate the state expression against the resulting argument vectors.
-// This also keeps a volatile choice of state consistent across all its leaves.
+// Subquery plans, volatile expressions, and compound/composite operands must
+// not be duplicated into null checks and every aggregate leaf: chaining d
+// sqlctx_combine calls on a k-field state would otherwise expand to (k+2)^d
+// AST nodes. Keep such operands as BoundReferenceExpressions evaluated once.
 bool EvaluateArgumentsOnce(const vector<unique_ptr<Expression>> &arguments) {
 	for (auto &argument : arguments) {
-		if (argument->HasSubquery() || argument->IsVolatile()) return true;
+		if (argument->HasSubquery() || argument->IsVolatile() || IsCompositeState(argument->GetReturnType())) {
+			return true;
+		}
+		auto expr_class = argument->GetExpressionClass();
+		if (expr_class != ExpressionClass::BOUND_COLUMN_REF && expr_class != ExpressionClass::BOUND_CONSTANT &&
+		    expr_class != ExpressionClass::BOUND_REF && expr_class != ExpressionClass::BOUND_PARAMETER) {
+			return true;
+		}
 	}
 	return false;
 }
 
-unique_ptr<Expression> StateOperand(BindScalarFunctionInput &input, idx_t index) {
+unique_ptr<Expression> StateOperand(BindScalarFunctionInput &input, idx_t index, bool evaluate_once) {
 	auto &arguments = input.GetArguments();
-	if (EvaluateArgumentsOnce(arguments)) {
+	if (evaluate_once) {
 		return make_uniq<BoundReferenceExpression>(arguments[index]->GetReturnType(), index);
 	}
 	return arguments[index]->Copy();
 }
 
 unique_ptr<Expression> ReplaceStateExpression(FunctionBindExpressionInput &input) {
-	if (EvaluateArgumentsOnce(input.children)) return nullptr;
-	return input.bind_data->Cast<StateExpressionData>().expression->Copy();
+	auto &data = input.bind_data->Cast<StateExpressionData>();
+	if (!data.inlinable || EvaluateArgumentsOnce(input.children)) return nullptr;
+	return data.expression->Copy();
 }
 
 void ExecuteStateExpression(DataChunk &arguments, ExpressionState &state, Vector &result) {
@@ -235,30 +276,37 @@ void ExecuteStateExpression(DataChunk &arguments, ExpressionState &state, Vector
 }
 
 unique_ptr<FunctionData> BindState(BindScalarFunctionInput &input) {
-	auto operand = StateOperand(input, 1);
+	bool eval_once = EvaluateArgumentsOnce(input.GetArguments());
+	auto operand = StateOperand(input, 1, eval_once);
 	auto &state = *operand;
 	ValidateFields(state.GetReturnType());
-	auto formula = ParseFormula(input.GetConstant(0, false).ToString());
+	auto formula_value = input.GetConstant(0, false);
+	if (formula_value.IsNull()) {
+		throw BinderException("yardstick_state formula cannot be NULL");
+	}
+	auto formula = ParseFormula(formula_value.GetValue<string>());
 	auto canonical_formula = formula->ToString();
 	// Validate the complete formula now, rather than storing a state that only fails at finalization time.
 	BindFormula(input, state, std::move(formula), true);
 	auto result = PackState(input.GetClientContext(), state.Copy(), canonical_formula);
 	auto null_value = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
 	result = IfNull(state, std::move(null_value), std::move(result));
-	return ReturnExpression(input, std::move(result));
+	return ReturnExpression(input, std::move(result), !eval_once);
 }
 
 unique_ptr<FunctionData> BindFinalize(BindScalarFunctionInput &input) {
-	auto operand = StateOperand(input, 0);
+	bool eval_once = EvaluateArgumentsOnce(input.GetArguments());
+	auto operand = StateOperand(input, 0, eval_once);
 	auto &state = *operand;
 	auto &type = state.GetReturnType();
 	if (type.id() == LogicalTypeId::SQLNULL) {
-		return ReturnExpression(input, state.Copy());
+		return ReturnExpression(input, state.Copy(), !eval_once);
 	}
 	if (type.IsAggregateState()) {
 		vector<unique_ptr<Expression>> arguments;
 		arguments.push_back(state.Copy());
-		return ReturnExpression(input, BindNative(input.GetClientContext(), "finalize", std::move(arguments)));
+		return ReturnExpression(input, BindNative(input.GetClientContext(), "finalize", std::move(arguments)),
+		                        !eval_once);
 	}
 	if (!IsCompositeState(type)) {
 		throw BinderException("yardstick_finalize requires a native aggregate state or yardstick_state");
@@ -267,25 +315,27 @@ unique_ptr<FunctionData> BindFinalize(BindScalarFunctionInput &input) {
 	auto fields = StateFields(input.GetClientContext(), state, formula);
 	auto result = BindFormula(input, *fields, ParseFormula(formula));
 	auto null_value = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
-	return ReturnExpression(input, IfNull(state, std::move(null_value), std::move(result)));
+	return ReturnExpression(input, IfNull(state, std::move(null_value), std::move(result)), !eval_once);
 }
 
 unique_ptr<FunctionData> BindCombine(BindScalarFunctionInput &input) {
-	auto lhs = StateOperand(input, 0);
-	auto rhs = StateOperand(input, 1);
+	bool eval_once = EvaluateArgumentsOnce(input.GetArguments());
+	auto lhs = StateOperand(input, 0, eval_once);
+	auto rhs = StateOperand(input, 1, eval_once);
 	auto &left = *lhs;
 	auto &right = *rhs;
 	auto &left_type = left.GetReturnType();
 	auto &right_type = right.GetReturnType();
 	if (left_type.id() == LogicalTypeId::SQLNULL && right_type.id() == LogicalTypeId::SQLNULL) {
-		return ReturnExpression(input, left.Copy());
+		return ReturnExpression(input, left.Copy(), !eval_once);
 	}
 	auto &type = left_type.id() == LogicalTypeId::SQLNULL ? right_type : left_type;
 	if (!type.IsAggregateState() && !IsCompositeState(type)) {
 		throw BinderException("yardstick_combine requires native aggregate states or yardstick_state values");
 	}
 	if (left_type.id() == LogicalTypeId::SQLNULL || right_type.id() == LogicalTypeId::SQLNULL) {
-		return ReturnExpression(input, left_type.id() == LogicalTypeId::SQLNULL ? right.Copy() : left.Copy());
+		return ReturnExpression(input, left_type.id() == LogicalTypeId::SQLNULL ? right.Copy() : left.Copy(),
+		                        !eval_once);
 	}
 	if (left_type != right_type) {
 		throw BinderException("yardstick_combine requires matching state formulas and aggregate types");
@@ -294,7 +344,8 @@ unique_ptr<FunctionData> BindCombine(BindScalarFunctionInput &input) {
 		vector<unique_ptr<Expression>> arguments;
 		arguments.push_back(left.Copy());
 		arguments.push_back(right.Copy());
-		return ReturnExpression(input, BindNative(input.GetClientContext(), "combine", std::move(arguments)));
+		return ReturnExpression(input, BindNative(input.GetClientContext(), "combine", std::move(arguments)),
+		                        !eval_once);
 	}
 	string formula;
 	auto left_fields = StateFields(input.GetClientContext(), left, formula);
@@ -314,7 +365,7 @@ unique_ptr<FunctionData> BindCombine(BindScalarFunctionInput &input) {
 	                  : PackState(input.GetClientContext(), std::move(packed), formula);
 	result = IfNull(right, left.Copy(), std::move(result));
 	result = IfNull(left, right.Copy(), std::move(result));
-	return ReturnExpression(input, std::move(result));
+	return ReturnExpression(input, std::move(result), !eval_once);
 }
 
 } // namespace

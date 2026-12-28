@@ -30,23 +30,44 @@ string WrapSqlctxQueryWarnings(const string &query_sql, const string &warnings) 
     if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
         throw BinderException("sqlctx warning wrapper expects one compiled SELECT query");
     }
-    auto query = parser.statements[0]->Cast<SelectStatement>().node->ToString();
+    auto &node = *parser.statements[0]->Cast<SelectStatement>().node;
+    auto query = node.ToString();
+    bool has_order = false;
+    for (auto &modifier : node.modifiers) {
+        if (modifier && modifier->type == ResultModifierType::ORDER_MODIFIER) {
+            has_order = true;
+            break;
+        }
+    }
     string prefix = "__sqlctx_warning";
     auto lower_query = StringUtil::Lower(query);
     while (lower_query.find(prefix) != string::npos) prefix += "_";
     auto message = StringUtil::Replace(warnings, "'", "''");
-    return "WITH " + prefix + " AS MATERIALIZED (SELECT sqlctx_warning('" + message + "') AS ok), " +
+    if (has_order) {
+        return "WITH " + prefix + " AS MATERIALIZED (SELECT system.main.sqlctx_warning('" + message + "') AS ok), " +
+               prefix + "_query AS MATERIALIZED (" + query + "), " +
+               prefix + "_ordered AS (SELECT " + prefix + "_query.*, system.main.row_number() OVER () AS " +
+               prefix + "_ord FROM " + prefix + "_query) SELECT " + prefix + "_ordered.* EXCLUDE (" + prefix +
+               "_ord) FROM " + prefix + " CROSS JOIN " + prefix + "_ordered WHERE " + prefix +
+               ".ok ORDER BY " + prefix + "_ordered." + prefix + "_ord";
+    }
+    return "WITH " + prefix + " AS MATERIALIZED (SELECT system.main.sqlctx_warning('" + message + "') AS ok), " +
            prefix + "_query AS MATERIALIZED (" + query + ") SELECT " + prefix + "_query.* FROM " +
            prefix + " CROSS JOIN " + prefix + "_query WHERE " + prefix + ".ok";
 }
 
 string CompileSqlctxWithWarnings(const SqlctxCatalogSnapshot &snapshot, const string &sql,
                                 string *collected_warnings, bool wrap_runtime_warnings) {
-    auto result = RewriteSqlctxHostSnapshotWithWarnings(snapshot.payload.c_str(), sql.c_str());
-    string compiled = result.sql ? result.sql : "";
-    string warnings = result.warnings ? result.warnings : "";
-    string error = result.error ? result.error : "";
-    sqlctx_free_diagnostics_result(result);
+    struct DiagnosticsResultOwner {
+        explicit DiagnosticsResultOwner(SqlctxDiagnosticsResult result) : result(result) {}
+        ~DiagnosticsResultOwner() { sqlctx_free_diagnostics_result(result); }
+        DiagnosticsResultOwner(const DiagnosticsResultOwner &) = delete;
+        DiagnosticsResultOwner &operator=(const DiagnosticsResultOwner &) = delete;
+        SqlctxDiagnosticsResult result;
+    } owner(RewriteSqlctxHostSnapshotWithWarnings(snapshot.payload.c_str(), sql.c_str()));
+    string compiled = owner.result.sql ? owner.result.sql : "";
+    string warnings = owner.result.warnings ? owner.result.warnings : "";
+    string error = owner.result.error ? owner.result.error : "";
     if (!error.empty()) throw BinderException("sqlctx: %s", SqlctxErrorText(error));
     if (compiled.empty()) throw InternalException("sqlctx returned no rewritten SQL");
     if (collected_warnings) *collected_warnings = warnings;

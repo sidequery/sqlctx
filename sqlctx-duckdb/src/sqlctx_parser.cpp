@@ -30,7 +30,9 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/valid_checker.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
@@ -116,24 +118,61 @@ vector<SourceToken> Tokens(const string &sql, string *without_comments = nullptr
         }
 #if !SQLCTX_GRAMMAR_EXTENSION
         // The 1.x lexer gives token starts but omits comments entirely. A
-        // keyword or punctuation span can therefore include a following
-        // comment. Keep literals opaque and skip doubled quotes in identifiers.
-        if (tokens[i].type != SimplifiedTokenType::SIMPLIFIED_TOKEN_STRING_CONSTANT) {
-            idx_t cursor = start;
-            if (sql[start] == '"') {
-                while (++cursor < end) {
-                    if (sql[cursor] != '"') continue;
+        // keyword, punctuation or string span can therefore include a following
+        // comment. Advance past closing quotes/delimiters first, then strip.
+        idx_t cursor = start;
+        if (tokens[i].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_STRING_CONSTANT) {
+            if (cursor < end && sql[cursor] == '$') {
+                auto tag_end = sql.find('$', cursor + 1);
+                if (tag_end != string::npos && tag_end < end) {
+                    auto delim_len = tag_end - cursor + 1;
+                    auto close = sql.find(sql.substr(cursor, delim_len), tag_end + 1);
+                    cursor = (close != string::npos && close + delim_len <= end) ? close + delim_len : end;
+                } else {
+                    cursor = end;
+                }
+            } else {
+                bool escape = false;
+                if (cursor + 1 < end && sql[cursor + 1] == '\'' &&
+                    (sql[cursor] == 'e' || sql[cursor] == 'E' || sql[cursor] == 'b' || sql[cursor] == 'B' ||
+                     sql[cursor] == 'x' || sql[cursor] == 'X')) {
+                    escape = (sql[cursor] == 'e' || sql[cursor] == 'E');
                     ++cursor;
-                    if (cursor == end || sql[cursor] != '"') break;
+                }
+                if (cursor < end && sql[cursor] == '\'') {
+                    ++cursor;
+                    while (cursor < end) {
+                        if (escape && sql[cursor] == '\\' && cursor + 1 < end) {
+                            cursor += 2;
+                            continue;
+                        }
+                        if (sql[cursor] == '\'') {
+                            ++cursor;
+                            if (cursor < end && sql[cursor] == '\'') {
+                                ++cursor;
+                                continue;
+                            }
+                            break;
+                        }
+                        ++cursor;
+                    }
+                } else {
+                    cursor = end;
                 }
             }
-            for (; cursor + 1 < end; ++cursor) {
-                if ((sql[cursor] == '/' && sql[cursor + 1] == '*') ||
-                    (sql[cursor] == '-' && sql[cursor + 1] == '-')) {
-                    BlankComment(without_comments, cursor, end);
-                    end = cursor;
-                    break;
-                }
+        } else if (cursor < end && sql[cursor] == '"') {
+            while (++cursor < end) {
+                if (sql[cursor] != '"') continue;
+                ++cursor;
+                if (cursor == end || sql[cursor] != '"') break;
+            }
+        }
+        for (; cursor + 1 < end; ++cursor) {
+            if ((sql[cursor] == '/' && sql[cursor + 1] == '*') ||
+                (sql[cursor] == '-' && sql[cursor + 1] == '-')) {
+                BlankComment(without_comments, cursor, end);
+                end = cursor;
+                break;
             }
         }
 #endif
@@ -252,20 +291,52 @@ unique_ptr<SQLStatement> ParseCompatibilityStatement(const string &sql, const Pa
         } else {
             if (Keyword(tokens, nested, "ANALYZE") || Keyword(tokens, nested, "ANALYSE")) ++nested;
             if (nested < tokens.size() && tokens[nested].text == "(") {
+                idx_t open = nested;
                 int depth = 0;
                 do {
                     if (tokens[nested].text == "(") ++depth;
                     if (tokens[nested].text == ")") --depth;
                     ++nested;
                 } while (nested < tokens.size() && depth > 0);
+                // EXPLAIN (<statement>) with no trailing statement: parse the
+                // parenthesized statement directly rather than as options.
+                if (nested == tokens.size() && open + 1 < nested - 1) {
+                    nested = open;
+                }
             }
         }
         if (nested < tokens.size()) {
-            auto nested_sql = sql.substr(tokens[nested].start);
-            if (ParseSqlctxDefinition(nested_sql) || Keyword(tokens, nested, "SEMANTIC")) {
+            idx_t first_token = nested;
+            idx_t body_start = tokens[nested].start;
+            idx_t body_end = sql.size();
+            if (Keyword(tokens, 0, "EXPLAIN") && tokens[nested].text == "(" && tokens.back().text == ")") {
+                int depth = 0;
+                idx_t close = nested;
+                for (; close < tokens.size(); ++close) {
+                    if (tokens[close].text == "(") ++depth;
+                    else if (tokens[close].text == ")") --depth;
+                    if (depth == 0) break;
+                }
+                if (close + 1 == tokens.size() && nested + 1 < close) {
+                    first_token = nested + 1;
+                    body_start = tokens[first_token].start;
+                    body_end = tokens[close].start;
+                }
+            }
+            auto nested_sql = sql.substr(body_start, body_end - body_start);
+            if (ParseSqlctxDefinition(nested_sql) || Keyword(tokens, first_token, "SEMANTIC")) {
                 auto child = ParseCompatibilityStatement(nested_sql, options);
                 Parser parser(WithoutOverrides(options));
-                parser.ParseQuery(sql.substr(0, tokens[nested].start) + "SELECT 1");
+                auto prefix = sql.substr(0, tokens[nested].start);
+                if (Keyword(tokens, 0, "PREPARE")) {
+                    string types;
+                    if (nested > 3 && tokens[2].text == "(") {
+                        types = sql.substr(tokens[2].start, tokens[nested - 1].start - tokens[2].start);
+                        prefix = sql.substr(0, tokens[2].start) + " AS ";
+                    }
+                    ValidateSqlctxPrepare(*child, types);
+                }
+                parser.ParseQuery(prefix + "SELECT 1");
                 auto statement = std::move(parser.statements.at(0));
                 if (statement->type == StatementType::EXPLAIN_STATEMENT) {
                     statement->Cast<ExplainStatement>().stmt = std::move(child);
@@ -306,6 +377,8 @@ struct ModelListOwner {
             throw InvalidInputException("sqlctx catalog: %s", error);
         }
     }
+    ModelListOwner(const ModelListOwner &) = delete;
+    ModelListOwner &operator=(const ModelListOwner &) = delete;
     ~ModelListOwner() { sqlctx_free_model_list(list); }
     SqlctxModelList list;
 };
@@ -381,6 +454,7 @@ struct ModelBinding {
     const SqlctxModelInfo *model;
     bool semantic_schema;
     shared_ptr<RelationUse> use;
+    bool qualified_only = false;
 };
 using ModelScope = case_insensitive_map_t<ModelBinding>;
 using CteNames = case_insensitive_set_t;
@@ -401,30 +475,46 @@ public:
     // EXPLAIN observes each scope after physical and CTE shadowing is resolved.
     std::function<void(SelectNode &, const CteNames &)> inspect_select;
 
-    bool Query(QueryNode &node, ModelScope inherited = {}, CteNames ctes = {}) {
+    bool Query(QueryNode &node, ModelScope inherited = {}, CteNames ctes = {},
+               case_insensitive_map_t<case_insensitive_set_t> cte_columns = {}) {
         bool found = false;
         for (auto &cte : node.cte_map.map) {
 #if SQLCTX_NEW_IDENTIFIER_API
-            found |= Query(*cte.second->query_node, inherited, ctes);
+            auto &cte_query = *cte.second->query_node;
 #else
-            found |= Query(*cte.second->query->node, inherited, ctes);
+            auto &cte_query = *cte.second->query->node;
 #endif
-            ctes.insert(SqlctxName(cte.first));
+            auto cte_name = SqlctxName(cte.first);
+            if (cte_query.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+                ctes.insert(cte_name);
+            }
+            found |= Query(cte_query, inherited, ctes, cte_columns);
+            ctes.insert(cte_name);
+            case_insensitive_set_t cols;
+            CollectQueryColumns(cte_query, cte.second->aliases, cols);
+            cte_columns[cte_name] = std::move(cols);
         }
         if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-            for (auto &child : node.Cast<SetOperationNode>().children) found |= Query(*child, inherited, ctes);
+            for (auto &child : node.Cast<SetOperationNode>().children) {
+                found |= Query(*child, inherited, ctes, cte_columns);
+            }
             return found;
         }
         if (node.type == QueryNodeType::RECURSIVE_CTE_NODE) {
             auto &recursive = node.Cast<RecursiveCTENode>();
             ctes.insert(SqlctxName(recursive.ctename));
-            return Query(*recursive.left, inherited, ctes) | Query(*recursive.right, inherited, ctes) | found;
+            return Query(*recursive.left, inherited, ctes, cte_columns) |
+                   Query(*recursive.right, inherited, ctes, cte_columns) | found;
         }
         if (node.type == QueryNodeType::CTE_NODE) {
             auto &cte = node.Cast<CTENode>();
-            found |= Query(*cte.query, inherited, ctes);
-            ctes.insert(SqlctxName(cte.ctename));
-            return Query(*cte.child, inherited, ctes) | found;
+            found |= Query(*cte.query, inherited, ctes, cte_columns);
+            auto cte_name = SqlctxName(cte.ctename);
+            ctes.insert(cte_name);
+            case_insensitive_set_t cols;
+            CollectQueryColumns(*cte.query, vector<string> {}, cols);
+            cte_columns[cte_name] = std::move(cols);
+            return Query(*cte.child, inherited, ctes, cte_columns) | found;
         }
         if (node.type != QueryNodeType::SELECT_NODE) return found;
         auto &select = node.Cast<SelectNode>();
@@ -432,8 +522,13 @@ public:
         for (auto &name : ctes) scope[name] = {};
         vector<shared_ptr<RelationUse>> uses;
         vector<string> sources;
-        if (select.from_table) CollectTables(*select.from_table, scope, ctes, found, uses, sources);
+        SiblingPhysical sibling;
+        if (select.from_table) {
+            CollectTables(*select.from_table, scope, ctes, cte_columns, found, uses, sources, sibling);
+        }
         // A lone model source owns unqualified names that are not output aliases.
+        auto prev_lone = lone_model;
+        auto prev_aliases = std::move(output_aliases);
         lone_model = nullptr;
         output_aliases.clear();
         if (sources.size() == 1) {
@@ -444,7 +539,7 @@ public:
             }
         }
         auto inspect = [&](unique_ptr<ParsedExpression> &expression) {
-            found |= Expression(*expression, scope, ctes);
+            found |= Expression(*expression, scope, ctes, cte_columns, sibling);
         };
         for (auto &expression : select.select_list) {
             if (expression->GetExpressionClass() == ExpressionClass::STAR) {
@@ -461,9 +556,10 @@ public:
         if (select.where_clause) inspect(select.where_clause);
         if (select.having) inspect(select.having);
         if (select.qualify) inspect(select.qualify);
-        if (select.from_table) found |= TableExpressions(*select.from_table, scope, ctes);
+        if (select.from_table) found |= TableExpressions(*select.from_table, scope, ctes, cte_columns, sibling);
         ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, inspect);
-        lone_model = nullptr;
+        lone_model = prev_lone;
+        output_aliases = std::move(prev_aliases);
         for (auto &use : uses) ResolveShadowing(*use);
         if (inspect_select) inspect_select(select, ctes);
         return found;
@@ -486,6 +582,12 @@ public:
     bool HasUnshadowedModel() const { return unshadowed_model; }
 
 private:
+    struct SiblingPhysical {
+        case_insensitive_set_t columns;
+        bool all_columns = false;
+        bool HasColumn(const string &name) const { return all_columns || columns.count(name); }
+    };
+
     ClientContext &context;
     const SqlctxCatalogSnapshot &snapshot;
     bool explicit_semantic;
@@ -500,6 +602,42 @@ private:
     };
     UnknownField qualified_unknown;
     UnknownField bare_unknown;
+
+    template <class ALIAS_VEC>
+    static void CollectQueryColumns(const QueryNode &node, const ALIAS_VEC &aliases,
+                                    case_insensitive_set_t &columns) {
+        if (!aliases.empty()) {
+            for (auto &alias : aliases) columns.insert(SqlctxName(alias));
+            return;
+        }
+        const QueryNode *target = &node;
+        while (target) {
+            if (target->type == QueryNodeType::SET_OPERATION_NODE) {
+                auto &setop = target->Cast<SetOperationNode>();
+                target = setop.children.empty() ? nullptr : setop.children[0].get();
+            } else if (target->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+                target = target->Cast<RecursiveCTENode>().left.get();
+            } else if (target->type == QueryNodeType::CTE_NODE) {
+                target = target->Cast<CTENode>().child.get();
+            } else {
+                break;
+            }
+        }
+        if (!target || target->type != QueryNodeType::SELECT_NODE) return;
+        for (auto &expr : target->Cast<SelectNode>().select_list) {
+            if (expr->HasAlias()) {
+                columns.insert(SqlctxName(expr->GetAlias()));
+            } else if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+                auto &col = expr->Cast<ColumnRefExpression>();
+#if SQLCTX_NEW_EXPRESSION_API
+                auto &names = col.ColumnNames();
+#else
+                auto &names = col.column_names;
+#endif
+                if (!names.empty()) columns.insert(SqlctxName(names.back()));
+            }
+        }
+    }
 
     void Unknown(UnknownField &unknown, const SqlctxModelInfo &model, const string &field) {
         if (unknown.model) return;
@@ -531,17 +669,26 @@ private:
 #endif
     }
 
-    void CollectTables(TableRef &ref, ModelScope &scope, const CteNames &ctes, bool &found,
-                       vector<shared_ptr<RelationUse>> &uses, vector<string> &sources) {
+    void CollectTables(TableRef &ref, ModelScope &scope, const CteNames &ctes,
+                       const case_insensitive_map_t<case_insensitive_set_t> &cte_columns, bool &found,
+                       vector<shared_ptr<RelationUse>> &uses, vector<string> &sources, SiblingPhysical &sibling) {
         if (ref.type == TableReferenceType::JOIN) {
             auto &join = ref.Cast<JoinRef>();
-            CollectTables(*join.left, scope, ctes, found, uses, sources);
-            CollectTables(*join.right, scope, ctes, found, uses, sources);
+            CollectTables(*join.left, scope, ctes, cte_columns, found, uses, sources, sibling);
+            CollectTables(*join.right, scope, ctes, cte_columns, found, uses, sources, sibling);
             return;
         }
         // Semantic relations compiled ahead of this pass are ordinary SQL.
-        if (ref.type == TableReferenceType::SUBQUERY && !compiled.count(&ref)) {
-            found |= Query(*ref.Cast<SubqueryRef>().subquery->node, scope, ctes);
+        // DuckDB infers lateral references. Retain left aliases for qualified
+        // references, without claiming bare names in the derived table.
+        if (ref.type == TableReferenceType::SUBQUERY) {
+            auto &sub = ref.Cast<SubqueryRef>();
+            if (!compiled.count(&ref)) {
+                auto lateral = scope;
+                for (auto &entry : lateral) entry.second.qualified_only = true;
+                found |= Query(*sub.subquery->node, std::move(lateral), ctes, cte_columns);
+            }
+            CollectQueryColumns(*sub.subquery->node, ref.column_name_alias, sibling.columns);
         }
         const SqlctxModelInfo *model = nullptr;
         bool virtual_relation = false;
@@ -605,6 +752,20 @@ private:
                 table.table_name = name;
 #endif
                 found |= semantic_schema || explicit_semantic;
+            } else if (!qualified && ctes.count(name)) {
+                auto found_cte = cte_columns.find(name);
+                if (found_cte != cte_columns.end()) {
+                    sibling.columns.insert(found_cte->second.begin(), found_cte->second.end());
+                }
+            } else {
+                // Record columns of joined non-model physical tables/views so
+                // their unqualified references are not misattributed to a
+                // shadowed semantic model in the same FROM clause.
+                SqlctxPhysicalRelation physical;
+                if (SqlctxFindPhysicalRelation(context, catalog, schema, name, physical)) {
+                    if (physical.all_columns) sibling.all_columns = true;
+                    else sibling.columns.insert(physical.columns.begin(), physical.columns.end());
+                }
             }
         }
         auto alias = ref.alias.empty() ? name : SqlctxName(ref.alias);
@@ -614,11 +775,14 @@ private:
         }
     }
 
-    bool TableExpressions(TableRef &ref, const ModelScope &scope, const CteNames &ctes) {
+    bool TableExpressions(TableRef &ref, const ModelScope &scope, const CteNames &ctes,
+                          const case_insensitive_map_t<case_insensitive_set_t> &cte_columns,
+                          const SiblingPhysical &sibling) {
         if (ref.type != TableReferenceType::JOIN) return false;
         auto &join = ref.Cast<JoinRef>();
-        bool found = join.condition && Expression(*join.condition, scope, ctes);
-        return TableExpressions(*join.left, scope, ctes) | TableExpressions(*join.right, scope, ctes) | found;
+        bool found = join.condition && Expression(*join.condition, scope, ctes, cte_columns, sibling);
+        return TableExpressions(*join.left, scope, ctes, cte_columns, sibling) |
+               TableExpressions(*join.right, scope, ctes, cte_columns, sibling) | found;
     }
 
     // Returns whether the reference can only mean a semantic field.
@@ -631,7 +795,9 @@ private:
         return semantic && !physical;
     }
 
-    bool Expression(ParsedExpression &expression, const ModelScope &scope, const CteNames &ctes) {
+    bool Expression(ParsedExpression &expression, const ModelScope &scope, const CteNames &ctes,
+                    const case_insensitive_map_t<case_insensitive_set_t> &cte_columns,
+                    const SiblingPhysical &sibling) {
         if (expression.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &column = expression.Cast<ColumnRefExpression>();
 #if SQLCTX_NEW_EXPRESSION_API
@@ -690,8 +856,14 @@ private:
             }
             if (names.size() == 1) {
                 auto original = SqlctxName(names[0]);
+                bool sibling_physical = sibling.HasColumn(original);
                 for (auto &binding : scope) {
-                    if (!binding.second.model) continue;
+                    if (!binding.second.model || binding.second.qualified_only) continue;
+                    // Do not claim an unqualified column owned by a joined
+                    // physical sibling as a semantic field of a shadowed model.
+                    if (sibling_physical && binding.second.use && !explicit_semantic) {
+                        continue;
+                    }
                     auto field = original;
                     bool semantic = Field(binding.second.model, binding.second.use, field);
                     if (field == original && !semantic &&
@@ -701,7 +873,9 @@ private:
                     if (field != original || semantic) names[0] = SqlctxIdentifier(field);
                     return semantic;
                 }
-                if (lone_model && !output_aliases.count(original)) Unknown(bare_unknown, *lone_model, original);
+                if (lone_model && !output_aliases.count(original) && !sibling_physical) {
+                    Unknown(bare_unknown, *lone_model, original);
+                }
             }
             return false;
         }
@@ -712,14 +886,10 @@ private:
 #else
             auto &query = expression.Cast<SubqueryExpression>().subquery;
 #endif
-            auto lone = lone_model;
-            auto aliases = output_aliases;
-            found |= Query(*query->node, scope, ctes);
-            lone_model = lone;
-            output_aliases = std::move(aliases);
+            found |= Query(*query->node, scope, ctes, cte_columns);
         }
         ParsedExpressionIterator::EnumerateChildren(expression, [&](ParsedExpression &child) {
-            found |= Expression(child, scope, ctes);
+            found |= Expression(child, scope, ctes, cte_columns, sibling);
         });
         return found;
     }
@@ -741,6 +911,8 @@ struct CatalogFieldsOwner {
             throw InvalidInputException("sqlctx catalog: %s", error);
         }
     }
+    CatalogFieldsOwner(const CatalogFieldsOwner &) = delete;
+    CatalogFieldsOwner &operator=(const CatalogFieldsOwner &) = delete;
     ~CatalogFieldsOwner() { sqlctx_free_catalog_entries(result); }
     SqlctxCatalogEntries result;
 };
@@ -748,7 +920,8 @@ struct CatalogFieldsOwner {
 bool IsAggregateFunction(const string &name) {
     static const case_insensitive_set_t aggregates {
         "sum", "count", "count_star", "avg", "mean", "min", "max", "any_value", "first", "last", "arbitrary",
-        "median", "mode", "quantile", "quantile_cont", "quantile_disc", "approx_count_distinct",
+        "median", "mode", "quantile", "quantile_cont", "quantile_disc", "percentile_cont", "percentile_disc",
+        "approx_count_distinct",
         "approx_quantile", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp",
         "string_agg", "group_concat", "listagg", "list", "array_agg", "product", "bool_and", "bool_or",
         "fsum", "sumkahan", "kahan_sum", "favg", "arg_min", "arg_max", "argmin", "argmax", "min_by", "max_by",
@@ -1169,11 +1342,16 @@ public:
     void Query(QueryNode &node, CteNames ctes = {}) {
         for (auto &cte : node.cte_map.map) {
 #if SQLCTX_NEW_IDENTIFIER_API
-            Query(*cte.second->query_node, ctes);
+            auto &cte_query = *cte.second->query_node;
 #else
-            Query(*cte.second->query->node, ctes);
+            auto &cte_query = *cte.second->query->node;
 #endif
-            ctes.insert(SqlctxName(cte.first));
+            auto cte_name = SqlctxName(cte.first);
+            if (cte_query.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+                ctes.insert(cte_name);
+            }
+            Query(cte_query, ctes);
+            ctes.insert(cte_name);
         }
         switch (node.type) {
         case QueryNodeType::SET_OPERATION_NODE:
@@ -1280,11 +1458,47 @@ private:
         return model_fields[base];
     }
 
+    // Resolve sibling output names only if a bare WHERE reference could
+    // otherwise change the grain. A bind-only probe accounts for VALUES,
+    // column alias lists, stars and table functions without running the query.
+    struct FilterSiblings {
+        vector<TableRef *> pending;
+        case_insensitive_set_t columns;
+        bool unknown = false;
+
+        bool MayOwn(ClientContext &context, SelectNode &select, const string &name) {
+            if (unknown || columns.count(name)) return true;
+            for (auto *source : pending) {
+                auto probe = make_uniq<SelectNode>();
+                probe->from_table = source->Copy();
+                probe->select_list.push_back(make_uniq<StarExpression>());
+                probe->cte_map = select.cte_map.Copy();
+                try {
+                    auto bound = Binder::CreateBinder(context)->Bind(*probe);
+                    for (auto &column : bound.names) columns.insert(SqlctxName(column));
+                } catch (const std::exception &exception) {
+                    // Correlated sources can require their enclosing binder.
+                    // Keep the original predicate for DuckDB to resolve.
+                    auto type = ErrorData(exception).Type();
+                    if (type != ExceptionType::BINDER && type != ExceptionType::CATALOG &&
+                        type != ExceptionType::PARAMETER_NOT_RESOLVED) throw;
+                    unknown = true;
+                    return true;
+                }
+            }
+            pending.clear();
+            return columns.count(name);
+        }
+    };
+
     void Select(SelectNode &select, const CteNames &ctes) {
         vector<Relation> found;
         vector<StoredBinding> bindings;
-        if (select.from_table) Collect(select.from_table, false, found, bindings, ctes);
+        FilterSiblings siblings;
+        if (select.from_table) Collect(select.from_table, false, found, bindings, ctes, siblings);
+        auto found_before = found.size();
         RouteMeasureCalls(select, found, bindings, ctes);
+        if (found.size() < found_before) siblings.unknown = true;
         auto normalize = [&](unique_ptr<ParsedExpression> &expression) { StoredQualifiers(*expression, bindings); };
         Expressions(select, normalize);
         auto nested = [&](unique_ptr<ParsedExpression> &expression) { Subqueries(*expression, ctes); };
@@ -1298,7 +1512,7 @@ private:
             Conjuncts(std::move(select.where_clause), conjuncts);
             vector<unique_ptr<ParsedExpression>> remaining;
             for (auto &conjunct : conjuncts) {
-                auto target = FilterTarget(*conjunct, found);
+                auto target = FilterTarget(*conjunct, found, siblings, select);
                 if (target) target->filters.push_back(std::move(conjunct));
                 else remaining.push_back(std::move(conjunct));
             }
@@ -1497,28 +1711,33 @@ private:
     }
 
     void Collect(unique_ptr<TableRef> &slot, bool nullable, vector<Relation> &found,
-                 vector<StoredBinding> &bindings, const CteNames &ctes) {
+                 vector<StoredBinding> &bindings, const CteNames &ctes, FilterSiblings &siblings) {
         auto &ref = *slot;
         switch (ref.type) {
         case TableReferenceType::JOIN: {
             auto &join = ref.Cast<JoinRef>();
             bool left_nullable = join.type == JoinType::RIGHT || join.type == JoinType::OUTER;
             bool right_nullable = join.type == JoinType::LEFT || join.type == JoinType::OUTER;
-            Collect(join.left, nullable || left_nullable, found, bindings, ctes);
-            Collect(join.right, nullable || right_nullable, found, bindings, ctes);
+            Collect(join.left, nullable || left_nullable, found, bindings, ctes, siblings);
+            Collect(join.right, nullable || right_nullable, found, bindings, ctes, siblings);
             return;
         }
         case TableReferenceType::SUBQUERY:
+            siblings.pending.push_back(&ref);
             Query(*ref.Cast<SubqueryRef>().subquery->node, ctes);
             return;
         case TableReferenceType::SHOW_REF: {
+            siblings.unknown = true;
             auto &show = ref.Cast<ShowRef>();
             if (show.query) Query(*show.query, ctes);
             return;
         }
+        case TableReferenceType::EMPTY_FROM:
+            return;
         case TableReferenceType::BASE_TABLE:
             break;
         default:
+            siblings.pending.push_back(&ref);
             return;
         }
         auto &table = ref.Cast<BaseTableRef>();
@@ -1531,7 +1750,10 @@ private:
         auto schema = table.schema_name;
         auto catalog_name = table.catalog_name;
 #endif
-        if (catalog_name.empty() && schema.empty() && ctes.count(name)) return;
+        if (catalog_name.empty() && schema.empty() && ctes.count(name)) {
+            siblings.pending.push_back(&ref);
+            return;
+        }
         auto &current = GetCatalog("");
         string model_key;
         SqlctxMeasureTarget target;
@@ -1565,6 +1787,7 @@ private:
             ResolveSqlctxMeasureView(context, catalog_name, schema, name, target, model_key);
         }
         if (!model_key.empty()) {
+            siblings.unknown = true;
             if (!stored) RefreshSqlctxNativeMeasureView(context, target);
             auto alias = ref.alias.empty() ? name : SqlctxName(ref.alias);
             bindings.push_back({target.catalog, target.schema, target.name, alias});
@@ -1595,9 +1818,11 @@ private:
             changed = true;
             return;
         }
-        if (!StringUtil::CIEquals(schema, "semantic")) return;
         // A user-created semantic schema keeps its physical relations.
-        if (SqlctxPhysicalRelationExists(context, name, catalog_name)) return;
+        if (!StringUtil::CIEquals(schema, "semantic") || SqlctxPhysicalRelationExists(context, name, catalog_name)) {
+            siblings.pending.push_back(&ref);
+            return;
+        }
         auto &catalog = GetCatalog(catalog_name);
         auto &models = catalog.models;
         auto entry = models.find(name);
@@ -1612,7 +1837,10 @@ private:
         // catalog references intact for the whole-query compiler instead of
         // computing their metrics in a derived table below AGGREGATE.
         if (entry->second->is_measure_view && StringUtil::CIEquals(catalog.snapshot.catalog,
-                SqlctxName(DatabaseManager::GetDefaultDatabase(context)))) return;
+                SqlctxName(DatabaseManager::GetDefaultDatabase(context)))) {
+            siblings.unknown = true;
+            return;
+        }
         Relation relation;
         relation.slot = &slot;
         relation.model = entry->second;
@@ -1778,7 +2006,7 @@ private:
 
     // The relation a predicate can filter directly: it reads only dimensions of
     // one relation that is never NULL-extended, without aggregates or subqueries.
-    Relation *FilterTarget(ParsedExpression &predicate, vector<Relation> &found) {
+    Relation *FilterTarget(ParsedExpression &predicate, vector<Relation> &found, FilterSiblings &siblings, SelectNode &select) {
         Relation *target = nullptr;
         bool pushable = true;
         std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expression) {
@@ -1796,8 +2024,20 @@ private:
                 }
                 break;
             case ExpressionClass::COLUMN_REF: {
+                auto &column = expression.Cast<ColumnRefExpression>();
+#if SQLCTX_NEW_EXPRESSION_API
+                auto count = column.ColumnNames().size();
+#else
+                auto count = column.column_names.size();
+#endif
+                // Unqualified columns in a join with physical/non-semantic
+                // sources may belong to another source or be ambiguous.
+                if (count == 1 && siblings.MayOwn(context, select, SqlctxName(column.GetColumnName()))) {
+                    pushable = false;
+                    return;
+                }
                 string field;
-                auto relation = Resolve(expression.Cast<ColumnRefExpression>(), found, field);
+                auto relation = Resolve(column, found, field);
                 if (!relation || relation->nullable || Info(*relation, field).metric ||
                     (target && target != relation)) {
                     pushable = false;
@@ -1929,7 +2169,7 @@ private:
         for (idx_t i = 0; i < relation.filters.size(); ++i) {
             sql += (i ? " AND (" : " WHERE (") + relation.filters[i]->ToString() + ")";
         }
-        Parser parser(SqlctxBuiltinParserOptions());
+        Parser parser(SqlctxContextParserOptions(context));
         parser.ParseQuery("SELECT * FROM (" + sql + ") AS " + QuoteName(relation.alias));
         auto &wrapper = parser.statements.at(0)->Cast<SelectStatement>().node->Cast<SelectNode>();
         *relation.slot = std::move(wrapper.from_table);
@@ -2287,26 +2527,37 @@ unique_ptr<SQLStatement> ParseModelSource(ClientContext &context, const string &
             ParseSqlctxGrammar(extension.parser_info.get(), sql, options, statements)) break;
     }
     if (statements.empty()) {
-        Parser parser(options);
-        parser.ParseQuery(sql);
-        statements = std::move(parser.statements);
+        auto tokens = Tokens(sql);
+        if (Keyword(tokens, 0, "SEMANTIC") || ParseSqlctxDefinition(sql)) {
+            ParseCompatibility(sql, options, statements);
+        } else {
+            Parser parser(options);
+            parser.ParseQuery(sql);
+            statements = std::move(parser.statements);
+        }
     }
     if (statements.size() != 1) throw BinderException("sqlctx query carrier expects one query");
     return std::move(statements[0]);
 }
 
 unique_ptr<SQLStatement> ParseCarrier(ClientContext &context, const string &sql, const string &settings,
-                                      bool allow_discovery) {
+                                      bool allow_discovery, bool *explicit_semantic = nullptr) {
     auto statement = ParseModelSource(context, sql, settings);
     while (statement->type == StatementType::PREPARE_STATEMENT) {
         auto prepared = std::move(statement->Cast<PrepareStatement>().statement);
         statement = std::move(prepared);
     }
-    if (allow_discovery && statement->type == StatementType::EXTENSION_STATEMENT) {
+    if (statement->type == StatementType::EXTENSION_STATEMENT) {
         auto &extension = statement->Cast<ExtensionStatement>();
-        if (extension.extension.plan_function == sqlctx_plan &&
-            StringUtil::StartsWith(static_cast<SqlctxParseData &>(*extension.parse_data).operation, "show_")) {
-            return statement;
+        if (extension.extension.plan_function == sqlctx_plan) {
+            auto &data = static_cast<SqlctxParseData &>(*extension.parse_data);
+            if (allow_discovery && StringUtil::StartsWith(data.operation, "show_")) {
+                return statement;
+            }
+            if (data.statement) {
+                if (explicit_semantic) *explicit_semantic = data.explicit_semantic;
+                statement = std::move(data.statement);
+            }
         }
     }
     auto query = QueryInStatement(*statement, true);
@@ -2501,12 +2752,13 @@ public:
 
     bool CanRequestRebind() override {
         candidate.reset();
-        probing = !SQLCTX_PRE_BIND;
         probe_error = false;
         // Compatibility recovery for ASTs supplied by other parsers. Normal
         // SQL and relational calls use the carrier without exception probes.
-        return !SQLCTX_PRE_BIND && context.transaction.HasActiveTransaction() &&
-               !ValidChecker::IsInvalidated(context.ActiveTransaction());
+        bool can_rebind = !SQLCTX_PRE_BIND && context.transaction.HasActiveTransaction() &&
+                          !ValidChecker::IsInvalidated(context.ActiveTransaction());
+        probing = can_rebind;
+        return can_rebind;
     }
 
     RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
@@ -2555,7 +2807,18 @@ public:
         }
         if (auto stored = RewriteSqlctxStoredDDL(context, statement)) return stored;
         if (statement.type == StatementType::PREPARE_STATEMENT) {
-            return Candidate(*statement.Cast<PrepareStatement>().statement);
+            auto &prepare = statement.Cast<PrepareStatement>();
+            auto compiled = Candidate(*prepare.statement);
+            if (!compiled) return nullptr;
+            if (compiled->named_param_map.empty() && !prepare.statement->named_param_map.empty()) {
+                compiled->named_param_map = prepare.statement->named_param_map;
+            }
+#if SQLCTX_NEW_IDENTIFIER_API
+            compiled->has_anonymous_parameters |= prepare.statement->has_anonymous_parameters;
+#endif
+            auto wrapped = statement.Copy();
+            wrapped->Cast<PrepareStatement>().statement = std::move(compiled);
+            return wrapped;
         }
         if (statement.type == StatementType::DROP_STATEMENT) {
             return MeasureViewDrop(context, *statement.Cast<DropStatement>().info);
@@ -2719,17 +2982,24 @@ unique_ptr<LogicalOperator> BindQueryCarrier(ClientContext &context, TableFuncti
         forwarded = true;
     }
 #endif
+    bool explicit_semantic = false;
     if (!statement && !carrier) {
         statement = ParseCarrier(context, input.inputs[0].GetValue<string>(), compatibility
             ? CarrierParserSettings(SqlctxContextParserOptions(context))
-            : (input.inputs.size() > 1 ? input.inputs[1].GetValue<string>() : ""), !compatibility);
+            : (input.inputs.size() > 1 ? input.inputs[1].GetValue<string>() : ""), !compatibility, &explicit_semantic);
     }
     auto state = context.registered_state->GetOrCreate<SqlctxRoutingState>(ROUTING_STATE, context);
     if (statement) {
         if (auto query = QueryInStatement(*statement)) {
             if (RequiresSqlctxAggregateLowering(*query->node)) LowerSqlctxAggregateDecorations(context, *query->node);
         }
-        if (auto compiled = state->Candidate(*statement)) {
+        if (explicit_semantic) {
+            auto snapshot = ReadSqlctxCatalog(context);
+            if (auto compiled = CompileSemanticStatement(context, *statement, snapshot, true)) {
+                statement = std::move(compiled);
+                if (input.binder) RegisterSqlctxCatalogRead(context, input.binder->GetStatementProperties());
+            }
+        } else if (auto compiled = state->Candidate(*statement)) {
             statement = std::move(compiled);
             if (input.binder) RegisterSqlctxCatalogRead(context, input.binder->GetStatementProperties());
         }
@@ -2836,6 +3106,15 @@ void SqlctxPostBind(PlannerExtensionInput &input, BoundStatement &bound) {
             return false;
         };
         bool measure_definition = false;
+        if (bound.plan && bound.plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+            bound.plan->children.size() == 1 && bound.plan->children[0]->type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
+            // DuckDB 1.5 calls post-bind only for EXPLAIN, never for its DDL
+            // child. Retry the original statement so RewriteSqlctxStoredDDL
+            // can replace the stored row while preserving the EXPLAIN mode.
+            auto &view = bound.plan->children[0]->Cast<LogicalCreate>().info->Cast<CreateViewInfo>();
+            measure_definition = !view.temporary && !SqlctxDefinitionStoreBypassed() &&
+                                 !SqlctxDefinitionTable(input.context).empty();
+        }
         if (bound.plan && bound.plan->type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
             auto &view = bound.plan->Cast<LogicalCreate>().info->Cast<CreateViewInfo>();
             measure_definition = !ViewWrapperWarnings(input.context, *view.query->node, false).empty();
@@ -2904,6 +3183,110 @@ public:
 };
 
 } // namespace
+
+// DuckDB parses typed PREPARE but rejects its type list during transformation.
+// Parse each type in CAST position instead, retaining the host's type grammar
+// and parameter numbering on every occurrence, including during rebind.
+static void ApplySqlctxPrepareTypes(SQLStatement &statement, const string &type_list) {
+    auto tokens = Tokens(type_list);
+    if (tokens.size() < 3 || tokens.front().text != "(" || tokens.back().text != ")") {
+        throw ParserException("Expected a PREPARE parameter type list");
+    }
+    vector<unique_ptr<ParsedExpression>> casts;
+    idx_t start = 1;
+    int depth = 0;
+    Parser parser(SqlctxBuiltinParserOptions());
+    for (idx_t i = 1; i < tokens.size(); ++i) {
+        auto &word = tokens[i].text;
+        if (depth == 0 && (word == "," || word == ")")) {
+            if (i == start || (word == ")" && i + 1 != tokens.size())) {
+                throw ParserException("Expected a PREPARE parameter type");
+            }
+            auto type = type_list.substr(tokens[start].start, tokens[i].start - tokens[start].start);
+            auto parsed = parser.ParseExpressionList("CAST(NULL AS " + type + ")");
+            if (parsed.size() != 1 || parsed[0]->GetExpressionClass() != ExpressionClass::CAST) {
+                throw ParserException("Expected a PREPARE parameter type");
+            }
+            casts.push_back(std::move(parsed[0]));
+            start = i + 1;
+        } else if (word == "(" || word == "[") {
+            ++depth;
+        } else if (word == ")" || word == "]") {
+            --depth;
+        }
+    }
+    if (start != tokens.size() || casts.size() != statement.named_param_map.size()) {
+        throw ParserException("PREPARE type count must match the number of parameters");
+    }
+
+    SQLStatement *body = &statement;
+    if (statement.type == StatementType::EXTENSION_STATEMENT) {
+        auto &extension = statement.Cast<ExtensionStatement>();
+        if (extension.extension.plan_function == sqlctx_plan) {
+            body = static_cast<SqlctxParseData &>(*extension.parse_data).statement.get();
+        }
+    }
+    auto query = body ? QueryInStatement(*body, true) : nullptr;
+    if (!query) throw ParserException("Typed PREPARE requires a query");
+    std::function<void(unique_ptr<ParsedExpression> &)> apply;
+    apply = [&](unique_ptr<ParsedExpression> &expr) {
+        if (!expr) return;
+        if (expr->GetExpressionClass() == ExpressionClass::PARAMETER) {
+            auto &parameter = expr->Cast<ParameterExpression>();
+#if SQLCTX_NEW_EXPRESSION_API
+            auto entry = statement.named_param_map.find(parameter.Identifier());
+#else
+            auto entry = statement.named_param_map.find(parameter.identifier);
+#endif
+            if (entry == statement.named_param_map.end() || !entry->second || entry->second > casts.size()) {
+                throw ParserException("Missing PREPARE type for %s", parameter.ToString());
+            }
+            auto typed = casts[entry->second - 1]->Copy();
+            if (expr->HasAlias()) {
+                typed->SetAlias(expr->GetAlias());
+                expr->ClearAlias();
+            }
+#if SQLCTX_NEW_EXPRESSION_API
+            typed->Cast<CastExpression>().ChildMutable() = std::move(expr);
+#else
+            typed->Cast<CastExpression>().child = std::move(expr);
+#endif
+            expr = std::move(typed);
+            return;
+        }
+        if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+#if SQLCTX_NEW_EXPRESSION_API
+            auto &subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
+#else
+            auto &subquery = expr->Cast<SubqueryExpression>().subquery;
+#endif
+            if (subquery) ParsedExpressionIterator::EnumerateQueryNodeChildren(*subquery->node, apply);
+        }
+        ParsedExpressionIterator::EnumerateChildren(*expr, apply);
+    };
+    ParsedExpressionIterator::EnumerateQueryNodeChildren(*query->node, apply);
+}
+
+static constexpr const char *PREPARE_ERROR = "sqlctx_prepare_error";
+
+void ValidateSqlctxPrepare(SQLStatement &statement, const string &type_list) {
+    try {
+        if (statement.type == StatementType::EXTENSION_STATEMENT) {
+            auto &extension = statement.Cast<ExtensionStatement>();
+            if (extension.extension.plan_function == sqlctx_plan) {
+                auto &data = static_cast<SqlctxParseData &>(*extension.parse_data);
+                // Persistent definitions bind on EXECUTE. TEMP declarations install
+                // a batch-local shadow and must never be bound during PREPARE.
+                if (data.operation == "declare_measure_view" && SqlctxMeasureViewTarget(data.content).temporary) {
+                    throw ParserException("CREATE TEMP VIEW is not a preparable statement");
+                }
+            }
+        }
+        if (!type_list.empty()) ApplySqlctxPrepareTypes(statement, type_list);
+    } catch (const ParserException &error) {
+        throw ParserException(unordered_map<string, string> {{PREPARE_ERROR, "true"}}, ErrorData(error).RawMessage());
+    }
+}
 
 void QualifySqlctxPhysicalSources(ClientContext &context, QueryNode &query, const SqlctxCatalogSnapshot &snapshot,
                                   bool explicit_semantic) {
@@ -3170,50 +3553,57 @@ SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string
     if (sql.find('\0') != string::npos) throw InvalidInputException("sqlctx SQL contains a NUL byte");
     auto tokens = Tokens(sql);
     bool explicit_semantic = Keyword(tokens, 0, "SEMANTIC");
-    Parser parser(SqlctxContextParserOptions(context));
-    parser.ParseQuery(explicit_semantic ? sql.substr(tokens[0].end) : sql);
-    if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+    auto query_sql = explicit_semantic ? sql.substr(tokens[0].end) : sql;
+    auto parsed = ParseModelSource(context, query_sql, "");
+    if (!parsed || parsed->type != StatementType::SELECT_STATEMENT) {
         throw InvalidInputException("sqlctx query inspection expects one SELECT statement");
     }
+    struct ExplanationOwner {
+        explicit ExplanationOwner(SqlctxPlanExplanation value) : result(value) {}
+        ExplanationOwner(const ExplanationOwner &) = delete;
+        ExplanationOwner &operator=(const ExplanationOwner &) = delete;
+        ~ExplanationOwner() { sqlctx_free_plan_explanation(result); }
+        SqlctxPlanExplanation result;
+    };
+    struct RewriteOwner {
+        explicit RewriteOwner(SqlctxRewriteResult value) : result(value) {}
+        RewriteOwner(const RewriteOwner &) = delete;
+        RewriteOwner &operator=(const RewriteOwner &) = delete;
+        ~RewriteOwner() { sqlctx_free_result(result); }
+        SqlctxRewriteResult result;
+    };
     vector<string> reports;
     SqlctxCompileCallback compile = [&](const SqlctxCatalogSnapshot &snapshot, const string &query) {
         if (explain) {
-            auto result = ExplainSqlctxHostSnapshot(snapshot.payload.c_str(), query.c_str());
-            string error = result.error ? result.error : "";
-            string compiled = result.sql ? result.sql : "";
-            if (result.report) reports.emplace_back(result.report);
-            sqlctx_free_plan_explanation(result);
-            if (!error.empty()) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
-            if (compiled.empty()) throw InternalException("sqlctx returned no explained SQL");
-            return compiled;
+            ExplanationOwner owner(ExplainSqlctxHostSnapshot(snapshot.payload.c_str(), query.c_str()));
+            if (owner.result.error) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(owner.result.error));
+            if (owner.result.report) reports.emplace_back(owner.result.report);
+            if (!owner.result.sql || !*owner.result.sql) throw InternalException("sqlctx returned no explained SQL");
+            return string(owner.result.sql);
         }
-        auto result = RewriteSqlctxHostSnapshot(snapshot.payload.c_str(), query.c_str());
-        string error = result.error ? result.error : "";
-        string compiled = result.sql ? result.sql : "";
-        sqlctx_free_result(result);
-        if (!error.empty()) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
-        if (compiled.empty()) throw InternalException("sqlctx returned no rewritten SQL");
-        return compiled;
+        RewriteOwner owner(RewriteSqlctxHostSnapshot(snapshot.payload.c_str(), query.c_str()));
+        if (owner.result.error) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(owner.result.error));
+        if (!owner.result.sql || !*owner.result.sql) throw InternalException("sqlctx returned no rewritten SQL");
+        return string(owner.result.sql);
     };
     auto snapshot = ReadSqlctxCatalog(context);
     unique_ptr<SQLStatement> rewritten;
     if (explain) {
-        for (auto &use : MetricUses(context, snapshot, *parser.statements[0], explicit_semantic)) {
+        for (auto &use : MetricUses(context, snapshot, *parsed, explicit_semantic)) {
             reports.push_back("{\"events\":[{\"kind\":\"metric_filter_context\",\"metric\":" + JsonString(use.field) +
                               ",\"form\":" + JsonString(use.form) + ",\"filter_context\":" + JsonString(use.population) +
                               "}],\"warnings\":[],\"rollup_candidates\":[]}");
         }
     }
 #if SQLCTX_GRAMMAR_EXTENSION
-    if (HasSqlctxModelSource(context, *parser.statements[0], snapshot.definitions.get(), explicit_semantic)) {
-        rewritten = CompileNativeModelQuery(context, explicit_semantic ? sql.substr(tokens[0].end) : sql,
-                                             explicit_semantic, false);
+    if (HasSqlctxModelSource(context, *parsed, snapshot.definitions.get(), explicit_semantic)) {
+        rewritten = CompileNativeModelQuery(context, query_sql, explicit_semantic, false);
     }
     if (!rewritten && !explicit_semantic && snapshot.definitions) {
         // Inherited measures and shadowed builtins can require the native
         // binder. Inspect the same SQL used at execution in that case.
         RoutingReferences refs;
-        refs.Query(*parser.statements[0]->Cast<SelectStatement>().node);
+        refs.Query(*parsed->Cast<SelectStatement>().node);
         for (auto source : refs.sources) {
             auto &name = source->GetQualifiedName();
             auto view = FindSqlctxStoredView(context, *snapshot.definitions, SqlctxName(name.Catalog()),
@@ -3232,18 +3622,16 @@ SqlctxPublicQueryPlan PlanSqlctxPublicQuery(ClientContext &context, const string
     }
 #endif
     if (!rewritten) {
-        rewritten = CompileSemanticStatement(context, *parser.statements[0], snapshot, explicit_semantic, nullptr, &compile);
+        rewritten = CompileSemanticStatement(context, *parsed, snapshot, explicit_semantic, nullptr, &compile);
     }
     SqlctxPublicQueryPlan result;
-    result.sql = (rewritten ? *rewritten : *parser.statements[0]).ToString();
+    result.sql = (rewritten ? *rewritten : *parsed).ToString();
     if (explain) {
-        auto combined = sqlctx_combine_plan_explanations(result.sql.c_str(),
-            ("[" + StringUtil::Join(reports, ",") + "]").c_str());
-        string error = combined.error ? combined.error : "";
-        if (combined.sql) result.explanation = combined.sql;
-        sqlctx_free_result(combined);
-        if (!error.empty()) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(error));
-        if (result.explanation.empty()) throw InternalException("sqlctx returned no explanation");
+        RewriteOwner combined(sqlctx_combine_plan_explanations(result.sql.c_str(),
+            ("[" + StringUtil::Join(reports, ",") + "]").c_str()));
+        if (combined.result.error) throw InvalidInputException("sqlctx: %s", SqlctxErrorText(combined.result.error));
+        if (!combined.result.sql || !*combined.result.sql) throw InternalException("sqlctx returned no explanation");
+        result.explanation = combined.result.sql;
     }
     return result;
 }
@@ -3585,6 +3973,16 @@ unique_ptr<SQLStatement> WrapSqlctxQuery(unique_ptr<SQLStatement> statement, boo
     // Ordinary queries retain their native statement type. Routing happens
     // after parsing, including when another parser extension accepted them.
     if (!explicit_semantic) {
+#if !SQLCTX_PRE_BIND
+        // Without pre-bind unwrapping, wrapping CREATE VIEW would persist
+        // __sqlctx_bind_query inside ordinary views in the catalog. Let
+        // SqlctxPostBind / OnPlanningError route semantic and measure views
+        // on 1.5 using the pristine statement AST instead.
+        if (statement->type == StatementType::CREATE_STATEMENT &&
+            statement->Cast<CreateStatement>().info->type == CatalogType::VIEW_ENTRY) {
+            return statement;
+        }
+#endif
         if (auto query = QueryInStatement(*statement, true)) {
             auto options = parser_options ? *parser_options : SqlctxBuiltinParserOptions();
             RoutingReferences refs;
@@ -3768,18 +4166,42 @@ unique_ptr<SQLStatement> ParseSqlctxModelStatement(ParserExtensionInfo *info, co
     }
     idx_t start = 0;
     bool prepare = Keyword(tokens, 0, "PREPARE");
-    if (prepare && Keyword(tokens, 2, "AS")) start = 3;
+    if (prepare) {
+        int depth = 0;
+        for (idx_t i = 1; i < tokens.size(); ++i) {
+            if (tokens[i].text == "(") ++depth;
+            else if (tokens[i].text == ")") --depth;
+            else if (depth == 0 && Keyword(tokens, i, "AS")) {
+                start = i + 1;
+                break;
+            }
+        }
+    }
     if (Keyword(tokens, start, "EXPLAIN")) {
         ++start;
         if (Keyword(tokens, start, "ANALYZE") || Keyword(tokens, start, "ANALYSE")) ++start;
         if (start < tokens.size() && tokens[start].text == "(") {
-            while (start < tokens.size() && tokens[start++].text != ")") {}
+            idx_t open = start;
+            int depth = 0;
+            do {
+                if (tokens[start].text == "(") ++depth;
+                else if (tokens[start].text == ")") --depth;
+                ++start;
+            } while (start < tokens.size() && depth > 0);
+            if (start == tokens.size() && open + 1 < start) {
+                // EXPLAIN (<statement>) with no trailing statement: inspect inside parens.
+                start = open + 1;
+            } else if (start < tokens.size() && tokens[start].text == "(") {
+                // EXPLAIN (<options>) (<statement>): step inside statement parens.
+                ++start;
+            }
         }
     }
     bool create = Keyword(tokens, start, "CREATE");
     if (create || Keyword(tokens, start, "DROP")) {
         ++start;
         if (Keyword(tokens, start, "OR") && Keyword(tokens, start + 1, "REPLACE")) start += 2;
+        if (create && (Keyword(tokens, start, "TEMP") || Keyword(tokens, start, "TEMPORARY"))) ++start;
     }
     bool model = Keyword(tokens, start, "MODEL") || Keyword(tokens, start, "METRIC") ||
                  Keyword(tokens, start, "DIMENSION") || Keyword(tokens, start, "SEGMENT") ||
@@ -3823,6 +4245,12 @@ ParserOverrideResult sqlctx_parser_override(ParserExtensionInfo *info, const str
     }
     if (info && (measure_sql || HasCatalogReference(query) || RouteYardstickDefinitionStatements(query, options))) {
         auto parsed = yardstick_parser_override(info, query, options);
+        // DuckDB's fallback mode ignores extension errors. Once the SQLCtx
+        // PREPARE grammar matched, retain its specific validation diagnostic.
+        if (parsed.type == ParserExtensionResultType::DISPLAY_EXTENSION_ERROR &&
+            parsed.error.ExtraInfo().count(PREPARE_ERROR)) {
+            parsed.error.Throw();
+        }
         if (parsed.type != ParserExtensionResultType::DISPLAY_ORIGINAL_ERROR) return parsed;
     }
 #endif

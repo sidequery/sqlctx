@@ -49,8 +49,10 @@ string SqlctxErrorText(string error);
 LogicalType SqlctxFieldType(ClientContext &context, const string &snapshot, const string &model,
                                 const string &field, const string &catalog = "");
 
-// The table or view an unqualified name binds to natively, if any.
+// The table or view a name binds to natively, if any.
 bool SqlctxFindPhysicalRelation(ClientContext &context, const string &name, SqlctxPhysicalRelation &relation);
+bool SqlctxFindPhysicalRelation(ClientContext &context, const string &catalog, const string &schema,
+                                const string &name, SqlctxPhysicalRelation &relation);
 void RegisterSqlctxDiscovery(DatabaseInstance &db);
 
 void RegisterSqlctxCatalogRead(ClientContext &context, StatementProperties &properties, const string &catalog = "");

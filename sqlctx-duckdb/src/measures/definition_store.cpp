@@ -2422,12 +2422,23 @@ void RelocateNativeMeasureSQL(string &sql, const Identifier &old_catalog, const 
         auto pos = fn.GetQueryLocation();
         if (fn.GetQualifiedName().Catalog() == old_catalog && pos.IsValid()) offsets.insert(pos.Start());
     };
+    vector<const ColumnRefExpression *> candidates;
     visitor.visit_column = [&](ColumnRefExpression &column) {
-        auto pos = column.GetQueryLocation();
         auto &parts = column.ColumnNames();
-        if (parts.size() >= 4 && parts[0] == old_catalog && pos.IsValid()) offsets.insert(pos.Start());
+        if (parts.size() >= 4 && parts[0] == old_catalog && column.GetQueryLocation().IsValid()) {
+            candidates.push_back(&column);
+        }
     };
     visitor.Query(*query);
+    if (!candidates.empty()) {
+        // A four-part name can also be alias.struct.field.member. Let the
+        // scoped relocator resolve the parsed references, then patch only
+        // the original tokens whose catalog actually changed.
+        RelocateSqlctxSources(*query, NameString(old_catalog), NameString(catalog));
+        for (auto column : candidates) {
+            if (column->ColumnNames()[0] == catalog) offsets.insert(column->GetQueryLocation().Start());
+        }
+    }
     for (auto offset : offsets) {
         sql.replace(offset, IdentifierEnd(sql, offset) - offset, QuoteIdentifier(NameString(catalog)));
     }
